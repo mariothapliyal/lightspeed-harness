@@ -3437,54 +3437,49 @@ struct JobEditorItem: Sendable, Equatable, Identifiable {
 }
 
 /// What the person typed and chose in the job editor. The app keeps no rule, choice or default: it
-/// starts from the draft the hub echoes, and sends this back to `lsh job draft` on every change.
+/// starts from the draft the hub echoes, and sends this back to `lsh job draft` on every change. Which
+/// sections are lists is the hub's: every array in the draft is one list section's items, by its key.
 struct JobEditorDraft: Sendable, Equatable {
     /// The hub's format word, as the hub echoed it.
     var format: String
     var values: [String: String]
-    var fixtures: [JobEditorItem]
-    var tools: [JobEditorItem]
-    var operations: [JobEditorItem]
+    /// Each list section's items, by the hub's key for the section.
+    var lists: [String: [JobEditorItem]]
+    /// Anything else the hub put in the draft, such as the version a new version was filled from,
+    /// sent back as it came.
+    var rest: [String: JSON]
 
     /// Nil unless the hub sent a draft.
     init?(json: JSON?) {
-        guard let json, let format = json["format"]?.string else { return nil }
+        guard let json, let object = json.object, let format = json["format"]?.string else { return nil }
         self.format = format
         values = (json["values"]?.object ?? [:]).compactMapValues(\.string)
-        fixtures = (json["fixtures"]?.array ?? []).map(JobEditorItem.init(json:))
-        tools = (json["tools"]?.array ?? []).map(JobEditorItem.init(json:))
-        operations = (json["operations"]?.array ?? []).map(JobEditorItem.init(json:))
+        var lists: [String: [JobEditorItem]] = [:]
+        var rest: [String: JSON] = [:]
+        for (key, value) in object where key != "format" && key != "values" {
+            if let items = value.array {
+                lists[key] = items.map(JobEditorItem.init(json:))
+            } else {
+                rest[key] = value
+            }
+        }
+        self.lists = lists
+        self.rest = rest
     }
 
     /// The draft file `lsh job draft` reads.
     var json: JSON {
-        .object([
-            "format": .string(format),
-            "values": .object(values.mapValues { .string($0) }),
-            "fixtures": .array(fixtures.map(\.json)),
-            "tools": .array(tools.map(\.json)),
-            "operations": .array(operations.map(\.json)),
-        ])
+        var object = rest
+        object["format"] = .string(format)
+        object["values"] = .object(values.mapValues { .string($0) })
+        for (key, items) in lists { object[key] = .array(items.map(\.json)) }
+        return .object(object)
     }
 
     /// The items of a list section, by the hub's section key.
-    func items(_ section: String) -> [JobEditorItem] {
-        switch section {
-        case "fixtures": fixtures
-        case "tools": tools
-        case "operations": operations
-        default: []
-        }
-    }
+    func items(_ section: String) -> [JobEditorItem] { lists[section] ?? [] }
 
-    mutating func setItems(_ section: String, _ items: [JobEditorItem]) {
-        switch section {
-        case "fixtures": fixtures = items
-        case "tools": tools = items
-        case "operations": operations = items
-        default: break
-        }
-    }
+    mutating func setItems(_ section: String, _ items: [JobEditorItem]) { lists[section] = items }
 }
 
 struct JobEditorChoice: Sendable, Equatable {
@@ -3504,6 +3499,9 @@ struct JobEditorField: Sendable, Equatable {
     let unit: String?
     let choices: [JobEditorChoice]
     let help: String?
+    /// A toggle's values when on and off, as the hub reads them.
+    let on: String?
+    let off: String?
 
     init?(json: JSON) {
         guard let key = json["key"]?.string, let label = json["label"]?.string, let kind = json["kind"]?.string else { return nil }
@@ -3518,6 +3516,8 @@ struct JobEditorField: Sendable, Equatable {
             return JobEditorChoice(value: value, title: title, detail: choice["detail"]?.string)
         }
         help = json["help"]?.string
+        on = json["on"]?.string
+        off = json["off"]?.string
     }
 
     /// Fields in the hub's order, with neighbours that name the same row grouped on one line.
@@ -3637,10 +3637,27 @@ struct JobEditorFinding: Sendable, Equatable, Hashable {
     let text: String
 }
 
+/// The hub's words for the editor's own parts: the sheet's title, the mark of an optional field, the
+/// empty choice and an item the hub has not read yet.
+struct JobEditorWords: Sendable, Equatable {
+    let title: String
+    let optional: String
+    let choose: String
+    let waiting: String
+
+    init(json: JSON?) {
+        title = json?["title"]?.string ?? ""
+        optional = json?["optional"]?.string ?? ""
+        choose = json?["choose"]?.string ?? ""
+        waiting = json?["waiting"]?.string ?? ""
+    }
+}
+
 /// The hub's answer for a draft (`lsh job draft`): the form, every problem against its field, and
 /// whether it is ready to record, with the hub's words for each.
 struct JobEditorAnswer: Sendable, Equatable {
     let summary: String
+    let words: JobEditorWords
     let draft: JobEditorDraft?
     let sections: [JobEditorSection]
     let findings: [JobEditorFinding]
@@ -3655,6 +3672,7 @@ struct JobEditorAnswer: Sendable, Equatable {
     init(reply: Reply) {
         let meta = reply.metadata
         summary = reply.summary
+        words = JobEditorWords(json: meta["words"])
         draft = JobEditorDraft(json: meta["draft"])
         sections = (meta["sections"]?.array ?? []).compactMap(JobEditorSection.init(json:))
         findings = (meta["findings"]?.array ?? []).compactMap { finding in
@@ -3683,5 +3701,35 @@ struct JobEditorAnswer: Sendable, Equatable {
     /// Every problem in a section, its items included.
     func count(_ section: String) -> Int {
         findings.filter { $0.section == section }.count
+    }
+
+    /// The hub's form for one item of a list section, and its place in the draft the hub answered,
+    /// found by the item's identity: after an item is removed or added, the others keep their own
+    /// form and problems until the hub answers again. Nil for an item the hub has not read yet.
+    func itemForm(_ section: String, id: UUID, answered: JobEditorDraft?) -> (index: Int, form: JobEditorItemForm)? {
+        guard let index = answered?.items(section).firstIndex(where: { $0.id == id }),
+              let forms = sections.first(where: { $0.key == section })?.list?.items,
+              index < forms.count else { return nil }
+        return (index, forms[index])
+    }
+}
+
+/// What the editor knows about its last answer, and the rule for Record: it is offered only when the
+/// hub answered "ready" for the draft as it stands now, with the workspace and the shop as they are
+/// now, and no check is going.
+struct JobEditorCheck: Sendable, Equatable {
+    /// The draft the shown answer is for.
+    var answered: JobEditorDraft?
+    /// The workspace and shop log positions the shown answer was read at.
+    var answeredSeqs: [Int]?
+
+    /// True when the shown answer is for this draft and these log positions.
+    func current(_ draft: JobEditorDraft?, seqs: [Int]) -> Bool {
+        draft != nil && answered == draft && answeredSeqs == seqs
+    }
+
+    func recordable(_ answer: JobEditorAnswer?, draft: JobEditorDraft?, seqs: [Int], checking: Bool, failed: Bool) -> Bool {
+        guard let answer, answer.ready else { return false }
+        return current(draft, seqs: seqs) && !checking && !failed
     }
 }

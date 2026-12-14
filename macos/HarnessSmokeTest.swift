@@ -1639,12 +1639,14 @@ struct HarnessSmokeTest {
     static func jobEditorModelRules() throws {
         let reply = try Reply(json: try JSON.parse(Data("""
         {"ok": true, "summary": "New job draft: 2 problems to fix before the job can be recorded.", "metadata":
-        {"draft": {"format": "lightspeed-job-draft-1", "values": {"job_id": "j1"}, "fixtures": [],
-                   "tools": [{"values": {"assembly": "em10-a"}, "rows": [["35", "8"]]}], "operations": []},
+        {"words": {"title": "New version of job j1", "optional": "optional", "choose": "Choose…", "waiting": "Waiting."},
+         "draft": {"format": "lightspeed-job-draft-1", "from": {"job": "j1", "version": "abc"}, "values": {"job_id": "j1"},
+                   "fixtures": [], "tools": [{"values": {"assembly": "em10-a"}, "rows": [["35", "8"]]}], "operations": []},
          "sections": [
           {"key": "work_offset", "title": "Work offset", "fields": [
             {"key": "work_coordinate_code", "label": "Work offset", "kind": "choice", "required": true,
              "choices": [{"value": "G54", "title": "G54"}]},
+            {"key": "refine", "label": "Refine", "kind": "toggle", "required": false, "on": "true", "off": "false"},
             {"key": "origin_x", "label": "X", "kind": "number", "required": true, "row": "Origin", "unit": "mm"},
             {"key": "origin_y", "label": "Y", "kind": "number", "required": true, "row": "Origin", "unit": "mm"}]},
           {"key": "tools", "title": "Tools", "list": {"add_title": "Add tool", "remove_title": "Remove tool", "max": 8,
@@ -1661,8 +1663,12 @@ struct HarnessSmokeTest {
         precondition(answer.sections.map { $0.key } == ["work_offset", "tools"] && !answer.ready && answer.recordTitle == "Record job j1",
                      "The sections and the record word are the hub's")
         let groups = JobEditorField.groups(answer.sections[0].fields)
-        precondition(groups.map { $0.row } == [nil, "Origin"] && groups[1].fields.map { $0.key } == ["origin_x", "origin_y"],
+        precondition(groups.map { $0.row } == [nil, nil, "Origin"] && groups[2].fields.map { $0.key } == ["origin_x", "origin_y"],
                      "Neighbours on one row are grouped under the row's name")
+        let toggle = answer.sections[0].fields[1]
+        precondition(toggle.on == "true" && toggle.off == "false" && answer.words.title == "New version of job j1"
+                     && answer.words.optional == "optional" && answer.words.choose == "Choose…",
+                     "A toggle's values and the editor's own words are the hub's")
         precondition(answer.findings("work_offset", field: "origin_x") == ["Origin X is not a number."]
                      && answer.findings("work_offset", field: "origin_y").isEmpty
                      && answer.findings("tools", item: 0, field: "rows") == ["A section is too short."]
@@ -1670,15 +1676,61 @@ struct HarnessSmokeTest {
         let rows = answer.sections[1].list?.items.first?.rows
         precondition(rows?.columns.map { $0.key } == ["length"] && rows?.max == 16 && answer.sections[1].list?.max == 8, "The list form is the hub's")
         guard var draft = answer.draft else { preconditionFailure("The hub's draft is read") }
-        precondition(draft.tools.first?.rows == [["35", "8"]], "A tool's rows are read as typed")
+        precondition(draft.items("tools").first?.rows == [["35", "8"]] && Set(draft.lists.keys) == ["fixtures", "tools", "operations"],
+                     "Every list of the hub's draft is read, with a tool's rows as typed")
         draft.values["job_id"] = "j2"
-        draft.operations.append(JobEditorItem(values: ["id": "op1"]))
+        draft.setItems("operations", draft.items("operations") + [JobEditorItem(values: ["id": "op1"])])
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let text = (try? encoder.encode(draft.json)).map { String(decoding: $0, as: UTF8.self) } ?? ""
-        precondition(text == #"{"fixtures":[],"format":"lightspeed-job-draft-1","operations":[{"rows":[],"values":{"id":"op1"}}],"#
+        precondition(text == #"{"fixtures":[],"format":"lightspeed-job-draft-1","from":{"job":"j1","version":"abc"},"#
+                     + #""operations":[{"rows":[],"values":{"id":"op1"}}],"#
                      + #""tools":[{"rows":[["35","8"]],"values":{"assembly":"em10-a"}}],"values":{"job_id":"j2"}}"#,
-                     "The draft goes back as typed, every value text: \(text)")
+                     "The draft goes back as typed, every value text, with what else the hub put in it: \(text)")
+
+        // A list the hub adds later is read and sent back like the others.
+        let probes = JobEditorDraft(json: try JSON.parse(Data(#"{"format": "f", "values": {}, "probes": [{"values": {"a": "1"}}]}"#.utf8)))
+        precondition(probes?.items("probes").first?.values == ["a": "1"], "Which sections are lists is the hub's")
+
+        // Each item keeps its own form and problems after another is removed, until the hub answers again.
+        let twoTools = try JSON.parse(Data("""
+        {"ok": true, "summary": "s", "metadata": {"draft": {"format": "f", "values": {},
+          "tools": [{"values": {"assembly": "a"}}, {"values": {"assembly": "b"}}]},
+         "sections": [{"key": "tools", "title": "Tools", "list": {"add_title": "Add", "remove_title": "Remove", "max": 8, "empty": "",
+           "items": [{"title": "Tool 1: a", "fields": []}, {"title": "Tool 2: b", "fields": []}]}}],
+         "findings": [{"section": "tools", "item": 1, "field": "station", "text": "b's problem"}],
+         "ready": true, "ready_text": "Ready", "record_title": "Record"}}
+        """.utf8))
+        let listed = JobEditorAnswer(reply: try Reply(json: twoTools, exitCode: 0))
+        guard let answered = listed.draft else { preconditionFailure("The hub's draft is read") }
+        var edited = answered
+        let second = answered.items("tools")[1]
+        edited.setItems("tools", [second])
+        let placed = listed.itemForm("tools", id: second.id, answered: answered)
+        precondition(placed?.index == 1 && placed?.form.title == "Tool 2: b"
+                     && listed.findings("tools", item: placed?.index, field: "station") == ["b's problem"],
+                     "After tool 1 is removed, tool b keeps its own form and problems")
+        edited.setItems("tools", [second, JobEditorItem()])
+        precondition(listed.itemForm("tools", id: edited.items("tools")[1].id, answered: answered) == nil,
+                     "An item the hub has not read has no form yet")
+
+        // Record is offered only for the draft the hub answered ready, as it stands now, with the
+        // workspace and the shop as they were when the hub answered, and no check going or failed.
+        let shown = JobEditorCheck(answered: answered, answeredSeqs: [4, 7])
+        precondition(shown.recordable(listed, draft: answered, seqs: [4, 7], checking: false, failed: false),
+                     "A ready answer for the draft shown offers Record")
+        precondition(!shown.recordable(listed, draft: edited, seqs: [4, 7], checking: false, failed: false),
+                     "Not after a change the hub has not answered")
+        precondition(!shown.recordable(listed, draft: answered, seqs: [5, 7], checking: false, failed: false)
+                     && !shown.recordable(listed, draft: answered, seqs: [4, 8], checking: false, failed: false),
+                     "Not after the workspace or the shop changed")
+        precondition(!shown.recordable(listed, draft: answered, seqs: [4, 7], checking: true, failed: false)
+                     && !shown.recordable(listed, draft: answered, seqs: [4, 7], checking: false, failed: true),
+                     "Not while a check is going, nor after a check failed")
+        precondition(!JobEditorCheck().recordable(listed, draft: answered, seqs: [4, 7], checking: false, failed: false),
+                     "Not after a refused Record, which forgets the answer until the hub answers again")
+        precondition(!shown.recordable(answer, draft: answered, seqs: [4, 7], checking: false, failed: false),
+                     "Not when the hub's answer is not ready")
     }
 
     /// The job editor through the client calls the editor sheet makes, against the packaged `lsh`:
@@ -1723,19 +1775,19 @@ struct HarnessSmokeTest {
             ("outer_min_x", "0"), ("outer_min_y", "0"), ("outer_min_z", "0"), ("outer_max_x", "40"), ("outer_max_y", "30"), ("outer_max_z", "10.08"),
             ("check_leftover", "true"),
         ])
-        draft.fixtures = [
+        draft.setItems("fixtures", [
             JobEditorItem(values: values([("record", "vise-jaw-front"), ("frame", "part"), ("min_x", "-5"), ("min_y", "-12"), ("min_z", "-5"),
                                           ("max_x", "45"), ("max_y", "0"), ("max_z", "7"), ("allow_stock_contact", "true")])),
             JobEditorItem(values: values([("record", "vise-jaw-rear"), ("frame", "part"), ("min_x", "-5"), ("min_y", "30"), ("min_z", "-5"),
                                           ("max_x", "45"), ("max_y", "42"), ("max_z", "7"), ("allow_stock_contact", "true")])),
-        ]
-        draft.tools = [JobEditorItem(values: values([("assembly", "em10-a"), ("station", "1")]), rows: [["35", "8", "600", "0.22"]])]
-        draft.operations = [JobEditorItem(values: values([
+        ])
+        draft.setItems("tools", [JobEditorItem(values: values([("assembly", "em10-a"), ("station", "1")]), rows: [["35", "8", "600", "0.22"]])])
+        draft.setItems("operations", [JobEditorItem(values: values([
             ("id", "op1-face-top"), ("tool", "em10-a"), ("kind", "face"), ("source", "maker_data"), ("spindle_rpm", "10000"),
             ("feed", "1200"), ("plunge_feed", "300"), ("max_deflection", "0.02"), ("top_z", "12"), ("retract_z", "14"),
             ("clearance_z", "20"), ("min_x", "0"), ("min_y", "0"), ("max_x", "40"), ("max_y", "30"), ("bottom_z", "10"),
             ("max_stepdown", "1"), ("stepover", "5"), ("overhang", "6"),
-        ]))]
+        ]))])
         let choosing = JobEditorAnswer(reply: try workspace.jobDraft(write("choosing", draft.json)))
         let setupField = choosing.sections.first { $0.key == "machine" }?.fields.first { $0.key == "setup" }
         let materialField = choosing.sections.first { $0.key == "stock" }?.fields.first { $0.key == "material" }
@@ -1772,12 +1824,16 @@ struct HarnessSmokeTest {
         // New version: the editor is filled from the stored version; change one number and record it.
         let from = JobEditorAnswer(reply: try workspace.jobDraftFrom("job-plate-editor"))
         guard var next = from.draft else { preconditionFailure("The hub fills the draft from the stored version") }
-        precondition(next == draft && from.notes.contains { $0.hasPrefix("Filled from version 1 of job job-plate-editor.") },
-                     "The stored version reads back as the draft that made it: \(from.notes)")
-        next.operations[0].values["spindle_rpm"] = "9000"
+        precondition(next.values == draft.values && next.lists == draft.lists && next.rest["from"]?["job"]?.string == "job-plate-editor"
+                     && from.notes.contains { $0.hasPrefix("Filled from version 1 of job job-plate-editor.") },
+                     "The stored version reads back as the draft that made it, naming the version: \(from.notes)")
+        var operations = next.items("operations")
+        operations[0].values["spindle_rpm"] = "9000"
+        next.setItems("operations", operations)
         let nextAnswer = JobEditorAnswer(reply: try workspace.jobDraft(write("next", next.json)))
-        precondition(nextAnswer.ready && nextAnswer.recordTitle == "Record version 2 of job job-plate-editor",
-                     "The next version is ready: \(nextAnswer.findings)")
+        precondition(nextAnswer.ready && nextAnswer.recordTitle == "Record version 2 of job job-plate-editor"
+                     && nextAnswer.notes == from.notes && nextAnswer.words.title == "New version of job job-plate-editor",
+                     "The next version is ready, and the hub's notes and title stay after the change: \(nextAnswer.findings)")
         _ = try workspace.jobDraftRecord(write("next-record", next.json))
         let shown = JobDeclaration(metadata: try workspace.jobShow("job-plate-editor").metadata)
         precondition(shown.versions.count == 2, "The editor recorded the second version")
