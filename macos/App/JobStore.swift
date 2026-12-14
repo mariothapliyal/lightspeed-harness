@@ -62,6 +62,17 @@ extension WorkspaceStore {
         return hubInfo("job-shop-records:\(shop)") { try $0.with(tenant: shop).jobShopRecords() }
     }
 
+    /// The shop's declared machine setups, in the hub's order, once the shop has answered.
+    var machineSetups: [MachineSetupRow]? {
+        guard let answer = jobShopRecordsAnswer, answer["ok"]?.bool == true else { return nil }
+        return MachineSetupRow.list(answer["metadata"])
+    }
+
+    /// The hub's words for a machine with no setup, from the shop records read.
+    var noSetupText: String? {
+        jobShopRecordsAnswer?["metadata"]?["no_setup_text"]?.string
+    }
+
     /// The hub's facts for the stock and fixture forms, once the shop has answered.
     var jobRecordFormFacts: JobRecordFormFacts? {
         guard let answer = jobShopRecordsAnswer, answer["ok"]?.bool == true else { return nil }
@@ -98,13 +109,13 @@ extension WorkspaceStore {
 
     /// Declares a blank in the shop from the form's specification, written to a file the hub reads.
     func declareStock(_ draft: StockDraft) async -> Bool {
-        await declareRecord(draft.spec, name: "stock", "Declaring stock \(draft.id)…") { [id = draft.id] in
+        await declareRecord(draft.spec, name: "stock", "Declaring stock \(draft.id)…") { [id = SpecFields.trimmed(draft.id)] in
             try $0.jobDeclareStock(id, spec: $1)
         }
     }
 
     func declareFixture(_ draft: FixtureDraft) async -> Bool {
-        await declareRecord(draft.spec, name: "fixture", "Declaring fixture \(draft.id)…") { [id = draft.id] in
+        await declareRecord(draft.spec, name: "fixture", "Declaring fixture \(draft.id)…") { [id = SpecFields.trimmed(draft.id)] in
             try $0.jobDeclareFixture(id, spec: $1)
         }
     }
@@ -255,6 +266,57 @@ extension WorkspaceStore {
         case .success(let reply): .answer(JobEditorAnswer(reply: reply))
         case .failure(let error): .failed(Banner(error: error))
         }
+    }
+
+    // MARK: Machine setups
+
+    /// The hub's answer for a setup draft, or for an empty draft when none is given, asked as the
+    /// shop. Read off the main thread with no banner: the sheet shows the answer itself. Cancelling
+    /// the task that asks stops the `lsh` call.
+    func setupFormAnswer(_ draft: JobEditorDraft?) async -> JobEditorOutcome {
+        guard let shopClient else {
+            return .failed(.missingHarness)
+        }
+        let token = ProcessCancelToken()
+        let own = shopClient.withOwnCancelToken(token)
+        return await withTaskCancellationHandler {
+            await Task.detached {
+                Self.outcome(Result { () throws -> Reply in
+                    let file = try draft.map { try Self.writeDraftFile($0.json) }
+                    defer { if let file { try? FileManager.default.removeItem(at: file) } }
+                    return try own.jobSetupForm(file)
+                })
+            }.value
+        } onCancel: {
+            token.cancel()
+        }
+    }
+
+    /// A setup draft filled from a declared setup, with the hub's answer for it.
+    func setupFormAnswer(from setup: String) async -> JobEditorOutcome {
+        guard let shopClient else {
+            return .failed(.missingHarness)
+        }
+        return await Task.detached { Self.outcome(Result { try shopClient.jobSetupFormFrom(setup) }) }.value
+    }
+
+    /// Declares a setup through `lsh job setup-form --declare`, as the shop: only a draft the hub
+    /// says is ready, and then exactly the setup it names, checked again. A refusal stays in the
+    /// sheet, word for word.
+    func declareSetup(_ draft: JobEditorDraft) async -> Bool {
+        guard let shopClient else {
+            noteFailure(.missingHarness)
+            return false
+        }
+        let written = await Task.detached { Result { try Self.writeDraftFile(draft.json) } }.value
+        guard case .success(let file) = written else {
+            if case .failure(let error) = written {
+                noteFailure(Banner(kind: .failure, title: error.localizedDescription))
+            }
+            return false
+        }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return await jobRecord("Declaring the machine setup…", as: shopClient) { try $0.jobDeclareSetup(file) }
     }
 
     /// Runs are kept per workspace: a job id names a job in one data folder and tenant only.

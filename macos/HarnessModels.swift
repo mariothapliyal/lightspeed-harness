@@ -3329,7 +3329,8 @@ let noRecordFormFacts = "The app has not read the hub's rules for this form from
 /// from the job: the material and size are what the shop has, and the gate compares them with the job.
 struct StockDraft: Sendable, Equatable {
     var facts: JobRecordFormFacts?
-    let id: String
+    /// Fixed when the gate names it; typed when declared from the job editor.
+    var id: String
     var material = ""
     /// box or round_bar, as the hub lists them; nothing until the person chooses.
     var shape = ""
@@ -3349,6 +3350,7 @@ struct StockDraft: Sendable, Equatable {
     private var built: SpecFields {
         var out = SpecFields()
         if facts == nil { out.problem(noRecordFormFacts) }
+        if SpecFields.trimmed(id).isEmpty { out.problem("Type the stock id.") }
         out.text("material", material, "Name the stock's material, such as 6061-T6.")
         var shapeFields = SpecFields()
         shapeFields.choice("kind", shape, in: facts?.stockShapes ?? [], "Choose the stock's shape.")
@@ -3383,7 +3385,8 @@ struct StockDraft: Sendable, Equatable {
 /// The declare-fixture form. The id is the one the gate asked for and is not typed.
 struct FixtureDraft: Sendable, Equatable {
     var facts: JobRecordFormFacts?
-    let id: String
+    /// Fixed when the gate names it; typed when declared from the job editor.
+    var id: String
     var kind = ""
     var description = ""
     var note = ""
@@ -3396,6 +3399,7 @@ struct FixtureDraft: Sendable, Equatable {
     private var built: SpecFields {
         var out = SpecFields()
         if facts == nil { out.problem(noRecordFormFacts) }
+        if SpecFields.trimmed(id).isEmpty { out.problem("Type the fixture id.") }
         out.choice("kind", kind, in: facts?.fixtureKinds ?? [], "Choose the kind of workholding.")
         out.text("description", description, "Describe the workholding, such as the vise and its jaws.")
         out.optionalText("note", note)
@@ -3436,15 +3440,18 @@ struct JobEditorItem: Sendable, Equatable, Identifiable {
     }
 }
 
-/// What the person typed and chose in the job editor. The app keeps no rule, choice or default: it
-/// starts from the draft the hub echoes, and sends this back to `lsh job draft` on every change. Which
-/// sections are lists is the hub's: every array in the draft is one list section's items, by its key.
+/// What the person typed and chose in the job editor or the machine setup form. The app keeps no
+/// rule, choice or default: it starts from the draft the hub echoes, and sends this back to the hub on
+/// every change. Which sections are lists is the hub's: an array of objects in the draft is one list
+/// section's items, and an array of rows (arrays of text) is a section's own rows, by its key.
 struct JobEditorDraft: Sendable, Equatable {
     /// The hub's format word, as the hub echoed it.
     var format: String
     var values: [String: String]
     /// Each list section's items, by the hub's key for the section.
     var lists: [String: [JobEditorItem]]
+    /// The rows of a section itself, such as a setup's spindle nose outline, by the rows' key.
+    var rows: [String: [[String]]] = [:]
     /// Anything else the hub put in the draft, such as the version a new version was filled from,
     /// sent back as it came.
     var rest: [String: JSON]
@@ -3455,15 +3462,23 @@ struct JobEditorDraft: Sendable, Equatable {
         self.format = format
         values = (json["values"]?.object ?? [:]).compactMapValues(\.string)
         var lists: [String: [JobEditorItem]] = [:]
+        var rows: [String: [[String]]] = [:]
         var rest: [String: JSON] = [:]
         for (key, value) in object where key != "format" && key != "values" {
             if let items = value.array {
-                lists[key] = items.map(JobEditorItem.init(json:))
+                // Rows are arrays of text; an empty array is read as an empty list, which is sent
+                // back the same, until the person adds a row to the section that names it.
+                if let first = items.first, first.array != nil {
+                    rows[key] = items.map(\.strings)
+                } else {
+                    lists[key] = items.map(JobEditorItem.init(json:))
+                }
             } else {
                 rest[key] = value
             }
         }
         self.lists = lists
+        self.rows = rows
         self.rest = rest
     }
 
@@ -3472,9 +3487,13 @@ struct JobEditorDraft: Sendable, Equatable {
         var object = rest
         object["format"] = .string(format)
         object["values"] = .object(values.mapValues { .string($0) })
-        for (key, items) in lists { object[key] = .array(items.map(\.json)) }
+        for (key, items) in lists where rows[key] == nil { object[key] = .array(items.map(\.json)) }
+        for (key, rows) in rows { object[key] = .array(rows.map { .array($0.map { .string($0) }) }) }
         return .object(object)
     }
+
+    /// The rows of a section itself, by the rows' key the hub gave the section.
+    func sectionRows(_ key: String) -> [[String]] { rows[key] ?? [] }
 
     /// The items of a list section, by the hub's section key.
     func items(_ section: String) -> [JobEditorItem] { lists[section] ?? [] }
@@ -3486,6 +3505,51 @@ struct JobEditorChoice: Sendable, Equatable {
     let value: String
     let title: String
     let detail: String?
+}
+
+/// The value the hub reads for a field left blank, and where that value comes from.
+struct JobEditorFill: Sendable, Equatable {
+    let value: String
+    let from: String
+
+    init?(json: JSON?) {
+        guard let value = json?["value"]?.string, let from = json?["from"]?.string else { return nil }
+        self.value = value
+        self.from = from
+    }
+}
+
+/// A command the hub offers under a field, such as declaring the setup the field has none of: its
+/// kind, the button's words, and the machine it is for when the hub names one.
+struct JobEditorAction: Sendable, Equatable, Identifiable {
+    let kind: String
+    let title: String
+    let machine: String?
+    var id: String { "\(kind):\(machine ?? "")" }
+
+    init?(json: JSON?) {
+        guard let kind = json?["kind"]?.string, let title = json?["title"]?.string else { return nil }
+        self.kind = kind
+        self.title = title
+        machine = json?["machine"]?.string
+    }
+}
+
+/// What a field's action opens: a machine setup sheet for the machine the hub names, or a stock or
+/// fixture sheet with an id the person types. Nil for an action kind this app does not know.
+enum JobEditorActionTarget: Sendable, Equatable {
+    case setup(machine: String?)
+    case stock
+    case fixture
+
+    init?(_ action: JobEditorAction) {
+        switch action.kind {
+        case "declare_setup": self = .setup(machine: action.machine)
+        case "declare_stock": self = .stock
+        case "declare_fixture": self = .fixture
+        default: return nil
+        }
+    }
 }
 
 /// One field as the hub describes it: its key, label, kind (text, number, integer, choice or toggle),
@@ -3502,6 +3566,12 @@ struct JobEditorField: Sendable, Equatable {
     /// A toggle's values when on and off, as the hub reads them.
     let on: String?
     let off: String?
+    /// The value read when the field is left blank, and where it comes from.
+    let fill: JobEditorFill?
+    /// What the hub knows about the field, such as the machine's travel beside an axis.
+    let facts: [JobEditorFact]
+    /// A command offered under the field.
+    let action: JobEditorAction?
 
     init?(json: JSON) {
         guard let key = json["key"]?.string, let label = json["label"]?.string, let kind = json["kind"]?.string else { return nil }
@@ -3518,6 +3588,9 @@ struct JobEditorField: Sendable, Equatable {
         help = json["help"]?.string
         on = json["on"]?.string
         off = json["off"]?.string
+        fill = JobEditorFill(json: json["fill"])
+        facts = JobEditorFact.list(json["facts"])
+        action = JobEditorAction(json: json["action"])
     }
 
     /// Fields in the hub's order, with neighbours that name the same row grouped on one line.
@@ -3560,6 +3633,8 @@ struct JobEditorRows: Sendable, Equatable {
         let unit: String?
     }
 
+    /// The draft's key for a section's own rows; an item's rows are under the item.
+    let key: String?
     let title: String
     let addTitle: String
     let columns: [Column]
@@ -3568,6 +3643,7 @@ struct JobEditorRows: Sendable, Equatable {
 
     init?(json: JSON?) {
         guard let json, let title = json["title"]?.string, let addTitle = json["add_title"]?.string else { return nil }
+        key = json["key"]?.string
         self.title = title
         self.addTitle = addTitle
         columns = (json["columns"]?.array ?? []).compactMap { column in
@@ -3601,6 +3677,9 @@ struct JobEditorSection: Sendable, Equatable, Identifiable {
     let facts: [JobEditorFact]
     let fields: [JobEditorField]
     let list: JobEditorList?
+    /// The section's own rows, such as a setup's spindle nose outline; the draft holds them under
+    /// the rows' key.
+    let rows: JobEditorRows?
     var id: String { key }
 
     init?(json: JSON) {
@@ -3624,6 +3703,7 @@ struct JobEditorSection: Sendable, Equatable, Identifiable {
         } else {
             list = nil
         }
+        rows = JobEditorRows(json: json["rows"])
     }
 }
 
@@ -3763,5 +3843,41 @@ struct JobEditorCheck: Sendable, Equatable {
     /// The same, given whether the answer is shown as the hub's word on the draft as it stands.
     func recordable(_ answer: JobEditorAnswer?, shown: Bool, checking: Bool) -> Bool {
         answer?.ready == true && shown && !checking
+    }
+}
+
+// MARK: - Machine setups
+
+/// One declared machine setup as `job.shop_records` gives it: the hub's title, facts and words, who
+/// declared it and when, and whether the machine record it was declared against is still in force.
+struct MachineSetupRow: Sendable, Equatable, Identifiable {
+    let id: String
+    let machine: String
+    let title: String
+    let template: String
+    let facts: [JobEditorFact]
+    let current: Bool
+    let currentText: String
+    let note: String?
+    let by: String
+    let at: Date?
+
+    init?(json: JSON) {
+        guard let id = json["setup"]?.string, let machine = json["machine"]?.string else { return nil }
+        self.id = id
+        self.machine = machine
+        title = json["title"]?.string ?? id
+        template = json["template"]?.string ?? ""
+        facts = JobEditorFact.list(json["facts"])
+        current = json["current"]?.bool ?? true
+        currentText = json["current_text"]?.string ?? ""
+        note = json["note"]?.string
+        by = json["by"]?.string ?? ""
+        at = json["at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
+    }
+
+    /// Every setup of the shop records read, in the hub's order.
+    static func list(_ metadata: JSON?) -> [MachineSetupRow] {
+        (metadata?["setups"]?.array ?? []).compactMap(MachineSetupRow.init(json:))
     }
 }
