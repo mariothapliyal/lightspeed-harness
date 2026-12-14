@@ -1,12 +1,13 @@
 //! `lsh job`: machining jobs. Import a job file, run the CAM pipeline on it,
 //! recheck a result, and read jobs, results, the release gate and setup sheets. A named person
 //! accepts findings, approves results and records qualification steps; the
-//! shop declares its stock and fixtures. Nothing here talks to a machine.
+//! shop declares its stock, fixtures, machine setups and material force data. Nothing here talks to a machine.
 
 use std::path::PathBuf;
 
 use clap::Subcommand;
 use harness_core::job::editor::{Draft, MAX_DRAFT_BYTES};
+use harness_core::job::forces::{ForcesDraft, MAX_FORCES_DRAFT_BYTES};
 use harness_core::job::setup::{SetupDraft, MAX_SETUP_DRAFT_BYTES};
 use harness_core::job::{JobCommand, MAX_JOB_FILE_BYTES};
 use harness_core::{Command, Digest, Error, FixtureId, JobId, SetupId, StockId};
@@ -108,6 +109,18 @@ pub(super) enum Action {
         #[arg(long, conflicts_with_all = ["file", "declare"])]
         from: Option<String>,
         /// Declare the setup when the draft has no problem.
+        #[arg(long, requires = "file")]
+        declare: bool,
+    },
+    /// The material force data form: check a force data draft (an empty one
+    /// when no file is given) and answer with the form, every problem
+    /// against its field, and the record it would declare. Writes nothing,
+    /// unless `--declare` is given: then, only when the draft has no
+    /// problem, it is declared in the shop through `job.declare_material_forces`.
+    MaterialForm {
+        /// A draft file (`lightspeed-material-forces-draft-1`), as the Mac app writes it.
+        file: Option<PathBuf>,
+        /// Declare the force data when the draft has no problem.
         #[arg(long, requires = "file")]
         declare: bool,
     },
@@ -225,6 +238,23 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             }));
             return Ok(if declare {
                 Request::DeclareSetup(command)
+            } else {
+                Request::Command(command)
+            });
+        }
+        Action::MaterialForm { file, declare } => {
+            let draft = match &file {
+                Some(file) => serde_json::from_slice(&read_bounded(
+                    "force data draft file",
+                    file,
+                    MAX_FORCES_DRAFT_BYTES as u64,
+                )?)
+                .map_err(|error| Error::invalid("force data draft file", error.to_string()))?,
+                None => ForcesDraft::empty(),
+            };
+            let command = Box::new(Command::Job(JobCommand::MaterialForm { draft }));
+            return Ok(if declare {
+                Request::DeclareMaterialForces(command)
             } else {
                 Request::Command(command)
             });

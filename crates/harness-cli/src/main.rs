@@ -1142,6 +1142,9 @@ enum Request {
     /// A setup form read, then, only when it is ready, `job.declare_setup`
     /// of exactly the setup it would declare.
     DeclareSetup(Box<Command>),
+    /// A force data form read, then, only when it is ready,
+    /// `job.declare_material_forces` of exactly the record it would declare.
+    DeclareMaterialForces(Box<Command>),
     Query(Query),
     SimulateStock {
         experiment: ExperimentId,
@@ -2186,6 +2189,61 @@ fn declare_setup(hub: &Hub, context: &Context, command: Command) -> harness_core
     }
 }
 
+/// The problems of a form's answer as the findings of a refusal that says
+/// nothing was declared.
+fn not_ready(form: &harness_core::ToolResult, text: &str, hint: &str) -> harness_core::ToolResult {
+    let mut refusal = harness_core::ToolResult::refusal(text, hint);
+    if let Some(serde_json::Value::Array(findings)) = form.metadata.get("findings") {
+        refusal.findings = findings
+            .iter()
+            .filter_map(|f| f.get("text").and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+            .collect();
+    }
+    refusal
+}
+
+/// Reads a force data draft and, only when the hub says it is ready,
+/// declares exactly the record the answer names through
+/// `job.declare_material_forces`, which runs every check again. A draft
+/// that is not ready declares nothing.
+fn declare_material_forces(
+    hub: &Hub,
+    context: &Context,
+    command: Command,
+) -> harness_core::ToolResult {
+    use harness_core::job::forces::{MaterialForcesSpec, NOT_READY, NOT_READY_HINT};
+    /// The arguments of `job.declare_material_forces`, as the form's answer gives them.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Declare {
+        forces: harness_core::MaterialForcesId,
+        spec: MaterialForcesSpec,
+    }
+    let form = hub.execute(context, command);
+    if !form.ok {
+        return form;
+    }
+    let ready = form.metadata.get("ready") == Some(&serde_json::Value::Bool(true));
+    let declare = form
+        .metadata
+        .get("declare")
+        .filter(|_| ready)
+        .cloned()
+        .map(serde_json::from_value::<Declare>);
+    match declare {
+        Some(Ok(Declare { forces, spec })) => hub.execute(
+            context,
+            Command::Job(harness_core::job::JobCommand::DeclareMaterialForces { forces, spec }),
+        ),
+        Some(Err(error)) => harness_core::ToolResult::refusal(
+            format!("The hub's force data could not be read back: {error}. Nothing was declared."),
+            "This is a fault in the hub. Ask a person to look at it; do not retry.",
+        ),
+        None => not_ready(&form, NOT_READY, NOT_READY_HINT),
+    }
+}
+
 fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     let link = cli
         .link
@@ -2373,6 +2431,11 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         }
         Request::DeclareSetup(command) => {
             let result = declare_setup(&hub, &context, *command);
+            let code = if result.ok { 0 } else { REFUSED };
+            Ok((serde_json::to_value(result)?, code))
+        }
+        Request::DeclareMaterialForces(command) => {
+            let result = declare_material_forces(&hub, &context, *command);
             let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
