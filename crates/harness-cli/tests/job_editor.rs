@@ -443,8 +443,19 @@ fn new_version_fills_the_editor_from_a_stored_version_and_records_the_next_versi
         .unwrap()
         .starts_with("Filled from version 1 of job job-face-plate-01."));
     assert_eq!(meta["notes"].as_array().unwrap().len(), 1, "{from:#}");
-    // Every value the person would have typed, read back from the stored version.
-    let typed = draft_from_nothing("job-face-plate-01", &revision, &setup_id, &material);
+    assert_eq!(
+        meta["words"]["title"],
+        "New version of job job-face-plate-01"
+    );
+    // Every value the person would have typed, read back from the stored
+    // version, and the version it was filled from.
+    let shown = lsh.ok("acme", &["job", "show", "job-face-plate-01"]);
+    let first = shown["metadata"]["versions"][0]["version"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut typed = draft_from_nothing("job-face-plate-01", &revision, &setup_id, &material);
+    typed["from"] = json!({"job": "job-face-plate-01", "version": first});
     assert_eq!(meta["draft"], typed);
     has_finding(
         &from,
@@ -462,6 +473,9 @@ fn new_version_fills_the_editor_from_a_stored_version_and_records_the_next_versi
     next["operations"][0]["values"]["spindle_rpm"] = json!("12000");
     let answer = lsh.draft(&next);
     assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+    // The note about the version it came from stays after the change.
+    assert_eq!(answer["metadata"]["notes"], meta["notes"]);
+    assert_eq!(answer["metadata"]["words"]["title"], meta["words"]["title"]);
     let (code, recorded) = lsh.record(&next);
     assert_eq!(code, 0, "{recorded:#}");
     assert_eq!(recorded["metadata"]["versions"], 2);
@@ -472,11 +486,6 @@ fn new_version_fills_the_editor_from_a_stored_version_and_records_the_next_versi
     );
 
     // An older version can be named.
-    let older = lsh.ok("acme", &["job", "show", "job-face-plate-01"]);
-    let first = older["metadata"]["versions"][0]["version"]
-        .as_str()
-        .unwrap()
-        .to_owned();
     let from_first = lsh.ok(
         "acme",
         &[
@@ -491,6 +500,119 @@ fn new_version_fills_the_editor_from_a_stored_version_and_records_the_next_versi
     assert_eq!(from_first["metadata"]["draft"], typed);
     let (code, _) = lsh.run("acme", &["job", "draft", "--from", "no-such-job"]);
     assert_eq!(code, 1);
+    // A draft that names a version the hub does not hold is refused.
+    let mut unknown = next.clone();
+    unknown["from"]["version"] = json!("0".repeat(64));
+    let path = lsh.write("unknown-from.json", &unknown);
+    let (code, refused) = lsh.run("acme", &["job", "draft", &path]);
+    assert_eq!(code, 1, "{refused:#}");
+}
+
+/// Every whole-number float of a job file written as an integer: 35.0 as 35.
+fn integers(value: &mut Value) {
+    match value {
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64().filter(|f| f.fract() == 0.0 && n.is_f64()) {
+                *value = json!(f as i64);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(integers),
+        Value::Object(object) => object.values_mut().for_each(integers),
+        _ => {}
+    }
+}
+
+/// A stored job file that spells its whole numbers as integers means the
+/// same as the editor's file with floats: a new version that changes
+/// nothing is not ready and is not recorded.
+#[test]
+fn a_new_version_that_only_spells_numbers_differently_has_not_changed() {
+    let lsh = Lsh::new();
+    setup(&lsh);
+    let mut file = read_fixture("job-face-plate.json");
+    integers(&mut file);
+    let text = serde_json::to_string(&file).unwrap();
+    assert!(
+        text.contains("\"home_position_part_mm\":[0,0,35]"),
+        "{text}"
+    );
+    let path = lsh.write("integers.json", &file);
+    lsh.ok("acme", &["job", "import", &path]);
+    let from = lsh.ok("acme", &["job", "draft", "--from", "job-face-plate-01"]);
+    has_finding(
+        &from,
+        "job",
+        None,
+        None,
+        "same job file as version 1 of job job-face-plate-01",
+    );
+    let (code, refused) = lsh.record(&from["metadata"]["draft"]);
+    assert_eq!(code, 1, "{refused:#}");
+    let shown = lsh.ok("acme", &["job", "show", "job-face-plate-01"]);
+    assert_eq!(shown["metadata"]["versions"].as_array().unwrap().len(), 1);
+}
+
+/// The stock boxes are worked in decimals from what was typed: a blank 12.7
+/// tall with its lower corner at -12 tops out at 0.7, and a target flush
+/// with that face, typed as 0.7, is ready. An inner margin of 0.3 gives an
+/// inner box to 12.4, as a person would write it.
+#[test]
+fn the_stock_boxes_hold_the_numbers_a_person_would_write() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    let spec = lsh.write(
+        "stock-127.json",
+        &json!({"material": "6061-T6", "shape": {"kind": "box", "size_mm": [40, 30, 12.7]}}),
+    );
+    lsh.ok("shop", &["job", "declare-stock", "stock-127", &spec]);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let (setup_id, material) = offered(&lsh, &revision);
+    let mut draft = draft_from_nothing("job-flush", &revision, &setup_id, &material);
+    for (key, value) in [
+        ("stock", "stock-127"),
+        ("corner_z", "-12"),
+        ("inner_min_z", "-12"),
+        ("inner_max_z", "0.5"),
+        ("outer_min_z", "-12"),
+        ("outer_max_z", "0.7"),
+    ] {
+        draft["values"][key] = json!(value);
+    }
+    draft["fixtures"] = json!([]);
+    draft["operations"][0]["values"]["top_z"] = json!("0.7");
+    draft["operations"][0]["values"]["bottom_z"] = json!("0.5");
+    let answer = lsh.draft(&draft);
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+    let file: Value =
+        serde_json::from_str(answer["metadata"]["job_file"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        file["manifest"]["stock"]["shape"]["outer"],
+        json!([[0.0, 0.0, -12.0], [40.0, 30.0, 0.7]])
+    );
+
+    let mut margin = draft_from_nothing("job-margin", &revision, &setup_id, &material);
+    margin["values"]["stock"] = json!("stock-127");
+    margin["values"]["inner_margin"] = json!("0.3");
+    let answer = lsh.draft(&margin);
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+    let file: Value =
+        serde_json::from_str(answer["metadata"]["job_file"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        file["manifest"]["stock"]["shape"]["inner"],
+        json!([[0.3, 0.3, 0.3], [39.7, 29.7, 12.4]])
+    );
+    let (code, recorded) = lsh.record(&margin);
+    assert_eq!(code, 0, "{recorded:#}");
+    // Filled back, the margin reads as it was typed.
+    let from = lsh.ok("acme", &["job", "draft", "--from", "job-margin"]);
+    assert_eq!(from["metadata"]["draft"]["values"]["inner_margin"], "0.3");
 }
 
 #[test]
@@ -512,6 +634,12 @@ fn a_new_version_of_a_job_with_a_typed_tool_says_what_it_leaves_out() {
         "{from:#}"
     );
     assert_eq!(from["metadata"]["ready"], false);
+    // The note stays on every later answer, so it is in front of the person
+    // when they record.
+    let mut changed = from["metadata"]["draft"].clone();
+    changed["values"]["home_z"] = json!("36");
+    let answer = lsh.draft(&changed);
+    assert_eq!(answer["metadata"]["notes"], from["metadata"]["notes"]);
 }
 
 type Change = fn(&mut Value);
@@ -641,6 +769,27 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
             "Enter the refinement band.",
         ),
         (
+            |d| d["values"]["refine"] = json!("True"),
+            "stock",
+            None,
+            Some("refine"),
+            "is not a value for",
+        ),
+        (
+            |d| d["values"]["check_leftover"] = json!("yes"),
+            "target",
+            None,
+            Some("check_leftover"),
+            "is not a value for",
+        ),
+        (
+            |d| d["fixtures"][0]["values"]["allow_stock_contact"] = json!("1"),
+            "fixtures",
+            Some(0),
+            Some("allow_stock_contact"),
+            "is not a value for",
+        ),
+        (
             |d| d["values"]["verification_subdivisions"] = json!("2000"),
             "stock",
             None,
@@ -688,6 +837,44 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
             Some(0),
             Some("assembly"),
             "not one of the choices",
+        ),
+        (
+            |d| {
+                let mut tool = d["tools"][0].clone();
+                tool["values"]["station"] = json!("2");
+                d["tools"].as_array_mut().unwrap().push(tool);
+            },
+            "tools",
+            Some(1),
+            Some("assembly"),
+            "Assembly em10-a is already tool 1",
+        ),
+        (
+            |d| {
+                let tool = d["tools"][0].clone();
+                d["tools"].as_array_mut().unwrap().push(tool);
+            },
+            "tools",
+            Some(1),
+            Some("station"),
+            "Station 1 is already used by tool 1",
+        ),
+        (
+            |d| {
+                let tool = d["tools"][0].clone();
+                d["tools"] = Value::Array(vec![tool; 17]);
+            },
+            "tools",
+            None,
+            None,
+            "There are 17 tools; at most 16 are allowed.",
+        ),
+        (
+            |d| d["tools"][0]["rows"] = Value::Array(vec![json!(["35", "8", "600", "0.22"]); 2001]),
+            "tools",
+            Some(0),
+            Some("rows"),
+            "There are 2001 sections; at most 2000 are allowed.",
         ),
         (
             |d| d["tools"][0]["values"]["station"] = json!("0"),
@@ -792,6 +979,22 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
             "Add at least one hole.",
         ),
         (
+            // The library end mill has a diameter tolerance, so a rapid
+            // retract is refused, and the refusal is on the retract.
+            |d| {
+                let op = &mut d["operations"][0];
+                op["values"]["kind"] = json!("drill");
+                op["values"]["retract"] = json!("rapid");
+                op["values"]["bottom_z"] = json!("11");
+                op["values"]["max_deflection"] = json!("");
+                op["rows"] = json!([["10", "10"]]);
+            },
+            "operations",
+            Some(0),
+            Some("retract"),
+            "rapid hole retract requires",
+        ),
+        (
             |d| d["operations"][0]["values"]["kind"] = json!("pocket_rect"),
             "operations",
             Some(0),
@@ -815,18 +1018,137 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
         assert_eq!(code, 1, "{refused:#}");
         assert_eq!(refused["ok"], false);
     }
-    // A drill operation the engine accepts: holes, a feed retract and no deflection limit.
-    let mut drill = base.clone();
-    let op = &mut drill["operations"][0];
-    op["values"]["kind"] = json!("drill");
-    op["values"]["retract"] = json!("feed");
-    op["values"]["retract_feed"] = json!("300");
-    op["values"]["bottom_z"] = json!("11");
-    op["values"]["max_deflection"] = json!("");
-    op["rows"] = json!([["10", "10"], ["30", "20"]]);
-    let answer = lsh.draft(&drill);
-    // The flat end mill drills here; the engine's compile has the last word.
-    assert!(answer["metadata"]["compiled"].is_boolean(), "{answer:#}");
+    // Each strategy the editor offers, ready and compiled, composes the
+    // strategy the engine reads, key for key.
+    let strategies: [(Value, Value); 3] = [
+        (
+            values(&[
+                ("kind", "drill"),
+                ("retract", "feed"),
+                ("retract_feed", "300"),
+                ("bottom_z", "11"),
+                ("peck_depth", "0.5"),
+                ("max_deflection", ""),
+            ]),
+            json!({"kind": "drill", "holes_xy_mm": [[10.0, 10.0], [30.0, 20.0]],
+                   "bottom_z_mm": 11.0, "peck_depth_mm": 0.5,
+                   "retract": {"mode": "feed", "feed_mm_min": 300.0}}),
+        ),
+        (
+            values(&[
+                ("kind", "pocket_rect"),
+                ("min_x", "5"),
+                ("min_y", "4"),
+                ("max_x", "35"),
+                ("max_y", "26"),
+                ("bottom_z", "11"),
+                ("max_stepdown", "0.5"),
+                ("stepover", "4"),
+                ("radial_stock", "0.1"),
+                ("axial_stock", "0.05"),
+                ("direction", "conventional"),
+                ("max_deflection", ""),
+            ]),
+            json!({"kind": "pocket_rect", "min_xy_mm": [5.0, 4.0], "max_xy_mm": [35.0, 26.0],
+                   "bottom_z_mm": 11.0, "max_stepdown_mm": 0.5, "stepover_mm": 4.0,
+                   "radial_stock_to_leave_mm": 0.1, "axial_stock_to_leave_mm": 0.05,
+                   "direction": "conventional"}),
+        ),
+        (
+            values(&[
+                ("kind", "contour_rect"),
+                ("min_x", "8"),
+                ("min_y", "6"),
+                ("max_x", "32"),
+                ("max_y", "24"),
+                ("bottom_z", "11"),
+                ("max_stepdown", "0.5"),
+                ("stepover", "2"),
+                ("passes", "2"),
+                ("radial_stock", "0.1"),
+                ("axial_stock", "0.05"),
+                ("direction", "climb"),
+                ("max_deflection", ""),
+            ]),
+            json!({"kind": "contour_rect", "boss_min_xy_mm": [8.0, 6.0],
+                   "boss_max_xy_mm": [32.0, 24.0], "bottom_z_mm": 11.0,
+                   "max_stepdown_mm": 0.5, "radial_offset_passes": 2, "stepover_mm": 2.0,
+                   "radial_stock_to_leave_mm": 0.1, "axial_stock_to_leave_mm": 0.05,
+                   "direction": "climb"}),
+        ),
+    ];
+    for (change, strategy) in strategies {
+        let mut draft = base.clone();
+        let op = &mut draft["operations"][0];
+        for (key, value) in change.as_object().unwrap() {
+            op["values"][key] = value.clone();
+        }
+        if strategy["kind"] == "drill" {
+            op["rows"] = json!([["10", "10"], ["30", "20"]]);
+        }
+        let answer = lsh.draft(&draft);
+        assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+        assert_eq!(answer["metadata"]["compiled"], true, "{answer:#}");
+        let file: Value =
+            serde_json::from_str(answer["metadata"]["job_file"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            file["manifest"]["operations"][0]["strategy"], strategy,
+            "{strategy:#}"
+        );
+    }
+
+    // A job file over the size limit is a problem on the draft, not a
+    // refusal of the read: the draft, larger than a job file may be, is read.
+    let mut large = base.clone();
+    let holes: Vec<Value> = (0..2000)
+        .map(|i| json!([format!("{}.123456", i % 40), "15.654321"]))
+        .collect();
+    let drill = json!({"values": values(&[
+        ("tool", "em10-a"), ("kind", "drill"), ("source", "maker_data"),
+        ("spindle_rpm", "10000"), ("feed", "1200"), ("plunge_feed", "300"),
+        ("top_z", "12"), ("retract_z", "14"), ("clearance_z", "20"),
+        ("bottom_z", "11"), ("retract", "feed"), ("retract_feed", "300"),
+    ]), "rows": holes});
+    large["operations"] = Value::Array(
+        (0..30)
+            .map(|i| {
+                let mut op = drill.clone();
+                op["values"]["id"] = json!(format!("op{i}"));
+                op
+            })
+            .collect(),
+    );
+    let path = lsh.write("large.json", &large);
+    assert!(std::fs::metadata(&path).unwrap().len() > 1024 * 1024);
+    let answer = lsh.draft(&large);
+    has_finding(&answer, "job", None, None, "Use fewer holes or operations.");
+
+    // A tool the engine cannot build is a problem on its assembly: here its
+    // latest measurement is out of tolerance.
+    lsh.ok(
+        "shop",
+        &[
+            "tooling",
+            "measure",
+            "em10-a",
+            "--gauge-length",
+            "80",
+            "--diameter",
+            "12",
+            "--method",
+            "presetter",
+            "--instrument",
+            "probe-1",
+        ],
+    );
+    let answer = lsh.draft(&base);
+    has_finding(
+        &answer,
+        "tools",
+        Some(0),
+        Some("assembly"),
+        "out of tolerance",
+    );
 
     // Refused outright: a draft in another format, and one with too many operations.
     let mut wrong = base.clone();
@@ -851,6 +1173,16 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
         refused["summary"].as_str().unwrap().contains("at most 64"),
         "{refused:#}"
     );
+    let mut fixtures = base.clone();
+    let fixture = fixtures["fixtures"][0].clone();
+    fixtures["fixtures"] = Value::Array(vec![fixture; 33]);
+    let path = lsh.write("fixtures.json", &fixtures);
+    let (code, refused) = lsh.run("acme", &["job", "draft", &path]);
+    assert_eq!(code, 1);
+    assert!(
+        refused["summary"].as_str().unwrap().contains("at most 32"),
+        "{refused:#}"
+    );
     let mut unknown = base.clone();
     unknown["extra"] = json!(1);
     let path = lsh.write("unknown.json", &unknown);
@@ -870,4 +1202,46 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
     // Nothing above was recorded.
     let list = lsh.ok("acme", &["job", "list"]);
     assert_eq!(list["metadata"]["jobs"].as_array().unwrap().len(), 1);
+}
+
+/// A hub with the engine but no compile check (docs/22, decision 5) still
+/// composes the job file and runs the import's checks, and its ready text
+/// says compile problems show only when the job runs.
+#[test]
+fn a_hub_with_no_compile_check_says_so_when_the_draft_is_ready() {
+    use harness_core::job::editor::Draft;
+    use harness_core::job::JobCommand;
+    use harness_core::{ActorId, Command, Context, Hub, Role, TenantId};
+
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let (setup_id, material) = offered(&lsh, &revision);
+    let base = draft_from_nothing("job-unchecked", &revision, &setup_id, &material);
+    let draft: Draft = serde_json::from_value(base).unwrap();
+    let hub = Hub::open(lsh.root.path())
+        .with_cam(Box::new(harness_cam::LocalCamEngine))
+        .with_shop(TenantId::parse("shop").unwrap());
+    let context = Context {
+        tenant: TenantId::parse("acme").unwrap(),
+        actor: ActorId::parse("mario").unwrap(),
+        role: Role::Staff,
+        run: None,
+    };
+    let answer = hub.execute(&context, Command::Job(JobCommand::Draft { draft }));
+    assert!(answer.ok, "{answer:?}");
+    assert_eq!(answer.metadata["ready"], true, "{answer:?}");
+    assert_eq!(answer.metadata["compiled"], Value::Null);
+    assert_eq!(
+        answer.metadata["ready_text"],
+        "Ready to record. The hub composed the job file and ran the import's checks on it. This hub cannot compile it, so compile problems show only when the job runs."
+    );
+    assert!(answer.metadata["job_file"].is_string());
 }

@@ -4912,8 +4912,8 @@ fn verify_finds_a_release_naming_an_approver_who_had_not_approved_by_then_or_ano
 }
 
 /// The job editor's reads (docs/22-job-editor.md): staff only, and only on a
-/// hub with an engine. They write nothing. A draft with no manifest check
-/// says so when it is ready; the CLI tests cover the real compile check.
+/// hub with an engine. They write nothing. The CLI tests cover a ready draft,
+/// the real compile check and a hub with no compile check.
 #[test]
 fn the_job_editor_reads_are_staff_only_need_an_engine_and_write_nothing() {
     use harness_core::job::editor::Draft;
