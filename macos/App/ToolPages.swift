@@ -870,13 +870,17 @@ private struct JobCheckTab: View {
             .accessibilityLabel("Include \(tool.id)")
             VStack(alignment: .leading, spacing: 2) {
                 Text(tool.id).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
-                MonoLabel("\(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)) · \(tool.placeText)")
+                MonoLabel("\(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)) · \(tool.placeText)", lines: 2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer()
-            MonoLabel("Expects station")
-            TextField("any", text: Binding(get: { stations[tool.id] ?? "" }, set: { stations[tool.id] = $0; result = nil }))
-                .textFieldStyle(.plain).fieldStyle().frame(width: 60)
-                .disabled(!picked.contains(tool.id))
+            Spacer(minLength: 8)
+            // The label over its field, so neither is cut off in the smallest window.
+            VStack(alignment: .trailing, spacing: 4) {
+                MonoLabel("Expects station").fixedSize()
+                TextField("any", text: Binding(get: { stations[tool.id] ?? "" }, set: { stations[tool.id] = $0; result = nil }))
+                    .textFieldStyle(.plain).fieldStyle().frame(width: 60)
+                    .disabled(!picked.contains(tool.id))
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
