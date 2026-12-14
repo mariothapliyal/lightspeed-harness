@@ -143,8 +143,10 @@ struct HarnessSmokeTest {
         try releaseFlow(app: app, root: root, fixtures: jobFixtures)
         try jobEditorModelRules()
         try jobEditorFlow(app: app, root: root, fixtures: jobFixtures)
+        try setupModelRules()
+        try setupFlow(app: app, root: root, fixtures: jobFixtures)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release and job editor smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor and machine setup smoke tests.")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
@@ -1612,7 +1614,7 @@ struct HarnessSmokeTest {
                                write: (String, JSON) throws -> URL) throws -> String {
         let shop = workspace.with(tenant: "shop")
         _ = try shop.declareMachineProfile(write("mill", .object([
-            "name": .string("mill-1"), "travel_mm": .array([.number(300), .number(200), .number(150)]),
+            "name": .string("mill-1"), "travel_mm": .array([.number(400), .number(300), .number(300)]),
             "materials": .array([.string("6061-T6")]),
             "tools": .array([.object(["diameter_mm": .number(10), "reach_mm": .number(30)])])
         ])))
@@ -1844,6 +1846,172 @@ struct HarnessSmokeTest {
         precondition(shown.versions.count == 2, "The editor recorded the second version")
         let replayed = try workspace.verify()
         precondition(replayed.ok, "The log replays with the jobs the editor recorded")
+    }
+
+    /// How the app reads the machine setup form's answer with the editor's model: a field's fill,
+    /// facts and action, a section's own rows, and the draft's rows sent back as typed.
+    static func setupModelRules() throws {
+        let reply = try Reply(json: try JSON.parse(Data("""
+        {"ok": true, "summary": "Setup s1: 1 problem.", "metadata":
+        {"words": {"title": "Declare a machine setup", "optional": "optional", "choose": "Choose…", "waiting": "W.", "checking": "Asking."},
+         "draft": {"format": "lightspeed-setup-draft-1", "from": null, "values": {"machine": "mill-1"}, "nose": []},
+         "sections": [
+          {"key": "axes", "title": "Axes", "facts": [{"label": "Tool axis", "value": "+Z"}], "fields": [
+            {"key": "x_margin", "label": "Margin", "kind": "number", "required": true, "row": "X axis", "unit": "mm",
+             "fill": {"value": "0", "from": "The template's default"},
+             "facts": [{"label": "Machine", "value": "declares 400 mm of X travel"}]},
+            {"key": "setup", "label": "Setup", "kind": "choice", "required": true, "choices": [],
+             "action": {"kind": "declare_setup", "title": "Declare setup…", "machine": "mill-1"}}]},
+          {"key": "nose", "title": "Spindle nose outline", "rows": {"key": "nose", "title": "Points", "add_title": "Add point",
+            "columns": [{"key": "z", "label": "Height", "unit": "mm"}, {"key": "radius", "label": "Radius", "unit": "mm"}], "max": 64}}],
+         "findings": [{"section": "nose", "field": "rows", "text": "The spindle nose outline needs at least 2 points."}],
+         "notes": [], "ready": false, "ready_text": "1 problem.", "record_title": "Declare the setup", "declare": null}}
+        """.utf8)), exitCode: 0)
+        let answer = JobEditorAnswer(reply: reply)
+        let margin = answer.sections[0].fields[0]
+        precondition(margin.fill?.value == "0" && margin.fill?.from == "The template's default"
+                     && margin.facts.first?.value == "declares 400 mm of X travel", "A field's fill and facts are the hub's")
+        let action = answer.sections[0].fields[1].action
+        precondition(action?.kind == "declare_setup" && action?.title == "Declare setup…" && action?.machine == "mill-1",
+                     "A field's action is the hub's")
+        precondition(action.flatMap(JobEditorActionTarget.init) == .setup(machine: "mill-1")
+                     && JobEditorAction(json: .object(["kind": .string("declare_stock"), "title": .string("S")])).flatMap(JobEditorActionTarget.init) == .stock
+                     && JobEditorAction(json: .object(["kind": .string("unknown"), "title": .string("U")])).flatMap(JobEditorActionTarget.init) == nil,
+                     "The editor opens a sheet only for an action it knows")
+        let rows = answer.sections[1].rows
+        precondition(rows?.key == "nose" && rows?.columns.map(\.key) == ["z", "radius"] && rows?.max == 64
+                     && answer.findings("nose", field: "rows").count == 1 && answer.recordTitle == "Declare the setup",
+                     "A section's own rows and their problems are the hub's")
+        guard var draft = answer.draft else { preconditionFailure("The hub's draft is read") }
+        precondition(draft.sectionRows("nose").isEmpty && draft.items("nose").isEmpty, "An empty nose reads as nothing typed")
+        draft.rows["nose"] = [["0", "24"], ["20", "24"]]
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let text = (try? encoder.encode(draft.json)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        precondition(text == #"{"format":"lightspeed-setup-draft-1","from":null,"nose":[["0","24"],["20","24"]],"values":{"machine":"mill-1"}}"#,
+                     "The nose rows go back as typed, not as list items: \(text)")
+        let reread = JobEditorDraft(json: try JSON.parse(Data(text.utf8)))
+        precondition(reread?.sectionRows("nose") == [["0", "24"], ["20", "24"]] && reread?.lists["nose"] == nil,
+                     "Rows the hub echoes read back as rows")
+    }
+
+    /// Machine setups through the client calls the setup sheet and the editor's sheets make, against
+    /// the packaged `lsh`: the empty form, a refused declare that writes nothing, the sample's values
+    /// declared, the same id refused word for word, and a first job made in the editor from an empty
+    /// shop (the setup, stock and fixtures declared as the sheets declare them), recorded and run clean.
+    static func setupFlow(app: URL, root: URL, fixtures: URL) throws {
+        let workspace = HarnessClient(
+            executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+            root: root.appendingPathComponent("Setup data"), tenant: "acme", actor: "mario", shop: "shop"
+        )
+        let records = try JSON.parse(Data(contentsOf: fixtures.appendingPathComponent("job-shop-records.json")))
+        let write = { (name: String, json: JSON) -> URL in
+            let file = root.appendingPathComponent("setup-\(name).json")
+            try JSONEncoder().encode(json).write(to: file)
+            return file
+        }
+        let revision = try prepareJobShop(workspace: workspace, records: records, fixtures: fixtures, write: write)
+        let shop = workspace.with(tenant: "shop")
+
+        // The empty form, from the hub, as the sheet first asks for it.
+        let empty = JobEditorAnswer(reply: try shop.jobSetupForm(nil))
+        precondition(empty.sections.map(\.key) == ["setup", "profile", "axes", "spindle", "nose", "controller"]
+                     && !empty.ready && empty.words.title == "Declare a machine setup"
+                     && empty.sections.first { $0.key == "nose" }?.rows?.key == "nose",
+                     "The empty setup form has every section, in the hub's order: \(empty.sections.map(\.key))")
+
+        // The sample job's machine fields, typed as a person types them.
+        guard var draft = empty.draft else { preconditionFailure("The hub echoes the setup draft") }
+        draft.values = [
+            "machine": "mill-1", "profile_id": "mill-3x-v1", "profile_version": "1.0.0",
+            "x_min": "-150", "x_max": "150", "x_margin": "2", "x_rate": "6000", "x_accel": "500",
+            "y_min": "-150", "y_max": "150", "y_margin": "2", "y_rate": "6000", "y_accel": "500",
+            "z_min": "-120", "z_max": "120", "z_margin": "2", "z_rate": "4000", "z_accel": "400",
+            "min_rpm": "1000", "max_rpm": "18000", "max_power_kw": "3.5", "max_torque_nm": "4.5",
+            "gauge_x": "0", "gauge_y": "0", "gauge_z": "90",
+        ]
+        // Without the nose outline it is not ready: the refused declare writes nothing.
+        let before = try shop.verify()
+        let refused = try refusalInFull("A setup that is not ready is refused") {
+            try shop.jobDeclareSetup(write("not-ready", draft.json))
+        }
+        precondition(refused.summary.contains("The setup is not ready to declare, so nothing was declared.")
+                     && refused.findings.contains("The spindle nose outline needs at least 2 points."),
+                     "The refusal says why: \(refused)")
+        let after = try shop.verify()
+        precondition(after.eventCount == before.eventCount, "A refused declare writes nothing")
+
+        draft.rows["nose"] = [["0", "24"], ["20", "24"]]
+        let ready = JobEditorAnswer(reply: try shop.jobSetupForm(write("ready", draft.json)))
+        precondition(ready.ready && ready.findings.isEmpty && ready.recordTitle == "Declare setup mill-1-setup-1",
+                     "The sample's values are ready, under the id the hub fills: \(ready.findings)")
+        let declared = try shop.jobDeclareSetup(write("declare", draft.json))
+        precondition(declared.summary == "Declared machine setup mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.1.0.",
+                     "The setup is declared: \(declared.summary)")
+        draft.values["setup_id"] = "mill-1-setup-1"
+        let again = try refusalInFull("The same id is refused") {
+            try shop.jobDeclareSetup(write("again", draft.json))
+        }
+        precondition(again.findings == ["Setup mill-1-setup-1 is already declared; a changed setup needs a new id."],
+                     "The same id is refused word for word: \(again)")
+        let listed = MachineSetupRow.list(try shop.jobShopRecords().metadata)
+        precondition(listed.map(\.id) == ["mill-1-setup-1"] && listed[0].current && listed[0].machine == "mill-1"
+                     && !listed[0].facts.isEmpty, "The shop records list the setup with its facts")
+
+        // A job from an empty shop: the editor names each declare action, then stock and fixtures are
+        // declared as the editor's sheets declare them, and the job is recorded and run clean.
+        func values(_ pairs: [(String, String)]) -> [String: String] { Dictionary(uniqueKeysWithValues: pairs) }
+        guard var job = JobEditorAnswer(reply: try workspace.jobDraft(nil)).draft else {
+            preconditionFailure("The hub echoes the job draft")
+        }
+        job.values = values([
+            ("job_id", "job-first"), ("part", "plate"), ("revision", revision), ("machine", "mill-1"),
+            ("setup", "shop:mill-1-setup-1"), ("material", "none"),
+            ("work_coordinate_code", "G54"), ("origin_x", "0"), ("origin_y", "0"), ("origin_z", "0"),
+            ("x_axis_x", "1"), ("x_axis_y", "0"), ("x_axis_z", "0"), ("z_axis_x", "0"), ("z_axis_y", "0"), ("z_axis_z", "1"),
+            ("home_x", "0"), ("home_y", "0"), ("home_z", "35"),
+            ("stock", "stock-al6061-40x30x12"), ("corner_x", "0"), ("corner_y", "0"), ("corner_z", "0"), ("inner_margin", "0"),
+            ("divisions_x", "16"), ("divisions_y", "12"), ("divisions_z", "6"), ("refine", "true"), ("band", "0.16"), ("max_cell", "0.08"),
+            ("verification_subdivisions", "32"),
+            ("inner_min_x", "0"), ("inner_min_y", "0"), ("inner_min_z", "0"), ("inner_max_x", "40"), ("inner_max_y", "30"), ("inner_max_z", "9.92"),
+            ("outer_min_x", "0"), ("outer_min_y", "0"), ("outer_min_z", "0"), ("outer_max_x", "40"), ("outer_max_y", "30"), ("outer_max_z", "10.08"),
+            ("check_leftover", "true"),
+        ])
+        job.setItems("fixtures", [
+            JobEditorItem(values: values([("record", "vise-jaw-front"), ("frame", "part"), ("min_x", "-5"), ("min_y", "-12"), ("min_z", "-5"),
+                                          ("max_x", "45"), ("max_y", "0"), ("max_z", "7"), ("allow_stock_contact", "true")])),
+            JobEditorItem(values: values([("record", "vise-jaw-rear"), ("frame", "part"), ("min_x", "-5"), ("min_y", "30"), ("min_z", "-5"),
+                                          ("max_x", "45"), ("max_y", "42"), ("max_z", "7"), ("allow_stock_contact", "true")])),
+        ])
+        job.setItems("tools", [JobEditorItem(values: values([("assembly", "em10-a"), ("station", "1")]), rows: [["35", "8", "600", "0.22"]])])
+        job.setItems("operations", [JobEditorItem(values: values([
+            ("id", "op1-face-top"), ("tool", "em10-a"), ("kind", "face"), ("source", "maker_data"), ("spindle_rpm", "10000"),
+            ("feed", "1200"), ("plunge_feed", "300"), ("top_z", "12"), ("retract_z", "14"),
+            ("clearance_z", "20"), ("min_x", "0"), ("min_y", "0"), ("max_x", "40"), ("max_y", "30"), ("bottom_z", "10"),
+            ("max_stepdown", "1"), ("stepover", "5"), ("overhang", "6"),
+        ]))])
+        let noRecords = JobEditorAnswer(reply: try workspace.jobDraft(write("no-records", job.json)))
+        let stockField = noRecords.sections.first { $0.key == "stock" }?.fields.first { $0.key == "stock" }
+        precondition(stockField?.action?.kind == "declare_stock"
+                     && noRecords.findings("stock", field: "stock").contains { $0.contains("Declare stock…") }
+                     && noRecords.findings("fixtures", item: 0, field: "record").contains { $0.contains("Declare fixture…") },
+                     "With nothing declared, the editor names each declare action: \(noRecords.findings)")
+        let release = try JSON.parse(Data(contentsOf: fixtures.appendingPathComponent("job-release-records.json")))
+        for (id, spec) in release["stock"]?.object ?? [:] { _ = try shop.jobDeclareStock(id, spec: try write(id, spec)) }
+        for (id, spec) in release["fixtures"]?.object ?? [:] { _ = try shop.jobDeclareFixture(id, spec: try write(id, spec)) }
+        let readyJob = JobEditorAnswer(reply: try workspace.jobDraft(write("job-ready", job.json)))
+        precondition(readyJob.ready && readyJob.findings.isEmpty && readyJob.compiled == true,
+                     "The first job is ready with the declared setup: \(readyJob.findings)")
+        let recorded = try workspace.jobDraftRecord(write("job-record", job.json))
+        precondition(recorded.metadata["job"]?.string == "job-first", "Record imports the job: \(recorded.metadata.prettyText)")
+        let ran = try workspace.jobRun("job-first")
+        precondition(ran.checkPassed && ran.metadata["state"]?.string == "clean",
+                     "The first job runs clean on the real engine: \(ran.metadata.prettyText)")
+        let jobs = JobRow.list(try workspace.jobList().metadata)
+        precondition(jobs.count == 1, "No job file was imported")
+        let replayed = try workspace.verify()
+        let shopReplayed = try shop.verify()
+        precondition(replayed.ok && shopReplayed.ok, "Both logs replay with the setup and the job")
     }
 
     /// Runs a call the hub must refuse, and gives the refusal as the app shows it: the summary, each
