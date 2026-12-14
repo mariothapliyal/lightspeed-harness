@@ -6,6 +6,12 @@ import UniformTypeIdentifiers
 // the hub records when it runs the engine. The hub reads the shop for the tool library. The app
 // shows the hub's answer as it is and decides nothing.
 
+/// The hub's answer for a job editor draft, or why it could not be asked.
+enum JobEditorOutcome {
+    case answer(JobEditorAnswer)
+    case failed(Banner)
+}
+
 /// One engine run or recheck going now, with the token that stops it.
 struct JobRun: Equatable {
     /// "run" or "recheck".
@@ -108,7 +114,7 @@ extension WorkspaceStore {
     private func declareRecord(_ spec: JSON?, name: String, _ message: String,
                                _ work: @escaping @Sendable (HarnessClient, URL) throws -> Reply) async -> Bool {
         guard let shopClient else {
-            noteFailure(Banner(kind: .failure, title: "This copy of the app is missing its bundled harness."))
+            noteFailure(.missingHarness)
             return false
         }
         guard let spec else {
@@ -176,6 +182,81 @@ extension WorkspaceStore {
         banner = Banner(reply: reply)
     }
 
+    // MARK: The job editor
+
+    /// The hub's answer for a draft, or for an empty draft when none is given (a new job from
+    /// nothing). Read off the main thread with no banner: the editor shows the answer itself. A
+    /// failure to ask comes back in the words of the client or the hub. Cancelling the task that
+    /// asks stops the `lsh` call, so a check overtaken by a newer one does not keep running.
+    func jobEditorAnswer(_ draft: JobEditorDraft?) async -> JobEditorOutcome {
+        guard let client else {
+            return .failed(.missingHarness)
+        }
+        let token = ProcessCancelToken()
+        let own = client.withOwnCancelToken(token)
+        // The draft is written, and the answer read, off the main thread: a draft with many holes is
+        // large, and so is the hub's answer for it.
+        return await withTaskCancellationHandler {
+            await Task.detached {
+                Self.outcome(Result { () throws -> Reply in
+                    let file = try draft.map { try Self.writeDraftFile($0.json) }
+                    defer { if let file { try? FileManager.default.removeItem(at: file) } }
+                    return try own.jobDraft(file)
+                })
+            }.value
+        } onCancel: {
+            token.cancel()
+        }
+    }
+
+    /// A draft filled from a stored job version, for its next version, with the hub's answer for it.
+    func jobEditorAnswer(from job: String, version: String?) async -> JobEditorOutcome {
+        guard let client else {
+            return .failed(.missingHarness)
+        }
+        return await Task.detached { Self.outcome(Result { try client.jobDraftFrom(job, version: version) }) }.value
+    }
+
+    /// Records a draft through `lsh job draft --record`: only a draft the hub says is ready, and then
+    /// exactly the job file it composed, through `job import` and its own checks. On success the
+    /// job's page opens with the hub's summary; a refusal stays in the editor, word for word.
+    func recordJobDraft(_ draft: JobEditorDraft) async -> Bool {
+        guard client != nil else {
+            noteFailure(.missingHarness)
+            return false
+        }
+        let written = await Task.detached { Result { try Self.writeDraftFile(draft.json) } }.value
+        guard case .success(let file) = written else {
+            if case .failure(let error) = written {
+                noteFailure(Banner(kind: .failure, title: error.localizedDescription))
+            }
+            return false
+        }
+        defer { try? FileManager.default.removeItem(at: file) }
+        let reply: Reply? = await perform("jobs", "Recording the job…") { try $0.jobDraftRecord(file) }
+        guard let reply else { return false }
+        if let job = reply.metadata["job"]?.string { route = .job(job) }
+        banner = Banner(reply: reply)
+        return true
+    }
+
+    /// Writes a draft file for one `lsh job draft` call, compact, off the main thread: a draft with
+    /// many holes is large, and spaces would only make it larger.
+    nonisolated private static func writeDraftFile(_ json: JSON) throws -> URL {
+        do {
+            return try writeRequestFile(json, name: "job-draft", encoder: JSONEncoder())
+        } catch {
+            throw DraftFileError()
+        }
+    }
+
+    nonisolated private static func outcome(_ result: Result<Reply, Error>) -> JobEditorOutcome {
+        switch result {
+        case .success(let reply): .answer(JobEditorAnswer(reply: reply))
+        case .failure(let error): .failed(Banner(error: error))
+        }
+    }
+
     /// Runs are kept per workspace: a job id names a job in one data folder and tenant only.
     private func runKey(_ job: String) -> String { "\(workspaceKey)\n\(job)" }
 
@@ -222,4 +303,9 @@ extension WorkspaceStore {
                             detail: "The hub records a run only when it finishes. The page shows what it holds now.")
         }
     }
+}
+
+/// The draft could not be written for the hub to read.
+private struct DraftFileError: LocalizedError {
+    var errorDescription: String? { "Could not write the draft for the hub to read." }
 }

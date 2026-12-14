@@ -14,11 +14,12 @@ use serde_json::Value;
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{Digest, FixtureId, JobId, StockId, ToolAssemblyId};
+use crate::ids::{Digest, FixtureId, JobId, StockId, TenantId, ToolAssemblyId};
 use crate::research::Number;
 use crate::state::TenantState;
 use crate::tooling::JobTool;
 
+pub mod editor;
 pub mod engine;
 pub mod export;
 pub mod reads;
@@ -120,6 +121,12 @@ pub enum JobCommand {
     /// setup sheet with `job_released` in one commit, and returns the program
     /// text for the file the person chose.
     Export { result: Digest },
+    /// The job editor's answer for a draft: the form, every problem against
+    /// its field, and the job file `job.import` would record. Writes nothing.
+    Draft { draft: editor::Draft },
+    /// A draft filled from a stored job version, for its next version, with
+    /// the editor's answer for it. Writes nothing.
+    DraftFrom { job: JobId, version: Option<Digest> },
 }
 
 impl JobCommand {
@@ -140,6 +147,8 @@ impl JobCommand {
             Self::DeclareFixture { .. } => "job.declare_fixture",
             Self::ShopRecords => "job.shop_records",
             Self::Export { .. } => "job.export",
+            Self::Draft { .. } => "job.draft",
+            Self::DraftFrom { .. } => "job.draft_from",
         }
     }
 
@@ -152,6 +161,8 @@ impl JobCommand {
                 | Self::ShowResult { .. }
                 | Self::SetupSheet { .. }
                 | Self::Gate { .. }
+                | Self::Draft { .. }
+                | Self::DraftFrom { .. }
         )
     }
 }
@@ -173,6 +184,8 @@ pub const COMMAND_KINDS: &[&str] = &[
     "job.declare_fixture",
     "job.shop_records",
     "job.export",
+    "job.draft",
+    "job.draft_from",
 ];
 
 /// The refusal text when no shop tenant is configured.
@@ -403,6 +416,60 @@ pub fn library_entry(
         }),
         status: status.as_str().to_owned(),
     })
+}
+
+/// Text with its first letter upper case, as it starts a sentence or a heading.
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The import's own checks on job file bytes, before anything is recorded:
+/// the same ones `job.import` runs. Gives the resolved manifest.
+pub struct ImportCheck {
+    pub file: JobFile,
+    pub summary: ManifestSummary,
+    pub resolved: Vec<u8>,
+}
+
+/// Reads job file bytes as `job.import` does. `Ok(None)` when the file names
+/// a shop machine and no shop is set.
+pub fn check_import(
+    cam: &dyn CamEngine,
+    tenant: &TenantId,
+    state: &TenantState,
+    shop: Option<&TenantState>,
+    bytes: &[u8],
+) -> Result<Option<ImportCheck>> {
+    let file = JobFile::parse(bytes)?;
+    let summary = cam.read(&file.manifest)?;
+    if &summary.tenant != tenant {
+        return Err(Error::invalid(
+            "job manifest",
+            format!(
+                "its tenant is {}, not {tenant}; a job is imported into the tenant it names",
+                summary.tenant
+            ),
+        ));
+    }
+    if !state.revisions.contains_key(&summary.revision) {
+        return Err(Error::not_found("revision", &summary.revision));
+    }
+    file.check_against(&summary)?;
+    let resolution = match (&file.machine, shop) {
+        (None, _) => Resolution::default(),
+        (Some(_), None) => return Ok(None),
+        (Some(_), Some(shop)) => file.resolve_library(shop)?,
+    };
+    let resolved = cam.resolve(&file.manifest, &resolution.tools)?;
+    Ok(Some(ImportCheck {
+        file,
+        summary,
+        resolved,
+    }))
 }
 
 /// The library tools of a job, built from the shop.

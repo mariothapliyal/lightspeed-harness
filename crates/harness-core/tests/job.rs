@@ -4910,3 +4910,60 @@ fn verify_finds_a_release_naming_an_approver_who_had_not_approved_by_then_or_ano
         assert!(error.contains(needle), "{needle:?}: {error}");
     }
 }
+
+/// The job editor's reads (docs/22-job-editor.md): staff only, and only on a
+/// hub with an engine. They write nothing. The CLI tests cover a ready draft,
+/// the real compile check and a hub with no compile check.
+#[test]
+fn the_job_editor_reads_are_staff_only_need_an_engine_and_write_nothing() {
+    use harness_core::job::editor::Draft;
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub_with(dir.path(), &StandIn::default());
+    let draft = || {
+        Command::Job(JobCommand::Draft {
+            draft: Draft::empty(),
+        })
+    };
+    refused(
+        &hub.execute(&customer(), draft()),
+        "Machining jobs are staff-only.",
+    );
+    refused(
+        &hub.execute(
+            &customer(),
+            Command::Job(JobCommand::DraftFrom {
+                job: harness_core::JobId::parse("job-1").unwrap(),
+                version: None,
+            }),
+        ),
+        "Machining jobs are staff-only.",
+    );
+    let no_engine = Hub::with_clock(dir.path(), Box::new(FixedClock));
+    refused(
+        &no_engine.execute(&staff("acme"), draft()),
+        "This hub has no CAM engine",
+    );
+    let answer = hub.execute(&staff("acme"), draft());
+    assert!(answer.ok, "{answer:?}");
+    assert_eq!(answer.metadata["ready"], false);
+    assert_eq!(answer.metadata["compiled"], Value::Null);
+    let wrong = hub.execute(
+        &staff("acme"),
+        Command::Job(JobCommand::Draft {
+            draft: Draft {
+                format: "lightspeed-job-1".to_owned(),
+                ..Draft::empty()
+            },
+        }),
+    );
+    refused(&wrong, "only lightspeed-job-draft-1 is read");
+    let missing = hub.execute(
+        &staff("acme"),
+        Command::Job(JobCommand::DraftFrom {
+            job: harness_core::JobId::parse("job-1").unwrap(),
+            version: None,
+        }),
+    );
+    assert!(!missing.ok);
+    assert_eq!(seq(&hub, "acme"), 0);
+}

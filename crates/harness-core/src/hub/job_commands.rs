@@ -22,8 +22,8 @@ use crate::job::reports::{self, Outputs};
 use crate::job::sheet;
 use crate::job::{
     bounded_text, library_change_text, tool_check, CamEngine, EngineRun, FindingCounts, JobCommand,
-    JobEvent, JobFile, ManifestSummary, PipelineResult, Resolution, Stage, StageRecord, Stopped,
-    WorkRecord, GRID_CAP, MAX_RECORDED_FINDINGS, NO_SHOP, NO_SHOP_HINT, WORK_CAP,
+    JobEvent, JobFile, ManifestSummary, PipelineResult, Stage, StageRecord, Stopped, WorkRecord,
+    GRID_CAP, MAX_RECORDED_FINDINGS, NO_SHOP, NO_SHOP_HINT, WORK_CAP,
 };
 use crate::research::Number;
 use crate::result::ToolResult;
@@ -181,6 +181,10 @@ impl Hub {
             JobCommand::Import { bytes } => {
                 return self.plan_job_import(context, state, shop, bytes);
             }
+            JobCommand::Draft { draft } => self.job_draft(context, state, shop, &draft)?,
+            JobCommand::DraftFrom { job, version } => {
+                self.job_draft_from(context, state, shop, &job, version.as_ref())?
+            }
             JobCommand::List => reads::list(&env)?,
             JobCommand::Show { job, version } => reads::show(&env, &job, version.as_ref())?,
             JobCommand::ShowResult { result } => reads::result(&env, &result)?,
@@ -225,28 +229,18 @@ impl Hub {
         let Some(cam) = self.cam() else {
             return Ok(Plan::new(no_engine()));
         };
-        let file = JobFile::parse(&bytes)?;
-        let summary = cam.read(&file.manifest)?;
-        if summary.tenant != context.tenant {
-            return Err(Error::invalid(
-                "job manifest",
-                format!(
-                    "its tenant is {}, not {}; a job is imported into the tenant it names",
-                    summary.tenant, context.tenant
-                ),
-            ));
-        }
-        if !state.revisions.contains_key(&summary.revision) {
-            return Err(Error::not_found("revision", &summary.revision));
-        }
-        file.check_against(&summary)?;
-        let job = JobId::parse(&summary.job_id)?;
-        let resolution = match (&file.machine, shop) {
-            (None, _) => Resolution::default(),
-            (Some(_), None) => return Ok(Plan::new(no_shop())),
-            (Some(_), Some((_, shop))) => file.resolve_library(shop)?,
+        let Some(checked) = crate::job::check_import(
+            cam,
+            &context.tenant,
+            state,
+            shop.map(|(_, shop)| shop),
+            &bytes,
+        )?
+        else {
+            return Ok(Plan::new(no_shop()));
         };
-        cam.resolve(&file.manifest, &resolution.tools)?;
+        let crate::job::ImportCheck { file, summary, .. } = checked;
+        let job = JobId::parse(&summary.job_id)?;
         let version = Digest::of(&bytes);
         if let Some(owner) = state.jobs.version_owner(&version) {
             return Err(Error::invalid(

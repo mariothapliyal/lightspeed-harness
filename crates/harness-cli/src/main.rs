@@ -1,6 +1,7 @@
 //! `lsh`: a command-line client for the harness hub. Prints each result as JSON.
 
 mod job;
+mod job_check;
 mod run_ledger;
 mod tooling;
 mod worker;
@@ -1135,6 +1136,9 @@ enum Request {
     Command(Box<Command>),
     /// A command whose reply text goes to a file.
     Export(Box<Command>, PathBuf),
+    /// A job editor draft read, then, only when it is ready, `job.import`
+    /// of exactly the job file it composed.
+    RecordDraft(Box<Command>),
     Query(Query),
     SimulateStock {
         experiment: ExperimentId,
@@ -2089,6 +2093,41 @@ const REFUSED: u8 = 1;
 /// Exit code for a check or inspection that ran and did not pass.
 const NOT_PASSED: u8 = 3;
 
+/// Reads a job editor draft and, only when the hub says it is ready, imports
+/// the job file it composed, byte for byte, through `job.import` and its own
+/// checks. A draft that is not ready records nothing.
+fn record_draft(hub: &Hub, context: &Context, command: Command) -> harness_core::ToolResult {
+    use harness_core::job::editor::{NOT_READY, NOT_READY_HINT};
+    let draft = hub.execute(context, command);
+    if !draft.ok {
+        return draft;
+    }
+    let ready = draft.metadata.get("ready") == Some(&serde_json::Value::Bool(true));
+    match draft
+        .metadata
+        .get("job_file")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(text) if ready => hub.execute(
+            context,
+            Command::Job(harness_core::job::JobCommand::Import {
+                bytes: text.as_bytes().to_vec(),
+            }),
+        ),
+        _ => {
+            let mut refusal = harness_core::ToolResult::refusal(NOT_READY, NOT_READY_HINT);
+            if let Some(serde_json::Value::Array(findings)) = draft.metadata.get("findings") {
+                refusal.findings = findings
+                    .iter()
+                    .filter_map(|f| f.get("text").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned)
+                    .collect();
+            }
+            refusal
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     let link = cli
         .link
@@ -2109,7 +2148,8 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         .ok_or_else(|| Error::invalid("root", "set --root or LSH_ROOT"))?;
     let hub = Hub::open(root)
         .with_geometry(Box::new(LocalGeometryWorker))
-        .with_cam(Box::new(LocalCamEngine));
+        .with_cam(Box::new(LocalCamEngine))
+        .with_manifest_check(Box::new(job_check::CompileCheck));
     let hub = match cli.shop {
         Some(shop) => hub.with_shop(TenantId::parse(&shop)?),
         None => hub,
@@ -2266,6 +2306,11 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                     };
                 }
             }
+            Ok((serde_json::to_value(result)?, code))
+        }
+        Request::RecordDraft(command) => {
+            let result = record_draft(&hub, &context, *command);
+            let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
         Request::SimulateStock {

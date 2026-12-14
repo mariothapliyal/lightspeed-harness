@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
+use harness_core::job::editor::{Draft, MAX_DRAFT_BYTES};
 use harness_core::job::{JobCommand, MAX_JOB_FILE_BYTES};
 use harness_core::{Command, Digest, Error, FixtureId, JobId, StockId};
 
@@ -75,6 +76,24 @@ pub(super) enum Action {
     DeclareFixture { fixture: String, spec: PathBuf },
     /// List the stock and fixture records of this tenant (the shop).
     ShopRecords,
+    /// The job editor: check a draft (an empty one when no file is given)
+    /// and answer with the form, every problem against its field, and the
+    /// job file it composes. Writes nothing, unless `--record` is given:
+    /// then, only when the draft has no problem, its job file is imported
+    /// with `job import`'s own checks, as a new job or a new version.
+    Draft {
+        /// A draft file (`lightspeed-job-draft-1`), as the Mac app writes it.
+        file: Option<PathBuf>,
+        /// Fill a draft from this job's stored version, for its next version.
+        #[arg(long, conflicts_with_all = ["file", "record"])]
+        from: Option<String>,
+        /// With --from: the version to fill from; the latest when not given.
+        #[arg(long, requires = "from")]
+        version: Option<String>,
+        /// Import the draft's job file when it has no problem.
+        #[arg(long, requires = "file")]
+        record: bool,
+    },
 }
 
 fn version(text: Option<String>) -> Result<Option<Digest>, Error> {
@@ -139,6 +158,36 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             spec: spec_file(&spec)?,
         },
         Action::ShopRecords => JobCommand::ShopRecords,
+        Action::Draft {
+            file,
+            from,
+            version: v,
+            record,
+        } => {
+            let command = match (file, from) {
+                (_, Some(job)) => JobCommand::DraftFrom {
+                    job: JobId::parse(&job)?,
+                    version: version(v)?,
+                },
+                (Some(file), None) => JobCommand::Draft {
+                    draft: serde_json::from_slice(&read_bounded(
+                        "draft file",
+                        &file,
+                        MAX_DRAFT_BYTES as u64,
+                    )?)
+                    .map_err(|error| Error::invalid("draft file", error.to_string()))?,
+                },
+                (None, None) => JobCommand::Draft {
+                    draft: Draft::empty(),
+                },
+            };
+            let command = Box::new(Command::Job(command));
+            return Ok(if record {
+                Request::RecordDraft(command)
+            } else {
+                Request::Command(command)
+            });
+        }
         Action::Export { result, out } => {
             let command = JobCommand::Export {
                 result: Digest::parse(&result)?,

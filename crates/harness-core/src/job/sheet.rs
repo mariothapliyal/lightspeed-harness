@@ -114,12 +114,7 @@ pub const AT_THE_MACHINE: [&str; 5] = [
 
 /// A record word as people read it: "in_service" is "In service".
 fn people(word: &str) -> String {
-    let spaced = word.replace('_', " ");
-    let mut chars = spaced.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
+    super::capitalised(&word.replace('_', " "))
 }
 
 /// The measured length and status of one library tool, as one moment saw them.

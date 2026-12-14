@@ -43,6 +43,7 @@ use crate::verification::VerificationCommand;
 mod assembly_commands;
 mod design_commands;
 mod job_commands;
+mod job_editor;
 mod job_export;
 mod job_record_commands;
 mod shop_commands;
@@ -488,6 +489,7 @@ pub struct Hub {
     design: Option<Box<dyn DesignWorker>>,
     assembly: Option<Box<dyn AssemblyWorker>>,
     cam: Option<Box<dyn CamEngine>>,
+    manifest_check: Option<Box<dyn crate::job::editor::ManifestCheck>>,
     shop: Option<TenantId>,
     /// Each tenant's cached state behind its own lock, so a stalled tenant holds up no other.
     states: Mutex<HashMap<TenantId, Arc<Mutex<Option<TenantState>>>>>,
@@ -508,6 +510,7 @@ impl Hub {
             design: None,
             assembly: None,
             cam: None,
+            manifest_check: None,
             shop: None,
             states: Mutex::new(HashMap::new()),
         }
@@ -534,6 +537,16 @@ impl Hub {
     /// Gives the hub a CAM engine, which reads and runs machining jobs.
     pub fn with_cam(mut self, engine: Box<dyn CamEngine>) -> Self {
         self.cam = Some(engine);
+        self
+    }
+
+    /// Gives the hub a manifest check, which compiles a job editor's draft as
+    /// a run's first stage does. It records nothing.
+    pub fn with_manifest_check(
+        mut self,
+        check: Box<dyn crate::job::editor::ManifestCheck>,
+    ) -> Self {
+        self.manifest_check = Some(check);
         self
     }
 

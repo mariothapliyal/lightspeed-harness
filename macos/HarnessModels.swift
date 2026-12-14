@@ -3406,3 +3406,362 @@ struct FixtureDraft: Sendable, Equatable {
     /// The specification file `lsh job declare-fixture` reads; nil until the form reads.
     var spec: JSON? { built.spec }
 }
+
+// MARK: - Job editor
+
+/// One fixture, tool or operation of a job editor draft: what was typed and chosen, as text, and its
+/// rows (a tool's structural sections or a drill operation's holes). The hub reads every value.
+struct JobEditorItem: Sendable, Equatable, Identifiable {
+    let id = UUID()
+    var values: [String: String] = [:]
+    var rows: [[String]] = []
+
+    static func == (lhs: JobEditorItem, rhs: JobEditorItem) -> Bool {
+        lhs.values == rhs.values && lhs.rows == rhs.rows
+    }
+
+    init(values: [String: String] = [:], rows: [[String]] = []) {
+        self.values = values
+        self.rows = rows
+    }
+
+    init(json: JSON) {
+        values = (json["values"]?.object ?? [:]).compactMapValues(\.string)
+        rows = (json["rows"]?.array ?? []).map { $0.strings }
+    }
+
+    var json: JSON {
+        .object(["values": .object(values.mapValues { .string($0) }),
+                 "rows": .array(rows.map { .array($0.map { .string($0) }) })])
+    }
+}
+
+/// What the person typed and chose in the job editor. The app keeps no rule, choice or default: it
+/// starts from the draft the hub echoes, and sends this back to `lsh job draft` on every change. Which
+/// sections are lists is the hub's: every array in the draft is one list section's items, by its key.
+struct JobEditorDraft: Sendable, Equatable {
+    /// The hub's format word, as the hub echoed it.
+    var format: String
+    var values: [String: String]
+    /// Each list section's items, by the hub's key for the section.
+    var lists: [String: [JobEditorItem]]
+    /// Anything else the hub put in the draft, such as the version a new version was filled from,
+    /// sent back as it came.
+    var rest: [String: JSON]
+
+    /// Nil unless the hub sent a draft.
+    init?(json: JSON?) {
+        guard let json, let object = json.object, let format = json["format"]?.string else { return nil }
+        self.format = format
+        values = (json["values"]?.object ?? [:]).compactMapValues(\.string)
+        var lists: [String: [JobEditorItem]] = [:]
+        var rest: [String: JSON] = [:]
+        for (key, value) in object where key != "format" && key != "values" {
+            if let items = value.array {
+                lists[key] = items.map(JobEditorItem.init(json:))
+            } else {
+                rest[key] = value
+            }
+        }
+        self.lists = lists
+        self.rest = rest
+    }
+
+    /// The draft file `lsh job draft` reads.
+    var json: JSON {
+        var object = rest
+        object["format"] = .string(format)
+        object["values"] = .object(values.mapValues { .string($0) })
+        for (key, items) in lists { object[key] = .array(items.map(\.json)) }
+        return .object(object)
+    }
+
+    /// The items of a list section, by the hub's section key.
+    func items(_ section: String) -> [JobEditorItem] { lists[section] ?? [] }
+
+    mutating func setItems(_ section: String, _ items: [JobEditorItem]) { lists[section] = items }
+}
+
+struct JobEditorChoice: Sendable, Equatable {
+    let value: String
+    let title: String
+    let detail: String?
+}
+
+/// One field as the hub describes it: its key, label, kind (text, number, integer, choice or toggle),
+/// unit, choices, help and the row it shares with its neighbours.
+struct JobEditorField: Sendable, Equatable {
+    let key: String
+    let label: String
+    let kind: String
+    let required: Bool
+    let row: String?
+    let unit: String?
+    let choices: [JobEditorChoice]
+    let help: String?
+    /// A toggle's values when on and off, as the hub reads them.
+    let on: String?
+    let off: String?
+
+    init?(json: JSON) {
+        guard let key = json["key"]?.string, let label = json["label"]?.string, let kind = json["kind"]?.string else { return nil }
+        self.key = key
+        self.label = label
+        self.kind = kind
+        required = json["required"]?.bool ?? false
+        row = json["row"]?.string
+        unit = json["unit"]?.string
+        choices = (json["choices"]?.array ?? []).compactMap { choice in
+            guard let value = choice["value"]?.string, let title = choice["title"]?.string else { return nil }
+            return JobEditorChoice(value: value, title: title, detail: choice["detail"]?.string)
+        }
+        help = json["help"]?.string
+        on = json["on"]?.string
+        off = json["off"]?.string
+    }
+
+    /// Fields in the hub's order, with neighbours that name the same row grouped on one line.
+    static func groups(_ fields: [JobEditorField]) -> [JobEditorFieldGroup] {
+        var out: [JobEditorFieldGroup] = []
+        for field in fields {
+            if let row = field.row, let last = out.last, last.row == row {
+                out[out.count - 1].fields.append(field)
+            } else {
+                out.append(JobEditorFieldGroup(row: field.row, fields: [field]))
+            }
+        }
+        return out
+    }
+}
+
+struct JobEditorFieldGroup: Sendable, Equatable, Identifiable {
+    let row: String?
+    var fields: [JobEditorField]
+    var id: String { fields.first?.key ?? row ?? "" }
+}
+
+struct JobEditorFact: Sendable, Equatable {
+    let label: String
+    let value: String
+
+    static func list(_ json: JSON?) -> [JobEditorFact] {
+        (json?.array ?? []).compactMap { fact in
+            guard let label = fact["label"]?.string, let value = fact["value"]?.string else { return nil }
+            return JobEditorFact(label: label, value: value)
+        }
+    }
+}
+
+/// The rows of one item as the hub describes them: a tool's structural sections or a drill's holes.
+struct JobEditorRows: Sendable, Equatable {
+    struct Column: Sendable, Equatable {
+        let key: String
+        let label: String
+        let unit: String?
+    }
+
+    let title: String
+    let addTitle: String
+    let columns: [Column]
+    let max: Int
+    let help: String?
+
+    init?(json: JSON?) {
+        guard let json, let title = json["title"]?.string, let addTitle = json["add_title"]?.string else { return nil }
+        self.title = title
+        self.addTitle = addTitle
+        columns = (json["columns"]?.array ?? []).compactMap { column in
+            guard let key = column["key"]?.string, let label = column["label"]?.string else { return nil }
+            return Column(key: key, label: label, unit: column["unit"]?.string)
+        }
+        max = json["max"]?.int ?? 0
+        help = json["help"]?.string
+    }
+}
+
+struct JobEditorItemForm: Sendable, Equatable {
+    let title: String
+    let fields: [JobEditorField]
+    let rows: JobEditorRows?
+}
+
+struct JobEditorList: Sendable, Equatable {
+    let addTitle: String
+    let removeTitle: String
+    let max: Int
+    let empty: String
+    let items: [JobEditorItemForm]
+}
+
+/// One section of the editor as the hub describes it.
+struct JobEditorSection: Sendable, Equatable, Identifiable {
+    let key: String
+    let title: String
+    let note: String?
+    let facts: [JobEditorFact]
+    let fields: [JobEditorField]
+    let list: JobEditorList?
+    var id: String { key }
+
+    init?(json: JSON) {
+        guard let key = json["key"]?.string, let title = json["title"]?.string else { return nil }
+        self.key = key
+        self.title = title
+        note = json["note"]?.string
+        facts = JobEditorFact.list(json["facts"])
+        fields = (json["fields"]?.array ?? []).compactMap(JobEditorField.init(json:))
+        if let form = json["list"] {
+            list = JobEditorList(
+                addTitle: form["add_title"]?.string ?? "",
+                removeTitle: form["remove_title"]?.string ?? "",
+                max: form["max"]?.int ?? 0,
+                empty: form["empty"]?.string ?? "",
+                items: (form["items"]?.array ?? []).map { item in
+                    JobEditorItemForm(title: item["title"]?.string ?? "",
+                                      fields: (item["fields"]?.array ?? []).compactMap(JobEditorField.init(json:)),
+                                      rows: JobEditorRows(json: item["rows"]))
+                })
+        } else {
+            list = nil
+        }
+    }
+}
+
+/// One problem the hub found, placed against a section, an item of a list section and a field.
+struct JobEditorFinding: Sendable, Equatable, Hashable {
+    let section: String
+    let item: Int?
+    let field: String?
+    let text: String
+}
+
+/// The hub's words for the editor's own parts: the sheet's title, the mark of an optional field, the
+/// empty choice and an item the hub has not read yet.
+struct JobEditorWords: Sendable, Equatable {
+    let title: String
+    let optional: String
+    let choose: String
+    let waiting: String
+    /// Shown in place of the ready words while the answer is for an earlier draft.
+    let checking: String
+
+    init(json: JSON?) {
+        title = json?["title"]?.string ?? ""
+        optional = json?["optional"]?.string ?? ""
+        choose = json?["choose"]?.string ?? ""
+        waiting = json?["waiting"]?.string ?? ""
+        checking = json?["checking"]?.string ?? ""
+    }
+}
+
+/// The hub's answer for a draft (`lsh job draft`): the form, every problem against its field, and
+/// whether it is ready to record, with the hub's words for each.
+struct JobEditorAnswer: Sendable, Equatable {
+    let summary: String
+    let words: JobEditorWords
+    let draft: JobEditorDraft?
+    let sections: [JobEditorSection]
+    let findings: [JobEditorFinding]
+    let notes: [String]
+    let ready: Bool
+    let readyText: String
+    let compiled: Bool?
+    let recordTitle: String
+    /// Where a finding is shown: its section, item and field (nil for one that names no field).
+    private struct Place: Hashable, Sendable {
+        let section: String
+        let item: Int?
+        let field: String?
+    }
+    /// The findings' texts by where each is shown, in the hub's order, read once per answer.
+    private let placed: [Place: [String]]
+    private let counts: [String: Int]
+
+    init(reply: Reply) {
+        let meta = reply.metadata
+        summary = reply.summary
+        words = JobEditorWords(json: meta["words"])
+        draft = JobEditorDraft(json: meta["draft"])
+        sections = (meta["sections"]?.array ?? []).compactMap(JobEditorSection.init(json:))
+        let findings: [JobEditorFinding] = (meta["findings"]?.array ?? []).compactMap { finding in
+            guard let section = finding["section"]?.string, let text = finding["text"]?.string else { return nil }
+            return JobEditorFinding(section: section, item: finding["item"]?.int, field: finding["field"]?.string, text: text)
+        }
+        self.findings = findings
+        notes = meta["notes"]?.strings ?? []
+        ready = meta["ready"]?.bool ?? false
+        readyText = meta["ready_text"]?.string ?? reply.summary
+        compiled = meta["compiled"]?.bool
+        recordTitle = meta["record_title"]?.string ?? ""
+        var placed: [Place: [String]] = [:]
+        var counts: [String: Int] = [:]
+        for finding in findings {
+            placed[Place(section: finding.section, item: finding.item, field: finding.field), default: []].append(finding.text)
+            counts[finding.section, default: 0] += 1
+        }
+        self.placed = placed
+        self.counts = counts
+    }
+
+    /// The problems shown against one field.
+    func findings(_ section: String, item: Int? = nil, field: String) -> [String] {
+        placed[Place(section: section, item: item, field: field)] ?? []
+    }
+
+    /// The problems of a section or an item that name no field.
+    func general(_ section: String, item: Int? = nil) -> [String] {
+        placed[Place(section: section, item: item, field: nil)] ?? []
+    }
+
+    /// Every problem in a section, its items included.
+    func count(_ section: String) -> Int {
+        counts[section] ?? 0
+    }
+
+    /// The hub's form for one item of a list section, and its place in the draft the hub answered,
+    /// found by the item's identity: after an item is removed or added, the others keep their own
+    /// form and problems until the hub answers again. Nil for an item the hub has not read yet.
+    func itemForm(_ section: String, id: UUID, answered: JobEditorDraft?) -> (index: Int, form: JobEditorItemForm)? {
+        itemForms(section, answered: answered)[id]
+    }
+
+    /// The same for every item of a list section at once, by the item's identity.
+    func itemForms(_ section: String, answered: JobEditorDraft?) -> [UUID: (index: Int, form: JobEditorItemForm)] {
+        guard let forms = sections.first(where: { $0.key == section })?.list?.items else { return [:] }
+        var out: [UUID: (index: Int, form: JobEditorItemForm)] = [:]
+        for (index, item) in (answered?.items(section) ?? []).enumerated() where index < forms.count {
+            out[item.id] = (index, forms[index])
+        }
+        return out
+    }
+}
+
+/// What the editor knows about its last answer, and the rule for Record: it is offered only when the
+/// hub answered "ready" for the draft as it stands now, with the workspace and the shop as they are
+/// now, and no check is going.
+struct JobEditorCheck: Sendable, Equatable {
+    /// The draft the shown answer is for.
+    var answered: JobEditorDraft?
+    /// The workspace and shop log positions the shown answer was read at.
+    var answeredSeqs: [Int]?
+
+    /// True when the shown answer is for this draft and these log positions.
+    func current(_ draft: JobEditorDraft?, seqs: [Int]) -> Bool {
+        draft != nil && answered == draft && answeredSeqs == seqs
+    }
+
+    /// True when the answer's summary and ready words may be shown as the hub's word on the draft
+    /// as it stands: the answer is for this draft and these log positions, and no check failed since.
+    func showsAnswer(_ draft: JobEditorDraft?, seqs: [Int], failed: Bool) -> Bool {
+        current(draft, seqs: seqs) && !failed
+    }
+
+    func recordable(_ answer: JobEditorAnswer?, draft: JobEditorDraft?, seqs: [Int], checking: Bool, failed: Bool) -> Bool {
+        recordable(answer, shown: showsAnswer(draft, seqs: seqs, failed: failed), checking: checking)
+    }
+
+    /// The same, given whether the answer is shown as the hub's word on the draft as it stands.
+    func recordable(_ answer: JobEditorAnswer?, shown: Bool, checking: Bool) -> Bool {
+        answer?.ready == true && shown && !checking
+    }
+}
