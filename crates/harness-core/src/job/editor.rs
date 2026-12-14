@@ -2542,6 +2542,7 @@ pub fn answer(env: &EditorEnv, draft: &Draft) -> Result<ToolResult> {
         "optional": "optional",
         "choose": "Choose…",
         "waiting": "Waiting for the hub to read this item.",
+        "checking": "Asking the hub about the draft as it is now…",
     });
     Ok(ToolResult::success(summary)
         .meta("words", words)
