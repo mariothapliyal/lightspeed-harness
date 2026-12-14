@@ -21,8 +21,8 @@ use crate::job::{
 use crate::result::ToolResult;
 use crate::state::TenantState;
 
-/// The refusal when stock or a fixture is declared outside the shop.
-fn not_the_shop(what: &str, shop: Option<&TenantId>, tenant: &TenantId) -> ToolResult {
+/// The refusal when stock, a fixture or a machine setup is declared outside the shop.
+pub(super) fn not_the_shop(what: &str, shop: Option<&TenantId>, tenant: &TenantId) -> ToolResult {
     match shop {
         None => ToolResult::refusal(
             format!("{what} is declared in the shop tenant, and no shop is set. Nothing was recorded."),
@@ -283,17 +283,26 @@ impl Hub {
                     .iter()
                     .map(|(id, record)| record.view(id.as_str()))
                     .collect();
+                let setups = state
+                    .jobs
+                    .setups
+                    .iter()
+                    .map(|(id, record)| record.view(id, record.current(&state.machine_profiles)))
+                    .collect::<Result<Vec<Value>>>()?;
                 Ok(Plan::new(
                     ToolResult::success(format!(
-                        "{} stock record(s) and {} fixture record(s) in {}.",
+                        "{} stock record(s), {} fixture record(s) and {} machine setup(s) in {}.",
                         stock.len(),
                         fixtures.len(),
+                        setups.len(),
                         context.tenant
                     ))
                     .meta("tenant", context.tenant.as_str())
                     .meta("is_shop", self.shop.as_ref() == Some(&context.tenant))
                     .meta("stock", stock)
                     .meta("fixtures", fixtures)
+                    .meta("setups", setups)
+                    .meta("no_setup_text", crate::job::setup::NO_SETUP_TEXT)
                     .meta("forms", crate::job::stock::form_facts()),
                 ))
             }

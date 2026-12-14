@@ -182,6 +182,16 @@ impl Hub {
                 return self.plan_job_import(context, state, shop, bytes);
             }
             JobCommand::Draft { draft } => self.job_draft(context, state, shop, &draft)?,
+            JobCommand::SetupForm { draft, from } => {
+                self.job_setup_form(context, shop, &draft, from.as_ref())?
+            }
+            JobCommand::DeclareSetup {
+                setup,
+                machine,
+                spec,
+            } => {
+                return self.plan_declare_setup(context, state, shop, setup, machine, spec);
+            }
             JobCommand::DraftFrom { job, version } => {
                 self.job_draft_from(context, state, shop, &job, version.as_ref())?
             }

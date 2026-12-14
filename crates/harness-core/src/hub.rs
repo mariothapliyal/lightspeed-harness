@@ -46,6 +46,7 @@ mod job_commands;
 mod job_editor;
 mod job_export;
 mod job_record_commands;
+mod job_setup;
 mod shop_commands;
 
 /// The media type the hub stores STEP geometry under.

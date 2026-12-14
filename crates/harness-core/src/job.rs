@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{Digest, FixtureId, JobId, StockId, TenantId, ToolAssemblyId};
+use crate::ids::{Digest, FixtureId, JobId, SetupId, StockId, TenantId, ToolAssemblyId};
 use crate::research::Number;
 use crate::state::TenantState;
 use crate::tooling::JobTool;
@@ -27,6 +27,7 @@ pub mod records;
 pub mod release;
 pub mod release_gate;
 pub mod reports;
+pub mod setup;
 pub mod sheet;
 pub mod stock;
 
@@ -127,6 +128,19 @@ pub enum JobCommand {
     /// A draft filled from a stored job version, for its next version, with
     /// the editor's answer for it. Writes nothing.
     DraftFrom { job: JobId, version: Option<Digest> },
+    /// The machine setup form's answer for a draft, or for a draft filled
+    /// from a declared setup when `from` names one: the form, every problem
+    /// against its field, and the setup it would declare. Writes nothing.
+    SetupForm {
+        draft: setup::SetupDraft,
+        from: Option<SetupId>,
+    },
+    /// Declares a machine setup of a shop machine, in the shop.
+    DeclareSetup {
+        setup: SetupId,
+        machine: String,
+        spec: setup::SetupSpec,
+    },
 }
 
 impl JobCommand {
@@ -149,6 +163,8 @@ impl JobCommand {
             Self::Export { .. } => "job.export",
             Self::Draft { .. } => "job.draft",
             Self::DraftFrom { .. } => "job.draft_from",
+            Self::SetupForm { .. } => "job.setup_form",
+            Self::DeclareSetup { .. } => "job.declare_setup",
         }
     }
 
@@ -163,6 +179,8 @@ impl JobCommand {
                 | Self::Gate { .. }
                 | Self::Draft { .. }
                 | Self::DraftFrom { .. }
+                | Self::SetupForm { .. }
+                | Self::DeclareSetup { .. }
         )
     }
 }
@@ -186,6 +204,8 @@ pub const COMMAND_KINDS: &[&str] = &[
     "job.export",
     "job.draft",
     "job.draft_from",
+    "job.setup_form",
+    "job.declare_setup",
 ];
 
 /// The refusal text when no shop tenant is configured.
@@ -204,11 +224,13 @@ pub struct LibraryToolSpec {
     pub structural_sections: Vec<StructuralSection>,
 }
 
+/// One point of a spindle nose outline: a height above the gauge line and
+/// a radius.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NosePoint {
-    z_mm: Number,
-    radius_mm: Number,
+pub struct NosePoint {
+    pub z_mm: Number,
+    pub radius_mm: Number,
 }
 
 #[derive(Deserialize)]

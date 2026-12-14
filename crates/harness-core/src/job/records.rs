@@ -6,11 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use super::engine::{ProfileIdentity, Stage, Stopped};
 use super::reports::{Facts, FindingRow, ReportDigests, CODES, FINDING_STAGES, SEVERITIES};
+use super::setup::{self, SetupRecord, SetupSpec};
 use super::stock::{FixtureRecord, FixtureSpec, StockRecord, StockSpec};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{
-    ActorId, CutterId, Digest, FixtureId, HolderId, JobId, PartId, StockId, TenantId,
+    ActorId, CutterId, Digest, FixtureId, HolderId, JobId, PartId, SetupId, StockId, TenantId,
     ToolAssemblyId,
 };
 use crate::research::Number;
@@ -319,6 +320,16 @@ pub enum JobEvent {
         digest: Digest,
         spec: FixtureSpec,
     },
+    /// A machine setup of a shop machine, declared in the shop from a hub
+    /// template. Never changed: a changed setup is a new id.
+    MachineSetupDeclared {
+        setup: SetupId,
+        machine: String,
+        /// The digest of the shop machine's record in force when declared.
+        machine_record: Digest,
+        digest: Digest,
+        spec: SetupSpec,
+    },
     /// The release gate passed and the program was exported. The artifacts
     /// are stored in the same commit. The store names each by the SHA-256 of
     /// its bytes, so the program text is the artifact `program` and the
@@ -363,7 +374,8 @@ impl JobEvent {
             | Self::JobFindingAccepted { .. }
             | Self::JobApproved { .. }
             | Self::StockDeclared { .. }
-            | Self::FixtureDeclared { .. } => Vec::new(),
+            | Self::FixtureDeclared { .. }
+            | Self::MachineSetupDeclared { .. } => Vec::new(),
         }
     }
 
@@ -578,6 +590,8 @@ pub struct ResultRecord {
 pub struct JobEnv<'a> {
     pub revisions: &'a BTreeMap<Digest, RevisionContent>,
     pub artifacts: &'a BTreeMap<Digest, ArtifactInfo>,
+    /// The tenant's declared machines: each name and the digest of its record in force.
+    pub machine_profiles: &'a BTreeMap<String, Digest>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -601,6 +615,9 @@ pub struct JobState {
     /// Workholding, in the shop tenant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fixtures: BTreeMap<FixtureId, FixtureRecord>,
+    /// Machine setups, in the shop tenant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub setups: BTreeMap<SetupId, SetupRecord>,
     /// Exports, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub releases: Vec<Release>,
@@ -650,6 +667,7 @@ impl JobState {
             && self.qualifications.is_empty()
             && self.stock.is_empty()
             && self.fixtures.is_empty()
+            && self.setups.is_empty()
             && self.releases.is_empty()
     }
 
@@ -834,6 +852,9 @@ impl JobState {
                 if let Some(note) = note {
                     check_text("qualification note", note, MAX_STATEMENT_LEN)?;
                 }
+            }
+            JobEvent::MachineSetupDeclared { spec, .. } => {
+                setup::refusal(setup::ranges(spec))?;
             }
             JobEvent::JobApproved { .. }
             | JobEvent::JobReleased { .. }
@@ -1034,6 +1055,21 @@ impl JobState {
                 digest,
                 || canonical::digest(spec),
                 || spec.validate(),
+            ),
+            JobEvent::MachineSetupDeclared {
+                setup,
+                machine,
+                machine_record,
+                digest,
+                spec,
+            } => setup::check_record(
+                &self.setups,
+                env.machine_profiles,
+                setup,
+                machine,
+                machine_record,
+                digest,
+                spec,
             ),
         }
     }
@@ -1437,6 +1473,25 @@ impl JobState {
                 self.stock.insert(
                     stock.clone(),
                     StockRecord {
+                        digest: digest.clone(),
+                        spec: spec.clone(),
+                        by: actor.clone(),
+                        at_ms,
+                    },
+                );
+            }
+            JobEvent::MachineSetupDeclared {
+                setup,
+                machine,
+                machine_record,
+                digest,
+                spec,
+            } => {
+                self.setups.insert(
+                    setup.clone(),
+                    SetupRecord {
+                        machine: machine.clone(),
+                        machine_record: machine_record.clone(),
                         digest: digest.clone(),
                         spec: spec.clone(),
                         by: actor.clone(),

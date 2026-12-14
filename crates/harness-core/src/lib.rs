@@ -65,7 +65,7 @@ pub use hub::{Command, Context, Hub, Role};
 pub use ids::{
     ActorId, BuildId, CatalogueId, CutterId, CutterSerial, DesignClassId, Digest, ExperimentId,
     FixtureId, HolderId, JobId, LotId, PartId, PracticeId, ProcedureId, ProductId, RunId, SerialId,
-    StepId, StockId, StudyId, TenantId, ToolAssemblyId,
+    SetupId, StepId, StockId, StudyId, TenantId, ToolAssemblyId,
 };
 pub use ledger::LedgerCommand;
 pub use product::ProductCommand;

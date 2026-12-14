@@ -21,9 +21,9 @@ use harness_core::hub::Clock;
 use harness_core::job::release::GateFailure;
 use harness_core::job::reports;
 use harness_core::job::{
-    AxisSpan, CamEngine, EngineRun, GateEvidence, GateInput, GateOutcome, JobCommand, JobEnv,
-    JobEvent, LibraryTool, LibraryToolRef, ManifestSummary, OperationRef, ProfileIdentity, Program,
-    Released, Stage, StockSize, Stopped, ToolCheck, TypedTool, WorkEstimate,
+    AxisSpan, CamEngine, EngineRun, GateEvidence, GateInput, GateOutcome, JobCommand, JobEvent,
+    LibraryTool, LibraryToolRef, ManifestSummary, OperationRef, ProfileIdentity, Program, Released,
+    Stage, StockSize, Stopped, ToolCheck, TypedTool, WorkEstimate,
 };
 use harness_core::ledger::{
     ApprovalDecision, AttemptOutcome, ProcedureContent, ProcedureStep, RunEnvironmentInput,
@@ -1706,10 +1706,7 @@ fn a_result_made_by_another_engine_revision_reads_as_not_current() {
 /// The replay check of the live state, as `TenantState::replay` runs it.
 fn replay_check(hub: &Hub, record: &JobEvent) -> String {
     let state = hub.state(&tenant("acme")).unwrap();
-    let env = JobEnv {
-        revisions: &state.revisions,
-        artifacts: &state.artifacts,
-    };
+    let env = state.job_env();
     match state.jobs.check(record, &env) {
         Ok(()) => "accepted".to_owned(),
         Err(error) => error.to_string(),
@@ -4966,4 +4963,399 @@ fn the_job_editor_reads_are_staff_only_need_an_engine_and_write_nothing() {
     );
     assert!(!missing.ok);
     assert_eq!(seq(&hub, "acme"), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Machine setups (docs/22-job-editor.md, Step S)
+
+/// A setup of template vmc-3-axis-iso that fits mill-1 of `shop_floor`
+/// (300 by 200 by 150 mm).
+fn setup_spec() -> Value {
+    let axis = |name: &str, side: Option<&str>, direction: [f64; 3], half: f64, rate: f64| {
+        let mut axis = json!({"name": name, "direction": direction,
+            "travel_mm": {"min": -half, "max": half, "margin": 2.0},
+            "max_rate": rate, "max_accel": 500.0});
+        if let Some(side) = side {
+            axis["side"] = json!(side);
+        }
+        axis
+    };
+    json!({
+        "template": "vmc-3-axis-iso", "template_version": 1,
+        "machine_profile_id": "mill-1-3x", "machine_profile_version": "1",
+        "machine_profile": {
+            "linear": [
+                axis("X", Some("table"), [-1.0, 0.0, 0.0], 100.0, 6000.0),
+                axis("Y", Some("table"), [0.0, -1.0, 0.0], 80.0, 6000.0),
+                axis("Z", None, [0.0, 0.0, 1.0], 60.0, 4000.0),
+            ],
+            "rotary": [], "spindle_nose_mm": [0.0, 0.0, 90.0], "tool_axis": [0.0, 0.0, 1.0],
+            "pole_cone_deg": null
+        },
+        "spindle_limits": {"min_rpm": 1000.0, "max_rpm": 18000.0, "max_power_kw": 3.5, "max_torque_nm": 4.5},
+        "dialect": {"dialect_id": "iso-rs274-g54", "family": "iso_rs274", "post_version": "0.1.0",
+                    "linear_decimals": 4, "rotary_decimals": 4, "feed_decimals": 1,
+                    "spindle_decimals": 0, "use_tool_length_comp": true},
+        "spindle_nose_mm": [{"z_mm": 0.0, "radius_mm": 24.0}, {"z_mm": 20.0, "radius_mm": 24.0}]
+    })
+}
+
+fn declare_setup(hub: &Hub, ctx: &Context, id: &str, machine: &str, spec: Value) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Job(JobCommand::DeclareSetup {
+            setup: harness_core::SetupId::parse(id).unwrap(),
+            machine: machine.to_owned(),
+            spec: serde_json::from_value(spec).unwrap(),
+        }),
+    )
+}
+
+fn setup_form(hub: &Hub, ctx: &Context) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Job(JobCommand::SetupForm {
+            draft: harness_core::job::setup::SetupDraft::empty(),
+            from: None,
+        }),
+    )
+}
+
+/// mill-1 declared again with other travel: a new record in force.
+fn redeclare_mill(hub: &Hub) {
+    let machine: harness_core::shop::MachineProfile = serde_json::from_value(json!({
+        "name": "mill-1", "travel_mm": [310.0, 200.0, 150.0], "materials": ["6061-T6"],
+        "tools": [{"diameter_mm": 6.0, "reach_mm": 20.0}]
+    }))
+    .unwrap();
+    ok(hub.execute(
+        &staff("shop"),
+        Command::DeclareMachineProfile { content: machine },
+    ));
+}
+
+#[test]
+fn a_machine_setup_is_declared_in_the_shop_and_read_and_its_form_is_staff_only_and_writes_nothing()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision) = ready(dir.path());
+    let shop = staff("shop");
+    let before = seq(&hub, "shop");
+    // The form needs no engine, is staff only and writes nothing.
+    let no_engine = Hub::with_clock(dir.path(), Box::new(FixedClock)).with_shop(tenant("shop"));
+    let form = ok(setup_form(&no_engine, &shop));
+    assert_eq!(form.metadata["ready"], false);
+    assert_eq!(form.metadata["words"]["title"], "Declare a machine setup");
+    let customer_in_shop = Context {
+        role: Role::Customer,
+        ..staff("shop")
+    };
+    refused(
+        &setup_form(&hub, &customer_in_shop),
+        "Machining jobs are staff-only.",
+    );
+    assert_eq!(seq(&hub, "shop"), before);
+
+    let declared = ok(declare_setup(
+        &hub,
+        &shop,
+        "mill-1-setup-1",
+        "mill-1",
+        setup_spec(),
+    ));
+    assert_eq!(
+        declared.summary,
+        "Declared machine setup mill-1-setup-1: mill-1-3x version 1, iso-rs274-g54 post 0.1.0."
+    );
+    let records = ok(hub.execute(&shop, Command::Job(JobCommand::ShopRecords)));
+    let setups = records.metadata["setups"].as_array().unwrap();
+    assert_eq!(setups.len(), 1);
+    assert_eq!(setups[0]["setup"], "mill-1-setup-1");
+    assert_eq!(setups[0]["current"], true);
+    assert_eq!(
+        setups[0]["facts"][1]["value"],
+        "1000 to 18000 rpm, 3.5 kW, 4.5 N·m"
+    );
+    // The state replays from the log with the setup in it.
+    let replayed =
+        TenantState::replay(&FsEventLog::new(dir.path()).read(&tenant("shop")).unwrap()).unwrap();
+    assert_eq!(replayed.jobs.setups.len(), 1);
+
+    // The machine declared again: the setup is kept, marked not current.
+    redeclare_mill(&hub);
+    let records = ok(hub.execute(&shop, Command::Job(JobCommand::ShopRecords)));
+    assert_eq!(records.metadata["setups"][0]["current"], false);
+    assert!(records.metadata["setups"][0]["current_text"]
+        .as_str()
+        .unwrap()
+        .starts_with("Declared against an earlier record of mill-1."));
+}
+
+#[test]
+fn each_refusal_of_job_declare_setup_comes_from_its_own_rule_and_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision) = ready(dir.path());
+    let shop = staff("shop");
+    ok(declare_setup(
+        &hub,
+        &shop,
+        "mill-1-setup-1",
+        "mill-1",
+        setup_spec(),
+    ));
+    let before = seq(&hub, "shop");
+    let before_acme = seq(&hub, "acme");
+    let with = |pointer: &str, value: Value| {
+        let mut spec = setup_spec();
+        *spec.pointer_mut(pointer).unwrap() = value;
+        spec
+    };
+    refused(
+        &declare_setup(&hub, &staff("acme"), "s-2", "mill-1", setup_spec()),
+        "A machine setup is declared in the shop tenant, shop, not in acme.",
+    );
+    let no_shop =
+        Hub::with_clock(dir.path(), Box::new(FixedClock)).with_cam(Box::new(StandIn::default()));
+    refused(
+        &declare_setup(&no_shop, &shop, "s-2", "mill-1", setup_spec()),
+        "A machine setup is declared in the shop tenant, and no shop is set.",
+    );
+    let customer_in_shop = Context {
+        role: Role::Customer,
+        ..staff("shop")
+    };
+    refused(
+        &declare_setup(&hub, &customer_in_shop, "s-2", "mill-1", setup_spec()),
+        "Machining jobs are staff-only.",
+    );
+    for (id, machine, spec, needle) in [
+        ("s-2", "mill-9", setup_spec(), "shop machine mill-9 was not found"),
+        (
+            "mill-1-setup-1",
+            "mill-1",
+            setup_spec(),
+            "setup mill-1-setup-1 is already declared; a changed setup needs a new id",
+        ),
+        (
+            "s-2",
+            "mill-1",
+            with("/spindle_nose_mm/1/radius_mm", json!(30.0)),
+            "Profile mill-1-3x version 1 is already declared for mill-1 with other values",
+        ),
+        (
+            "s-2",
+            "mill-1",
+            with("/dialect/feed_decimals", json!(2)),
+            "Profile mill-1-3x version 1 is already declared for mill-1 with other values",
+        ),
+        (
+            "s-2",
+            "mill-1",
+            with("/template", json!("lathe-2-axis")),
+            "Template lathe-2-axis version 1 is not one the hub ships.",
+        ),
+        (
+            "s-2",
+            "mill-1",
+            with("/machine_profile/linear/0/direction", json!([1.0, 0.0, 0.0])),
+            "The X axis of template vmc-3-axis-iso version 1 moves the table in direction (-1, 0, 0); this setup says otherwise.",
+        ),
+        (
+            "s-2",
+            "mill-1",
+            with("/machine_profile/linear/1/travel_mm/min", json!(90.0)),
+            "Y travel from 90 mm must be less than travel to 80 mm.",
+        ),
+        (
+            "s-2",
+            "mill-1",
+            with("/spindle_nose_mm/0/z_mm", json!(5.0)),
+            "The spindle nose outline must start at height 0, the gauge line.",
+        ),
+        (
+            "s-2",
+            "mill-1",
+            with("/machine_profile/linear/1/travel_mm/max", json!(130.0)),
+            "Y spans 210 mm, longer than mill-1's Y travel of 200 mm.",
+        ),
+        (
+            "s-2",
+            "mill-1",
+            with("/spindle_limits/max_rpm", json!(250000.0)),
+            "The fastest speed must be at most 200000 rpm.",
+        ),
+    ] {
+        let mut spec = spec;
+        if id == "s-2" && !needle.starts_with("Profile") {
+            // Another profile version, so the rule on one profile id and
+            // version does not answer first.
+            spec["machine_profile_version"] = json!("2");
+        }
+        refused(&declare_setup(&hub, &shop, id, machine, spec), needle);
+    }
+    assert_eq!(seq(&hub, "shop"), before);
+    assert_eq!(seq(&hub, "acme"), before_acme);
+    // The same profile id and version with the same values is allowed.
+    let mut noted = setup_spec();
+    noted["note"] = json!("The same machine, a second name");
+    ok(declare_setup(
+        &hub,
+        &shop,
+        "mill-1-setup-2",
+        "mill-1",
+        noted,
+    ));
+}
+
+#[test]
+fn a_hand_written_setup_record_is_refused_on_replay_by_each_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision) = ready(dir.path());
+    ok(declare_setup(
+        &hub,
+        &staff("shop"),
+        "mill-1-setup-1",
+        "mill-1",
+        setup_spec(),
+    ));
+    let state = hub.state(&tenant("shop")).unwrap();
+    let in_force = state.machine_profiles["mill-1"].clone();
+    let record = |id: &str, machine: &str, spec: Value, digest: Option<Digest>, at: &Digest| {
+        let spec: harness_core::job::setup::SetupSpec = serde_json::from_value(spec).unwrap();
+        JobEvent::MachineSetupDeclared {
+            setup: harness_core::SetupId::parse(id).unwrap(),
+            machine: machine.to_owned(),
+            machine_record: at.clone(),
+            digest: digest.unwrap_or_else(|| canonical::digest(&spec).unwrap()),
+            spec,
+        }
+    };
+    let with = |pointer: &str, value: Value| {
+        let mut spec = setup_spec();
+        spec["machine_profile_version"] = json!("2");
+        *spec.pointer_mut(pointer).unwrap() = value;
+        spec
+    };
+    let mut other = setup_spec();
+    other["machine_profile_version"] = json!("2");
+    assert_eq!(
+        shop_replay_check(
+            &hub,
+            &record("s-2", "mill-1", other.clone(), None, &in_force)
+        ),
+        "accepted"
+    );
+    // The hub's ranges are not replay's: an old record past one still replays.
+    assert_eq!(
+        shop_replay_check(
+            &hub,
+            &record(
+                "s-2",
+                "mill-1",
+                with("/spindle_limits/max_rpm", json!(250000.0)),
+                None,
+                &in_force
+            )
+        ),
+        "accepted"
+    );
+    let mut without_rate = setup_spec();
+    without_rate["machine_profile_version"] = json!("2");
+    without_rate["machine_profile"]["linear"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_rate");
+    for (event, needle) in [
+        (
+            record("s-2", "mill-1", other.clone(), Some(d("other")), &in_force),
+            "its digest is not the hash of its specification",
+        ),
+        (
+            record(
+                "s-2",
+                "mill-1",
+                with("/machine_profile/tool_axis", json!([1.0, 0.0, 0.0])),
+                None,
+                &in_force,
+            ),
+            "The tool axis of template vmc-3-axis-iso version 1 is (0, 0, 1)",
+        ),
+        (
+            record("mill-1-setup-1", "mill-1", other.clone(), None, &in_force),
+            "setup mill-1-setup-1 is already declared",
+        ),
+        (
+            record(
+                "s-2",
+                "mill-1",
+                {
+                    let mut clash = setup_spec();
+                    clash["spindle_limits"]["max_torque_nm"] = json!(9.0);
+                    clash
+                },
+                None,
+                &in_force,
+            ),
+            "Profile mill-1-3x version 1 is already declared for mill-1 with other values",
+        ),
+        (
+            record("s-2", "mill-9", other.clone(), None, &in_force),
+            "shop machine mill-9 was not found",
+        ),
+        (
+            record("s-2", "mill-1", other.clone(), None, &d("an older record")),
+            "it names a record of mill-1 that is no longer current",
+        ),
+        (
+            record(
+                "s-2",
+                "mill-1",
+                with("/machine_profile/linear/2/travel_mm/max", json!(-70.0)),
+                None,
+                &in_force,
+            ),
+            "Z travel from -60 mm must be less than travel to -70 mm.",
+        ),
+        (
+            record("s-2", "mill-1", without_rate, None, &in_force),
+            "Axis X has the keys",
+        ),
+        (
+            record(
+                "s-2",
+                "mill-1",
+                with("/machine_profile/linear/0/max_rate", json!(0.0)),
+                None,
+                &in_force,
+            ),
+            "The fastest rate of X must be a number more than 0.",
+        ),
+        (
+            record(
+                "s-2",
+                "mill-1",
+                with("/dialect/linear_decimals", json!(7)),
+                None,
+                &in_force,
+            ),
+            "The linear decimals must be from 3 to 6.",
+        ),
+        (
+            record(
+                "s-2",
+                "mill-1",
+                with("/dialect/spindle_decimals", json!(3)),
+                None,
+                &in_force,
+            ),
+            "The spindle decimals must be from 0 to 2.",
+        ),
+    ] {
+        let message = shop_replay_check(&hub, &event);
+        assert!(message.contains(needle), "{needle:?}: {message}");
+    }
+    // A record of the machine declared again names a record not in force.
+    redeclare_mill(&hub);
+    let message = shop_replay_check(&hub, &record("s-2", "mill-1", other, None, &in_force));
+    assert!(message.contains("no longer current"), "{message}");
 }

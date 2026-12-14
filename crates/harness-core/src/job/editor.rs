@@ -20,11 +20,12 @@ use super::{check_import, CamEngine, JobFile, GRID_CAP, JOB_FILE_FORMAT};
 use super::{MAX_JOB_FILE_BYTES, MAX_LIBRARY_TOOLS};
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{Digest, JobId, PartId, TenantId, ToolAssemblyId};
+use crate::ids::{Digest, JobId, PartId, SetupId, TenantId, ToolAssemblyId};
 use crate::result::ToolResult;
 use crate::shop::MachineProfile;
 use crate::state::TenantState;
 
+use super::setup;
 use super::stock::StockShape;
 
 /// The `format` word of a job editor draft.
@@ -204,11 +205,11 @@ pub struct Finding {
 
 impl Finding {
     /// A problem of a whole section, against no item and no field.
-    fn general(section: &'static str, text: impl Into<String>) -> Self {
+    pub(super) fn general(section: &'static str, text: impl Into<String>) -> Self {
         Self::on(section, None, None, text)
     }
 
-    fn on(
+    pub(super) fn on(
         section: &'static str,
         item: Option<usize>,
         field: Option<&str>,
@@ -227,14 +228,18 @@ impl Finding {
 // Fields the hub describes
 
 #[derive(Clone, Debug, Serialize)]
-struct Choice {
+pub(super) struct Choice {
     value: String,
     title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
 }
 
-fn choice(value: impl Into<String>, title: impl Into<String>, detail: Option<String>) -> Choice {
+pub(super) fn choice(
+    value: impl Into<String>,
+    title: impl Into<String>,
+    detail: Option<String>,
+) -> Choice {
     Choice {
         value: value.into(),
         title: title.into(),
@@ -242,8 +247,35 @@ fn choice(value: impl Into<String>, title: impl Into<String>, detail: Option<Str
     }
 }
 
+/// A value the hub reads for a field left blank, and where it comes from.
 #[derive(Clone, Debug, Serialize)]
-struct Field {
+pub(super) struct Fill {
+    value: String,
+    from: String,
+}
+
+/// A sheet the app opens on top of the form from a field, as the hub names
+/// it, with the hub's words for its button.
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct Action {
+    kind: &'static str,
+    title: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine: Option<String>,
+}
+
+impl Action {
+    pub(super) fn new(kind: &'static str, title: &'static str, machine: Option<String>) -> Self {
+        Self {
+            kind,
+            title,
+            machine,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct Field {
     key: String,
     label: String,
     /// text, number, integer, choice or toggle.
@@ -262,6 +294,15 @@ struct Field {
     on: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     off: Option<&'static str>,
+    /// The value the hub reads while the draft's value is blank.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fill: Option<Fill>,
+    /// Facts the app shows beside the field, as label and value.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    facts: Vec<Fact>,
+    /// A sheet the app may open on top of the form from this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<Action>,
 }
 
 impl Field {
@@ -277,14 +318,17 @@ impl Field {
             help: None,
             on: None,
             off: None,
+            fill: None,
+            facts: Vec::new(),
+            action: None,
         }
     }
 
-    fn text(key: &str, label: &str) -> Self {
+    pub(super) fn text(key: &str, label: &str) -> Self {
         Self::new(key, label, "text")
     }
 
-    fn number(key: &str, label: &str, unit: &'static str) -> Self {
+    pub(super) fn number(key: &str, label: &str, unit: &'static str) -> Self {
         let mut field = Self::new(key, label, "number");
         if !unit.is_empty() {
             field.unit = Some(unit);
@@ -292,11 +336,11 @@ impl Field {
         field
     }
 
-    fn integer(key: &str, label: &str) -> Self {
+    pub(super) fn integer(key: &str, label: &str) -> Self {
         Self::new(key, label, "integer")
     }
 
-    fn choice(key: &str, label: &str, choices: Vec<Choice>) -> Self {
+    pub(super) fn choice(key: &str, label: &str, choices: Vec<Choice>) -> Self {
         let mut field = Self::new(key, label, "choice");
         field.choices = Some(choices);
         field
@@ -310,18 +354,37 @@ impl Field {
         field
     }
 
-    fn row(mut self, row: &str) -> Self {
+    pub(super) fn row(mut self, row: &str) -> Self {
         self.row = Some(row.to_owned());
         self
     }
 
-    fn optional(mut self) -> Self {
+    pub(super) fn optional(mut self) -> Self {
         self.required = false;
         self
     }
 
-    fn help(mut self, help: impl Into<String>) -> Self {
+    pub(super) fn help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
+        self
+    }
+
+    /// The value the hub reads while the field is blank, and where it comes from.
+    pub(super) fn fill(mut self, value: impl Into<String>, from: impl Into<String>) -> Self {
+        self.fill = Some(Fill {
+            value: value.into(),
+            from: from.into(),
+        });
+        self
+    }
+
+    pub(super) fn facts(mut self, facts: Vec<Fact>) -> Self {
+        self.facts = facts;
+        self
+    }
+
+    pub(super) fn action(mut self, action: Action) -> Self {
+        self.action = Some(action);
         self
     }
 }
@@ -349,31 +412,31 @@ fn xy(prefix: &str, row: &str) -> Vec<Field> {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct Column {
-    key: &'static str,
-    label: &'static str,
+pub(super) struct Column {
+    pub(super) key: &'static str,
+    pub(super) label: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    unit: Option<&'static str>,
+    pub(super) unit: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct Rows {
-    key: &'static str,
-    title: &'static str,
-    add_title: &'static str,
-    columns: Vec<Column>,
-    max: usize,
+pub(super) struct Rows {
+    pub(super) key: &'static str,
+    pub(super) title: &'static str,
+    pub(super) add_title: &'static str,
+    pub(super) columns: Vec<Column>,
+    pub(super) max: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    help: Option<&'static str>,
+    pub(super) help: Option<&'static str>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct Fact {
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(super) struct Fact {
     label: String,
     value: String,
 }
 
-fn fact(label: impl Into<String>, value: impl Into<String>) -> Fact {
+pub(super) fn fact(label: impl Into<String>, value: impl Into<String>) -> Fact {
     Fact {
         label: label.into(),
         value: value.into(),
@@ -398,21 +461,25 @@ struct ListForm {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct Section {
+pub(super) struct Section {
     key: &'static str,
     title: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<String>,
+    pub(super) note: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    facts: Vec<Fact>,
+    pub(super) facts: Vec<Fact>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    fields: Vec<Field>,
+    pub(super) fields: Vec<Field>,
     #[serde(skip_serializing_if = "Option::is_none")]
     list: Option<ListForm>,
+    /// Rows of the section itself, not of an item, such as a setup's spindle
+    /// nose outline. The draft holds them under the rows' key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rows: Option<Rows>,
 }
 
 impl Section {
-    fn new(key: &'static str, title: &'static str) -> Self {
+    pub(super) fn new(key: &'static str, title: &'static str) -> Self {
         Self {
             key,
             title,
@@ -420,6 +487,7 @@ impl Section {
             facts: Vec::new(),
             fields: Vec::new(),
             list: None,
+            rows: None,
         }
     }
 }
@@ -443,16 +511,16 @@ fn in_sentence(label: &str) -> String {
 }
 
 /// Reads one section or item's values and records each problem against its field.
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     values: &'a BTreeMap<String, String>,
     section: &'static str,
     item: Option<usize>,
     findings: &'a mut Vec<Finding>,
-    ok: bool,
+    pub(super) ok: bool,
 }
 
 impl<'a> Reader<'a> {
-    fn new(
+    pub(super) fn new(
         values: &'a BTreeMap<String, String>,
         section: &'static str,
         item: Option<usize>,
@@ -467,20 +535,20 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn problem(&mut self, field: Option<&str>, text: String) {
+    pub(super) fn problem(&mut self, field: Option<&str>, text: String) {
         self.ok = false;
         self.findings
             .push(Finding::on(self.section, self.item, field, text));
     }
 
-    fn raw(&self, key: &str) -> Option<&str> {
+    pub(super) fn raw(&self, key: &str) -> Option<&str> {
         self.values
             .get(key)
             .map(|text| text.trim())
             .filter(|text| !text.is_empty())
     }
 
-    fn text(&mut self, key: &str, label: &str) -> Option<String> {
+    pub(super) fn text(&mut self, key: &str, label: &str) -> Option<String> {
         match self.raw(key) {
             Some(text) => Some(text.to_owned()),
             None => {
@@ -490,7 +558,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn choice(&mut self, key: &str, label: &str, allowed: &[Choice]) -> Option<String> {
+    pub(super) fn choice(&mut self, key: &str, label: &str, allowed: &[Choice]) -> Option<String> {
         let Some(text) = self.raw(key).map(str::to_owned) else {
             self.problem(Some(key), format!("Choose the {}.", in_sentence(label)));
             return None;
@@ -525,7 +593,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn number(&mut self, key: &str, label: &str) -> Option<f64> {
+    pub(super) fn number(&mut self, key: &str, label: &str) -> Option<f64> {
         match self.raw(key).map(str::to_owned) {
             Some(text) => self.parse_number(key, label, &text),
             None => {
@@ -536,14 +604,14 @@ impl<'a> Reader<'a> {
     }
 
     /// `Some(None)` when left blank, `None` when it does not read.
-    fn optional_number(&mut self, key: &str, label: &str) -> Option<Option<f64>> {
+    pub(super) fn optional_number(&mut self, key: &str, label: &str) -> Option<Option<f64>> {
         match self.raw(key).map(str::to_owned) {
             Some(text) => self.parse_number(key, label, &text).map(Some),
             None => Some(None),
         }
     }
 
-    fn integer(&mut self, key: &str, label: &str, min: u32, max: u32) -> Option<u32> {
+    pub(super) fn integer(&mut self, key: &str, label: &str, min: u32, max: u32) -> Option<u32> {
         let Some(text) = self.raw(key).map(str::to_owned) else {
             self.problem(Some(key), format!("Enter the {}.", in_sentence(label)));
             return None;
@@ -606,7 +674,7 @@ impl<'a> Reader<'a> {
         ok.then_some(out)
     }
 
-    fn xyz(&mut self, prefix: &str, row: &str) -> Option<[f64; 3]> {
+    pub(super) fn xyz(&mut self, prefix: &str, row: &str) -> Option<[f64; 3]> {
         self.point(prefix, row)
     }
 
@@ -616,7 +684,7 @@ impl<'a> Reader<'a> {
 }
 
 /// A typed number: finite, with -0 read as 0. None when the text is not one.
-fn typed_number(text: &str) -> Option<f64> {
+pub(super) fn typed_number(text: &str) -> Option<f64> {
     text.parse::<f64>()
         .ok()
         .filter(|value| value.is_finite())
@@ -661,7 +729,7 @@ fn decimal_difference(a: f64, b: f64) -> f64 {
 
 /// A JSON value with every number read as a binary64 float, so that 35 and
 /// 35.0 are the same number when two job files are compared for content.
-fn numbers_as_floats(value: &Value) -> Value {
+pub(super) fn numbers_as_floats(value: &Value) -> Value {
     match value {
         Value::Number(number) => number
             .as_f64()
@@ -698,15 +766,39 @@ fn number_text(value: &Value) -> String {
 /// A stored version by its job and its number in that job.
 type VersionRef = (JobId, usize);
 
+/// Where a machine setup the editor offers comes from.
+#[derive(Clone, Debug)]
+enum SetupSource {
+    /// A setup declared in the shop.
+    Declared {
+        id: SetupId,
+        title: String,
+        by: String,
+        at_ms: u64,
+        current: bool,
+        /// Each axis by its place, name and span, for the travel check.
+        spans: Vec<(usize, &'static str, f64)>,
+    },
+    /// The setup of a job version already imported.
+    Imported(VersionRef),
+}
+
 /// A machine setup: the machine profile, spindle limits, controller and
-/// spindle nose of a job version already imported for a shop machine.
+/// spindle nose, declared in the shop or of a job version already imported
+/// for a shop machine. `value` holds the six parts a job file carries, with
+/// the keys `setup_of` reads them under, so `compose` treats both alike.
 #[derive(Clone, Debug)]
 struct Setup {
-    id: Digest,
+    /// The choice's value: `shop:<setup id>` for a declared setup, the
+    /// digest of its content for an imported one.
+    key: String,
     machine: String,
     value: Value,
-    from: VersionRef,
+    source: SetupSource,
 }
+
+/// The prefix of a declared setup's choice value; no digest starts with it.
+const DECLARED_SETUP: &str = "shop:";
 
 /// The setup a stored version declares, when it names a shop machine and a spindle nose.
 fn setup_of(version: &StoredVersion) -> Result<Option<(String, Digest, Value)>> {
@@ -755,19 +847,61 @@ fn offered<T>(
     Ok(out)
 }
 
+/// The setups the editor offers: first those declared in the shop, then
+/// those of job versions already imported, without an imported one that
+/// means the same as a declared one of the same machine.
 fn setups(env: &EditorEnv) -> Result<Vec<Setup>> {
+    let mut out = Vec::new();
+    if let Some(shop) = env.shop {
+        for (id, record) in &shop.jobs.setups {
+            out.push(Setup {
+                key: format!("{DECLARED_SETUP}{id}"),
+                machine: record.machine.clone(),
+                value: record.spec.job_value()?,
+                source: SetupSource::Declared {
+                    id: id.clone(),
+                    title: setup::title(id, &record.spec),
+                    by: record.by.to_string(),
+                    at_ms: record.at_ms,
+                    current: record.current(&shop.machine_profiles),
+                    spans: setup::spans(&record.spec),
+                },
+            });
+        }
+    }
+    let declared: Vec<(String, Value)> = out
+        .iter()
+        .map(|s| (s.machine.clone(), numbers_as_floats(&s.value)))
+        .collect();
     let offered = offered(env, |version| {
         Ok(setup_of(version)?.map(|(machine, id, value)| (id, (machine, value))))
     })?;
-    Ok(offered
-        .into_iter()
-        .map(|(id, (machine, value), from)| Setup {
-            id,
+    for (id, (machine, value), from) in offered {
+        let meaning = numbers_as_floats(&value);
+        if declared
+            .iter()
+            .any(|(m, other)| m == &machine && other == &meaning)
+        {
+            continue;
+        }
+        out.push(Setup {
+            key: id.as_str().to_owned(),
             machine,
             value,
-            from,
-        })
-        .collect())
+            source: SetupSource::Imported(from),
+        });
+    }
+    Ok(out)
+}
+
+/// The declared setup of a machine that means the same as `value`, if any.
+fn declared_like<'s>(setups: &'s [Setup], machine: &str, value: &Value) -> Option<&'s Setup> {
+    let meaning = numbers_as_floats(value);
+    setups.iter().find(|s| {
+        matches!(s.source, SetupSource::Declared { .. })
+            && s.machine == machine
+            && numbers_as_floats(&s.value) == meaning
+    })
 }
 
 fn setup_title(value: &Value) -> String {
@@ -1106,14 +1240,47 @@ fn job_section(
     (section, result)
 }
 
+/// The note on a declared setup whose profile id and version a job version
+/// imported for the same machine uses with other values. Not a problem: the
+/// declare rule cannot see other tenants, and the digest keeps the counts apart.
+fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Result<Option<String>> {
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let (id, version) = (
+        text(&chosen.value, "machine_profile_id"),
+        text(&chosen.value, "machine_profile_version"),
+    );
+    let meaning = numbers_as_floats(&chosen.value);
+    for stored in env.versions {
+        if let Some((machine, _, value)) = setup_of(stored)? {
+            if machine == chosen.machine
+                && text(&value, "machine_profile_id") == id
+                && text(&value, "machine_profile_version") == version
+                && numbers_as_floats(&value) != meaning
+            {
+                return Ok(Some(format!(
+                    "Version {} of job {} uses profile {id} version {version} with other values. Their qualification steps are counted apart, but the gate and the qualification words name both the same.",
+                    stored.number, stored.job
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn machine_section<'s>(
     env: &EditorEnv,
     draft: &Draft,
     setups: &'s [Setup],
     findings: &mut Vec<Finding>,
-) -> (Section, Option<(String, &'s Setup)>) {
+) -> Result<(Section, Option<(String, &'s Setup)>)> {
     let mut section = Section::new("machine", "Machine and controller");
-    section.note = Some("The machine profile, spindle limits, controller and spindle nose are not typed here. The hub offers those of job versions already imported for the chosen shop machine.".to_owned());
+    section.note = Some("The machine profile, spindle limits, controller and spindle nose are not typed here. The hub offers the setups declared for the chosen shop machine, and those of job versions already imported.".to_owned());
     let mut reader = Reader::new(&draft.values, "machine", None, findings);
     let machine_choices: Vec<Choice> = env
         .machines
@@ -1143,39 +1310,90 @@ fn machine_section<'s>(
         .collect();
     let setup_choices: Vec<Choice> = offered
         .iter()
-        .map(|s| {
-            choice(
-                s.id.as_str(),
+        .map(|s| match &s.source {
+            SetupSource::Declared {
+                title,
+                by,
+                at_ms,
+                current,
+                ..
+            } => {
+                let mut detail = format!(
+                    "Declared by {by} on {}",
+                    crate::study::rfc3339(*at_ms).get(..10).unwrap_or("")
+                );
+                if !current {
+                    detail.push_str(&format!(
+                        ". Declared against an earlier record of {}",
+                        s.machine
+                    ));
+                }
+                choice(s.key.clone(), title.clone(), Some(detail))
+            }
+            SetupSource::Imported(from) => choice(
+                s.key.clone(),
                 setup_title(&s.value),
-                Some(format!("As in version {} of job {}", s.from.1, s.from.0)),
-            )
+                Some(format!("As in version {} of job {}", from.1, from.0)),
+            ),
         })
         .collect();
     let mut setup = None;
+    let mut help = None;
     if let Some(name) = &machine {
         if offered.is_empty() {
             reader.problem(
                 Some("setup"),
-                format!("No job version imported for {name} declares a machine profile and spindle nose, so there is no setup to offer for it yet. A job file for {name} has to be imported once."),
+                format!("No machine setup is declared for {name}, and no job version imported for it declares one. Declare one with Declare setup… under this field."),
             );
-        } else {
-            if let Some(id) = reader.choice("setup", "Machine setup", &setup_choices) {
-                setup = offered.iter().copied().find(|s| s.id.as_str() == id);
-            }
+        } else if let Some(key) = reader.choice("setup", "Machine setup", &setup_choices) {
+            setup = offered.iter().copied().find(|s| s.key == key);
         }
     }
-    if let Some(setup) = setup {
-        section.facts = setup_facts(&setup.value);
+    if let Some(chosen) = setup {
+        section.facts = setup_facts(&chosen.value);
+        if let SetupSource::Declared { spans, .. } = &chosen.source {
+            // Declared setups only: an imported one was accepted by import,
+            // and the gate checks its travel after a run.
+            let profile = chosen
+                .value
+                .get("machine_profile_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some(shop_machine) = env.machines.iter().find(|m| m.name == chosen.machine) {
+                for (index, name, span) in spans {
+                    let travel = shop_machine.travel_mm[*index];
+                    if *span > travel {
+                        reader.problem(
+                            Some("setup"),
+                            format!(
+                                "Axis {name} of profile {profile} spans {}, longer than the machine's {name} travel of {}.",
+                                quantity_text(*span, "mm"),
+                                quantity_text(travel, "mm")
+                            ),
+                        );
+                    }
+                }
+            }
+            help = imported_clash(env, chosen)?;
+        }
     }
+    let setup_field = Field::choice("setup", "Machine setup", setup_choices).action(Action::new(
+        "declare_setup",
+        "Declare setup…",
+        machine.clone(),
+    ));
     section.fields = vec![
         Field::choice("machine", "Shop machine", machine_choices),
-        Field::choice("setup", "Machine setup", setup_choices),
+        match help {
+            Some(help) => setup_field.help(help),
+            None => setup_field,
+        },
     ];
     let result = match (reader.ok, machine, setup) {
         (true, Some(machine), Some(setup)) => Some((machine, setup)),
         _ => None,
     };
-    (section, result)
+    Ok((section, result))
 }
 
 struct WorkOffset {
@@ -1208,7 +1426,12 @@ fn work_offset_section(
         "Work coordinate",
         codes,
     )];
-    fields.extend(xyz("origin", "Origin", "mm"));
+    let mut origin_fields = xyz("origin", "Origin", "mm");
+    if let Some(last) = origin_fields.pop() {
+        origin_fields
+            .push(last.help("In machine positions, the same frame as the setup's travel."));
+    }
+    fields.extend(origin_fields);
     fields.extend(xyz("x_axis", "X direction", ""));
     fields.extend(xyz("z_axis", "Z direction", ""));
     fields.extend(xyz("home", "Home position", "mm"));
@@ -1271,7 +1494,15 @@ fn stock_section(
             )
         })
         .collect();
-    let chosen = reader.choice("stock", "Stock", &stock_choices);
+    let chosen = if stock_choices.is_empty() && reader.raw("stock").is_none() {
+        reader.problem(
+            Some("stock"),
+            "No stock record is declared in the shop. Declare one with Declare stock… under this field.".to_owned(),
+        );
+        None
+    } else {
+        reader.choice("stock", "Stock", &stock_choices)
+    };
     let mut size = None;
     if let Some((id, record)) = chosen
         .as_ref()
@@ -1352,7 +1583,13 @@ fn stock_section(
                 .find(|m| m.id.as_str() == id)
                 .map(|m| m.value.clone())
         });
-    let mut fields = vec![Field::choice("stock", "Stock", stock_choices)];
+    let mut fields = vec![
+        Field::choice("stock", "Stock", stock_choices).action(Action::new(
+            "declare_stock",
+            "Declare stock…",
+            None,
+        )),
+    ];
     fields.extend(xyz("corner", "Lower corner", "mm"));
     fields.push(
         Field::number("inner_margin", "Inner margin", "mm")
@@ -1508,7 +1745,15 @@ fn fixtures_section(
     let mut seen = BTreeMap::new();
     for (index, item) in draft.fixtures.iter().enumerate() {
         let mut reader = Reader::new(&item.values, "fixtures", Some(index), findings);
-        let record = reader.choice("record", "Fixture record", &record_choices);
+        let record = if record_choices.is_empty() && reader.raw("record").is_none() {
+            reader.problem(
+                Some("record"),
+                "No fixture record is declared in the shop. Declare one with Declare fixture… under this field.".to_owned(),
+            );
+            None
+        } else {
+            reader.choice("record", "Fixture record", &record_choices)
+        };
         let title = match &record {
             Some(record) => format!("Fixture {}: {record}", index + 1),
             None => format!("Fixture {}", index + 1),
@@ -1538,10 +1783,12 @@ fn fixtures_section(
                 allow_stock_contact: allow,
             });
         }
-        let mut fields = vec![
-            Field::choice("record", "Fixture record", record_choices.clone()),
-            Field::choice("frame", "Frame", frame_choices.clone()),
-        ];
+        let mut fields =
+            vec![
+                Field::choice("record", "Fixture record", record_choices.clone())
+                    .action(Action::new("declare_fixture", "Declare fixture…", None)),
+                Field::choice("frame", "Frame", frame_choices.clone()),
+            ];
         fields.extend(xyz("min", "Lower corner", "mm"));
         fields.extend(xyz("max", "Upper corner", "mm"));
         fields.push(Field::toggle("allow_stock_contact", CONTACT_LABEL));
@@ -2441,7 +2688,7 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
     let materials = materials(env)?;
     let mut findings = Vec::new();
     let (job_form, job) = job_section(env, draft, &mut findings);
-    let (machine_form, machine) = machine_section(env, draft, &setups, &mut findings);
+    let (machine_form, machine) = machine_section(env, draft, &setups, &mut findings)?;
     let setup = machine.as_ref().map(|(_, setup)| *setup);
     let (offset_form, offset) = work_offset_section(draft, &mut findings);
     let (stock_form, stock) = stock_section(env, draft, &materials, &mut findings);
@@ -2634,8 +2881,20 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
         Some(machine) => put(v, "machine", machine.clone()),
         None => notes.push("This version is a bare manifest: it names no shop machine. Choose the machine and its setup.".to_owned()),
     }
-    if let Some((_, id, _)) = setup_of(source)? {
-        put(v, "setup", id.as_str());
+    if let Some((machine, id, value)) = setup_of(source)? {
+        let offered = setups(env)?;
+        match declared_like(&offered, &machine, &value) {
+            Some(declared) => {
+                put(v, "setup", declared.key.clone());
+                if let SetupSource::Declared { id, .. } = &declared.source {
+                    notes.push(format!(
+                        "The setup of version {} is the same as declared setup {id}, so that one is chosen.",
+                        source.number
+                    ));
+                }
+            }
+            None => put(v, "setup", id.as_str()),
+        }
     }
     let dialect = m.get("dialect");
     if let Some(code) = dialect
