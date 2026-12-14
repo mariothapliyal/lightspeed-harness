@@ -11,7 +11,8 @@
 mod common;
 
 use common::editor::{
-    choice_values, draft_from_nothing, field, has_finding, offered, section, setup, values,
+    choice_values, draft_from_nothing, field, findings, has_finding, offered, section, setup,
+    values,
 };
 use common::{fixture, read_fixture, Lsh};
 use serde_json::{json, Value};
@@ -92,11 +93,9 @@ fn op_field<'a>(answer: &'a Value, item: usize, key: &str) -> &'a Value {
 }
 
 fn texts(answer: &Value) -> Vec<String> {
-    answer["metadata"]["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["text"].as_str().unwrap().to_owned())
+    findings(answer)
+        .into_iter()
+        .map(|(_, _, text)| text)
         .collect()
 }
 

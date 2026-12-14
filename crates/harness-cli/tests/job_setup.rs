@@ -9,7 +9,8 @@
 mod common;
 
 use common::editor::{
-    choice_values, draft_from_nothing, field, has_finding, section, setup_with_travel, values,
+    choice_values, draft_from_nothing, field, findings, has_finding, section, setup_with_travel,
+    values,
 };
 use common::{fixture, read_fixture, shop, shop_with_travel, Lsh};
 use serde_json::{json, Value};
@@ -45,21 +46,6 @@ impl Lsh {
         let verified = self.ok("shop", &["verify"]);
         verified["seq"].as_u64().unwrap()
     }
-}
-
-fn findings(answer: &Value) -> Vec<(String, Option<String>, String)> {
-    answer["metadata"]["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| {
-            (
-                f["section"].as_str().unwrap().to_owned(),
-                f["field"].as_str().map(str::to_owned),
-                f["text"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect()
 }
 
 /// The sample job's manifest fields the setup gives, from the fixture.

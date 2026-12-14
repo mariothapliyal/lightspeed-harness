@@ -159,6 +159,22 @@ pub fn choice_values(field: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Each finding of an answer as its section, field and text.
+pub fn findings(answer: &Value) -> Vec<(String, Option<String>, String)> {
+    answer["metadata"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["section"].as_str().unwrap().to_owned(),
+                f["field"].as_str().map(str::to_owned),
+                f["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
 /// Requires a finding placed on `section`, `item` and `field` whose text holds `needle`.
 pub fn has_finding(
     answer: &Value,
