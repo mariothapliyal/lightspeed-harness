@@ -1,6 +1,6 @@
 ---
 title: "Harness: job editor"
-status: "Steps M1 and M2 built on branch feat/job-editor, with a fix pass after review: a job editor in the hub, lsh and the Mac app; design pending Mario's approval"
+status: "Steps M1 and M2 built and merged, with a fix pass after review: a job editor in the hub, lsh and the Mac app. Steps S, C and O (machine setups, cutting numbers from the tool library, opening the app at a page) designed, not built. Design pending Mario's approval"
 last_updated_utc: "2026-12-15"
 ---
 
@@ -8,7 +8,7 @@ last_updated_utc: "2026-12-15"
 
 The job editor lets a person make a machining job in the Mac app instead of importing a job file written elsewhere. It makes a new job from nothing, or the next version of a job already imported. The person chooses the part and revision, the shop machine and its setup, the stock, the work offset, the fixtures, the library tools per station and the operations with their cutting numbers. The hub shows each problem against its field as they type. Record puts the job into the hub through the existing job import, and through nothing else.
 
-**Status: steps M1 and M2 are built on branch `feat/job-editor`, with a fix pass after review (see [built so far](#built-so-far)); the design is pending Mario's approval.** This page was written on 2026-12-14 from the code on `main` at `385df25` (the merge of PR 97, the release gate screens), read in the worktree for branch `feat/job-editor`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: steps M1 and M2 are built on branch `feat/job-editor`, with a fix pass after review (see [built so far](#built-so-far)), and merged into `main` by PR 99; the design is pending Mario's approval. Steps S, C and O, [machine setups, cutting numbers and opening at a page](#machine-setups-cutting-numbers-and-opening-at-a-page), are designed and not built.** This page was written on 2026-12-14 from the code on `main` at `385df25` (the merge of PR 97, the release gate screens), read in the worktree for branch `feat/job-editor`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario works only through the Mac app. `lsh` is the engine the app calls and the surface for agents and tests. The app decides nothing: every section, field, choice, unit, limit, default and word of the editor comes from the hub as JSON, and the app sends back only what was typed and chosen, as text.
 
@@ -81,8 +81,8 @@ A face operation takes its area, bottom, step-down, step-over and overhang. A po
 
 None of these is final until Mario approves it.
 
-1. **Where a machine setup comes from.** The job file carries a machine profile (axes, limits), spindle limits, a controller dialect and the spindle nose length. The hub has no record of these apart from imported job files. Default (option b): the editor offers the setups of job versions already imported for the chosen shop machine, identified by the digest of their content, and the first job on a machine must still be imported once. Option a: a new shop record of machine setups, declared once, which the editor and the release gate would read. Option c: let the person type the profile in the editor, which the task ruled out. Option a is the clean end state and needs a new record and its screens.
-2. **Cutting data of the material** is offered the same way, from imported versions, or "none" (no force, power or torque check).
+1. **Where a machine setup comes from.** The job file carries a machine profile (axes, limits), spindle limits, a controller dialect and the spindle nose length. The hub has no record of these apart from imported job files. Default (option b): the editor offers the setups of job versions already imported for the chosen shop machine, identified by the digest of their content, and the first job on a machine must still be imported once. Option a: a new shop record of machine setups, declared once, which the editor and the release gate would read. Option c: let the person type the profile in the editor, which the task ruled out. Option a is the clean end state and needs a new record and its screens; it is designed, not built, in [machine setups, cutting numbers and opening at a page](#machine-setups-cutting-numbers-and-opening-at-a-page) (Step S).
+2. **Cutting data of the material** is offered the same way, from imported versions, or "none" (no force, power or torque check). A declared shop record of it is designed, not built, in Step C of [machine setups, cutting numbers and opening at a page](#machine-setups-cutting-numbers-and-opening-at-a-page).
 3. **Box stock only.** A round bar stock record gives a problem on the stock field. The blank's size comes from the stock record. The inner box is the outer box less one uniform inner margin on every face.
 4. **Fixed and left out.** The tool axis is fixed at +Z. Allowed body contacts and rotary workpieces are not offered and are not carried into a new version. Typed (not library) tools are not offered; a new version of a job with typed tools says what it leaves out in a note.
 5. **Compile is checked outside the engine crates.** The hub defines a `ManifestCheck` trait; `lsh` implements it in `crates/harness-cli/src/job_check.rs` with `harness_cam::manifest::JobManifest::compile`. No `.rs` file in `harness-cam`, `harness-cutting` or `harness-kinematics` changed, so the engine revision is unchanged. A hub without the checker says so in the ready text.
@@ -100,7 +100,7 @@ The two steps were built together in one pass, so there is no commit between the
 
 ## Built so far
 
-On branch `feat/job-editor`, not merged:
+On branch `feat/job-editor`, merged into `main` by PR 99 (merge commit `7551c7f`):
 
 - `crates/harness-core/src/job/editor.rs`: the draft, its sections and fields, each problem placed against its field, the composed job file and its checks through `check_import` (in `crates/harness-core/src/job.rs`, shared with `job.import`), and the draft filled from a stored version.
 - `crates/harness-core/src/hub/job_editor.rs`: the two reads; `crates/harness-core/src/hub/job_commands.rs`: import calls the shared check.
@@ -139,7 +139,9 @@ Not seen in the first look: the editor at the smallest window size; a sheet open
 
 ## Not built
 
-- A shop record of machine setups ([decision 1](#decisions-for-mario), option a). Until then the first job on a machine is imported as a file.
+- A shop record of machine setups ([decision 1](#decisions-for-mario), option a). Until then the first job on a machine is imported as a file. It is designed as Step S in [machine setups, cutting numbers and opening at a page](#machine-setups-cutting-numbers-and-opening-at-a-page).
+- Cutting numbers filled from the tool library's cutting data, and a shop record of a material's cutting force data (Step C of the same section). Today every cutting number is typed.
+- A launch option that opens the Mac app at a page, tab or sheet, and the Tools page fitting the default window (Step O of the same section).
 - Round bar stock, rotary workpieces, allowed body contacts, a tool axis other than +Z, typed tools, and operation kinds other than the four above.
 - Any check of a draft against the release gate. The gate runs on a pipeline result, after Run, as before.
 - Gateway (MCP or HTTP) tools for the editor.
@@ -154,3 +156,468 @@ Not seen in the first look: the editor at the smallest window size; a sheet open
 - The sheet asks the hub again when the app reads a new log position: after any command the app runs, or when the app is brought forward. A change made elsewhere while the app stays in front shows when the app next reads the log; `lsh` reads the hub again before it imports, so a stale sheet gives a refusal, not a wrong record.
 - The sheet's own view code (the footer on a failed check, the fields held while Record runs, the cancelled check) is not in the smoke test, which cannot build `macos/App`; the rules under it (`JobEditorCheck` and the item lookup) are.
 - A problem compile reports is placed by matching words in its text to the manifest's field names. A text that names no field is shown against its section.
+
+## Machine setups, cutting numbers and opening at a page
+
+**Design only, not built.** Written on 2026-12-15 from the code on `main` at `7551c7f` (the merge of PR 99, the job editor), read in the worktree for branch `feat/job-machine-setups`. No code was run for this section. Nothing here is final until Mario approves it; each [decision](#decisions-for-mario-1) has a default that holds until he says otherwise.
+
+Three parts:
+
+1. **Machine setups.** A machine setup becomes a record of the shop tenant, declared in the Mac app from a template the hub ships. The person types only what the template cannot know, and never writes JSON or chooses a file. The editor then offers declared setups as well as those of imported job versions, so the first job on a machine no longer has to be imported as a file. This is option a of [decision 1](#decisions-for-mario).
+2. **Cutting numbers from the tool library.** When an operation names a tool, the hub looks up the tool library's cutting data for that cutter, the stock's material and the machine. It fills the spindle speed, feed, plunge, step-down and step-over, and names where each number came from. The person may type over any of them. The material's cutting force data for the force, power and torque checks becomes a declared shop record too, offered beside what imported versions carried.
+3. **Opening the app at a page.** A launch option opens the Mac app at a route, a tab and a sheet, so agents and the run skill can see any screen without a scratch hook. The Tools page is fixed so it fits the default window.
+
+The rule of the editor holds for every new screen: the hub sends every field, unit, limit, default, choice and word as JSON, and the app sends back only what was typed and chosen, as text.
+
+### What the code does today
+
+These facts, read in the code, decide the shape of the design:
+
+- **What a job file carries for the machine.** `JobManifest` (`crates/harness-cam/src/manifest.rs`) carries `machine_profile_id`, `machine_profile_version`, `machine_profile` (`harness_kinematics::MachineProfile`: three linear axes, rotary axes, `spindle_nose_mm` as a point, `tool_axis` and `pole_cone_deg`), `spindle_limits` (minimum and maximum rpm, kW, N·m) and `dialect` (`dialect_id`, `family`, `post_version`, `work_coordinate_code`, four decimals and `use_tool_length_comp`). The job file's wrapper (`JobFile` in `crates/harness-core/src/job.rs`) adds the shop machine's name and `spindle_nose_mm` as a list of profile points from the gauge line. `ToolDeclaration::from_library` puts that list on every library tool as its spindle nose segment.
+- **There are two spindle noses.** `machine_profile.spindle_nose_mm` is a point: where the spindle nose is with every axis at home (`[0, 0, 90]` in the sample job). The wrapper's `spindle_nose_mm` is the nose's outline: points of height and radius above the gauge line (`[{z 0, r 24}, {z 20, r 24}]` in the sample). Both are specific to the machine, so the person types both.
+- **How the editor fills them today.** `setup_of` in `crates/harness-core/src/job/editor.rs` takes the profile id and version, the profile, the spindle limits, the dialect without its work coordinate, and the nose outline from each stored job version that names a shop machine. It names that setup by the canonical digest of the JSON. `compose` writes them back into the job file, with the work coordinate the person chose. The editor offers only these.
+- **What compile checks.** `JobManifest::compile` checks the four identifiers (1 to 64 of `A-Z a-z 0-9 - _ .`, not starting with a point). It calls `Machine::new`, which validates the profile, and it needs a `max_rate` on every axis. It checks that the spindle limits are positive and finite with the minimum no more than the maximum, that the work coordinate is G54 to G59, that linear and rotary decimals are 3 to 6 (rotary decimals too, with no rotary axis), that feed decimals are 1 to 4 and spindle decimals 0 to 2. `MachineProfile::validate` (`crates/harness-kinematics/src/machine.rs`) checks the axis names, the unit directions, that travel is finite and increasing, that the margin is from 0 to less than half the range, that rates and accelerations are positive when given, and the home point and tool axis. `ToolAssembly::new` needs at least two nose points, the first at z 0 (the gauge line), z never falling, the last above the first, and no negative radius.
+- **The qualification key.** `QualificationKey` (`crates/harness-core/src/job/records.rs`) is the shop machine, `machine_profile_id`, `machine_profile_version`, `machine_profile_digest`, `dialect_id` and `post_version`. `CamEngine::profile` takes the digest from `JobManifest::machine_profile_digest`, the canonical digest of the parsed `(machine_profile, spindle_limits)`. So the spelling of a number does not change the digest, but every identifier string does.
+- **How shop records are declared.** Stock and fixtures are `JobEvent::StockDeclared` and `FixtureDeclared`, in the shop tenant's `JobState`. They are sent by `job.declare_stock` and `job.declare_fixture`, staff only (the router refuses any job command from anyone else), and refused outside the shop tenant (`not_the_shop` in `crates/harness-core/src/hub/job_record_commands.rs`). They are checked on write and on replay by `JobState::check` through `check_declaration`: the id is new, the digest is the hash of the specification, and the specification validates. A changed record needs a new id. Tool capacity is `ToolingEvent::CapacityDeclared`, which names the shop machine and the digest of its machine record. Its check fails, on write and on replay, when that record is not the one in force (`check_capacity`), and the overview marks a capacity stale when the machine is declared again. None of these needs a named person. Only finding acceptance, approval and qualification steps do (`JobEvent::named_action`, checked by `JobState::check_actor` on write and on replay). The shop's stock and fixtures are read with `job.shop_records`, which also sends the forms' facts.
+- **What the hub can read beside a record.** `JobEnv` holds only the revisions and the artifacts' info. `ToolingEnv` also holds `machine_profiles`, the name and record digest of each shop machine. Replay has no artifact bytes and no engine: a rule that needs the shop machine's travel or a compile can run only on write.
+- **Cutting data in the tool library.** `CuttingDataSpec` (`crates/harness-core/src/tooling/cutting.rs`) is one cutter definition in one material, for one machine or any machine. It has a truth (`declared`, `simulated` or `measured`), a `source` in words, an optional R&D practice, `spindle_rpm`, `feed_mm_min` and `plunge_mm_min`, and optional `stepdown_mm` and `stepover_mm`. Records are kept per cutter, never changed and never averaged. `ToolingState::cutting_data_for(cutter, material, machine)` gives them newest first. A machine filter also matches data stated for any machine. The material is compared as text.
+- **Cutting force data of a material.** The hub has no record of it. The words `kc1_1` and `kienzle` appear in `harness-core` only in the editor's offer of what imported versions carried. The job manifest's `material_cutting` (name, source, kc1.1, mc, radial ratio, optional edge force) is the only place it lives. The release gate's "Cutting material" condition needs its `name` to equal the stock record's material, compared as text.
+- **How the app reads its settings.** `WorkspaceStore` reads `dataRoot`, `tenant`, `actor` and `shopTenant`, and the app reads `interfaceTheme` and `appearance`, from `UserDefaults.standard` (keys in `SettingsKey`, `macos/App/Store.swift`). Launch arguments such as `-dataRoot <path>` override them for that launch. `Route` is an app enum in `macos/App/Store.swift`. The tabs `JobTab`, `ToolsTab` and `ProductTab`, and the editor sheet, are each page's own `@State`, so nothing outside a page can set them today. The smoke test cannot build `macos/App`, so a rule it should test must live in `macos/HarnessModels.swift`.
+
+### Part 1: machine setups
+
+#### The record
+
+A machine setup is a `JobEvent` in the shop tenant's `JobState`, beside stock and fixtures:
+
+```json
+{"kind": "machine_setup_declared",
+ "setup": "mill-1-g54",
+ "machine": "mill-1",
+ "machine_record": "<digest of mill-1's machine record in force>",
+ "digest": "<canonical digest of spec>",
+ "spec": {
+   "template": "vmc-3-axis-iso",
+   "template_version": 1,
+   "machine_profile_id": "mill-3x-v1",
+   "machine_profile_version": "1.0.0",
+   "machine_profile": {"linear": [
+       {"name": "X", "side": "table", "direction": [-1.0, 0.0, 0.0], "travel_mm": {"min": -150.0, "max": 150.0, "margin": 2.0}, "max_rate": 6000.0, "max_accel": 500.0},
+       {"name": "Y", "side": "table", "direction": [0.0, -1.0, 0.0], "travel_mm": {"min": -150.0, "max": 150.0, "margin": 2.0}, "max_rate": 6000.0, "max_accel": 500.0},
+       {"name": "Z", "direction": [0.0, 0.0, 1.0], "travel_mm": {"min": -120.0, "max": 120.0, "margin": 2.0}, "max_rate": 4000.0, "max_accel": 400.0}],
+     "rotary": [], "spindle_nose_mm": [0.0, 0.0, 90.0], "tool_axis": [0.0, 0.0, 1.0], "pole_cone_deg": null},
+   "spindle_limits": {"min_rpm": 1000.0, "max_rpm": 18000.0, "max_power_kw": 3.5, "max_torque_nm": 4.5},
+   "dialect": {"dialect_id": "iso-rs274-g54", "family": "iso_rs274", "post_version": "0.1.0",
+               "linear_decimals": 4, "rotary_decimals": 4, "feed_decimals": 1, "spindle_decimals": 0,
+               "use_tool_length_comp": true},
+   "spindle_nose_mm": [{"z_mm": 0.0, "radius_mm": 24.0}, {"z_mm": 20.0, "radius_mm": 24.0}],
+   "note": "Optional, in words"}}
+```
+
+- `setup` is a new id type, `SetupId` in `crates/harness-core/src/ids.rs`, with the same rules as a stock id. It is never reused: a changed setup is declared under a new id.
+- `spec` holds the setup in full, exactly as a job file carries it, except the work coordinate, which each job chooses. It is not stored as a template id plus typed values. A template changed by a later hub then cannot move a stored setup's profile digest, and every qualification step recorded for it keeps counting. `template` and `template_version` record where it came from, for the reads.
+- `machine_profile` is `harness_kinematics::MachineProfile` and `spindle_limits` its four numbers as `Number`. `dialect` is the dialect without `work_coordinate_code`. `spindle_nose_mm` is the wrapper's list of `{z_mm, radius_mm}`.
+- `machine_record` is the digest of the shop machine's record in force when it was declared, as tool capacity names it.
+
+`JobState` gains `setups: BTreeMap<SetupId, SetupRecord>` (`SetupRecord` is the spec, its digest, the machine, the machine record, `by` and `at_ms`). `JobEnv` gains `machine_profiles: &BTreeMap<String, Digest>`, filled from the tenant's state as `ToolingEnv` is. The new code lives in a new module, `crates/harness-core/src/job/setup.rs`.
+
+**The job file does not change.** It does not name the setup. The editor composes the same `lightspeed-job-1` file from a declared setup as from an imported one, so `job.import`, the run, the gate and the qualification key cannot tell the two apart ([decision 8](#decisions-for-mario-1)).
+
+#### The template the hub ships
+
+One template, `vmc-3-axis-iso` version 1, titled "3-axis vertical mill, ISO RS-274 (G-code) controller". It is a constant in `setup.rs`. Templates are only added, never changed or removed: a changed template is a new version, so a stored setup's template and version always name one the hub still knows. Other templates are [decision 9](#decisions-for-mario-1).
+
+**Fixed by the template** (shown as facts on the form, never typed):
+
+| What | Value |
+|---|---|
+| Axes | Three linear axes named X, Y and Z. No rotary axis, so no pole cone |
+| X | Moves the table; direction (-1, 0, 0) |
+| Y | Moves the table; direction (0, -1, 0) |
+| Z | Moves the head; direction (0, 0, 1) |
+| Tool axis | +Z, (0, 0, 1) |
+| Controller family | ISO RS-274 (`iso_rs274`) |
+| Dialect id and post version | `iso-rs274-g54`, post `0.1.0` |
+| Rotary decimals | 4 (compile needs 3 to 6 even with no rotary axis) |
+| Tool length compensation | Used (G43 Hn) |
+| Work coordinate | Not part of the setup: each job chooses G54 to G59 in the editor, as today |
+
+These are the values of the sample job file `crates/harness-cli/tests/fixtures/job-face-plate.json`, so a setup declared with that file's typed values composes the same machine fields.
+
+**Typed by the person.** "Required" means blank is a problem on the field. The limits are the hub's own range checks; the "Why" column says which come from compile or the kinematics and which are the hub's ranges for a plausible machine ([decision 12](#decisions-for-mario-1)):
+
+| Section | Field (key) | Unit | Limits | Default | Why |
+|---|---|---|---|---|---|
+| Setup | Setup id (`setup_id`) | | 1 to 64 of `A-Z a-z 0-9 - _ .`, not starting with a point; not already declared | none | Id rule |
+| Setup | Shop machine (`machine`) | | One of the shop's declared machines | none | |
+| Setup | Template (`template`) | | One of the hub's templates | the only one, while there is one | |
+| Setup | Note (`note`) | | Optional; at most 1024 bytes | blank | Statement length |
+| Machine profile | Profile id (`profile_id`), Profile version (`profile_version`) | | Compile's identifier rule | none | They are part of the qualification key, so the person names them ([decision 10](#decisions-for-mario-1)) |
+| Axes, a row per axis X, Y, Z | Travel from (`x_min`), Travel to (`x_max`) | mm | -10 000 to 10 000; from is less than to | none | Kinematics needs finite, increasing travel |
+| | Margin (`x_margin`) | mm | 0 to less than half of (to minus from) | 0 | Kinematics |
+| | Fastest rate (`x_rate`) | mm/min | more than 0, at most 200 000 | none | Compile needs a rate on every axis |
+| | Acceleration (`x_accel`) | mm/s² | more than 0, at most 50 000 | none | Kinematics needs it positive when given; the hub needs it given |
+| | And for each axis: its span (to minus from) | mm | no longer than the shop machine's declared travel on that axis | | The release gate's travel condition compares the same numbers |
+| Spindle | Slowest speed (`min_rpm`), Fastest speed (`max_rpm`) | rpm | more than 0, at most 200 000; slowest no more than fastest | none | Compile |
+| | Power (`max_power_kw`) | kW | more than 0, at most 1000 | none | Compile needs it positive |
+| | Torque (`max_torque_nm`) | N·m | more than 0, at most 10 000 | none | Compile needs it positive |
+| | Spindle nose at home (`home_x`, `home_y`, `home_z`) | mm | -10 000 to 10 000 | none | The profile's `spindle_nose_mm` point: where the gauge line is with every axis at home |
+| Spindle nose outline | Rows of height above the gauge line and radius (`nose`) | mm, mm | 2 to 64 rows; the first at height 0; heights never fall; the last above 0; radius more than 0, at most 1000; height at most 1000 | none | `ToolAssembly::new` and the import's "starts at z 0" rule |
+| Controller | Linear decimals (`linear_decimals`) | | 3 to 6 | 4 | Compile |
+| | Feed decimals (`feed_decimals`) | | 1 to 4 | 1 | Compile |
+| | Spindle decimals (`spindle_decimals`) | | 0 to 2 | 0 | Compile |
+
+Defaults are given only where the template can know a value: the margins and the three decimals. Travel, rates, accelerations, spindle numbers, the home point and the nose outline are blank and required ([decision 11](#decisions-for-mario-1)). Each field's limits are in its `help`, in the hub's words. The app checks nothing.
+
+#### The form, the command and the reads
+
+The form follows the job editor. A draft holds text; the hub reads it and answers with sections, fields, problems and words; and declaring is a read, then one command.
+
+| Hub | `lsh` | What it does |
+|---|---|---|
+| `job.setup_form` (read; staff only; writes nothing; no engine needed) | `lsh job setup-form [<draft file>] [--from <setup>]` | The form for the draft (an empty one when no file is given), every problem against its section and field, the hub's words, and, when ready, the setup it would declare. `--from` fills a draft from a declared setup, with the setup id left blank and the note "Filled from setup mill-1-g54. A changed setup is declared under a new id." |
+| `job.declare_setup` (command; staff only; shop tenant only) | `lsh job setup-form <draft file> --declare` | `lsh` reads the draft with `job.setup_form`. Only when the hub says it is ready does it send the answer's `declare` object unchanged as `job.declare_setup`. Otherwise it refuses with "The setup is not ready to declare, so nothing was declared." and every problem, and writes nothing |
+| `job.shop_records` (existing read) | `lsh job shop-records` | Gains `setups`, a list of each declared setup's view, beside `stock` and `fixtures` |
+
+The draft:
+
+```json
+{"format": "lightspeed-setup-draft-1",
+ "values": {"setup_id": "mill-1-g54", "machine": "mill-1", "template": "vmc-3-axis-iso",
+            "profile_id": "mill-3x-v1", "profile_version": "1.0.0",
+            "x_min": "-150", "x_max": "150", "x_margin": "2", "x_rate": "6000", "x_accel": "500",
+            "...": "...", "linear_decimals": ""},
+ "nose": [["0", "24"], ["20", "24"]]}
+```
+
+A blank value with a default takes the default. A key that is not a field of the form is ignored. A wrong format, an unknown top-level key or a draft file over 64 KiB refuses the whole read. Anything else wrong is a problem on its field.
+
+The answer uses the editor's keys, so the app reads both with one model (`JobEditorAnswer` in `macos/HarnessModels.swift`):
+
+```json
+{"words": {"title": "Declare a machine setup", "optional": "optional", "choose": "Choose…",
+           "checking": "Asking the hub about the setup as it is now…"},
+ "draft": {"...": "the draft as read"},
+ "sections": [
+   {"key": "setup", "title": "Setup", "note": "…", "fields": [
+      {"key": "setup_id", "label": "Setup id", "kind": "text", "required": true, "help": "…"},
+      {"key": "machine", "label": "Shop machine", "kind": "choice", "required": true,
+       "choices": [{"value": "mill-1", "title": "mill-1", "detail": "Travel 400 by 300 by 300 mm"}]},
+      {"key": "template", "label": "Template", "kind": "choice", "required": true,
+       "choices": [{"value": "vmc-3-axis-iso", "title": "3-axis vertical mill, ISO RS-274 (G-code) controller",
+                    "detail": "Table moves in X and Y, head in Z; G54 to G59 chosen per job; post 0.1.0"}]}]},
+   {"key": "axes", "title": "Axes",
+    "facts": [{"label": "X", "value": "Moves the table, direction (-1, 0, 0)"}, "…"],
+    "fields": [{"key": "x_margin", "label": "Margin", "kind": "number", "unit": "mm", "row": "X axis",
+                "required": true, "help": "0 to less than half the travel.",
+                "fill": {"value": "0", "from": "The template's default"}}, "…"]},
+   {"key": "nose", "title": "Spindle nose outline",
+    "rows": {"key": "nose", "title": "Points from the gauge line", "add_title": "Add a point",
+             "columns": [{"key": "z", "label": "Height", "unit": "mm"}, {"key": "radius", "label": "Radius", "unit": "mm"}],
+             "max": 64}}],
+ "findings": [{"section": "axes", "field": "y_max", "text": "Y spans 400 mm, longer than mill-1's Y travel of 300 mm."}],
+ "notes": [],
+ "ready": false,
+ "ready_text": "3 problems to fix before the setup can be declared.",
+ "record_title": "Declare setup mill-1-g54",
+ "declare": null}
+```
+
+When ready, `declare` is `{"setup": "mill-1-g54", "machine": "mill-1", "spec": {...}}`, the exact arguments of `job.declare_setup`, and `ready_text` is "Ready to declare. Jobs for mill-1 can use this setup once it is declared." A section with rows and no list is new: it reuses the editor's `Rows` shape on the section itself.
+
+`fill` is new on a field, and Part 2 uses it too. When the draft's value is blank, the hub reads the field as `fill.value`, and `fill.from` names where that value came from. The app shows `fill.value` in the field while the draft's value is blank. Typing replaces it; clearing the field brings it back.
+
+A setup's view in `job.shop_records`:
+
+```json
+{"setup": "mill-1-g54", "machine": "mill-1", "digest": "…",
+ "title": "mill-1-g54: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.1.0",
+ "template": "3-axis vertical mill, ISO RS-274 (G-code) controller, version 1",
+ "facts": [{"label": "Linear axes", "value": "X -150 to 150 mm (margin 2 mm), 6000 mm/min, 500 mm/s²; …"},
+           {"label": "Spindle", "value": "1000 to 18000 rpm, 3.5 kW, 4.5 N·m"},
+           {"label": "Spindle nose at home", "value": "X 0, Y 0, Z 90 mm"},
+           {"label": "Spindle nose outline", "value": "2 points, 0 to 20 mm above the gauge line, radius 24 mm"},
+           {"label": "Decimals", "value": "linear 4, rotary 4, feed 1, spindle 0"},
+           {"label": "Tool length compensation", "value": "Used"}],
+ "current": true,
+ "current_text": "Declared against mill-1 as it is declared now.",
+ "note": null, "by": "mario", "at_ms": 0}
+```
+
+`current` is false when the shop machine has been declared again since. `current_text` then reads "Declared against an earlier record of mill-1. Jobs still use it; its travel is checked against mill-1 as declared now." ([decision 13](#decisions-for-mario-1)).
+
+#### Rules, and where each is checked
+
+On write the hub checks everything below, in `Hub::plan_job_record`, before any event. On replay `JobState::check` checks what replay can see, so a log edited by hand does not replay.
+
+| Rule | Write | Replay | Refusal (hub's words) |
+|---|---|---|---|
+| The actor is staff | yes (the router) | no: the log does not keep the role, as for stock and fixtures | "Machining jobs are staff-only." |
+| The tenant is the configured shop | yes | no: as for stock | "A machine setup is declared in the shop tenant, shop, not in acme. Nothing was recorded." |
+| The setup id is new | yes | yes | "setup mill-1-g54 is already declared; a changed setup needs a new id" |
+| The digest is the hash of the spec | yes | yes | "its digest is not the hash of its specification" |
+| The shop machine is declared, and `machine_record` is its record in force | yes | yes, against `JobEnv::machine_profiles` | "it names a record of mill-1 that is no longer current" |
+| The template and version are the hub's, and every value it fixes is in the spec | yes | yes | "the X axis of template vmc-3-axis-iso version 1 moves the table in direction (-1, 0, 0); this setup says otherwise" |
+| The profile validates (`harness_kinematics::MachineProfile::validate`) and every linear axis has a rate and an acceleration | yes | yes | the kinematics error, worded for the field |
+| Compile's own rules: identifiers, spindle limits, decimals | yes | yes | as in compile, worded for the field |
+| The nose outline: 2 or more points, the first at 0, heights never falling, the last above 0, radius not negative | yes | yes | "the spindle nose outline must start at height 0, the gauge line" and so on |
+| The hub's ranges (the limits above that are not compile's) and the note's length | yes | no: in `check_limits`, so a later change to a range does not stop old records replaying | worded for the field |
+| Each axis span fits the shop machine's travel | yes | no: replay has no artifact bytes | "Y spans 400 mm, longer than mill-1's Y travel of 300 mm" |
+
+No named person is needed: setups follow stock, fixtures and tool capacity ([decision 14](#decisions-for-mario-1)). A setup qualifies nothing. A new profile digest needs its own four qualification steps, as any new profile does.
+
+`harness-core` cannot call `JobManifest::compile` (`harness-cam` depends on `harness-core`), and replay has no `ManifestCheck`. So the hub keeps its own copy of compile's rules on identifiers, spindle limits and decimals. A test in `crates/harness-cli/tests`, which sees both crates, holds the copy to compile (see the tests below). No `.rs` file in `harness-cam`, `harness-cutting` or `harness-kinematics` changes, so the engine revision stays at 6.
+
+#### How the editor offers setups
+
+- The machine section's setup choices, for the chosen shop machine, are first the shop's declared setups, then those of imported job versions as today. A declared setup's choice value is `shop:<setup id>`, which no digest can equal. Its title is the setup's `title`, and its detail is "Declared by mario on 2026-12-15", plus "Declared against an earlier record of mill-1" when it is not current. An imported setup keeps its digest as its value.
+- An imported setup that means the same as a declared one is not listed again. "Means the same" is the digest of the setup's JSON with every number read as a float (the editor's `numbers_as_floats`), so 150 and 150.0 are the same.
+- A declared setup is composed into the job file from the same JSON keys `setup_of` gives an imported one: the spec's profile, limits and dialect, with the job's work coordinate added, and the nose outline on the wrapper. `compose` does not change.
+- A setup whose axis span is longer than the shop machine's travel as declared now is a problem on the setup field, in the gate's words, so the job is not ready.
+- A new version filled from a stored version (`draft_from`) chooses the declared setup that means the same as the version's setup, when there is one, and says so in a note: "The setup of version 1 is the same as declared setup mill-1-g54, so that one is chosen." Otherwise it chooses the imported setup as today.
+- With no setup to offer, the problem on the setup field reads: "No machine setup is declared for mill-1, and no job version imported for it declares one. Declare one on the Tools page, Machines tab." The section's note reads: "The machine profile, spindle limits, controller and spindle nose are not typed here. The hub offers the setups declared for the chosen shop machine on the Tools page, and those of job versions already imported."
+
+#### The Mac screens
+
+- **Where a setup is declared and seen: the Tools page, Machines tab** ([decision 15](#decisions-for-mario-1)). Each machine's panel, which today shows its tool capacity and stations, gains a "Machine setups" block below them. It has one row per declared setup of that machine, with the hub's title, who declared it and when, and a "Not current" pill when `current` is false. A disclosure opens the hub's facts as key and value rows. The panel's header gains "Declare setup…" beside "Declare tool capacity…", and each row has "Declare from this…" (`--from`). With no setup, the block says, in the hub's words from the read, that a job for this machine needs one. The page's Machines tile caption adds the number of setups. The Tools page reads `job.shop_records` as the shop, as the Gate tab's stock sheet already does (`jobShopRecordsAnswer`).
+- **The declare sheet** uses the Tools sheets' frame (`ToolSheetFrame`). Its fields come from the job editor's field, row and problem views. Step S moves them from `macos/App/JobEditor.swift` into a shared `macos/App/HubForm.swift`, so the editor and this sheet draw the same way. It asks the hub again 0.35 s after each change, as the editor does. "Declare" carries the hub's `record_title` and is on only for the draft the hub last answered ready. A refusal stays in the sheet word for word. A field with a `fill` shows its value and, under it, `fill.from` in the caption style.
+- **The job editor** shows the new choices in its existing setup field, with nothing new on screen.
+- The Shop page does not change.
+
+### Part 2: cutting numbers from the tool library
+
+#### The lookup
+
+For each operation, the hub looks up cutting data when the draft names all of these:
+
+- the operation's tool, an assembly of the Tools section, whose record gives the cutter id (`AssemblySpec::cutter`);
+- the stock record, whose `StockSpec::material` is the material;
+- the shop machine.
+
+It calls `ToolingState::cutting_data_for(cutter, Some(material), Some(machine))` on the shop's tool library. That gives the entries for this machine or for any machine, newest first. The hub orders them as the person would trust them: measured before simulated before declared, then data stated for this machine before data for any machine, then newest first ([decision 16](#decisions-for-mario-1)). It never averages entries and never mixes numbers from two entries.
+
+An entry is named by the canonical digest of its `CuttingDataRecord` (its specification, who recorded it and when), which no later record changes.
+
+#### The fields
+
+Each operation gains one field, before the cutting numbers:
+
+```json
+{"key": "cutting_data", "label": "Cutting data", "kind": "choice", "required": false,
+ "choices": [
+   {"value": "<entry digest>", "title": "Measured: 10000 rpm, feed 1200, plunge 300 mm/min, step-down 1, step-over 5 mm",
+    "detail": "em10 in 6061-T6 on mill-1 · Trial T-12 on the plate fixture · recorded 2026-12-10 by mario"},
+   {"value": "none", "title": "None: type the numbers"}],
+ "fill": {"value": "<entry digest>",
+          "from": "The hub's first choice: measured data before simulated before declared, data for this machine before data for any machine, the newest first"}}
+```
+
+A blank `cutting_data` means the hub's first choice. A chosen entry means that entry. `none` means no lookup. When nothing is found, the only choice is `none`, and the field's `help` says why, for example "The tool library has no cutting data for cutter em10 in 6061-T6 on mill-1 or on any machine. It has data for em10 in 7075-T6. Record it on the Tools page, Library tab." When the tool, the stock or the machine is not chosen yet, the help says which: "Choose the tool, the stock and the shop machine first: cutting data is looked up by cutter, material and machine."
+
+From the entry in force, each of these fields gets a `fill` when the entry has the number and the operation's strategy has the field:
+
+| Field (key) | From the entry | Strategies |
+|---|---|---|
+| Spindle speed (`spindle_rpm`) | `spindle_rpm` | all four |
+| Feed (`feed`) | `feed_mm_min` | all four |
+| Plunge feed (`plunge_feed`) | `plunge_mm_min` | all four |
+| Step-down (`max_stepdown`) | `stepdown_mm`, when recorded | face, pocket, contour |
+| Step-over (`stepover`) | `stepover_mm`, when recorded | face, pocket, contour |
+| Cutting data from (`source`) | the entry's truth, as in the next paragraph | all four |
+
+`fill.from` names the entry in words, for example "Tool library: measured, em10 in 6061-T6 on mill-1, Trial T-12 on the plate fixture, recorded 2026-12-10 by mario". The truth becomes the job file's `source` like this ([decision 17](#decisions-for-mario-1)): measured becomes `measured_trial`, simulated becomes `inferred`, and declared becomes `maker_data`.
+
+#### Typing over, and what happens when the tool, material or machine changes
+
+The draft holds only what the person typed. The hub works out the filled values on every read; it never writes them into the draft ([decision 18](#decisions-for-mario-1)). So:
+
+- **A blank field follows the lookup.** If the person changes the tool, the stock (and so the material) or the machine, every blank field takes the new entry's number on the next answer, or loses its fill when nothing is found, which leaves a required field blank: a problem, "Enter the spindle speed." `compose` uses the typed value, or else the fill.
+- **A typed value stays.** If it is a different number from the fill (compared as numbers, so 10000 and 10000.0 are the same), the field's `fill` carries `typed_over`, for example "You typed 9000; the tool library gives 10000." It also carries `use`, the words of a button that clears the typed text: "Use 10000". This is a note, not a problem: a person may run slower than the library.
+- **One source for the numbers.** If any of spindle speed, feed or plunge feed is typed over and `source` is blank, that is a problem on `source`: "You typed over the tool library's numbers, so choose where these numbers come from." A typed `source` always wins.
+- **An entry chosen by hand that no longer fits** (the tool, material or machine changed) is a problem on `cutting_data`: "The cutting data chosen is for cutter em6 in 6061-T6 on any machine, not for this operation's cutter em10. Choose again, or leave it blank for the hub's first choice." The hub does not choose for the person, because they chose.
+- **Recording composes what the hub reads at that moment.** The editor already needs an answer for the log as it is before Record (`JobEditorCheck`), so cutting data recorded while the sheet is open changes the answer before it can be recorded.
+- **A new version** filled from a stored version types every number, as today, so nothing follows the library. Each number the library now gives differently shows its `typed_over` note.
+- **Drafts with every value typed** read exactly as today. The tests that need a problem on a blank spindle speed use a shop with no cutting data, as they do now.
+
+#### Cutting force data of a material
+
+The hub has no record of a material's cutting force coefficients (kc1.1, mc, the radial ratio, the edge force), so "what the hub has" needs a new shop record ([decision 19](#decisions-for-mario-1)). The design adds `JobEvent::MaterialForcesDeclared {forces, digest, spec}` in the shop's `JobState`:
+
+```json
+{"kind": "material_forces_declared", "forces": "al6061-t6-maker", "digest": "…",
+ "spec": {"material": "6061-T6", "source": "maker_data",
+          "reference": "Where the numbers come from, in words",
+          "kc1_1_n_mm2": 750.0, "kienzle_mc": 0.23, "radial_to_tangential_ratio": 0.35,
+          "edge_force_n_per_mm": 5.0}}
+```
+
+- **Id.** `forces` is a new id type, `MaterialForcesId`, with the same rules as a stock id.
+- **Declaring.** It is declared through `job.material_form` (`lsh job material-form [<draft file>] [--declare]`) and then `job.declare_material_forces`, with the same flow as a setup. It is staff only, in the shop tenant, and needs no named person.
+- **The form's fields:**
+  - Id.
+  - Material: a choice of the materials of the shop's stock records, because the gate compares the name with the stock's material as text. With no stock record, this is a problem: "Declare a stock record of the material first."
+  - Source: maker's data, measured trial or inferred.
+  - Reference: a statement.
+  - kc1.1: N/mm², more than 0, at most 10 000.
+  - mc: 0 to less than 1, as compile.
+  - Radial ratio: 0 to 10.
+  - Edge force: N/mm, optional, 0 to 1000.
+- **Defaults and limits.** Nothing has a default. Compile's own limits (kc1.1 more than 0, mc from 0 to less than 1, ratio and edge force not negative) are checked on write and on replay. The hub's ranges are checked on write only.
+- **Where it is seen.** `job.shop_records` lists the records under `material_forces`.
+- **In the Mac app.** A "Material force data" panel on the Tools page, Library tab, below the cutting data. Its "Declare force data…" opens the same kind of sheet as a setup.
+- **In the editor.** The stock section's "Cutting data of the material" offers "Not declared: cutting forces, power and torque are not checked", then the declared records whose material is the chosen stock's material (value `shop:<id>`), then the imported ones whose name is the stock's material, without the imported ones that mean the same as a declared one. Both are named by their meaning (numbers read as floats). A choice whose name is not the stock's material is a problem on the field: "Its name, 7075-T6, is not the stock record's material, 6061-T6; the release gate compares them." The field has no fill: whether the force checks run is the person's choice ([decision 20](#decisions-for-mario-1)).
+
+### Part 3: opening the app at a page
+
+#### The launch option
+
+Three new keys, read once when the app starts, as `-dataRoot` and `-interfaceTheme` are, from `UserDefaults.standard`, so a launch argument sets them for that launch. The app never writes them. Given none of them, the app does exactly what it does today.
+
+| Argument | Values |
+|---|---|
+| `-openRoute <route>` | `overview`, `parts`, `part/<part id>`, `products`, `product/<product id>`, `quotes`, `shop`, `tools`, `tool/<assembly id>`, `jobs`, `job/<job id>`, `research`, `activity`: every `Route` |
+| `-openTab <tab>` | On `job/<id>`: `declaration`, `run`, `tools`, `gate`, `sheet`, `history`. On `tools`: `tools`, `machines`, `library`, `check`. On `product/<id>`: `bom`, `cost`, `sourcing`, `build`, `requirements` |
+| `-openSheet <sheet>` | `new-job` (on `jobs` or `job/<id>`): the job editor on an empty draft. `new-version` (on `job/<id>`): the editor filled from the version the page shows, the latest. `declare-setup/<machine>` (on `tools`; opens the Machines tab): the setup sheet for that machine. `declare-material-forces` (on `tools`; opens the Library tab): the force data sheet |
+
+For example: `-openRoute job/job-face-plate-01 -openTab gate`, or `-openRoute jobs -openSheet new-job`.
+
+How it works:
+
+- **Parsing.** `LaunchTarget.parse(route:tab:sheet:)` in `macos/HarnessModels.swift` turns the three texts into a target (page, id, tab, sheet) and a list of problems, so the smoke test can test it. It returns no target when all three are absent.
+- **Reading.** `WorkspaceStore.start()` reads the keys once and keeps the target. After the first refresh it sets `route`. The page that opens takes its tab and sheet from the store once, on appear (`store.takeLaunchTab(for:)` and `takeLaunchSheet(for:)`), and the store forgets them. So going to another page and back does not open them again, and Settings changes do not either.
+- **A value that does not fit** (an unknown page, a tab the page does not have, a sheet on the wrong page) is left out. The app opens as far as the rest allows: an unknown route opens the default page. Each problem is one line on standard error, starting "Lightspeed Harness launch option:". These lines are for agents and the run skill, not the person. The app shows no window or banner for them, and they are the only words the app writes itself in this design ([decision 21](#decisions-for-mario-1)).
+- **A record that does not exist** (`job/no-such-job`) opens its page, which shows the hub's refusal as any page does.
+
+#### The run skill
+
+`.claude/skills/run-lightspeed-harness/driver.py`:
+
+- **Launch.** `launch [light|dark] [theme] [--open <route>] [--tab <tab>] [--sheet <sheet>]` passes the three arguments. It starts the copy with `open --stderr target/run-skill/app-stderr.log` and prints any "launch option" line after the window appears. Example: `launch light studio --open job/job-face-plate-01 --tab gate`.
+- **Seed.** `seed` also declares, as the shop and through `lsh` only:
+  - stock `stock-al6061-40x30x12` from `job-shop-records.json`;
+  - setup `mill-1-g54` with the sample job's values, through a setup draft and `lsh job setup-form <draft> --declare`;
+  - measured cutting data for `em10` in 6061-T6 on `mill-1` with the sample's numbers, through `lsh tooling record-cutting-data`;
+  - force data `al6061-t6-maker` with the sample's numbers, through `lsh job material-form <draft> --declare`.
+
+  The force data is seeded once Step C is built.
+- **SKILL.md** gets the new `launch` options and seed records, and drops the "No clicks" gotcha's advice to write a scratch hook. It lists only commands that were run. The gotcha about the Tools page goes once it is fixed.
+
+#### The Tools page width
+
+Today the Tools page is wider than the default window (1440 by 900), so its screenshot is cut off at both edges (SKILL.md, Gotchas). Reading the code does not show which view is too wide: the fixed column widths of the tool list add up to less than the room there is. Step O finds the widest view by measurement and fixes it in place, without fixed widths that add up past the room. It then checks that every Tools tab shows both edges at 1440 by 900 and at the smallest window, 1080 by 680, in Studio light and dark.
+
+### Tests
+
+Each refusal has a test that fails without its rule. Rust tests run the real `lsh` where the editor's tests do.
+
+**Step S**, in a new `crates/harness-cli/tests/job_setup.rs` and in `crates/harness-core/tests/job.rs`:
+
+1. The empty form: every section, field, unit, help, choice and default from the hub. Its words, and the template's fixed values as facts. Staff only, writes nothing, needs no engine.
+2. A setup declared with the sample job file's typed values gives a `spec` equal to the sample's machine fields by meaning.
+3. **The key holds end to end.**
+   - Import the sample job file, run it, and record the four qualification steps on its result.
+   - Declare that setup, make a job from nothing in the editor with it (`shop:mill-1-g54`), record it through `job.import`, and run it clean.
+   - Its gate shows the same qualification key (profile id, version, digest, dialect id and post version) and counts the same four steps, with none recorded again.
+4. A draft with each field blank, mistyped and one past each limit: one problem on that field, and nothing declared by `--declare`.
+5. Each refusal of `job.declare_setup`:
+   - a workspace that is not the shop;
+   - no shop set;
+   - not staff;
+   - a machine not declared;
+   - an id already declared;
+   - an unknown template;
+   - a value the template fixes, changed;
+   - a profile the kinematics refuse;
+   - a nose outline not starting at 0;
+   - an axis span longer than the machine's travel.
+6. Replay: a log with a declared setup replays. A log edited by hand fails to replay, once for each of these: a wrong digest, a changed fixed value, a duplicate id, a machine never declared, a machine record not in force, and decimals outside compile's range.
+7. The hub's copy of compile's rules agrees with compile. A setup at every limit of decimals, spindle limits and identifiers composes a manifest that `JobManifest::compile` accepts. One past each limit is a problem in the form, and `compile` refuses that manifest too.
+8. The editor:
+   - offers a declared setup only for its machine;
+   - does not list an imported setup that means the same twice;
+   - makes a draft from a stored version choose the declared setup that means the same, with the note;
+   - places a setup longer than the machine's travel as a problem on the setup field;
+   - gives the new wording when there is no setup.
+9. `job.shop_records` lists the setup with its facts. The setup becomes "Not current" after the machine is declared again, and the editor still offers it.
+10. Smoke test against the packaged `lsh`:
+    - the setup answer read by the shared model;
+    - the empty form;
+    - a refused declare that writes nothing;
+    - the sample's values declared;
+    - the same id refused word for word;
+    - a job made in the editor from the declared setup, recorded and run clean.
+
+**Step C**, in `crates/harness-cli/tests/job_editor.rs` and `crates/harness-core/tests/job.rs`:
+
+1. Measured cutting data for em10 in 6061-T6 on mill-1 fills spindle speed, feed, plunge, step-down, step-over and the source (`measured_trial`), each with its words. The composed job file uses them.
+2. The order: measured before simulated before declared, this machine before any machine, newest first. No numbers are mixed from two entries.
+3. A typed value stays when the tool, the stock or the machine changes. Its `typed_over` note appears when the library differs and not when the numbers only differ in spelling. A typed-over number with a blank source is a problem on the source.
+4. Changing the tool, the stock or the machine moves every blank field to the new entry. With nothing found, the help says why, and the blank required fields are problems.
+5. An entry chosen by hand that no longer fits is a problem on `cutting_data`. `none` turns the lookup off.
+6. An entry without step-down or step-over fills only what it has. A drill gets no step fields.
+7. Each truth maps to its source as the decision says.
+8. Material force data:
+   - the form and each refusal (shop, staff, id, digest, mc of 1, a material with no stock record);
+   - replay of a log edited by hand;
+   - the editor offers only records of the stock's material, without the imported ones that mean the same;
+   - a name that is not the stock's material is a problem;
+   - a job with declared force data compiles, runs, and passes the gate's "Cutting material" condition.
+9. Every existing editor test passes unchanged.
+10. Smoke test: a draft whose numbers come from the library, read and recorded against the packaged `lsh`. The model rules for `fill`, `typed_over` and `use`.
+
+**Step O:**
+
+1. `launchTargetRules` in the smoke test checks the following:
+   - every route, tab and sheet value;
+   - nothing given gives no target;
+   - a tab or sheet on the wrong page is left out with its problem;
+   - an unknown route gives the default page.
+2. `driver.py launch` with each option, run by hand. The screenshots below are taken with it.
+3. Screenshots in Studio light and dark, under `target/run-skill/screenshots/`, not committed:
+   - each Tools tab at both window sizes;
+   - the Machines tab with a setup;
+   - the declare setup sheet, empty and ready;
+   - the Library tab with force data;
+   - the job editor's machine section with a declared setup;
+   - an operation with filled numbers and one typed over;
+   - a job's Gate tab opened by `--open job/job-face-plate-01 --tab gate`.
+
+### Limits
+
+- A setup is 3-axis only, from the one template. 4 and 5 axis setups and typing a kinematic chain by hand are out of scope.
+- A setup is never edited: a change is a new setup under a new id. Its profile digest then changes when a number of the profile or spindle limits changes, and that profile needs its own qualification steps.
+- The hub's ranges for a plausible machine (travel within 10 m, rates, accelerations, power and torque) are not facts about any machine. They catch typing mistakes only.
+- The travel check against the shop machine runs when a setup is declared and when a job is drafted, not on replay, because replay cannot read the machine's record.
+- The hub holds its own copy of compile's rules on identifiers, spindle limits and decimals. A test keeps the copy equal to compile; it is not shared code.
+- Cutting data and force data are matched to the stock's material as text, as the tool library and the gate already match it: "6061-T6" and "6061 T6" are different materials.
+- One cutting data entry gives one source for spindle speed, feed and plunge. Step-down and step-over have no source in the job file, so a typed step-over does not change the source.
+- The launch option is read only at start, and its problems are written only to standard error.
+
+### Decisions for Mario
+
+None of these is final until Mario approves it. The numbers continue from [the decisions above](#decisions-for-mario).
+
+8. **The job file does not name the setup.** Default: a job made from a declared setup is the same `lightspeed-job-1` file as one made from an imported setup, so import, run, gate and key are unchanged. A job file cannot say which declared setup it came from; the machine fields say what it is.
+9. **Which templates ship.** Default: one, the 3-axis vertical mill with an ISO controller, matching the sample job. A 3-axis router with every axis on the head is the next one if wanted.
+10. **Who names the profile.** Default: the person types the profile id and version, because they are part of the qualification key and must match the machine's documents. Other option: the hub derives them from the setup id.
+11. **Defaults.** Default: only the margins (0) and the decimals (4, 1 and 0) have defaults. Everything that depends on the machine is blank and required.
+12. **The hub's ranges.** Default: the ranges in the template table above. Any of them can change without breaking old records, because replay does not check them.
+13. **A shop machine declared again.** Default: its setups stay offered and are marked "Not current" in the reads, and the editor checks their travel against the machine as declared now. Other option: make them stale, as tool capacity is, so each must be declared again.
+14. **Who may declare a setup or force data.** Default: staff in the shop tenant, like stock, fixtures and tool capacity, with no named person. Other option: only a named approver, because a setup sets the spindle limits the gate checks.
+15. **Where setups are declared.** Default: the Tools page, Machines tab, beside tool capacity. Other option: the Shop page's machine cards.
+16. **Which cutting data comes first.** Default: measured, then simulated, then declared; this machine before any machine; newest first.
+17. **Truth to source.** Default: measured becomes measured trial, simulated becomes inferred, declared becomes maker's data. Declared data may be a person's own figure, not a maker's; the other option is to map declared to inferred.
+18. **Filled, not copied.** Default: the hub works out filled values on every read and the draft holds only what was typed, so blank fields follow a change of tool, material or machine and typed ones stay. Other option: copy the numbers into the draft once, which would make them stale silently.
+19. **Material force data as a new shop record.** Default: build it in Step C, because the hub has nothing else to offer. Other option: keep offering only what imported versions carried, which leaves the first job on a material without force checks unless it is imported.
+20. **No default for the material's force data.** Default: the person chooses it or "Not declared", because that choice decides whether the force, power and torque checks run.
+21. **The launch option's own words.** Default: problems with the launch option go to standard error only, in the app's words, because they are for agents and never reach a person.
+
+### Build order
+
+Exactly three steps, in this order. Each ends with the checks in `AGENTS.md`, and the steps that touch `macos/` or the CLI also run the Python tests, `scripts/build_mac_app.sh` and `scripts/test_mac_app.sh`.
+
+| Step | What | State |
+|---|---|---|
+| S | Setups. Rust first: `SetupId`, `JobEvent::MachineSetupDeclared`, `JobState::setups`, `JobEnv::machine_profiles`, the template and its checks in `crates/harness-core/src/job/setup.rs`, the `fill` on a field, `job.setup_form`, `job.declare_setup` and the setups in `job.shop_records`, and the editor offering declared setups. Then `lsh job setup-form`, `--from` and `--declare`. Then the Rust tests of Step S. Then the Mac screens: the shared form views in `macos/App/HubForm.swift`, the Machines tab's setups block, the declare sheet, the client calls and models, and the smoke test steps | Not built |
+| C | Cutting numbers. Rust: the lookup, the `cutting_data` field, fills and `typed_over` on the operation fields, `MaterialForcesId`, `JobEvent::MaterialForcesDeclared`, `job.material_form`, `job.declare_material_forces`, the force data in `job.shop_records` and in the editor's material choice, and `lsh job material-form`. Then the Rust tests of Step C. Then the editor showing fills, `typed_over` and `use`, the force data panel and sheet on the Library tab, and the smoke test steps | Not built |
+| O | Opening at a page. `LaunchTarget` in `macos/HarnessModels.swift` with its smoke test rules, the three keys read at start, and each page taking its tab and sheet once. Then the run skill: `driver.py launch --open --tab --sheet`, the seed's stock, setup, cutting data and force data, and SKILL.md with only commands that were run. Then the Tools page width. Then the screenshots in Studio light and dark | Not built |
