@@ -5,68 +5,12 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod common;
 
+use common::{fixture, read_fixture, shop, Lsh};
 use serde_json::{json, Map, Value};
 
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
-}
-
-fn read_fixture(name: &str) -> Value {
-    serde_json::from_slice(&std::fs::read(fixture(name)).unwrap()).unwrap()
-}
-
-struct Lsh {
-    root: tempfile::TempDir,
-}
-
 impl Lsh {
-    fn new() -> Self {
-        Self {
-            root: tempfile::tempdir().unwrap(),
-        }
-    }
-
-    fn command(&self, tenant: &str, shop: Option<&str>) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_lsh"));
-        command
-            .args(["--root", self.root.path().to_str().unwrap()])
-            .args(["--tenant", tenant, "--actor", "mario"])
-            .env_remove("LSH_DESIGN_WORKER")
-            .env_remove("LSH_ASSEMBLY_WORKER")
-            .env_remove("LSH_SHOP");
-        if let Some(shop) = shop {
-            command.args(["--shop", shop]);
-        }
-        command
-    }
-
-    fn run(&self, tenant: &str, args: &[&str]) -> (i32, Value) {
-        let output = self
-            .command(tenant, Some("shop"))
-            .args(args)
-            .output()
-            .unwrap();
-        let value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
-        (output.status.code().unwrap(), value)
-    }
-
-    fn ok(&self, tenant: &str, args: &[&str]) -> Value {
-        let (code, value) = self.run(tenant, args);
-        assert_eq!(code, 0, "{args:?}: {value:#}");
-        value
-    }
-
-    fn write(&self, name: &str, value: &Value) -> String {
-        let path = self.root.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
-        path.to_str().unwrap().to_owned()
-    }
-
     /// The editor's answer for a draft.
     fn draft(&self, draft: &Value) -> Value {
         let path = self.write("draft.json", draft);
@@ -82,56 +26,8 @@ impl Lsh {
 /// The shop the job fixtures need: mill-1, the tool library, the stock and
 /// fixture records, a round bar, and part "plate" with the fixtures' revision.
 fn setup(lsh: &Lsh) -> String {
-    let records = read_fixture("job-shop-records.json");
+    shop(lsh);
     let release = read_fixture("job-release-records.json");
-    let profile = lsh.write(
-        "mill.json",
-        &json!({"name": "mill-1", "travel_mm": [300, 200, 150], "materials": ["6061-T6"],
-                "tools": [{"diameter_mm": 10, "reach_mm": 30}]}),
-    );
-    let capacity = lsh.write("capacity.json", &release["capacity"]);
-    lsh.ok("shop", &["declare-machine-profile", &profile]);
-    for (kind, id, key) in [
-        ("define-cutter", "em10", "cutter"),
-        ("define-holder", "bt30-er", "holder"),
-        ("assemble", "em10-a", "assembly"),
-    ] {
-        let path = lsh.write(&format!("{id}.json"), &records[key]);
-        lsh.ok("shop", &["tooling", kind, id, &path]);
-    }
-    lsh.ok(
-        "shop",
-        &["tooling", "declare-capacity", "mill-1", &capacity],
-    );
-    lsh.ok(
-        "shop",
-        &[
-            "tooling",
-            "load",
-            "em10-a",
-            "--machine",
-            "mill-1",
-            "--station",
-            "1",
-        ],
-    );
-    let measured = &records["measurement"];
-    lsh.ok(
-        "shop",
-        &[
-            "tooling",
-            "measure",
-            "em10-a",
-            "--gauge-length",
-            &measured["gauge_length_mm"].to_string(),
-            "--diameter",
-            &measured["diameter_mm"].to_string(),
-            "--method",
-            measured["method"].as_str().unwrap(),
-            "--instrument",
-            measured["instrument"].as_str().unwrap(),
-        ],
-    );
     for (id, spec) in release["stock"].as_object().unwrap() {
         let path = lsh.write(&format!("{id}.json"), spec);
         lsh.ok("shop", &["job", "declare-stock", id, &path]);
@@ -1226,7 +1122,7 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
     // With no shop set, the machine cannot be offered and nothing is ready.
     let path = lsh.write("base.json", &base);
     let output = lsh
-        .command("acme", None)
+        .command("acme", "mario", None)
         .args(["job", "draft", &path])
         .output()
         .unwrap();

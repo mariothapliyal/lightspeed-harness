@@ -6,126 +6,18 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod common;
+
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Stdio;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use common::{fixture, read_fixture, shop, shop_with_machine, shop_with_travel, Lsh};
 use serde_json::{json, Value};
 
 const NOT_PASSED: i32 = 3;
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
-}
-
-fn read_fixture(name: &str) -> Value {
-    serde_json::from_slice(&std::fs::read(fixture(name)).unwrap()).unwrap()
-}
-
-struct Lsh {
-    root: tempfile::TempDir,
-}
-
-impl Lsh {
-    fn command_as(&self, tenant: &str, actor: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_lsh"));
-        command
-            .args(["--root", self.root.path().to_str().unwrap()])
-            .args(["--tenant", tenant, "--actor", actor, "--shop", "shop"])
-            .env_remove("LSH_DESIGN_WORKER")
-            .env_remove("LSH_ASSEMBLY_WORKER");
-        command
-    }
-
-    fn run(&self, tenant: &str, args: &[&str]) -> (i32, Value) {
-        self.run_as(tenant, "mario", args)
-    }
-
-    fn run_as(&self, tenant: &str, actor: &str, args: &[&str]) -> (i32, Value) {
-        let output = self.command_as(tenant, actor).args(args).output().unwrap();
-        let value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
-        (output.status.code().unwrap(), value)
-    }
-
-    fn ok(&self, tenant: &str, args: &[&str]) -> Value {
-        let (code, value) = self.run(tenant, args);
-        assert_eq!(code, 0, "{args:?}: {value:#}");
-        value
-    }
-
-    fn write(&self, name: &str, value: &Value) -> String {
-        let path = self.root.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
-        path.to_str().unwrap().to_owned()
-    }
-}
-
-/// The shop records the job fixtures name, from `job-shop-records.json`.
-fn shop(lsh: &Lsh) {
-    shop_with_travel(lsh, [300, 200, 150]);
-}
-
-/// The same, with mill-1's travel in millimetres.
-fn shop_with_travel(lsh: &Lsh, travel: [u32; 3]) {
-    shop_with_machine(
-        lsh,
-        &json!({"name": "mill-1", "travel_mm": travel, "materials": ["6061-T6"],
-                "tools": [{"diameter_mm": 10, "reach_mm": 30}]}),
-        &json!({"changer": "automatic", "stations": 6, "spindle_interface": "BT30"}),
-    );
-}
-
-/// The tool library from `job-shop-records.json` on a shop machine with
-/// this profile and tool capacity.
-fn shop_with_machine(lsh: &Lsh, profile: &Value, capacity: &Value) {
-    let records = read_fixture("job-shop-records.json");
-    let profile = lsh.write("mill.json", profile);
-    let capacity = lsh.write("capacity.json", capacity);
-    let cutter = lsh.write("em10.json", &records["cutter"]);
-    let holder = lsh.write("holder.json", &records["holder"]);
-    let assembly = lsh.write("em10-a.json", &records["assembly"]);
-    lsh.ok("shop", &["declare-machine-profile", &profile]);
-    lsh.ok("shop", &["tooling", "define-cutter", "em10", &cutter]);
-    lsh.ok("shop", &["tooling", "define-holder", "bt30-er", &holder]);
-    lsh.ok("shop", &["tooling", "assemble", "em10-a", &assembly]);
-    lsh.ok(
-        "shop",
-        &["tooling", "declare-capacity", "mill-1", &capacity],
-    );
-    lsh.ok(
-        "shop",
-        &[
-            "tooling",
-            "load",
-            "em10-a",
-            "--machine",
-            "mill-1",
-            "--station",
-            "1",
-        ],
-    );
-    let measured = &records["measurement"];
-    lsh.ok(
-        "shop",
-        &[
-            "tooling",
-            "measure",
-            "em10-a",
-            "--gauge-length",
-            &measured["gauge_length_mm"].to_string(),
-            "--diameter",
-            &measured["diameter_mm"].to_string(),
-            "--method",
-            measured["method"].as_str().unwrap(),
-            "--instrument",
-            measured["instrument"].as_str().unwrap(),
-        ],
-    );
-}
 
 /// Part "plate" and the revision the fixtures name.
 fn revision(lsh: &Lsh) -> String {
@@ -164,7 +56,7 @@ fn mcp_artifact(lsh: &Lsh, digest: &str) -> Value {
 /// The same, as `actor`.
 fn mcp_artifact_as(lsh: &Lsh, actor: &str, digest: &str) -> Value {
     let mut mcp = lsh
-        .command_as("acme", actor)
+        .command("acme", actor, Some("shop"))
         .args(["serve-mcp", "--staff"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -200,9 +92,7 @@ fn mcp_artifact_as(lsh: &Lsh, actor: &str, digest: &str) -> Value {
 
 #[test]
 fn sample_jobs_are_imported_run_rechecked_and_read_and_lsh_verify_passes() {
-    let lsh = Lsh {
-        root: tempfile::tempdir().unwrap(),
-    };
+    let lsh = Lsh::new();
     shop(&lsh);
     let revision = revision(&lsh);
     let passing = read_fixture("job-face-plate.json");
@@ -332,9 +222,7 @@ fn sample_jobs_are_imported_run_rechecked_and_read_and_lsh_verify_passes() {
 
 #[test]
 fn a_job_too_large_to_plan_is_refused_on_the_work_cap_before_it_is_planned() {
-    let lsh = Lsh {
-        root: tempfile::tempdir().unwrap(),
-    };
+    let lsh = Lsh::new();
     shop(&lsh);
     revision(&lsh);
     // The sample job with a face stepover of 1e-5 mm: millions of passes,
@@ -374,9 +262,7 @@ fn row<'a>(rows: &'a Value, label: &str) -> &'a Value {
 /// values worked out by hand from the job file and the shop records.
 #[test]
 fn the_setup_sheet_of_the_sample_job_has_the_hand_checked_values_and_flags_a_re_measure() {
-    let lsh = Lsh {
-        root: tempfile::tempdir().unwrap(),
-    };
+    let lsh = Lsh::new();
     shop(&lsh);
     revision(&lsh);
     lsh.ok(
@@ -509,9 +395,7 @@ fn refused(lsh: &Lsh, tenant: &str, actor: &str, args: &[&str], needle: &str) {
 /// in `lsh verify` on both tenants.
 #[test]
 fn the_records_the_gate_reads_are_made_and_read_through_lsh_and_lsh_verify_passes() {
-    let lsh = Lsh {
-        root: tempfile::tempdir().unwrap(),
-    };
+    let lsh = Lsh::new();
     shop(&lsh);
     revision(&lsh);
 
@@ -775,9 +659,7 @@ fn allowed<'a>(gate: &'a Value, action: &str, record: Option<&str>) -> &'a Value
 /// passes; it never prints the program, and writes nothing.
 #[test]
 fn lsh_job_gate_answers_condition_by_condition_and_passes_once_every_record_is_in_place() {
-    let lsh = Lsh {
-        root: tempfile::tempdir().unwrap(),
-    };
+    let lsh = Lsh::new();
     // The sample profile's axes span X 300, Y 300 and Z 240 mm.
     shop_with_travel(&lsh, [400, 300, 300]);
     // A STEP revision, so the geometry inspection can pass.
@@ -1037,9 +919,7 @@ fn export_refused(lsh: &Lsh, result: &str, out: &Path, needle: &str) -> Value {
 /// release through `lsh`, with every reader refusing the program before.
 #[test]
 fn a_job_goes_from_import_to_release_and_lsh_job_export_writes_the_program() {
-    let lsh = Lsh {
-        root: tempfile::tempdir().unwrap(),
-    };
+    let lsh = Lsh::new();
     let records = read_fixture("job-release-records.json");
     shop_with_machine(&lsh, &records["machine_profile"], &records["capacity"]);
     lsh.ok("acme", &["create-part", "plate", "Plate"]);
