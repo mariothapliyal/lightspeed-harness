@@ -266,3 +266,13 @@ name_id!(
     "fixture id",
     "A piece of workholding, unique within the shop tenant."
 );
+name_id!(
+    SetupId,
+    "setup id",
+    "A machine setup of a shop machine, unique within the shop tenant."
+);
+name_id!(
+    MaterialForcesId,
+    "force data id",
+    "A material's declared cutting force data, unique within the shop tenant."
+);

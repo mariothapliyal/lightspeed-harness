@@ -64,6 +64,31 @@ enum SettingsKey {
     static let shop = "shopTenant"
     static let theme = "interfaceTheme"
     static let appearance = "appearance"
+    /// Read once at start, never written: where the app opens (docs/22-job-editor.md, part 3).
+    static let openRoute = "openRoute"
+    static let openTab = "openTab"
+    static let openSheet = "openSheet"
+}
+
+extension LaunchTarget {
+    /// The page the target names.
+    var route: Route {
+        switch page {
+        case .overview: .overview
+        case .parts: .parts
+        case .part: .part(id ?? "")
+        case .products: .products
+        case .product: .product(id ?? "")
+        case .quotes: .quotes
+        case .shop: .shop
+        case .tools: .tools
+        case .tool: .tool(id ?? "")
+        case .jobs: .jobs
+        case .job: .job(id ?? "")
+        case .research: .research
+        case .activity: .activity
+        }
+    }
 }
 
 enum Defaults {
@@ -170,6 +195,10 @@ final class WorkspaceStore: ObservableObject {
     /// Geometries whose render failed, with the log position; a redraw does not start them again.
     private var renderGate = RenderGate()
     private var declarations = Declarations()
+    /// The page, tab and sheet the launch option names, until the page takes them. Read once: a theme
+    /// change runs `start()` again, and must not open them again.
+    private var launch: LaunchTarget?
+    private var launchRead = false
 
     init() {
         loadRenderIndex()
@@ -214,8 +243,37 @@ final class WorkspaceStore: ObservableObject {
             Lsh.version(executable)
         }.value
         watchForWake()
+        let opening = readLaunchTarget()
         await refresh()
+        if let opening { route = opening.route }
         loaded = true
+    }
+
+    /// Reads `-openRoute`, `-openTab` and `-openSheet` once per launch and writes each problem to
+    /// standard error. Gives the target the first time only.
+    private func readLaunchTarget() -> LaunchTarget? {
+        guard !launchRead else { return nil }
+        launchRead = true
+        let (target, problems) = LaunchTarget.parse(route: defaults.string(forKey: SettingsKey.openRoute),
+                                                    tab: defaults.string(forKey: SettingsKey.openTab),
+                                                    sheet: defaults.string(forKey: SettingsKey.openSheet))
+        for problem in problems { FileHandle.standardError.write(Data((problem + "\n").utf8)) }
+        launch = target
+        return target
+    }
+
+    /// The tab the launch option names for this page, once: the store then forgets it.
+    func takeLaunchTab(for page: Route) -> String? {
+        guard let target = launch, target.route == page, let tab = target.tab else { return nil }
+        launch = LaunchTarget(page: target.page, id: target.id, tab: nil, sheet: target.sheet)
+        return tab
+    }
+
+    /// The sheet the launch option names for this page, once: the store then forgets it.
+    func takeLaunchSheet(for page: Route) -> LaunchTarget.Sheet? {
+        guard let target = launch, target.route == page, let sheet = target.sheet else { return nil }
+        launch = LaunchTarget(page: target.page, id: target.id, tab: target.tab, sheet: nil)
+        return sheet
     }
 
     /// A Mac that slept, or an app brought forward again, may hold a quote that ran out meanwhile.

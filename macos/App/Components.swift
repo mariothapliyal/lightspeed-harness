@@ -77,6 +77,12 @@ extension View {
     func card(padding: CGFloat = Metric.gutter, fill: Color = Palette.card) -> some View {
         modifier(CardBackground(padding: padding, fill: fill))
     }
+
+    /// The well and hairline of a list or table set into a card.
+    func wellCard() -> some View {
+        background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+            .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(Palette.hairline))
+    }
 }
 
 /// A titled card with an optional control on the right of its header.
@@ -629,14 +635,25 @@ extension View {
 
 struct LabeledField<Content: View>: View {
     let label: String
+    /// More than 1 lets a long label wrap, as in a row of narrow fields.
+    var lines: Int = 1
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            MonoLabel(label)
+            MonoLabel(label, lines: lines)
             content()
         }
     }
+}
+
+extension VerticalAlignment {
+    private enum FieldTop: AlignmentID {
+        static func defaultValue(in dimensions: ViewDimensions) -> CGFloat { dimensions[.top] }
+    }
+
+    /// The top of a field's input, so a row of fields lines up its inputs when one label wraps.
+    static let fieldTop = VerticalAlignment(FieldTop.self)
 }
 
 func copyToPasteboard(_ text: String) {

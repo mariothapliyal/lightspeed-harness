@@ -1,16 +1,18 @@
 //! `lsh job`: machining jobs. Import a job file, run the CAM pipeline on it,
 //! recheck a result, and read jobs, results, the release gate and setup sheets. A named person
 //! accepts findings, approves results and records qualification steps; the
-//! shop declares its stock and fixtures. Nothing here talks to a machine.
+//! shop declares its stock, fixtures, machine setups and material force data. Nothing here talks to a machine.
 
 use std::path::PathBuf;
 
 use clap::Subcommand;
 use harness_core::job::editor::{Draft, MAX_DRAFT_BYTES};
+use harness_core::job::forces::{ForcesDraft, MAX_FORCES_DRAFT_BYTES};
+use harness_core::job::setup::{SetupDraft, MAX_SETUP_DRAFT_BYTES};
 use harness_core::job::{JobCommand, MAX_JOB_FILE_BYTES};
-use harness_core::{Command, Digest, Error, FixtureId, JobId, StockId};
+use harness_core::{Command, Digest, Error, FixtureId, JobId, SetupId, StockId};
 
-use super::{read_bounded, spec_file, Request};
+use super::{draft_file, read_bounded, spec_file, Request};
 
 #[derive(Subcommand)]
 pub(super) enum Action {
@@ -94,6 +96,34 @@ pub(super) enum Action {
         #[arg(long, requires = "file")]
         record: bool,
     },
+    /// The machine setup form: check a setup draft (an empty one when no
+    /// file is given) and answer with the form, every problem against its
+    /// field, and the setup it would declare. Writes nothing, unless
+    /// `--declare` is given: then, only when the draft has no problem, the
+    /// setup is declared in the shop through `job.declare_setup`.
+    SetupForm {
+        /// A setup draft file (`lightspeed-setup-draft-1`), as the Mac app writes it.
+        file: Option<PathBuf>,
+        /// Fill a draft from this declared setup, with its setup id and
+        /// profile version left to their fills.
+        #[arg(long, conflicts_with_all = ["file", "declare"])]
+        from: Option<String>,
+        /// Declare the setup when the draft has no problem.
+        #[arg(long, requires = "file")]
+        declare: bool,
+    },
+    /// The material force data form: check a force data draft (an empty one
+    /// when no file is given) and answer with the form, every problem
+    /// against its field, and the record it would declare. Writes nothing,
+    /// unless `--declare` is given: then, only when the draft has no
+    /// problem, it is declared in the shop through `job.declare_material_forces`.
+    MaterialForm {
+        /// A draft file (`lightspeed-material-forces-draft-1`), as the Mac app writes it.
+        file: Option<PathBuf>,
+        /// Declare the force data when the draft has no problem.
+        #[arg(long, requires = "file")]
+        declare: bool,
+    },
 }
 
 fn version(text: Option<String>) -> Result<Option<Digest>, Error> {
@@ -170,12 +200,7 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
                     version: version(v)?,
                 },
                 (Some(file), None) => JobCommand::Draft {
-                    draft: serde_json::from_slice(&read_bounded(
-                        "draft file",
-                        &file,
-                        MAX_DRAFT_BYTES as u64,
-                    )?)
-                    .map_err(|error| Error::invalid("draft file", error.to_string()))?,
+                    draft: draft_file("draft file", &file, MAX_DRAFT_BYTES)?,
                 },
                 (None, None) => JobCommand::Draft {
                     draft: Draft::empty(),
@@ -184,6 +209,37 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             let command = Box::new(Command::Job(command));
             return Ok(if record {
                 Request::RecordDraft(command)
+            } else {
+                Request::Command(command)
+            });
+        }
+        Action::SetupForm {
+            file,
+            from,
+            declare,
+        } => {
+            let draft = match &file {
+                Some(file) => draft_file("setup draft file", file, MAX_SETUP_DRAFT_BYTES)?,
+                None => SetupDraft::empty(),
+            };
+            let command = Box::new(Command::Job(JobCommand::SetupForm {
+                draft,
+                from: from.as_deref().map(SetupId::parse).transpose()?,
+            }));
+            return Ok(if declare {
+                Request::DeclareSetup(command)
+            } else {
+                Request::Command(command)
+            });
+        }
+        Action::MaterialForm { file, declare } => {
+            let draft = match &file {
+                Some(file) => draft_file("force data draft file", file, MAX_FORCES_DRAFT_BYTES)?,
+                None => ForcesDraft::empty(),
+            };
+            let command = Box::new(Command::Job(JobCommand::MaterialForm { draft }));
+            return Ok(if declare {
+                Request::DeclareMaterialForces(command)
             } else {
                 Request::Command(command)
             });

@@ -1,7 +1,7 @@
 ---
 title: "Harness: jobs and setup sheets"
 status: "Steps A1, A2, B, C and D built: jobs, the release gate, export and the setup sheet in the hub and the Mac app; decisions pending"
-last_updated_utc: "2026-12-14"
+last_updated_utc: "2026-12-15"
 ---
 
 # Jobs and setup sheets: spec and plan
@@ -313,6 +313,10 @@ All are staff only. Customers are refused, like tooling. None is on the gateway.
 | `job.declare_stock` | `lsh job declare-stock <id> <spec.json>` | Shop | Staff |
 | `job.declare_fixture` | `lsh job declare-fixture <id> <spec.json>` | Shop | Staff |
 | `job.shop_records` | `lsh job shop-records` | Shop | Staff |
+| `job.setup_form` | `lsh job setup-form [<draft file>] [--from <setup>]` | Shop | Staff |
+| `job.declare_setup` | `lsh job setup-form <draft file> --declare` | Shop | Staff |
+| `job.material_form` | `lsh job material-form [<draft file>]` | Shop | Staff |
+| `job.declare_material_forces` | `lsh job material-form <draft file> --declare` | Shop | Staff |
 | `job.list` | `lsh job list` | Workspace | Staff |
 | `job.show` | `lsh job show <job> [--version <digest>]` | Workspace | Staff |
 | `job.result` | `lsh job result <result>` | Workspace | Staff |
@@ -368,7 +372,7 @@ Each form sends one hub command and shows the hub's refusal word for word, like 
 | Define cutter | Tools, Library tab | `tooling.define_cutter` | Kind picker. Fields for point angle, corner radius and tip diameter appear for the kinds that take them; the hub still decides |
 | Define holder | Tools, Library tab | `tooling.define_holder` | The body is a table of z and radius rows, 2 to 64, with add and remove |
 | Declare tool capacity | Tools, Machines tab, per machine | `tooling.declare_capacity` | Changer, stations, and each optional limit, left blank to leave it undeclared. The reply's findings for undeclared limits are shown |
-| Record cutting data | A tool's page, cutting data panel | `tooling.record_cutting_data` | Truth label, source, speeds; optional machine and practice. Practices are picked from `lsh research practices` |
+| Record cutting data | A tool's page, cutting data panel | `tooling.record_cutting_data` | Truth label, source, speeds; optional machine and practice. Practices are picked from `lsh research practices`. Since Step C of the [job editor](22-job-editor.md), the material is a choice of the shop's stock and machine materials from the tools overview, or "Other…" to type one |
 | Attach evidence | The existing Measure sheet | `add-artifact` in the shop, then `tooling.measure --evidence` | Both in one store action, as the part import does |
 
 The text that names `lsh` for these actions in the Tools section is removed when the form exists.
@@ -554,6 +558,8 @@ What was checked, on 2026-12-12:
 How this part differs from the plan:
 
 - `job.shop_records` (`lsh job shop-records`) is a read the plan did not name. It reads the tenant it runs in, so it is run as the shop.
+- Machine setups are shop records too, built as Step S of the [job editor](22-job-editor.md#part-1-machine-setups) on branch `feat/job-machine-setups`: `job.declare_setup` (sent by `lsh job setup-form --declare`) records `machine_setup_declared` in the shop, refused outside the shop tenant and checked on write and on replay like stock and fixtures, and `job.shop_records` lists them under `setups`, each marked not current once its machine is declared again. The job file, the gate and the qualification key do not change: a job made from a declared setup is the same file as one made from an imported setup.
+- Material force data (kc1.1, mc, the radial ratio and the edge force of a material) is a shop record too, built as Step C of the [job editor](22-job-editor.md#cutting-force-data-of-a-material) on branch `feat/job-machine-setups`: `job.declare_material_forces` (sent by `lsh job material-form --declare`) records `material_forces_declared` in the shop, refused outside the shop tenant, for a material no stock record names, and past compile's limits on write and on replay. `job.shop_records` lists the records under `material_forces`. The job file and the gate do not change: the editor writes the chosen record's numbers into the job's `material_cutting`, and the gate compares its name with the stock's material as before.
 - `job_qualification_recorded` also names the result it was read from, so replay can check that the shop machine is the job's. Replay cannot check the profile fields against the manifest, because it cannot call the engine.
 - The trait has a method the plan did not list, `profile`, and the engine revision changed for it.
 - `job.declare_stock` and `job.declare_fixture` are refused outside the shop tenant. The plan said only that they run as the shop.

@@ -207,7 +207,7 @@ private struct NewProductSheet: View {
 
 // MARK: - One product
 
-enum ProductTab: Hashable {
+enum ProductTab: String, Hashable {
     case bom, cost, sourcing, build, requirements
 }
 
@@ -234,6 +234,14 @@ struct ProductPage: View {
     }
 
     var body: some View {
+        Group { content }
+            .onAppear {
+                // Opened by the launch option: its tab, once.
+                if let launched = store.takeLaunchTab(for: .product(productID)).flatMap(ProductTab.init(rawValue:)) { tab = launched }
+            }
+    }
+
+    @ViewBuilder private var content: some View {
         if let product {
             if let revision = revision(of: product) {
                 page(product, revision)

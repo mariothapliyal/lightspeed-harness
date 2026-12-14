@@ -64,7 +64,7 @@ struct UsablePill: View {
 
 // MARK: - Tools page
 
-enum ToolsTab: Hashable { case tools, machines, library, check }
+enum ToolsTab: String, Hashable { case tools, machines, library, check }
 
 /// One sheet of the Tools screens, with what it acts on.
 enum ToolSheet: Identifiable {
@@ -80,6 +80,10 @@ enum ToolSheet: Identifiable {
     case capacity(ToolMachine)
     /// Cutting data for one cutter definition; nil to choose the cutter in the sheet.
     case cuttingData(String?)
+    /// A machine setup of this machine, filled from a declared setup when one is named.
+    case setup(machine: String, from: String?)
+    /// Material force data, declared in the shop.
+    case forces
 
     var id: String {
         switch self {
@@ -94,6 +98,8 @@ enum ToolSheet: Identifiable {
         case .defineHolder: "define-holder"
         case .capacity(let machine): "capacity:\(machine.id)"
         case .cuttingData(let cutter): "cutting-data:\(cutter ?? "")"
+        case .setup(let machine, let from): "setup:\(machine):\(from ?? "")"
+        case .forces: "forces"
         }
     }
 }
@@ -128,6 +134,15 @@ struct ToolsPage: View {
             }
         }
         .sheet(item: $sheet) { sheet in ToolSheetView(sheet: sheet).environmentObject(store) }
+        .onAppear {
+            // Opened by the launch option: its tab and sheet, once.
+            if let launched = store.takeLaunchTab(for: .tools).flatMap(ToolsTab.init(rawValue:)) { tab = launched }
+            switch store.takeLaunchSheet(for: .tools) {
+            case .declareSetup(let machine): sheet = .setup(machine: machine, from: nil)
+            case .declareMaterialForces: sheet = .forces
+            default: break
+            }
+        }
     }
 
     private func summary(_ overview: ToolsOverview) -> some View {
@@ -137,6 +152,7 @@ struct ToolsPage: View {
         let blocked = loaded.count - usable
         let withCapacity = overview.machines.filter(\.hasCapacity).count
         let stale = overview.machines.filter(\.stale).count
+        let setups = store.machineSetups.map { " · \($0.count) setup\($0.count == 1 ? "" : "s")" } ?? ""
         return HStack(spacing: Metric.gutter) {
             StatTile(label: "Tool assemblies", value: "\(live.count)",
                      caption: "\(loaded.count) loaded · \(overview.tools.count - live.count) dismantled", icon: "wrench.and.screwdriver")
@@ -146,7 +162,7 @@ struct ToolsPage: View {
             StatTile(label: "Loaded, not usable", value: "\(blocked)", caption: blocked == 0 ? "None" : "Each with the hub's reason",
                      tone: blocked == 0 ? .neutral : .warning, icon: "exclamationmark.triangle")
             StatTile(label: "Machines", value: "\(overview.machines.count)",
-                     caption: stale > 0 ? "\(withCapacity) with tool capacity · \(stale) stale" : "\(withCapacity) with tool capacity",
+                     caption: (stale > 0 ? "\(withCapacity) with tool capacity · \(stale) stale" : "\(withCapacity) with tool capacity") + setups,
                      tone: stale > 0 ? .warning : .neutral, icon: "gearshape.2")
         }
     }
@@ -251,41 +267,57 @@ private struct ToolListTab: View {
         }
     }
 
-    private var columns: [Column] {
-        [Column(title: "Station", width: 58), Column(title: "Tool"), Column(title: "Cutter", width: 130),
-         Column(title: "Holder", width: 130), Column(title: "Stick-out", width: 74, alignment: .trailing),
-         Column(title: "Gauge · meas / decl", width: 140, alignment: .trailing),
-         Column(title: "Status", width: 104, alignment: .trailing), Column(title: "Usable", width: 112, alignment: .trailing)]
+    /// The narrow table puts the cutter and holder under the tool, so the page fits the smallest
+    /// window (1080 points wide) without cutting off either edge.
+    private func columns(narrow: Bool) -> [Column] {
+        [Column(title: "Station", width: 58), Column(title: narrow ? "Tool · cutter · holder" : "Tool")]
+            + (narrow ? [] : [Column(title: "Cutter", width: 130), Column(title: "Holder", width: 130)])
+            + [Column(title: "Stick-out", width: 74, alignment: .trailing),
+               Column(title: "Gauge · meas / decl", width: 140, alignment: .trailing),
+               Column(title: "Status", width: 104, alignment: .trailing), Column(title: "Usable", width: 112, alignment: .trailing)]
     }
 
     private func table(_ tools: [ToolRow]) -> some View {
+        // The wide table when the tool column keeps room for its name; else the narrow one.
+        ViewThatFits(in: .horizontal) {
+            table(tools, narrow: false)
+            table(tools, narrow: true)
+        }
+    }
+
+    private func table(_ tools: [ToolRow], narrow: Bool) -> some View {
         VStack(spacing: 0) {
-            TableHeader(columns: columns)
+            TableHeader(columns: columns(narrow: narrow))
             Divided()
             ForEach(tools) { tool in
-                row(tool)
+                row(tool, narrow: narrow)
                 if tool.id != tools.last?.id { Divided() }
             }
         }
         .card(padding: 0)
     }
 
-    private func row(_ tool: ToolRow) -> some View {
+    private func row(_ tool: ToolRow, narrow: Bool) -> some View {
         Button { store.route = .tool(tool.id) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 12) {
                     Text(tool.station.map { "T\($0)" } ?? "—").font(Typeface.mono(12, .semibold)).frame(width: 58, alignment: .leading)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(tool.id).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(1)
-                        MonoLabel("\(tool.cutter) · serial \(tool.serial)")
+                        MonoLabel("\(tool.cutter) · serial \(tool.serial)").lineLimit(1)
+                        if narrow {
+                            MonoLabel("\(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)) · \(tool.holder) \(tool.interface)").lineLimit(1)
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)).lineLimit(1).frame(width: 130, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(tool.holder).lineLimit(1)
-                        MonoLabel(tool.interface)
+                    .frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
+                    if !narrow {
+                        Text(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)).lineLimit(1).frame(width: 130, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(tool.holder).lineLimit(1)
+                            MonoLabel(tool.interface)
+                        }
+                        .frame(width: 130, alignment: .leading)
                     }
-                    .frame(width: 130, alignment: .leading)
                     Text(Format.mm(tool.stickOut)).frame(width: 74, alignment: .trailing)
                     HStack(spacing: 4) {
                         Text(tool.measuredGauge.map(Format.mm) ?? "not measured")
@@ -331,11 +363,13 @@ private struct MachinesTab: View {
                     }
                 }
             }
-            ForEach(overview.machines) { machine in panel(machine) }
+            // The shop's setups are read once for every machine's card.
+            let setups = store.machineSetups
+            ForEach(overview.machines) { machine in panel(machine, setups: setups?.filter { $0.machine == machine.id }) }
         }
     }
 
-    private func panel(_ machine: ToolMachine) -> some View {
+    private func panel(_ machine: ToolMachine, setups: [MachineSetupRow]?) -> some View {
         Panel(machine.id, subtitle: capacityLine(machine)) {
             HStack(spacing: 10) {
                 if !machine.hasCapacity {
@@ -351,18 +385,27 @@ private struct MachinesTab: View {
                 .buttonStyle(GhostButtonStyle(compact: true))
                 .fixedSize()
                 .help(machine.stale ? "Declare the capacity again against the profile in force" : "Declare what the machine can hold")
+                CommandButton("Declare setup…", systemImage: "gearshape.2", key: "job-record") {
+                    sheet = .setup(machine: machine.id, from: nil)
+                }
+                .buttonStyle(GhostButtonStyle(compact: true))
+                .fixedSize()
+                .help("Declare what a job says about this machine: its axes, spindle, controller and spindle nose")
             }
         } content: {
-            // Side by side when the stations table has room; otherwise the table goes below.
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: Metric.gutter) {
-                    details(machine).frame(width: 300)
-                    stations(machine).frame(minWidth: 520, maxWidth: .infinity)
+            VStack(alignment: .leading, spacing: Metric.gutter) {
+                // Side by side when the stations table has room; otherwise the table goes below.
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: Metric.gutter) {
+                        details(machine).frame(width: 300)
+                        stations(machine).frame(minWidth: 520, maxWidth: .infinity)
+                    }
+                    VStack(alignment: .leading, spacing: Metric.gutter) {
+                        details(machine).frame(maxWidth: 520)
+                        stations(machine).frame(maxWidth: .infinity)
+                    }
                 }
-                VStack(alignment: .leading, spacing: Metric.gutter) {
-                    details(machine).frame(maxWidth: 520)
-                    stations(machine).frame(maxWidth: .infinity)
-                }
+                MachineSetupsBlock(setups: setups, sheet: $sheet)
             }
         }
     }
@@ -416,8 +459,7 @@ private struct MachinesTab: View {
                     if station.id != machine.stations.last?.id { Divided() }
                 }
             }
-            .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
-            .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(Palette.hairline))
+            .wellCard()
         }
     }
 
@@ -465,6 +507,136 @@ private struct MachinesTab: View {
     }
 }
 
+// MARK: - Machine setups
+
+/// Who declared a shop record and when, as the lists of declared records show it.
+private func declaredByLabel(by: String, at: Date?) -> String {
+    "Declared by \(by)\(at.map { " · \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "")"
+}
+
+/// The declared setups of one machine, from the shop records the hub gives: each with the hub's
+/// title, who declared it and when, "Not current" when the machine was declared again since, and
+/// its facts under a disclosure.
+private struct MachineSetupsBlock: View {
+    /// The machine's setups, once the shop has answered.
+    let setups: [MachineSetupRow]?
+    @Binding var sheet: ToolSheet?
+    @EnvironmentObject private var store: WorkspaceStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Machine setups").font(Typeface.headline).foregroundStyle(Palette.text)
+                if let setups { MonoLabel("\(setups.count)") }
+                Spacer()
+            }
+            if let setups {
+                if setups.isEmpty {
+                    Text(store.noSetupText ?? "").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .card(fill: Palette.well)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(setups) { setup in
+                            row(setup)
+                            if setup.id != setups.last?.id { Divided() }
+                        }
+                    }
+                    .wellCard()
+                }
+            } else {
+                Spinner(size: 11)
+            }
+        }
+    }
+
+    private func row(_ setup: MachineSetupRow) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(setup.facts, id: \.label) { fact in
+                    KeyValueRow(key: fact.label, value: fact.value, mono: false)
+                }
+                KeyValueRow(key: "Template", value: setup.template, mono: false)
+                if let note = setup.note { KeyValueRow(key: "Note", value: note, mono: false) }
+                Text(setup.currentText).font(Typeface.caption).foregroundStyle(setup.current ? Palette.secondary : Palette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(setup.title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(2)
+                    MonoLabel(declaredByLabel(by: setup.by, at: setup.at))
+                }
+                Spacer(minLength: 8)
+                if !setup.current { StatusPill(text: "NOT CURRENT", tone: .warning) }
+                CommandButton("Declare from this…", systemImage: "doc.on.doc", key: "job-record") {
+                    sheet = .setup(machine: setup.machine, from: setup.id)
+                }
+                .buttonStyle(GhostButtonStyle(compact: true))
+                .fixedSize()
+                .help("A new setup filled from this one; a changed setup is declared under a new id")
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+}
+
+// MARK: - Material force data
+
+/// The shop's declared material force data, from the shop records the hub gives: each with the hub's
+/// title, who declared it and when, and its numbers under a disclosure. The job editor offers the
+/// force data of the stock's material.
+private struct MaterialForcesPanel: View {
+    @Binding var sheet: ToolSheet?
+    @EnvironmentObject private var store: WorkspaceStore
+
+    var body: some View {
+        let records = store.materialForces
+        Panel("Material force data", subtitle: "Cutting force coefficients of a material, with where they come from. A job takes one of the stock's material.") {
+            CommandButton("Declare force data…", systemImage: "plus", key: "job-record") { sheet = .forces }
+                .buttonStyle(GhostButtonStyle(compact: true))
+                .fixedSize()
+        } content: {
+            if let records {
+                if records.isEmpty {
+                    Text(store.noForcesText ?? "").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(records) { record in
+                            row(record)
+                            if record.id != records.last?.id { Divided() }
+                        }
+                    }
+                    .wellCard()
+                }
+            } else {
+                Spinner(size: 11)
+            }
+        }
+    }
+
+    private func row(_ record: MaterialForcesRow) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(record.facts, id: \.label) { fact in
+                    KeyValueRow(key: fact.label, value: fact.value, mono: false)
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(record.title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(2)
+                MonoLabel(declaredByLabel(by: record.by, at: record.at))
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+}
+
 // MARK: - Library
 
 private struct LibraryTab: View {
@@ -504,6 +676,7 @@ private struct LibraryTab: View {
                     holderTable
                 }
             }
+            MaterialForcesPanel(sheet: $sheet)
             Panel("Cutters out of every holder", subtitle: "Physical cutters, by serial, in no assembly now. Their use and status stay with them.") {
                 if overview.looseSerials.isEmpty {
                     empty("Every recorded cutter is in a holder.")
@@ -701,13 +874,17 @@ private struct JobCheckTab: View {
             .accessibilityLabel("Include \(tool.id)")
             VStack(alignment: .leading, spacing: 2) {
                 Text(tool.id).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
-                MonoLabel("\(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)) · \(tool.placeText)")
+                MonoLabel("\(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)) · \(tool.placeText)", lines: 2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer()
-            MonoLabel("Expects station")
-            TextField("any", text: Binding(get: { stations[tool.id] ?? "" }, set: { stations[tool.id] = $0; result = nil }))
-                .textFieldStyle(.plain).fieldStyle().frame(width: 60)
-                .disabled(!picked.contains(tool.id))
+            Spacer(minLength: 8)
+            // The label over its field, so neither is cut off in the smallest window.
+            VStack(alignment: .trailing, spacing: 4) {
+                MonoLabel("Expects station").fixedSize()
+                TextField("any", text: Binding(get: { stations[tool.id] ?? "" }, set: { stations[tool.id] = $0; result = nil }))
+                    .textFieldStyle(.plain).fieldStyle().frame(width: 60)
+                    .disabled(!picked.contains(tool.id))
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }

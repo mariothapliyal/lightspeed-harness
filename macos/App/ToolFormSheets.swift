@@ -309,12 +309,19 @@ struct CapacitySheet: View {
 // MARK: - Record cutting data
 
 struct CuttingDataSheet: View {
-    /// Set when opened from a tool's page; nil when opened from the library, which offers a picker.
+    /// Set when opened from a tool's page or the job editor; nil when opened from the library, which
+    /// offers a picker.
     let fixedCutter: String?
     @EnvironmentObject private var store: WorkspaceStore
     @State private var cutter = ""
-    @State private var draft = CuttingDataDraft()
+    @State private var draft: CuttingDataDraft
     @State private var touched = false
+
+    /// Opened from the job editor, the hub names the material and machine the operation needs.
+    init(fixedCutter: String?, material: String? = nil, machine: String? = nil) {
+        self.fixedCutter = fixedCutter
+        _draft = State(initialValue: CuttingDataDraft(material: material ?? "", machine: machine ?? ""))
+    }
     @State private var practices: [PracticeChoice] = []
     @State private var practiceRefusal: String?
 
@@ -336,11 +343,16 @@ struct CuttingDataSheet: View {
                             .labelsHidden().fixedSize()
                         }
                     }
-                    FormField(label: "Material", example: "6061-T6", text: $draft.material)
+                    materialField(overview?.forms)
                     LabeledField(label: "Machine") {
                         Picker("", selection: $draft.machine) {
                             Text("Any machine").tag("")
-                            ForEach(overview?.machines ?? []) { Text($0.id).tag($0.id) }
+                            let machines = overview?.machines.map(\.id) ?? []
+                            // A machine the job editor named before the overview is read.
+                            if !draft.machine.isEmpty && !machines.contains(draft.machine) {
+                                Text(draft.machine).tag(draft.machine)
+                            }
+                            ForEach(machines, id: \.self) { Text($0).tag($0) }
                         }
                         .labelsHidden().fixedSize()
                     }
@@ -388,6 +400,30 @@ struct CuttingDataSheet: View {
             let answer = await store.shopPractices()
             practices = answer.practices
             practiceRefusal = answer.refusal
+        }
+    }
+
+    /// The shop's materials from the hub, then its words for another, which opens a field to type
+    /// the name. Without the hub's list the name is typed.
+    @ViewBuilder private func materialField(_ facts: ToolFormFacts?) -> some View {
+        let materials = facts?.materials ?? []
+        if let other = facts?.otherMaterial, !materials.isEmpty {
+            let selection = draft.materialSelection(in: materials)
+            VStack(alignment: .leading, spacing: 6) {
+                LabeledField(label: "Material") {
+                    Picker("", selection: Binding(get: { selection }, set: { draft.chooseMaterial($0, in: materials) })) {
+                        Text("Choose…").tag("")
+                        ForEach(materials, id: \.self) { Text($0).tag($0) }
+                        Text(other).tag(CuttingDataDraft.otherMaterialTag)
+                    }
+                    .labelsHidden().fixedSize()
+                }
+                if selection == CuttingDataDraft.otherMaterialTag {
+                    FormField(label: "Other material", example: "6061-T6", text: $draft.material)
+                }
+            }
+        } else {
+            FormField(label: "Material", example: "6061-T6", text: $draft.material)
         }
     }
 

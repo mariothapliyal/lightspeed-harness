@@ -12,6 +12,45 @@ enum JobEditorOutcome {
     case failed(Banner)
 }
 
+/// A shop record form the hub describes and the app draws with the job editor's views: a machine
+/// setup, or material force data. Each is asked and declared as the shop.
+enum ShopFormKind: Sendable, Equatable {
+    case setup
+    case forces
+
+    /// The sheet's declare button icon.
+    var systemImage: String {
+        switch self {
+        case .setup: "gearshape.2"
+        case .forces: "scalemass"
+        }
+    }
+
+    /// The busy words while the record is declared.
+    var declaringText: String {
+        switch self {
+        case .setup: "Declaring the machine setup…"
+        case .forces: "Declaring the material force data…"
+        }
+    }
+
+    /// The hub's answer for a draft file, or for an empty draft when none is given.
+    func ask(_ client: HarnessClient, _ file: URL?) throws -> Reply {
+        switch self {
+        case .setup: try client.jobSetupForm(file)
+        case .forces: try client.jobMaterialForm(file)
+        }
+    }
+
+    /// Declares exactly the record the hub's answer for the draft file names.
+    func declare(_ client: HarnessClient, _ file: URL) throws -> Reply {
+        switch self {
+        case .setup: try client.jobDeclareSetup(file)
+        case .forces: try client.jobDeclareMaterialForces(file)
+        }
+    }
+}
+
 /// One engine run or recheck going now, with the token that stops it.
 struct JobRun: Equatable {
     /// "run" or "recheck".
@@ -62,6 +101,28 @@ extension WorkspaceStore {
         return hubInfo("job-shop-records:\(shop)") { try $0.with(tenant: shop).jobShopRecords() }
     }
 
+    /// The shop's declared machine setups, in the hub's order, once the shop has answered.
+    var machineSetups: [MachineSetupRow]? {
+        guard let answer = jobShopRecordsAnswer, answer["ok"]?.bool == true else { return nil }
+        return MachineSetupRow.list(answer["metadata"])
+    }
+
+    /// The shop's declared material force data, in the hub's order, once the shop has answered.
+    var materialForces: [MaterialForcesRow]? {
+        guard let answer = jobShopRecordsAnswer, answer["ok"]?.bool == true else { return nil }
+        return MaterialForcesRow.list(answer["metadata"])
+    }
+
+    /// The hub's words for a shop with no force data, from the shop records read.
+    var noForcesText: String? {
+        jobShopRecordsAnswer?["metadata"]?["no_forces_text"]?.string
+    }
+
+    /// The hub's words for a machine with no setup, from the shop records read.
+    var noSetupText: String? {
+        jobShopRecordsAnswer?["metadata"]?["no_setup_text"]?.string
+    }
+
     /// The hub's facts for the stock and fixture forms, once the shop has answered.
     var jobRecordFormFacts: JobRecordFormFacts? {
         guard let answer = jobShopRecordsAnswer, answer["ok"]?.bool == true else { return nil }
@@ -98,13 +159,13 @@ extension WorkspaceStore {
 
     /// Declares a blank in the shop from the form's specification, written to a file the hub reads.
     func declareStock(_ draft: StockDraft) async -> Bool {
-        await declareRecord(draft.spec, name: "stock", "Declaring stock \(draft.id)…") { [id = draft.id] in
+        await declareRecord(draft.spec, name: "stock", "Declaring stock \(draft.id)…") { [id = SpecFields.trimmed(draft.id)] in
             try $0.jobDeclareStock(id, spec: $1)
         }
     }
 
     func declareFixture(_ draft: FixtureDraft) async -> Bool {
-        await declareRecord(draft.spec, name: "fixture", "Declaring fixture \(draft.id)…") { [id = draft.id] in
+        await declareRecord(draft.spec, name: "fixture", "Declaring fixture \(draft.id)…") { [id = SpecFields.trimmed(draft.id)] in
             try $0.jobDeclareFixture(id, spec: $1)
         }
     }
@@ -189,24 +250,44 @@ extension WorkspaceStore {
     /// failure to ask comes back in the words of the client or the hub. Cancelling the task that
     /// asks stops the `lsh` call, so a check overtaken by a newer one does not keep running.
     func jobEditorAnswer(_ draft: JobEditorDraft?) async -> JobEditorOutcome {
+        await draftAnswer(client, draft) { try $0.jobDraft($1) }
+    }
+
+    /// Asks `call` for the hub's answer for a draft as `client`, with a cancel token of its own.
+    /// The draft is written, and the answer read, off the main thread: a draft with many holes is
+    /// large, and so is the hub's answer for it. Cancelling the task that asks stops the `lsh` call.
+    private func draftAnswer(_ client: HarnessClient?, _ draft: JobEditorDraft?,
+                             _ call: @escaping @Sendable (HarnessClient, URL?) throws -> Reply) async -> JobEditorOutcome {
         guard let client else {
             return .failed(.missingHarness)
         }
         let token = ProcessCancelToken()
         let own = client.withOwnCancelToken(token)
-        // The draft is written, and the answer read, off the main thread: a draft with many holes is
-        // large, and so is the hub's answer for it.
         return await withTaskCancellationHandler {
             await Task.detached {
                 Self.outcome(Result { () throws -> Reply in
                     let file = try draft.map { try Self.writeDraftFile($0.json) }
                     defer { if let file { try? FileManager.default.removeItem(at: file) } }
-                    return try own.jobDraft(file)
+                    return try call(own, file)
                 })
             }.value
         } onCancel: {
             token.cancel()
         }
+    }
+
+    /// Writes the draft for one `lsh` call off the main thread and runs `body` with the file, which
+    /// is removed after. A draft that cannot be written leaves its reason in `commandFailure`.
+    private func withWrittenDraft(_ draft: JobEditorDraft, _ body: (URL) async -> Bool) async -> Bool {
+        let written = await Task.detached { Result { try Self.writeDraftFile(draft.json) } }.value
+        guard case .success(let file) = written else {
+            if case .failure(let error) = written {
+                noteFailure(Banner(kind: .failure, title: error.localizedDescription))
+            }
+            return false
+        }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return await body(file)
     }
 
     /// A draft filled from a stored job version, for its next version, with the hub's answer for it.
@@ -225,19 +306,13 @@ extension WorkspaceStore {
             noteFailure(.missingHarness)
             return false
         }
-        let written = await Task.detached { Result { try Self.writeDraftFile(draft.json) } }.value
-        guard case .success(let file) = written else {
-            if case .failure(let error) = written {
-                noteFailure(Banner(kind: .failure, title: error.localizedDescription))
-            }
-            return false
+        return await withWrittenDraft(draft) { file in
+            let reply: Reply? = await perform("jobs", "Recording the job…") { try $0.jobDraftRecord(file) }
+            guard let reply else { return false }
+            if let job = reply.metadata["job"]?.string { route = .job(job) }
+            banner = Banner(reply: reply)
+            return true
         }
-        defer { try? FileManager.default.removeItem(at: file) }
-        let reply: Reply? = await perform("jobs", "Recording the job…") { try $0.jobDraftRecord(file) }
-        guard let reply else { return false }
-        if let job = reply.metadata["job"]?.string { route = .job(job) }
-        banner = Banner(reply: reply)
-        return true
     }
 
     /// Writes a draft file for one `lsh job draft` call, compact, off the main thread: a draft with
@@ -254,6 +329,36 @@ extension WorkspaceStore {
         switch result {
         case .success(let reply): .answer(JobEditorAnswer(reply: reply))
         case .failure(let error): .failed(Banner(error: error))
+        }
+    }
+
+    // MARK: Machine setups and material force data
+
+    /// The hub's answer for a setup or force data draft, or for an empty draft when none is given,
+    /// asked as the shop. Read off the main thread with no banner: the sheet shows the answer itself.
+    /// Cancelling the task that asks stops the `lsh` call.
+    func shopFormAnswer(_ kind: ShopFormKind, _ draft: JobEditorDraft?) async -> JobEditorOutcome {
+        await draftAnswer(shopClient, draft) { try kind.ask($0, $1) }
+    }
+
+    /// A setup draft filled from a declared setup, with the hub's answer for it.
+    func setupFormAnswer(from setup: String) async -> JobEditorOutcome {
+        guard let shopClient else {
+            return .failed(.missingHarness)
+        }
+        return await Task.detached { Self.outcome(Result { try shopClient.jobSetupFormFrom(setup) }) }.value
+    }
+
+    /// Declares a setup through `lsh job setup-form --declare`, or force data through `lsh job
+    /// material-form --declare`, as the shop: only a draft the hub says is ready, and then exactly the
+    /// record it names, checked again. A refusal stays in the sheet, word for word.
+    func declareShopForm(_ kind: ShopFormKind, _ draft: JobEditorDraft) async -> Bool {
+        guard let shopClient else {
+            noteFailure(.missingHarness)
+            return false
+        }
+        return await withWrittenDraft(draft) { file in
+            await jobRecord(kind.declaringText, as: shopClient) { try kind.declare($0, file) }
         }
     }
 

@@ -179,6 +179,7 @@ impl TenantState {
         JobEnv {
             revisions: &self.revisions,
             artifacts: &self.artifacts,
+            machine_profiles: &self.machine_profiles,
         }
     }
 
@@ -736,6 +737,7 @@ impl TenantState {
                 let env = JobEnv {
                     revisions: &self.revisions,
                     artifacts: &self.artifacts,
+                    machine_profiles: &self.machine_profiles,
                 };
                 self.jobs.apply(record, &env, actor, at_ms)?;
             }
