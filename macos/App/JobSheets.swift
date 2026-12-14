@@ -13,6 +13,9 @@ enum JobSheet: Identifiable {
     case qualify(result: String, step: Int, qualification: JobQualification)
     case declareStock(id: String)
     case declareFixture(id: String)
+    /// Stock or a fixture declared from the job editor, under an id the person types.
+    case newStock
+    case newFixture
 
     var id: String {
         switch self {
@@ -21,6 +24,8 @@ enum JobSheet: Identifiable {
         case .qualify(let result, let step, _): "qualify:\(result):\(step)"
         case .declareStock(let id): "stock:\(id)"
         case .declareFixture(let id): "fixture:\(id)"
+        case .newStock: "new-stock"
+        case .newFixture: "new-fixture"
         }
     }
 }
@@ -36,6 +41,8 @@ struct JobSheetView: View {
         case .qualify(let result, let step, let qualification): QualifySheet(result: result, step: step, qualification: qualification)
         case .declareStock(let id): DeclareStockSheet(draft: StockDraft(id: id, facts: store.jobRecordFormFacts))
         case .declareFixture(let id): DeclareFixtureSheet(draft: FixtureDraft(id: id, facts: store.jobRecordFormFacts))
+        case .newStock: DeclareStockSheet(draft: StockDraft(id: "", facts: store.jobRecordFormFacts), typesID: true)
+        case .newFixture: DeclareFixtureSheet(draft: FixtureDraft(id: "", facts: store.jobRecordFormFacts), typesID: true)
         }
     }
 }
@@ -199,15 +206,22 @@ private struct QualifySheet: View {
 
 private struct DeclareStockSheet: View {
     @State var draft: StockDraft
+    /// Opened from the job editor: the person types the id.
+    var typesID = false
     @EnvironmentObject private var store: WorkspaceStore
     @State private var touched = false
 
     var body: some View {
         // The hub's shapes, read now: the shop records read may land after the sheet opened.
         let shown = withFacts
-        ToolSheetFrame(title: "Declare stock \(draft.id)",
-                       message: "A blank in the shop, \(store.shopTenant), under the identifier the job names. Give what the shop holds: the gate compares its material and size with the job. A record is never changed; a different blank needs a new identifier in the job.",
+        ToolSheetFrame(title: typesID ? "Declare stock" : "Declare stock \(draft.id)",
+                       message: typesID
+                           ? "A blank in the shop, \(store.shopTenant), under an identifier you choose. Give what the shop holds: the gate compares its material and size with the job. A record is never changed; a different blank needs a new identifier."
+                           : "A blank in the shop, \(store.shopTenant), under the identifier the job names. Give what the shop holds: the gate compares its material and size with the job. A record is never changed; a different blank needs a new identifier in the job.",
                        width: 560) {
+            if typesID {
+                FormField(label: "Stock id", example: "stock-al6061-40x30x12", text: $draft.id)
+            }
             HStack(alignment: .top, spacing: 12) {
                 FormField(label: "Material", example: "6061-T6", text: $draft.material, mono: false)
                 LabeledField(label: "Shape") {
@@ -253,14 +267,21 @@ private struct DeclareStockSheet: View {
 
 private struct DeclareFixtureSheet: View {
     @State var draft: FixtureDraft
+    /// Opened from the job editor: the person types the id.
+    var typesID = false
     @EnvironmentObject private var store: WorkspaceStore
     @State private var touched = false
 
     var body: some View {
         // The hub's kinds, read now: the shop records read may land after the sheet opened.
         let shown = withFacts
-        ToolSheetFrame(title: "Declare fixture \(draft.id)",
-                       message: "A piece of workholding in the shop, \(store.shopTenant), under the identifier the job names. A record is never changed; different workholding needs a new identifier in the job.", width: 540) {
+        ToolSheetFrame(title: typesID ? "Declare fixture" : "Declare fixture \(draft.id)",
+                       message: typesID
+                           ? "A piece of workholding in the shop, \(store.shopTenant), under an identifier you choose. A record is never changed; different workholding needs a new identifier."
+                           : "A piece of workholding in the shop, \(store.shopTenant), under the identifier the job names. A record is never changed; different workholding needs a new identifier in the job.", width: 540) {
+            if typesID {
+                FormField(label: "Fixture id", example: "vise-jaw-front", text: $draft.id)
+            }
             LabeledField(label: "Kind") {
                 Picker("", selection: $draft.kind) {
                     Text("Choose…").tag("")

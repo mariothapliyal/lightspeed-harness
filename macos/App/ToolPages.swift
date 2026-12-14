@@ -80,6 +80,8 @@ enum ToolSheet: Identifiable {
     case capacity(ToolMachine)
     /// Cutting data for one cutter definition; nil to choose the cutter in the sheet.
     case cuttingData(String?)
+    /// A machine setup of this machine, filled from a declared setup when one is named.
+    case setup(machine: String, from: String?)
 
     var id: String {
         switch self {
@@ -94,6 +96,7 @@ enum ToolSheet: Identifiable {
         case .defineHolder: "define-holder"
         case .capacity(let machine): "capacity:\(machine.id)"
         case .cuttingData(let cutter): "cutting-data:\(cutter ?? "")"
+        case .setup(let machine, let from): "setup:\(machine):\(from ?? "")"
         }
     }
 }
@@ -137,6 +140,7 @@ struct ToolsPage: View {
         let blocked = loaded.count - usable
         let withCapacity = overview.machines.filter(\.hasCapacity).count
         let stale = overview.machines.filter(\.stale).count
+        let setups = store.machineSetups.map { " · \($0.count) setup\($0.count == 1 ? "" : "s")" } ?? ""
         return HStack(spacing: Metric.gutter) {
             StatTile(label: "Tool assemblies", value: "\(live.count)",
                      caption: "\(loaded.count) loaded · \(overview.tools.count - live.count) dismantled", icon: "wrench.and.screwdriver")
@@ -146,7 +150,7 @@ struct ToolsPage: View {
             StatTile(label: "Loaded, not usable", value: "\(blocked)", caption: blocked == 0 ? "None" : "Each with the hub's reason",
                      tone: blocked == 0 ? .neutral : .warning, icon: "exclamationmark.triangle")
             StatTile(label: "Machines", value: "\(overview.machines.count)",
-                     caption: stale > 0 ? "\(withCapacity) with tool capacity · \(stale) stale" : "\(withCapacity) with tool capacity",
+                     caption: (stale > 0 ? "\(withCapacity) with tool capacity · \(stale) stale" : "\(withCapacity) with tool capacity") + setups,
                      tone: stale > 0 ? .warning : .neutral, icon: "gearshape.2")
         }
     }
@@ -351,18 +355,27 @@ private struct MachinesTab: View {
                 .buttonStyle(GhostButtonStyle(compact: true))
                 .fixedSize()
                 .help(machine.stale ? "Declare the capacity again against the profile in force" : "Declare what the machine can hold")
+                CommandButton("Declare setup…", systemImage: "gearshape.2", key: "job-record") {
+                    sheet = .setup(machine: machine.id, from: nil)
+                }
+                .buttonStyle(GhostButtonStyle(compact: true))
+                .fixedSize()
+                .help("Declare what a job says about this machine: its axes, spindle, controller and spindle nose")
             }
         } content: {
-            // Side by side when the stations table has room; otherwise the table goes below.
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: Metric.gutter) {
-                    details(machine).frame(width: 300)
-                    stations(machine).frame(minWidth: 520, maxWidth: .infinity)
+            VStack(alignment: .leading, spacing: Metric.gutter) {
+                // Side by side when the stations table has room; otherwise the table goes below.
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: Metric.gutter) {
+                        details(machine).frame(width: 300)
+                        stations(machine).frame(minWidth: 520, maxWidth: .infinity)
+                    }
+                    VStack(alignment: .leading, spacing: Metric.gutter) {
+                        details(machine).frame(maxWidth: 520)
+                        stations(machine).frame(maxWidth: .infinity)
+                    }
                 }
-                VStack(alignment: .leading, spacing: Metric.gutter) {
-                    details(machine).frame(maxWidth: 520)
-                    stations(machine).frame(maxWidth: .infinity)
-                }
+                MachineSetupsBlock(machine: machine.id, sheet: $sheet)
             }
         }
     }
@@ -461,6 +474,79 @@ private struct MachinesTab: View {
             }
         }
         .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+}
+
+// MARK: - Machine setups
+
+/// The declared setups of one machine, from the shop records the hub gives: each with the hub's
+/// title, who declared it and when, "Not current" when the machine was declared again since, and
+/// its facts under a disclosure.
+private struct MachineSetupsBlock: View {
+    let machine: String
+    @Binding var sheet: ToolSheet?
+    @EnvironmentObject private var store: WorkspaceStore
+
+    var body: some View {
+        let setups = store.machineSetups?.filter { $0.machine == machine }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Machine setups").font(Typeface.headline).foregroundStyle(Palette.text)
+                if let setups { MonoLabel("\(setups.count)") }
+                Spacer()
+            }
+            if let setups {
+                if setups.isEmpty {
+                    Text(store.noSetupText ?? "").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .card(fill: Palette.well)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(setups) { setup in
+                            row(setup)
+                            if setup.id != setups.last?.id { Divided() }
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+                    .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(Palette.hairline))
+                }
+            } else {
+                Spinner(size: 11)
+            }
+        }
+    }
+
+    private func row(_ setup: MachineSetupRow) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(setup.facts, id: \.label) { fact in
+                    KeyValueRow(key: fact.label, value: fact.value, mono: false)
+                }
+                KeyValueRow(key: "Template", value: setup.template, mono: false)
+                if let note = setup.note { KeyValueRow(key: "Note", value: note, mono: false) }
+                Text(setup.currentText).font(Typeface.caption).foregroundStyle(setup.current ? Palette.secondary : Palette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(setup.title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(2)
+                    MonoLabel("Declared by \(setup.by)\(setup.at.map { " · \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "")")
+                }
+                Spacer(minLength: 8)
+                if !setup.current { StatusPill(text: "NOT CURRENT", tone: .warning) }
+                CommandButton("Declare from this…", systemImage: "doc.on.doc", key: "job-record") {
+                    sheet = .setup(machine: setup.machine, from: setup.id)
+                }
+                .buttonStyle(GhostButtonStyle(compact: true))
+                .fixedSize()
+                .help("A new setup filled from this one; a changed setup is declared under a new id")
+            }
+        }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
 }

@@ -13,6 +13,8 @@ struct EditorFields: View {
     let words: JobEditorWords
     @Binding var values: [String: String]
     let findings: (String) -> [String]
+    /// What a field's action button does; nil where the form offers none.
+    var onAction: ((JobEditorAction) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -32,7 +34,8 @@ struct EditorFields: View {
     }
 
     private func fieldView(_ field: JobEditorField, inRow: Bool) -> EditorField {
-        EditorField(field: field, words: words, text: binding(field.key), problems: findings(field.key), inRow: inRow)
+        EditorField(field: field, words: words, text: binding(field.key), problems: findings(field.key), inRow: inRow,
+                    onAction: onAction)
     }
 
     private func binding(_ key: String) -> Binding<String> {
@@ -46,6 +49,7 @@ struct EditorField: View {
     @Binding var text: String
     let problems: [String]
     let inRow: Bool
+    var onAction: ((JobEditorAction) -> Void)? = nil
     /// Wide enough for a row field's label with its unit and the hub's optional mark on one line.
     static let rowWidth: CGFloat = 196
 
@@ -79,22 +83,46 @@ struct EditorField: View {
                         Text(detail).font(Typeface.caption).foregroundStyle(Palette.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    // Left on "Choose…", the hub reads its fill: shown with where it comes from.
+                    if text.isEmpty, let fill = field.fill {
+                        let title = field.choices.first(where: { $0.value == fill.value })?.title ?? fill.value
+                        Text("\(title) · \(fill.from)").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             default:
                 LabeledField(label: label) {
-                    TextField("", text: $text)
+                    TextField("", text: $text, prompt: field.fill.map { Text($0.value) })
                         .fieldStyle()
                         .font(field.kind == "text" ? Typeface.ui(12.5) : Typeface.mono(12))
                         .overlay(RoundedRectangle(cornerRadius: max(Metric.smallRadius - 1, 0), style: .continuous)
                             .strokeBorder(problems.isEmpty ? Color.clear : Palette.warning, lineWidth: 1))
                         .frame(maxWidth: inRow ? Self.rowWidth : (field.kind == "text" ? 360 : 180), alignment: .leading)
+                    // Left blank, the hub reads its fill, shown in the field: where it comes from.
+                    if text.isEmpty, let fill = field.fill {
+                        Text(fill.from).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+            }
+            ForEach(field.facts, id: \.label) { fact in
+                Text("\(fact.label): \(fact.value)").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let help = field.help {
                 Text(help).font(Typeface.caption).foregroundStyle(Palette.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             EditorProblems(problems: problems)
+            if let action = field.action, let onAction {
+                Button {
+                    onAction(action)
+                } label: {
+                    Label(action.title, systemImage: "plus.square.on.square")
+                }
+                .buttonStyle(GhostButtonStyle(compact: true))
+                .fixedSize()
+            }
         }
         .frame(maxWidth: inRow ? Self.rowWidth : nil, alignment: .leading)
     }

@@ -6,6 +6,31 @@ import SwiftUI
 // Record sends the draft to `lsh job draft --record`, which imports exactly the job file the hub
 // composed, through `job import` and its own checks. The app checks nothing and decides nothing.
 
+/// A sheet the editor opens on top of itself from a field's action: a machine setup of the machine
+/// the hub names, or stock or a fixture under an id the person types. Each declares in the shop with
+/// the same command and checks as from the Tools and Gate pages; the editor then asks the hub again.
+enum JobEditorActionSheet: Identifiable {
+    case setup(machine: String?)
+    case record(JobSheet)
+
+    var id: String {
+        switch self {
+        case .setup(let machine): "setup:\(machine ?? "")"
+        case .record(let sheet): sheet.id
+        }
+    }
+
+    /// The sheet for an action the hub offers; nil for a kind this app does not know.
+    init?(_ action: JobEditorAction) {
+        switch JobEditorActionTarget(action) {
+        case .setup(let machine): self = .setup(machine: machine)
+        case .stock: self = .record(.newStock)
+        case .fixture: self = .record(.newFixture)
+        case nil: return nil
+        }
+    }
+}
+
 /// Where the editor starts: an empty draft, or a draft the hub fills from a stored job version.
 enum JobEditorStart: Identifiable, Equatable {
     case new
@@ -37,6 +62,7 @@ struct JobEditorSheet: View {
     @State private var recording = false
     @State private var recordFailure: Banner?
     @State private var jump: String?
+    @State private var actionSheet: JobEditorActionSheet?
 
     /// What a check asks about: the draft, and the workspace and shop as they are now, so a change
     /// in the hub made elsewhere asks again.
@@ -66,6 +92,17 @@ struct JobEditorSheet: View {
         .interactiveDismissDisabled(recording)
         .task { await load() }
         .task(id: CheckKey(draft: draft, seqs: seqs)) { await check() }
+        // Declared in the shop on top of the editor: the shop's log moves, so the editor asks again.
+        .sheet(item: $actionSheet) { sheet in
+            switch sheet {
+            case .setup(let machine): MachineSetupSheet(machine: machine).environmentObject(store)
+            case .record(let record): JobSheetView(sheet: record).environmentObject(store)
+            }
+        }
+    }
+
+    private func open(_ action: JobEditorAction) {
+        actionSheet = JobEditorActionSheet(action)
     }
 
     /// The answer's summary is shown only while it is for the draft as it stands.
@@ -172,7 +209,7 @@ struct JobEditorSheet: View {
                 if !section.fields.isEmpty {
                     EditorFields(fields: section.fields, words: answer.words, values: valuesBinding(), findings: { key in
                         answer.findings(section.key, field: key)
-                    })
+                    }, onAction: open)
                 }
                 if let list = section.list {
                     listView(section, list: list, answer: answer)
@@ -215,7 +252,7 @@ struct JobEditorSheet: View {
                     }
                     if let placed {
                         EditorFields(fields: placed.form.fields, words: answer.words, values: itemBinding(section.key, id: item.id),
-                                     findings: { key in answer.findings(section.key, item: placed.index, field: key) })
+                                     findings: { key in answer.findings(section.key, item: placed.index, field: key) }, onAction: open)
                         if let rows = placed.form.rows {
                             EditorRows(rows: rows, values: rowsBinding(section.key, id: item.id),
                                        problems: answer.findings(section.key, item: placed.index, field: "rows"))
