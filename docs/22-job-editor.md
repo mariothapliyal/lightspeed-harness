@@ -103,13 +103,21 @@ On branch `feat/job-editor`, not merged:
 - The Mac app: `macos/App/JobEditor.swift` (the editor sheet), New job… on the Jobs page, New version… on a job's page, the client calls in `macos/Harness.swift`, the models in `macos/HarnessModels.swift` and the store calls in `macos/App/JobStore.swift`. The sheet draws every section, field, choice and row from the hub's answer and asks the hub again 0.35 s after each change. Record is enabled only for the draft the hub last answered ready.
 - Smoke test steps in `macos/HarnessSmokeTest.swift`, against the packaged `lsh`: how the app reads the answer; the empty draft; a draft from nothing whose setup the hub asks for; a refused Record that writes nothing; the draft made ready, recorded, refused the second time and run clean; and the next version filled from the stored one and recorded.
 
-## What was looked at on screen
-
-See [screens reviewed](#screens-reviewed) below; it lists exactly which screens were opened and which were not.
-
 ## Screens reviewed
 
-Not yet reviewed.
+Looked at on 2026-12-14, in a separately signed test copy of the app (bundle id `com.lightspeedmetal.harness.test`; nothing under `/Applications` was touched), on a copy of the workspace the smoke test leaves behind: machine `mill-1`, tool `em10-a` in T1, stock `stock-al6061-40x30x12`, fixtures `vise-jaw-front` and `vise-jaw-rear`, part `plate`, the sample job and job `job-plate-editor`. **No real button was clicked and no field was typed into by hand.** The computer-use tool did not connect in this session. The test copy was given a scratch hook, never committed, that draws the editor sheet and the main window offscreen (`cacheDisplay`), fills the draft, scrolls to a section and, for the Record screens, calls the sheet's own record action. The screenshots are under `.claude/review/job-editor/` in the worktree and are not committed. Each is in Studio light and dark (`-studio-light.png` and `-studio-dark.png`).
+
+- The empty new job: `editor-new-empty`. Every section with its count of problems, each problem under its field, Record off.
+- Each section filled, from nothing, ready to record: `editor-filled-job` (job, and the machine setup with its facts), `editor-filled-work_offset`, `editor-filled-stock`, `editor-filled-target`, `editor-filled-fixtures`, `editor-filled-tools` (with a structural section row) and `editor-filled-operations` (a face and a drill operation).
+- A draft with problems shown against their fields: `editor-findings-top` (a number typed with a comma), `editor-findings-stock` (a grid over the cap), `editor-findings-tools` (an assembly and a station used twice) and `editor-findings-operations` (no spindle speed).
+- A refused Record: `editor-refused-record`. The draft was ready; the same job file was then recorded from outside the sheet, and Record was pressed. The refusal shows in the sheet in the hub's words, and the sheet asks the hub again, so Record turns off and the job field shows "nothing has changed".
+- A recorded job: `editor-before-record` (the ready draft) and `job-recorded` (the job's page after Record, with the new version latest).
+- The Jobs page with Import job… and New job…: `jobs-page`.
+- New version of an existing job: `editor-new-version` (the note naming the version it was filled from, and "nothing has changed" until something changes) and `editor-new-version-operations`.
+
+Fixed after looking: "1 revisions" now reads "1 revision"; a refused Record left "Ready to record" and Record on, and now asks the hub again; the Young's modulus column heading was cut off and now fits; each fixture's title names its record. `editor-filled-fixtures` was drawn again after the title change.
+
+Not seen: the editor at the smallest window size; a sheet opened by the real New job and New version buttons (the buttons themselves were seen, in `jobs-page` and `job-recorded`); the success banner after Record (it had gone by the time the page was drawn); the other five themes; a pocket or contour operation; a round bar stock refusal on screen (it is covered by a test); typing in a field and the re-check after it.
 
 ## Not built
 
