@@ -3582,7 +3582,6 @@ struct JobEditorRows: Sendable, Equatable {
 struct JobEditorItemForm: Sendable, Equatable {
     let title: String
     let fields: [JobEditorField]
-    let facts: [JobEditorFact]
     let rows: JobEditorRows?
 }
 
@@ -3620,7 +3619,6 @@ struct JobEditorSection: Sendable, Equatable, Identifiable {
                 items: (form["items"]?.array ?? []).map { item in
                     JobEditorItemForm(title: item["title"]?.string ?? "",
                                       fields: (item["fields"]?.array ?? []).compactMap(JobEditorField.init(json:)),
-                                      facts: JobEditorFact.list(item["facts"]),
                                       rows: JobEditorRows(json: item["rows"]))
                 })
         } else {
@@ -3669,8 +3667,15 @@ struct JobEditorAnswer: Sendable, Equatable {
     let readyText: String
     let compiled: Bool?
     let recordTitle: String
-    let job: String?
-    let version: String?
+    /// Where a finding is shown: its section, item and field (nil for one that names no field).
+    private struct Place: Hashable, Sendable {
+        let section: String
+        let item: Int?
+        let field: String?
+    }
+    /// The findings' texts by where each is shown, in the hub's order, read once per answer.
+    private let placed: [Place: [String]]
+    private let counts: [String: Int]
 
     init(reply: Reply) {
         let meta = reply.metadata
@@ -3678,42 +3683,56 @@ struct JobEditorAnswer: Sendable, Equatable {
         words = JobEditorWords(json: meta["words"])
         draft = JobEditorDraft(json: meta["draft"])
         sections = (meta["sections"]?.array ?? []).compactMap(JobEditorSection.init(json:))
-        findings = (meta["findings"]?.array ?? []).compactMap { finding in
+        let findings: [JobEditorFinding] = (meta["findings"]?.array ?? []).compactMap { finding in
             guard let section = finding["section"]?.string, let text = finding["text"]?.string else { return nil }
             return JobEditorFinding(section: section, item: finding["item"]?.int, field: finding["field"]?.string, text: text)
         }
+        self.findings = findings
         notes = meta["notes"]?.strings ?? []
         ready = meta["ready"]?.bool ?? false
         readyText = meta["ready_text"]?.string ?? reply.summary
         compiled = meta["compiled"]?.bool
         recordTitle = meta["record_title"]?.string ?? ""
-        job = meta["job"]?.string
-        version = meta["version"]?.string
+        var placed: [Place: [String]] = [:]
+        var counts: [String: Int] = [:]
+        for finding in findings {
+            placed[Place(section: finding.section, item: finding.item, field: finding.field), default: []].append(finding.text)
+            counts[finding.section, default: 0] += 1
+        }
+        self.placed = placed
+        self.counts = counts
     }
 
     /// The problems shown against one field.
     func findings(_ section: String, item: Int? = nil, field: String) -> [String] {
-        findings.filter { $0.section == section && $0.item == item && $0.field == field }.map(\.text)
+        placed[Place(section: section, item: item, field: field)] ?? []
     }
 
     /// The problems of a section or an item that name no field.
     func general(_ section: String, item: Int? = nil) -> [String] {
-        findings.filter { $0.section == section && $0.item == item && $0.field == nil }.map(\.text)
+        placed[Place(section: section, item: item, field: nil)] ?? []
     }
 
     /// Every problem in a section, its items included.
     func count(_ section: String) -> Int {
-        findings.filter { $0.section == section }.count
+        counts[section] ?? 0
     }
 
     /// The hub's form for one item of a list section, and its place in the draft the hub answered,
     /// found by the item's identity: after an item is removed or added, the others keep their own
     /// form and problems until the hub answers again. Nil for an item the hub has not read yet.
     func itemForm(_ section: String, id: UUID, answered: JobEditorDraft?) -> (index: Int, form: JobEditorItemForm)? {
-        guard let index = answered?.items(section).firstIndex(where: { $0.id == id }),
-              let forms = sections.first(where: { $0.key == section })?.list?.items,
-              index < forms.count else { return nil }
-        return (index, forms[index])
+        itemForms(section, answered: answered)[id]
+    }
+
+    /// The same for every item of a list section at once, by the item's identity.
+    func itemForms(_ section: String, answered: JobEditorDraft?) -> [UUID: (index: Int, form: JobEditorItemForm)] {
+        guard let forms = sections.first(where: { $0.key == section })?.list?.items else { return [:] }
+        var out: [UUID: (index: Int, form: JobEditorItemForm)] = [:]
+        for (index, item) in (answered?.items(section) ?? []).enumerated() where index < forms.count {
+            out[item.id] = (index, forms[index])
+        }
+        return out
     }
 }
 
@@ -3738,7 +3757,11 @@ struct JobEditorCheck: Sendable, Equatable {
     }
 
     func recordable(_ answer: JobEditorAnswer?, draft: JobEditorDraft?, seqs: [Int], checking: Bool, failed: Bool) -> Bool {
-        guard let answer, answer.ready else { return false }
-        return current(draft, seqs: seqs) && !checking && !failed
+        recordable(answer, shown: showsAnswer(draft, seqs: seqs, failed: failed), checking: checking)
+    }
+
+    /// The same, given whether the answer is shown as the hub's word on the draft as it stands.
+    func recordable(_ answer: JobEditorAnswer?, shown: Bool, checking: Bool) -> Bool {
+        answer?.ready == true && shown && !checking
     }
 }

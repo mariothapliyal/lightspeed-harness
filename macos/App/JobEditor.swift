@@ -48,8 +48,10 @@ struct JobEditorSheet: View {
     private var seqs: [Int] { [store.state.seq, store.shopState.seq] }
 
     var body: some View {
+        // Read once per drawing: it compares the whole draft with the one the answer is for.
+        let answerShown = shown.showsAnswer(draft, seqs: seqs, failed: failure != nil)
         VStack(spacing: 0) {
-            header
+            header(answerShown: answerShown)
             Divided()
             HStack(spacing: 0) {
                 navigation
@@ -57,7 +59,7 @@ struct JobEditorSheet: View {
                 content
             }
             Divided()
-            footer
+            footer(answerShown: answerShown)
         }
         .frame(minWidth: 940, idealWidth: 1080, maxWidth: 1240, minHeight: 600, idealHeight: 800)
         .background(Palette.canvas)
@@ -66,7 +68,8 @@ struct JobEditorSheet: View {
         .task(id: CheckKey(draft: draft, seqs: seqs)) { await check() }
     }
 
-    private var header: some View {
+    /// The answer's summary is shown only while it is for the draft as it stands.
+    private func header(answerShown: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(answer?.words.title ?? "").font(Typeface.title).foregroundStyle(Palette.text)
@@ -181,6 +184,7 @@ struct JobEditorSheet: View {
 
     private func listView(_ section: JobEditorSection, list: JobEditorList, answer: JobEditorAnswer) -> some View {
         let items = draft?.items(section.key) ?? []
+        let forms = answer.itemForms(section.key, answered: shown.answered)
         return VStack(alignment: .leading, spacing: 12) {
             if items.isEmpty {
                 Text(list.empty).font(Typeface.caption).foregroundStyle(Palette.secondary)
@@ -188,7 +192,7 @@ struct JobEditorSheet: View {
             ForEach(items) { item in
                 // The form and problems the hub gave this item, found by the item itself, not by
                 // where it now sits in the list.
-                let placed = answer.itemForm(section.key, id: item.id, answered: shown.answered)
+                let placed = forms[item.id]
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         if let placed {
@@ -235,7 +239,9 @@ struct JobEditorSheet: View {
 
     // MARK: Footer
 
-    private var footer: some View {
+    /// The ready words are shown, and Record offered, only for the draft the hub has answered, as it
+    /// stands now.
+    private func footer(answerShown: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             if let recordFailure { JobRefusal(banner: recordFailure) }
             // A failed check: the answer above is for an earlier draft, so its ready words are not shown.
@@ -260,19 +266,11 @@ struct JobEditorSheet: View {
                     BusyLabel(title: answer?.recordTitle ?? "", systemImage: "square.and.arrow.down", busy: recording)
                 }
                 .buttonStyle(AccentButtonStyle())
-                .disabled(!recordable || recording)
+                .disabled(!shown.recordable(answer, shown: answerShown, checking: checking) || recording)
             }
         }
         .padding(.horizontal, 22).padding(.vertical, 14)
         .background(Palette.card)
-    }
-
-    /// The answer's summary and ready words are shown only while they are for the draft as it stands.
-    private var answerShown: Bool { shown.showsAnswer(draft, seqs: seqs, failed: failure != nil) }
-
-    /// Record is offered only for the draft the hub has answered "ready" for, as it stands now.
-    private var recordable: Bool {
-        shown.recordable(answer, draft: draft, seqs: seqs, checking: checking, failed: failure != nil)
     }
 
     // MARK: Talking to the hub
@@ -352,35 +350,35 @@ struct JobEditorSheet: View {
     }
 
     private func itemBinding(_ section: String, id: UUID) -> Binding<[String: String]> {
-        Binding(get: {
-            draft?.items(section).first { $0.id == id }?.values ?? [:]
-        }, set: { values in
-            guard var items = draft?.items(section), let index = items.firstIndex(where: { $0.id == id }) else { return }
-            items[index].values = values
-            draft?.setItems(section, items)
-        })
+        Binding(get: { item(section, id)?.values ?? [:] }, set: { setItem(section, id, \.values, $0) })
     }
 
     private func rowsBinding(_ section: String, id: UUID) -> Binding<[[String]]> {
-        Binding(get: {
-            draft?.items(section).first { $0.id == id }?.rows ?? []
-        }, set: { rows in
-            guard var items = draft?.items(section), let index = items.firstIndex(where: { $0.id == id }) else { return }
-            items[index].rows = rows
-            draft?.setItems(section, items)
-        })
+        Binding(get: { item(section, id)?.rows ?? [] }, set: { setItem(section, id, \.rows, $0) })
+    }
+
+    private func item(_ section: String, _ id: UUID) -> JobEditorItem? {
+        draft?.items(section).first { $0.id == id }
+    }
+
+    /// Changes one part of one item in place, on every keystroke in it.
+    private func setItem<T>(_ section: String, _ id: UUID, _ part: WritableKeyPath<JobEditorItem, T>, _ value: T) {
+        guard let index = draft?.lists[section]?.firstIndex(where: { $0.id == id }) else { return }
+        draft?.lists[section]?[index][keyPath: part] = value
+    }
+
+    private func editItems(_ section: String, _ change: (inout [JobEditorItem]) -> Void) {
+        guard var items = draft?.items(section) else { return }
+        change(&items)
+        draft?.setItems(section, items)
     }
 
     private func addItem(_ section: String) {
-        guard var items = draft?.items(section) else { return }
-        items.append(JobEditorItem())
-        draft?.setItems(section, items)
+        editItems(section) { $0.append(JobEditorItem()) }
     }
 
     private func removeItem(_ section: String, id: UUID) {
-        guard var items = draft?.items(section) else { return }
-        items.removeAll { $0.id == id }
-        draft?.setItems(section, items)
+        editItems(section) { $0.removeAll { $0.id == id } }
     }
 }
 
@@ -401,18 +399,18 @@ private struct EditorFields: View {
                     VStack(alignment: .leading, spacing: 6) {
                         MonoLabel(row, color: Palette.secondary)
                         HStack(alignment: .top, spacing: 10) {
-                            ForEach(group.fields, id: \.key) { field in
-                                EditorField(field: field, words: words, text: binding(field.key), problems: findings(field.key), inRow: true)
-                            }
+                            ForEach(group.fields, id: \.key) { field in fieldView(field, inRow: true) }
                         }
                     }
                 } else {
-                    ForEach(group.fields, id: \.key) { field in
-                        EditorField(field: field, words: words, text: binding(field.key), problems: findings(field.key), inRow: false)
-                    }
+                    ForEach(group.fields, id: \.key) { field in fieldView(field, inRow: false) }
                 }
             }
         }
+    }
+
+    private func fieldView(_ field: JobEditorField, inRow: Bool) -> EditorField {
+        EditorField(field: field, words: words, text: binding(field.key), problems: findings(field.key), inRow: inRow)
     }
 
     private func binding(_ key: String) -> Binding<String> {
@@ -445,28 +443,30 @@ private struct EditorField: View {
                 }
                 .toggleStyle(.checkbox)
             case "choice":
-                MonoLabel(label)
-                Picker("", selection: $text) {
-                    Text(words.choose).tag("")
-                    if !text.isEmpty && !field.choices.contains(where: { $0.value == text }) {
-                        Text(text).tag(text)
+                LabeledField(label: label) {
+                    Picker("", selection: $text) {
+                        Text(words.choose).tag("")
+                        if !text.isEmpty && !field.choices.contains(where: { $0.value == text }) {
+                            Text(text).tag(text)
+                        }
+                        ForEach(field.choices, id: \.value) { choice in Text(choice.title).tag(choice.value) }
                     }
-                    ForEach(field.choices, id: \.value) { choice in Text(choice.title).tag(choice.value) }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 460, alignment: .leading)
-                if let detail = field.choices.first(where: { $0.value == text })?.detail {
-                    Text(detail).font(Typeface.caption).foregroundStyle(Palette.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .labelsHidden()
+                    .frame(maxWidth: 460, alignment: .leading)
+                    if let detail = field.choices.first(where: { $0.value == text })?.detail {
+                        Text(detail).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             default:
-                MonoLabel(label)
-                TextField("", text: $text)
-                    .fieldStyle()
-                    .font(field.kind == "text" ? Typeface.ui(12.5) : Typeface.mono(12))
-                    .overlay(RoundedRectangle(cornerRadius: max(Metric.smallRadius - 1, 0), style: .continuous)
-                        .strokeBorder(problems.isEmpty ? Color.clear : Palette.warning, lineWidth: 1))
-                    .frame(maxWidth: inRow ? Self.rowWidth : (field.kind == "text" ? 360 : 180), alignment: .leading)
+                LabeledField(label: label) {
+                    TextField("", text: $text)
+                        .fieldStyle()
+                        .font(field.kind == "text" ? Typeface.ui(12.5) : Typeface.mono(12))
+                        .overlay(RoundedRectangle(cornerRadius: max(Metric.smallRadius - 1, 0), style: .continuous)
+                            .strokeBorder(problems.isEmpty ? Color.clear : Palette.warning, lineWidth: 1))
+                        .frame(maxWidth: inRow ? Self.rowWidth : (field.kind == "text" ? 360 : 180), alignment: .leading)
+                }
             }
             if let help = field.help {
                 Text(help).font(Typeface.caption).foregroundStyle(Palette.tertiary)
