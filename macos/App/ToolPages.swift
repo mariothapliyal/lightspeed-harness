@@ -267,41 +267,57 @@ private struct ToolListTab: View {
         }
     }
 
-    private var columns: [Column] {
-        [Column(title: "Station", width: 58), Column(title: "Tool"), Column(title: "Cutter", width: 130),
-         Column(title: "Holder", width: 130), Column(title: "Stick-out", width: 74, alignment: .trailing),
-         Column(title: "Gauge · meas / decl", width: 140, alignment: .trailing),
-         Column(title: "Status", width: 104, alignment: .trailing), Column(title: "Usable", width: 112, alignment: .trailing)]
+    /// The narrow table puts the cutter and holder under the tool, so the page fits the smallest
+    /// window (1080 points wide) without cutting off either edge.
+    private func columns(narrow: Bool) -> [Column] {
+        [Column(title: "Station", width: 58), Column(title: narrow ? "Tool · cutter · holder" : "Tool")]
+            + (narrow ? [] : [Column(title: "Cutter", width: 130), Column(title: "Holder", width: 130)])
+            + [Column(title: "Stick-out", width: 74, alignment: .trailing),
+               Column(title: "Gauge · meas / decl", width: 140, alignment: .trailing),
+               Column(title: "Status", width: 104, alignment: .trailing), Column(title: "Usable", width: 112, alignment: .trailing)]
     }
 
     private func table(_ tools: [ToolRow]) -> some View {
+        // The wide table when the tool column keeps room for its name; else the narrow one.
+        ViewThatFits(in: .horizontal) {
+            table(tools, narrow: false)
+            table(tools, narrow: true)
+        }
+    }
+
+    private func table(_ tools: [ToolRow], narrow: Bool) -> some View {
         VStack(spacing: 0) {
-            TableHeader(columns: columns)
+            TableHeader(columns: columns(narrow: narrow))
             Divided()
             ForEach(tools) { tool in
-                row(tool)
+                row(tool, narrow: narrow)
                 if tool.id != tools.last?.id { Divided() }
             }
         }
         .card(padding: 0)
     }
 
-    private func row(_ tool: ToolRow) -> some View {
+    private func row(_ tool: ToolRow, narrow: Bool) -> some View {
         Button { store.route = .tool(tool.id) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 12) {
                     Text(tool.station.map { "T\($0)" } ?? "—").font(Typeface.mono(12, .semibold)).frame(width: 58, alignment: .leading)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(tool.id).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(1)
-                        MonoLabel("\(tool.cutter) · serial \(tool.serial)")
+                        MonoLabel("\(tool.cutter) · serial \(tool.serial)").lineLimit(1)
+                        if narrow {
+                            MonoLabel("\(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)) · \(tool.holder) \(tool.interface)").lineLimit(1)
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)).lineLimit(1).frame(width: 130, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(tool.holder).lineLimit(1)
-                        MonoLabel(tool.interface)
+                    .frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
+                    if !narrow {
+                        Text(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)).lineLimit(1).frame(width: 130, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(tool.holder).lineLimit(1)
+                            MonoLabel(tool.interface)
+                        }
+                        .frame(width: 130, alignment: .leading)
                     }
-                    .frame(width: 130, alignment: .leading)
                     Text(Format.mm(tool.stickOut)).frame(width: 74, alignment: .trailing)
                     HStack(spacing: 4) {
                         Text(tool.measuredGauge.map(Format.mm) ?? "not measured")
