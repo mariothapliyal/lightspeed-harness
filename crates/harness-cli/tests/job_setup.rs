@@ -273,6 +273,27 @@ fn the_sample_setup_typed_in_declares_the_sample_jobs_machine_fields() {
         .unwrap()
         .contains("Setup mill-1-setup-1 is already declared; a changed setup needs a new id."));
     assert_eq!(lsh.shop_seq(), before);
+    // A draft from the declared setup leaves the id and version to their
+    // fills, so the copy is a new setup and a new profile version.
+    let from = lsh.ok("shop", &["job", "setup-form", "--from", "mill-1-setup-1"]);
+    let meta = &from["metadata"];
+    assert_eq!(
+        meta["notes"],
+        json!(["Filled from setup mill-1-setup-1. A changed setup is declared under a new id."])
+    );
+    assert_eq!(meta["draft"]["from"], "mill-1-setup-1");
+    assert_eq!(meta["draft"]["values"]["x_rate"], "6000");
+    assert_eq!(meta["draft"]["nose"], json!([["0", "24"], ["20", "24"]]));
+    assert!(meta["draft"]["values"]
+        .get("setup_id")
+        .is_none_or(|v| v == ""));
+    assert!(meta["draft"]["values"]
+        .get("profile_version")
+        .is_none_or(|v| v == ""));
+    assert_eq!(meta["ready"], true, "{from:#}");
+    assert_ne!(meta["declare"]["spec"]["machine_profile_version"], "1.0.0");
+    let (code, _) = lsh.run("shop", &["job", "setup-form", "--from", "no-such-setup"]);
+    assert_eq!(code, 1);
     // A new id with the same values is allowed: they mean the same.
     draft["values"]["setup_id"] = json!("mill-1-setup-2");
     let (code, second) = lsh.declare_setup(&draft);
