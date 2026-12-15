@@ -374,15 +374,28 @@ struct WorkspaceState: Sendable, Equatable {
     let products: ProductsModel
     /// The newest evidence id for each revision and check, built once when the state is read.
     private let latestByCheck: [String: String]
+    private let partsByID: [String: PartRecord]
+    private let evidenceByRevision: [String: [EvidenceRecord]]
+    private let requirementsByPart: [String: [RequirementRecord]]
+    private let questionsByPart: [String: [QuestionRecord]]
+    private let quotesByPart: [String: [QuoteRecord]]
 
     static let empty = WorkspaceState(json: .object([:]))
 
     init(json: JSON) {
         seq = json["seq"]?.int ?? 0
         products = ProductsModel(json: json["products"] ?? .null)
-        parts = (json["parts"]?.object ?? [:]).map { id, value in
+        let sortedParts = (json["parts"]?.object ?? [:]).map { id, value in
             PartRecord(id: id, name: value["name"]?.string ?? id, revisions: value["revisions"]?.strings ?? [])
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        parts = sortedParts
+        var partIndex: [String: PartRecord] = Dictionary(minimumCapacity: sortedParts.count)
+        var revisionToPart: [String: String] = [:]
+        for part in sortedParts {
+            partIndex[part.id] = part
+            for revID in part.revisions { revisionToPart[revID] = part.id }
+        }
+        partsByID = partIndex
         revisions = (json["revisions"]?.object ?? [:]).reduce(into: [:]) { result, entry in
             result[entry.key] = RevisionRecord(id: entry.key, json: entry.value)
         }
@@ -392,7 +405,7 @@ struct WorkspaceState: Sendable, Equatable {
                 mediaType: entry.value["media_type"]?.string ?? "", size: entry.value["size"]?.int ?? 0
             )
         }
-        evidence = (json["evidence"]?.object ?? [:]).reduce(into: [:]) { result, entry in
+        let evidenceMap: [String: EvidenceRecord] = (json["evidence"]?.object ?? [:]).reduce(into: [:]) { result, entry in
             let value = entry.value
             result[entry.key] = EvidenceRecord(
                 id: entry.key, revision: value["revision"]?.string ?? "", check: value["check"]?.string ?? "",
@@ -400,28 +413,49 @@ struct WorkspaceState: Sendable, Equatable {
                 report: value["report"]?.string, features: value["features"]?.strings ?? []
             )
         }
-        evidenceOrder = json["evidence_order"]?.strings ?? []
+        evidence = evidenceMap
+        let order = json["evidence_order"]?.strings ?? []
+        evidenceOrder = order
         var latest: [String: String] = [:]
-        for id in evidenceOrder {
-            if let record = evidence[id] { latest["\(record.revision)\n\(record.check)"] = id }
+        for id in order {
+            if let record = evidenceMap[id] { latest["\(record.revision)\n\(record.check)"] = id }
         }
         latestByCheck = latest
-        requirements = (json["requirements"]?.object ?? [:])
+        var evByRev: [String: [EvidenceRecord]] = [:]
+        for id in order.reversed() {
+            if let record = evidenceMap[id] {
+                evByRev[record.revision, default: []].append(record)
+            }
+        }
+        evidenceByRevision = evByRev
+        let sortedRequirements = (json["requirements"]?.object ?? [:])
             .map { RequirementRecord(id: $0.key, json: $0.value) }
             .sorted { $0.id < $1.id }
-        questions = (json["questions"]?.object ?? [:])
+        requirements = sortedRequirements
+        requirementsByPart = Dictionary(grouping: sortedRequirements, by: \.part)
+        let sortedQuestions = (json["questions"]?.object ?? [:])
             .map { QuestionRecord(id: $0.key, json: $0.value) }
             .sorted { $0.id < $1.id }
-        quotes = (json["quotes"]?.object ?? [:])
+        questions = sortedQuestions
+        questionsByPart = Dictionary(grouping: sortedQuestions, by: \.part)
+        let sortedQuotes = (json["quotes"]?.object ?? [:])
             .map { QuoteRecord(id: $0.key, json: $0.value) }
             .sorted { ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast) }
+        quotes = sortedQuotes
+        var quotesMap: [String: [QuoteRecord]] = [:]
+        for quote in sortedQuotes {
+            if let partID = revisionToPart[quote.revision] {
+                quotesMap[partID, default: []].append(quote)
+            }
+        }
+        quotesByPart = quotesMap
         experiments = json["research"]?["experiments"] ?? .object([:])
         practices = json["research"]?["practices"] ?? .object([:])
         machineProfiles = json["machine_profiles"]?.object?.compactMapValues(\.string) ?? [:]
         priceBook = json["price_book"]?.string
     }
 
-    func part(_ id: String) -> PartRecord? { parts.first { $0.id == id } }
+    func part(_ id: String) -> PartRecord? { partsByID[id] }
 
     func latestRevision(of part: PartRecord) -> RevisionRecord? {
         part.revisions.last.flatMap { revisions[$0] }
@@ -442,7 +476,7 @@ struct WorkspaceState: Sendable, Equatable {
     }
 
     func evidence(for revision: String) -> [EvidenceRecord] {
-        evidenceOrder.reversed().compactMap { evidence[$0] }.filter { $0.revision == revision }
+        evidenceByRevision[revision] ?? []
     }
 
     /// The newest record of each check kind for a revision, newest first. Older runs are superseded.
@@ -451,10 +485,13 @@ struct WorkspaceState: Sendable, Equatable {
         return evidence(for: revision).filter { seen.insert($0.check).inserted }
     }
 
-    func requirements(for part: String) -> [RequirementRecord] { requirements.filter { $0.part == part } }
-    func questions(for part: String) -> [QuestionRecord] { questions.filter { $0.part == part } }
+    func requirements(for part: String) -> [RequirementRecord] { requirementsByPart[part] ?? [] }
+    func questions(for part: String) -> [QuestionRecord] { questionsByPart[part] ?? [] }
 
     func quotes(for part: PartRecord) -> [QuoteRecord] {
+        if let indexed = partsByID[part.id], indexed.revisions == part.revisions {
+            return quotesByPart[part.id] ?? []
+        }
         let ids = Set(part.revisions)
         return quotes.filter { ids.contains($0.revision) }
     }
@@ -646,19 +683,34 @@ struct Characteristic: Identifiable, Sendable {
     /// Builds the rows from the inspection, the part's requirements and the latest check outcomes.
     /// A feature gets one row per requirement on it, or one reference row when it has none.
     static func rows(inspection: InspectionReport, requirements: [RequirementRecord], outcomes: [JSON]) -> [Characteristic] {
+        var diameterByFeature: [String: [RequirementRecord]] = [:]
+        var lengthByFeature: [String: [RequirementRecord]] = [:]
+        for req in requirements where req.kind == "dimension" {
+            guard let featureID = req.feature else { continue }
+            let measure = req.detail["measure"]?.string ?? "diameter"
+            if measure == "diameter" {
+                diameterByFeature[featureID, default: []].append(req)
+            } else if measure == "length" {
+                lengthByFeature[featureID, default: []].append(req)
+            }
+        }
+        var outcomeByReq: [String: JSON] = Dictionary(minimumCapacity: outcomes.count)
+        for outcome in outcomes {
+            if let reqID = outcome["requirement"]?.string, outcomeByReq[reqID] == nil {
+                outcomeByReq[reqID] = outcome
+            }
+        }
         var rows: [Characteristic] = []
+        rows.reserveCapacity(inspection.features.count * 2 + 3)
         for (index, feature) in inspection.features.enumerated() {
             let number = "\(index + 1)"
-            let diameter = requirements.filter {
-                $0.feature == feature.id && $0.kind == "dimension" && ($0.detail["measure"]?.string ?? "diameter") == "diameter"
-            }
-            rows += group(number, "\(feature.title) ⌀", feature, measured: feature.diameter, requirements: diameter, outcomes: outcomes)
+            let diameter = diameterByFeature[feature.id] ?? []
+            rows += group(number, "\(feature.title) ⌀", feature, measured: feature.diameter,
+                          requirements: diameter, outcomeByReq: outcomeByReq)
             if let length = feature.length {
-                let depth = requirements.filter {
-                    $0.feature == feature.id && $0.kind == "dimension" && $0.detail["measure"]?.string == "length"
-                }
+                let depth = lengthByFeature[feature.id] ?? []
                 rows += group(number, feature.through == true ? "Bore length · through" : "Depth", feature,
-                              measured: length, requirements: depth, outcomes: outcomes, suffix: "-depth")
+                              measured: length, requirements: depth, outcomeByReq: outcomeByReq, suffix: "-depth")
             }
         }
         let size = inspection.size
@@ -676,14 +728,14 @@ struct Characteristic: Identifiable, Sendable {
 
     private static func group(
         _ balloon: String, _ title: String, _ feature: InspectionReport.Feature, measured: Double,
-        requirements: [RequirementRecord], outcomes: [JSON], suffix: String = ""
+        requirements: [RequirementRecord], outcomeByReq: [String: JSON], suffix: String = ""
     ) -> [Characteristic] {
         guard !requirements.isEmpty else {
             return [Characteristic(id: feature.id + suffix, balloon: balloon, title: title, detail: feature.id,
                                    featureID: feature.id, stated: nil, measured: measured, status: .reference)]
         }
         return requirements.map { requirement in
-            let outcome = outcomes.first(where: { $0["requirement"]?.string == requirement.id })
+            let outcome = outcomeByReq[requirement.id]
             var detail = "“\(requirement.sourceText)” · \(requirement.isConfirmed ? "confirmed by \(requirement.confirmedBy ?? "")" : "not confirmed")"
             if requirement.isConfirmed, outcome?["status"]?.string != nil, outcome?["confirmed"]?.bool == false {
                 detail += " · \(checkedEarlier)"
@@ -855,37 +907,67 @@ struct Drawing: Sendable, Equatable {
     }
 
     struct Lines: Sendable, Equatable {
+        let renderID = UUID()
         var polylines: [[CGPoint]] = []
         var bounds = CGRect.null
+
+        static func == (lhs: Lines, rhs: Lines) -> Bool {
+            lhs.polylines == rhs.polylines && lhs.bounds == rhs.bounds
+        }
     }
 
-    private(set) var views: [Lines] = Array(repeating: Lines(), count: 4)
+    private(set) var views: [Lines] = (0..<4).map { _ in Lines() }
 
     var isEmpty: Bool { views.allSatisfy { $0.polylines.isEmpty } }
 
     init(svg data: Data) {
         let text = String(decoding: data, as: UTF8.self)
         let cell: CGFloat = 400
+        var minX: [CGFloat] = [ .infinity, .infinity, .infinity, .infinity ]
+        var minY: [CGFloat] = [ .infinity, .infinity, .infinity, .infinity ]
+        var maxX: [CGFloat] = [ -.infinity, -.infinity, -.infinity, -.infinity ]
+        var maxY: [CGFloat] = [ -.infinity, -.infinity, -.infinity, -.infinity ]
+        var hasPoint = [false, false, false, false]
         var cursor = text.startIndex
         while let start = text.range(of: "points=\"", range: cursor..<text.endIndex),
               let end = text.range(of: "\"", range: start.upperBound..<text.endIndex) {
             cursor = end.upperBound
-            let points = text[start.upperBound..<end.lowerBound].split(separator: " ").compactMap { pair -> CGPoint? in
-                let parts = pair.split(separator: ",")
-                guard parts.count == 2, let x = Double(parts[0]), let y = Double(parts[1]) else { return nil }
-                return CGPoint(x: x, y: y)
+            var points: [CGPoint] = []
+            for pair in text[start.upperBound..<end.lowerBound].split(separator: " ") {
+                guard let comma = pair.firstIndex(of: ",") else { continue }
+                let rest = pair[pair.index(after: comma)...]
+                guard rest.firstIndex(of: ",") == nil,
+                      let x = Double(pair[..<comma]), let y = Double(rest) else { continue }
+                points.append(CGPoint(x: x, y: y))
             }
             guard let first = points.first, points.count > 1 else { continue }
             let column = first.x >= cell ? 1 : 0
             let row = first.y >= cell ? 1 : 0
             let index = row * 2 + column
-            let origin = CGPoint(x: CGFloat(column) * cell, y: CGFloat(row) * cell)
-            let local = points.map { CGPoint(x: $0.x - origin.x, y: $0.y - origin.y) }
+            let ox = CGFloat(column) * cell
+            let oy = CGFloat(row) * cell
+            var local: [CGPoint] = []
+            local.reserveCapacity(points.count)
+            for p in points {
+                local.append(CGPoint(x: p.x - ox, y: p.y - oy))
+            }
             if local.count == 2, local[0] == local[1] { continue }
             views[index].polylines.append(local)
+            hasPoint[index] = true
+            var loX = minX[index], loY = minY[index], hiX = maxX[index], hiY = maxY[index]
             for point in local {
-                views[index].bounds = views[index].bounds.union(CGRect(origin: point, size: .zero))
+                if point.x < loX { loX = point.x }
+                if point.x > hiX { hiX = point.x }
+                if point.y < loY { loY = point.y }
+                if point.y > hiY { hiY = point.y }
             }
+            minX[index] = loX
+            minY[index] = loY
+            maxX[index] = hiX
+            maxY[index] = hiY
+        }
+        for i in 0..<4 where hasPoint[i] {
+            views[i].bounds = CGRect(x: minX[i], y: minY[i], width: maxX[i] - minX[i], height: maxY[i] - minY[i])
         }
     }
 
@@ -1355,6 +1437,69 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         guard let data = try? Data(contentsOf: url) else { return [] }
         return data.split(separator: UInt8(ascii: "\n")).compactMap { LedgerEvent(line: Data($0)) }
     }
+
+    /// Reads only newly appended lines from an append-only `events.jsonl` when the file grew in place,
+    /// falling back to a full read if the file changed, shrank, or had a non-monotonic sequence number.
+    static func readIncremental(from url: URL, cache: LedgerLogCache) -> LedgerLogCache {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let sizeNum = attrs[.size] as? NSNumber else {
+            return LedgerLogCache(url: url)
+        }
+        let fileSize = sizeNum.uint64Value
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        let modTime = attrs[.modificationDate] as? Date
+        if cache.url == url, cache.inode == inode, fileSize == cache.offset, cache.offset > 0, modTime == cache.modTime {
+            return cache
+        }
+        if cache.url == url, cache.inode == inode, fileSize > cache.offset, cache.offset > 0,
+           let handle = try? FileHandle(forReadingFrom: url) {
+            defer { try? handle.close() }
+            if (try? handle.seek(toOffset: cache.offset)) != nil,
+               let tail = try? handle.readToEnd(),
+               !tail.isEmpty,
+               tail.last == UInt8(ascii: "\n") {
+                let added = tail.split(separator: UInt8(ascii: "\n")).compactMap { LedgerEvent(line: Data($0)) }
+                let monotonic = added.first.flatMap { first in cache.events.last.map { first.seq > $0.seq } } ?? true
+                if monotonic {
+                    var next = cache
+                    next.offset = cache.offset + UInt64(tail.count)
+                    next.modTime = modTime
+                    next.events.reserveCapacity(next.events.count + added.count)
+                    for event in added {
+                        next.indexBySeq[event.seq] = next.events.count
+                        next.events.append(event)
+                    }
+                    return next
+                }
+            }
+        }
+        guard let data = try? Data(contentsOf: url) else { return LedgerLogCache(url: url) }
+        let parsed = data.split(separator: UInt8(ascii: "\n")).compactMap { LedgerEvent(line: Data($0)) }
+        var index: [Int: Int] = Dictionary(minimumCapacity: parsed.count)
+        for (i, event) in parsed.enumerated() {
+            index[event.seq] = i
+        }
+        let committedOffset: UInt64 = data.last == UInt8(ascii: "\n") ? UInt64(data.count) : 0
+        return LedgerLogCache(
+            url: url, inode: inode, modTime: modTime, offset: committedOffset,
+            events: parsed, indexBySeq: index
+        )
+    }
+}
+
+/// Cached event log state for O(delta) incremental tail reads and O(1) lookup by sequence number.
+struct LedgerLogCache: Sendable, Equatable {
+    var url: URL?
+    var inode: UInt64?
+    var modTime: Date?
+    var offset: UInt64 = 0
+    var events: [LedgerEvent] = []
+    var indexBySeq: [Int: Int] = [:]
+
+    func event(seq: Int) -> LedgerEvent? {
+        guard let idx = indexBySeq[seq], idx < events.count else { return nil }
+        return events[idx]
+    }
 }
 
 // MARK: - Reads in order
@@ -1591,6 +1736,19 @@ enum Format {
         String(digest.prefix(length))
     }
 
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
+    /// Encodes bytes as lowercase hex in a single allocation without `String(format:)`.
+    static func hexString<S: Sequence>(_ bytes: S) -> String where S.Element == UInt8 {
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.underestimatedCount * 2)
+        for byte in bytes {
+            out.append(hexDigits[Int(byte >> 4)])
+            out.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
     /// The hub's rule for a tenant, actor, product or other name: 1 to 64
     /// characters from a-z, 0-9, - and _. Checked, never rewritten.
     static func isIdentifier(_ text: String) -> Bool {
@@ -1772,13 +1930,23 @@ struct ProductsModel: Sendable, Equatable {
     let heldLevels: [String: String]
     /// Offers approved or rejected, requirements confirmed and assumptions answered, as the state now shows.
     let settledIDs: Set<String>
+    private let productsByID: [String: ProductRecord]
+    private let buildsByProduct: [String: [BuildRecord]]
 
     static let levelOrder = ["concept", "prototype", "pilot", "production"]
 
     init(json: JSON) {
-        products = (json["products"]?.object ?? [:]).map { id, value in
+        let sortedProducts = (json["products"]?.object ?? [:]).map { id, value in
             ProductRecord(id: id, name: value["name"]?.string ?? id, revisions: value["revisions"]?.strings ?? [])
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        products = sortedProducts
+        var prodIndex: [String: ProductRecord] = Dictionary(minimumCapacity: sortedProducts.count)
+        var revToProduct: [String: String] = [:]
+        for product in sortedProducts {
+            prodIndex[product.id] = product
+            for revID in product.revisions { revToProduct[revID] = product.id }
+        }
+        productsByID = prodIndex
         revisions = (json["revisions"]?.object ?? [:]).reduce(into: [:]) { result, entry in
             result[entry.key] = ProductRevisionRecord(
                 id: entry.key, product: entry.value["product"]?.string ?? "",
@@ -1802,7 +1970,7 @@ struct ProductsModel: Sendable, Equatable {
         }
         offerCount = counts
         policy = sourcing["policy"].flatMap { $0.isNull ? nil : $0 }
-        builds = (json["builds"]?["builds"]?.object ?? [:]).map { id, value in
+        let sortedBuilds = (json["builds"]?["builds"]?.object ?? [:]).map { id, value in
             let lines = (value["lines"]?.array ?? []).enumerated().compactMap { index, line -> BuildLineRecord? in
                 guard let item = ItemRef(line["planned"]?["item"]) else { return nil }
                 return BuildLineRecord(
@@ -1818,6 +1986,14 @@ struct ProductsModel: Sendable, Equatable {
                 finished: !(value["finished"]?.isNull ?? true), lines: lines
             )
         }.sorted { ($0.startedAt ?? .distantPast) > ($1.startedAt ?? .distantPast) }
+        builds = sortedBuilds
+        var buildsMap: [String: [BuildRecord]] = [:]
+        for build in sortedBuilds {
+            if let prodID = revToProduct[build.productRevision] {
+                buildsMap[prodID, default: []].append(build)
+            }
+        }
+        buildsByProduct = buildsMap
         var held: [String: String] = [:]
         for pass in json["gates"]?["passes"]?.array ?? [] {
             guard let revision = pass["product_revision"]?.string, let level = pass["level"]?.string else { continue }
@@ -1842,7 +2018,7 @@ struct ProductsModel: Sendable, Equatable {
     /// action is hidden then, though the answer on screen has not yet caught up.
     func isSettled(_ id: String) -> Bool { settledIDs.contains(id) }
 
-    func product(_ id: String) -> ProductRecord? { products.first { $0.id == id } }
+    func product(_ id: String) -> ProductRecord? { productsByID[id] }
 
     /// The highest gate level a product revision holds, if any.
     func heldLevel(of revision: String) -> String? {
@@ -1860,7 +2036,11 @@ struct ProductsModel: Sendable, Equatable {
     }
 
     func builds(of product: ProductRecord) -> [BuildRecord] {
-        builds.filter { product.revisions.contains($0.productRevision) }
+        if let indexed = productsByID[product.id], indexed.revisions == product.revisions {
+            return buildsByProduct[product.id] ?? []
+        }
+        let ids = Set(product.revisions)
+        return builds.filter { ids.contains($0.productRevision) }
     }
 }
 
@@ -3450,6 +3630,8 @@ struct JobEditorItem: Sendable, Equatable, Identifiable {
     let id = UUID()
     var values: [String: String] = [:]
     var rows: [[String]] = []
+    /// Stable per-row identities for SwiftUI lists, ignored by `Equatable` (like `id`).
+    var rowIDs: [UUID] = []
 
     static func == (lhs: JobEditorItem, rhs: JobEditorItem) -> Bool {
         lhs.values == rhs.values && lhs.rows == rhs.rows
@@ -3458,11 +3640,60 @@ struct JobEditorItem: Sendable, Equatable, Identifiable {
     init(values: [String: String] = [:], rows: [[String]] = []) {
         self.values = values
         self.rows = rows
+        self.rowIDs = rows.map { _ in UUID() }
     }
 
     init(json: JSON) {
         values = (json["values"]?.object ?? [:]).compactMapValues(\.string)
-        rows = (json["rows"]?.array ?? []).map { $0.strings }
+        let parsedRows = (json["rows"]?.array ?? []).map { $0.strings }
+        rows = parsedRows
+        rowIDs = parsedRows.map { _ in UUID() }
+    }
+
+    struct IdentifiedRow: Identifiable, Sendable, Equatable {
+        let id: UUID
+        let index: Int
+    }
+
+    var identifiedRows: [IdentifiedRow] {
+        rows.indices.map { idx in
+            IdentifiedRow(id: idx < rowIDs.count ? rowIDs[idx] : UUID(), index: idx)
+        }
+    }
+
+    func rowCell(id rowID: UUID, column: Int) -> String {
+        guard let idx = rowIDs.firstIndex(of: rowID), idx < rows.count, column < rows[idx].count else { return "" }
+        return rows[idx][column]
+    }
+
+    mutating func appendRow(_ row: [String]) {
+        syncRowIDs()
+        rows.append(row)
+        rowIDs.append(UUID())
+    }
+
+    mutating func removeRow(id rowID: UUID) {
+        syncRowIDs()
+        guard let idx = rowIDs.firstIndex(of: rowID), idx < rows.count else { return }
+        rows.remove(at: idx)
+        rowIDs.remove(at: idx)
+    }
+
+    mutating func setRowCell(id rowID: UUID, column: Int, text: String) {
+        syncRowIDs()
+        guard let idx = rowIDs.firstIndex(of: rowID), idx < rows.count else { return }
+        var updated = rows[idx]
+        while updated.count <= column { updated.append("") }
+        updated[column] = text
+        rows[idx] = updated
+    }
+
+    private mutating func syncRowIDs() {
+        if rowIDs.count < rows.count {
+            rowIDs.append(contentsOf: (rowIDs.count..<rows.count).map { _ in UUID() })
+        } else if rowIDs.count > rows.count {
+            rowIDs.removeLast(rowIDs.count - rows.count)
+        }
     }
 
     var json: JSON {
@@ -3855,13 +4086,18 @@ struct JobEditorAnswer: Sendable, Equatable {
     /// The findings' texts by where each is shown, in the hub's order, read once per answer.
     private let placed: [Place: [String]]
     private let counts: [String: Int]
+    private let sectionsByKey: [String: JobEditorSection]
 
     init(reply: Reply) {
         let meta = reply.metadata
         summary = reply.summary
         words = JobEditorWords(json: meta["words"])
         draft = JobEditorDraft(json: meta["draft"])
-        sections = (meta["sections"]?.array ?? []).compactMap(JobEditorSection.init(json:))
+        let parsedSections = (meta["sections"]?.array ?? []).compactMap(JobEditorSection.init(json:))
+        sections = parsedSections
+        var secMap: [String: JobEditorSection] = Dictionary(minimumCapacity: parsedSections.count)
+        for section in parsedSections { secMap[section.key] = section }
+        sectionsByKey = secMap
         let findings: [JobEditorFinding] = (meta["findings"]?.array ?? []).compactMap { finding in
             guard let section = finding["section"]?.string, let text = finding["text"]?.string else { return nil }
             return JobEditorFinding(section: section, item: finding["item"]?.int, field: finding["field"]?.string, text: text)
@@ -3906,7 +4142,7 @@ struct JobEditorAnswer: Sendable, Equatable {
 
     /// The same for every item of a list section at once, by the item's identity.
     func itemForms(_ section: String, answered: JobEditorDraft?) -> [UUID: (index: Int, form: JobEditorItemForm)] {
-        guard let forms = sections.first(where: { $0.key == section })?.list?.items else { return [:] }
+        guard let forms = sectionsByKey[section]?.list?.items else { return [:] }
         var out: [UUID: (index: Int, form: JobEditorItemForm)] = [:]
         for (index, item) in (answered?.items(section) ?? []).enumerated() where index < forms.count {
             out[item.id] = (index, forms[index])

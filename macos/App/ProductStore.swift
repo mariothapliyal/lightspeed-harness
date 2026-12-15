@@ -2,6 +2,37 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
+/// Limits how many background `lsh` queries run concurrently so large pages (such as a BOM with
+/// dozens of bought lines) do not spawn an unbounded burst of child processes at once.
+actor ConcurrencyGate {
+    private let limit: Int
+    private var active = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    func acquire() async {
+        if active < limit {
+            active += 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else if active > 0 {
+            active -= 1
+        }
+    }
+}
+
 extension WorkspaceStore {
     // MARK: What the hub computes
 
@@ -10,7 +41,9 @@ extension WorkspaceStore {
     func hubInfo(_ key: String, _ work: @escaping @Sendable (HarnessClient) throws -> Reply) -> JSON? {
         if hubCache.needsLoad(key, now: Date()), let client {
             let generation = hubCache.startLoad(key)
+            let gate = hubGate
             Task {
+                await gate.acquire()
                 let outcome: HubOutcome = await Task.detached {
                     do {
                         let reply = try work(client)
@@ -27,6 +60,7 @@ extension WorkspaceStore {
                         return .failure(error.localizedDescription)
                     }
                 }.value
+                await gate.release()
                 self.objectWillChange.send()
                 let applied = self.hubCache.finish(key, outcome, generation: generation, now: Date())
                 if applied, case .failure = outcome {

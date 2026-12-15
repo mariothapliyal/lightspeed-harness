@@ -173,26 +173,28 @@ struct CostTab: View {
                 Column(title: "Used incl", width: 82, alignment: .trailing)
             ])
             Divided()
-            ForEach(lines.indices, id: \.self) { index in
-                let line = lines[index]
-                let basis = line["basis"]?.string ?? "none"
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(line["name"]?.string ?? ItemRef(line["item"])?.reference ?? "").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                        MonoLabel(line["missing"]?.string ?? line["source"]?["supplier"]?.string ?? line["source"]?["profile"]?.string ?? readable(line["route"]?.string ?? ""),
-                                  color: line["missing"] == nil ? Palette.tertiary : Palette.warning, lines: 2)
+            LazyVStack(spacing: 0) {
+                ForEach(lines.indices, id: \.self) { index in
+                    let line = lines[index]
+                    let basis = line["basis"]?.string ?? "none"
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(line["name"]?.string ?? ItemRef(line["item"])?.reference ?? "").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                            MonoLabel(line["missing"]?.string ?? line["source"]?["supplier"]?.string ?? line["source"]?["profile"]?.string ?? readable(line["route"]?.string ?? ""),
+                                      color: line["missing"] == nil ? Palette.tertiary : Palette.warning, lines: 2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(quantityText(line["need"])).frame(width: 64, alignment: .trailing)
+                        HStack { Spacer(); StatusPill(text: (line["stale"]?.bool == true ? "stale" : basis).uppercased(), tone: line["stale"]?.bool == true ? .warning : .forBasis(basis)) }.frame(width: 90)
+                        Text(money(line["to_buy"], "ex_gst_cents")).frame(width: 82, alignment: .trailing)
+                        Text(money(line["to_buy"], "incl_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 82, alignment: .trailing)
+                        Text(money(line["consumed"], "ex_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 82, alignment: .trailing)
+                        Text(money(line["consumed"], "incl_gst_cents")).foregroundStyle(Palette.tertiary).frame(width: 82, alignment: .trailing)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(quantityText(line["need"])).frame(width: 64, alignment: .trailing)
-                    HStack { Spacer(); StatusPill(text: (line["stale"]?.bool == true ? "stale" : basis).uppercased(), tone: line["stale"]?.bool == true ? .warning : .forBasis(basis)) }.frame(width: 90)
-                    Text(money(line["to_buy"], "ex_gst_cents")).frame(width: 82, alignment: .trailing)
-                    Text(money(line["to_buy"], "incl_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 82, alignment: .trailing)
-                    Text(money(line["consumed"], "ex_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 82, alignment: .trailing)
-                    Text(money(line["consumed"], "incl_gst_cents")).foregroundStyle(Palette.tertiary).frame(width: 82, alignment: .trailing)
+                    .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    if index != lines.count - 1 { Divided() }
                 }
-                .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                if index != lines.count - 1 { Divided() }
             }
         }
         .card(padding: 0)
@@ -263,8 +265,10 @@ struct SourcingTab: View {
                     Text("Every line of this revision is made in house or is a sub-assembly.").font(Typeface.caption).foregroundStyle(Palette.secondary)
                 }
             }
-            ForEach(bought) { line in
-                offers(for: line)
+            LazyVStack(alignment: .leading, spacing: Metric.gutter) {
+                ForEach(bought) { line in
+                    offers(for: line)
+                }
             }
         }
         .sheet(item: Binding(get: { drafting.map(DraftBox.init) }, set: { drafting = $0?.draft })) { box in

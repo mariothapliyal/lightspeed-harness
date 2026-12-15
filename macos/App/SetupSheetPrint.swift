@@ -45,6 +45,36 @@ struct SetupSheetDocument {
 
     init(_ sheet: JobSetupSheet) { self.sheet = sheet }
 
+    private struct CachedSheet {
+        let sheet: JobSetupSheet
+        let text: NSAttributedString
+        let height: CGFloat
+    }
+
+    private static var cache: [CachedSheet] = []
+
+    /// Builds and measures a setup sheet once per distinct `JobSetupSheet`, caching the result so
+    /// SwiftUI redraws never reconstruct `NSTextTable` blocks or run `NSLayoutManager` redundantly.
+    static func rendered(_ sheet: JobSetupSheet) -> (text: NSAttributedString, height: CGFloat) {
+        if let hit = cache.first(where: { $0.sheet == sheet }) {
+            return (hit.text, hit.height)
+        }
+        let attributed = text(sheet)
+        let width = SetupSheetLayout.textWidth
+        let storage = NSTextStorage(attributedString: attributed)
+        let layout = NSLayoutManager()
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
+        container.widthTracksTextView = false
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        layout.ensureLayout(for: container)
+        let height = ceil(layout.usedRect(for: container).height)
+        cache.append(CachedSheet(sheet: sheet, text: attributed, height: height))
+        if cache.count > 4 { cache.removeFirst() }
+        return (attributed, height)
+    }
+
     static func text(_ sheet: JobSetupSheet) -> NSAttributedString {
         let document = SetupSheetDocument(sheet)
         document.build()
@@ -192,11 +222,13 @@ struct SetupSheetDocument {
 final class SetupSheetTextView: NSTextView {
     private var headLine = ""
     private var footRows: [SheetRow] = []
+    private var renderedSheet: JobSetupSheet?
 
     @MainActor
     static func make(_ sheet: JobSetupSheet) -> SetupSheetTextView {
         let width = SetupSheetLayout.textWidth
-        let storage = NSTextStorage(attributedString: SetupSheetDocument.text(sheet))
+        let rendered = SetupSheetDocument.rendered(sheet)
+        let storage = NSTextStorage(attributedString: rendered.text)
         let layout = NSLayoutManager()
         storage.addLayoutManager(layout)
         let container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
@@ -204,8 +236,7 @@ final class SetupSheetTextView: NSTextView {
         container.lineFragmentPadding = 0
         layout.addTextContainer(container)
         layout.ensureLayout(for: container)
-        let height = ceil(layout.usedRect(for: container).height)
-        let view = SetupSheetTextView(frame: NSRect(x: 0, y: 0, width: width, height: height), textContainer: container)
+        let view = SetupSheetTextView(frame: NSRect(x: 0, y: 0, width: width, height: rendered.height), textContainer: container)
         view.isEditable = false
         view.isSelectable = true
         view.drawsBackground = true
@@ -216,8 +247,21 @@ final class SetupSheetTextView: NSTextView {
         view.appearance = NSAppearance(named: .aqua)
         view.headLine = "Setup sheet, job \(sheet.job). \(sheet.releaseLine)"
         view.footRows = sheet.hashRows
+        view.renderedSheet = sheet
         view.setAccessibilityLabel("Setup sheet for job \(sheet.job)")
         return view
+    }
+
+    @MainActor
+    func apply(_ sheet: JobSetupSheet) {
+        guard renderedSheet != sheet else { return }
+        let rendered = SetupSheetDocument.rendered(sheet)
+        textStorage?.setAttributedString(rendered.text)
+        frame.size.height = rendered.height
+        headLine = "Setup sheet, job \(sheet.job). \(sheet.releaseLine)"
+        footRows = sheet.hashRows
+        renderedSheet = sheet
+        setAccessibilityLabel("Setup sheet for job \(sheet.job)")
     }
 
     /// The height the whole sheet takes at the A4 text width.

@@ -113,7 +113,7 @@ enum Defaults {
 private struct Snapshot: Sendable {
     let state: WorkspaceState?
     let shopState: WorkspaceState?
-    let events: [LedgerEvent]
+    let ledgerCache: LedgerLogCache
     let profiles: [MachineProfile]
     let priceBook: PriceBook?
     let declarations: Declarations
@@ -161,6 +161,8 @@ final class WorkspaceStore: ObservableObject {
     /// published: views read it while they draw, and the store announces each
     /// landed answer itself.
     var hubCache = HubCache()
+    /// Caps concurrent background `lsh` queries launched by `hubInfo` so large pages do not spawn a storm.
+    let hubGate = ConcurrencyGate(limit: 6)
 
     private var refreshOrder = ReadOrder()
     private var newestRead: Task<Void, Never>?
@@ -172,6 +174,7 @@ final class WorkspaceStore: ObservableObject {
     /// The workspace the state on screen was read from.
     private var stateWorkspace: String?
     private var shopWorkspace: String?
+    private var ledgerCache = LedgerLogCache()
 
     /// What was typed or chosen on a part's screens, kept across a theme change (which rebuilds
     /// the window) and while moving between pages. Cleared for another workspace.
@@ -184,9 +187,12 @@ final class WorkspaceStore: ObservableObject {
     private var reportCache: [String: JSON] = [:]
     /// Reports that could not be read since the state last changed; a render does not read them again.
     private var missingReports: Set<String> = []
-    /// Parsed inspection reports by digest; a stored report never changes.
+    private var loadingReports: Set<String> = []
+    /// Parsed inspection and DFM reports by digest; a stored report never changes.
     private var inspectionCache: [String: InspectionReport] = [:]
+    private var dfmCache: [String: DFMReport] = [:]
     private var drawingCache: [String: Drawing] = [:]
+    private var loadingDrawings: Set<String> = []
     private var rendering: Set<String> = []
     /// A render finished since the state was last read; the read waits until the batch of renders ends.
     private var renderFinished = false
@@ -202,6 +208,10 @@ final class WorkspaceStore: ObservableObject {
 
     init() {
         loadRenderIndex()
+    }
+
+    func event(seq: Int) -> LedgerEvent? {
+        ledgerCache.event(seq: seq)
     }
 
     // MARK: Settings
@@ -293,8 +303,13 @@ final class WorkspaceStore: ObservableObject {
     /// Re-reads the workspace and shop state after settings change or a command runs.
     func reloadForSettings() async {
         reportCache.removeAll()
+        missingReports.removeAll()
+        loadingReports.removeAll()
         inspectionCache.removeAll()
+        dfmCache.removeAll()
         drawingCache.removeAll()
+        loadingDrawings.removeAll()
+        ledgerCache = LedgerLogCache()
         options.removeAll()
         quoteStatus.removeAll()
         expiryCheck?.cancel()
@@ -341,16 +356,18 @@ final class WorkspaceStore: ObservableObject {
         let root = dataRoot
         let workspace = ticket.workspace
         let known = declarations
-        let snapshot = await Task.detached { () -> Snapshot in
-            Self.loadSnapshot(client: client, shopClient: shopClient, root: root, known: known)
-        }.value
+        let priorLedger = stateWorkspace == workspace ? ledgerCache : LedgerLogCache()
+        let snapshot = await Self.loadSnapshot(
+            client: client, shopClient: shopClient, root: root, known: known, priorLedger: priorLedger
+        )
         // A newer read was asked for, or the workspace changed, while this one ran.
         guard refreshOrder.isCurrent(ticket, workspace: workspaceKey) else { return }
         var moved = false
         if let read = snapshot.state {
             moved = moved || read.seq != state.seq || stateWorkspace != workspace
             state = read
-            events = snapshot.events
+            ledgerCache = snapshot.ledgerCache
+            events = snapshot.ledgerCache.events
             stateWorkspace = workspace
             readError = nil
         } else {
@@ -358,6 +375,7 @@ final class WorkspaceStore: ObservableObject {
                 // Never show another workspace's state under this one's name.
                 moved = moved || state != .empty
                 state = .empty
+                ledgerCache = LedgerLogCache()
                 events = []
                 stateWorkspace = nil
             }
@@ -389,34 +407,47 @@ final class WorkspaceStore: ObservableObject {
     }
 
     nonisolated private static func loadSnapshot(
-        client: HarnessClient, shopClient: HarnessClient, root: URL, known: Declarations
-    ) -> Snapshot {
-        var error: String?
-        var shopError: String?
-        var state: WorkspaceState?
-        var shopState: WorkspaceState?
-        do { state = WorkspaceState(json: try client.state()) } catch let failure { error = failure.localizedDescription }
-        do { shopState = WorkspaceState(json: try shopClient.state()) } catch let failure { shopError = failure.localizedDescription }
-        let events = state == nil ? [] : LedgerEvent.read(
-            from: root.appendingPathComponent(client.tenant).appendingPathComponent("events.jsonl")
-        )
-        let decoder = JSONDecoder()
-        var declarations = Declarations()
-        let profiles = (shopState?.machineProfiles.values.map { $0 } ?? []).compactMap { digest -> MachineProfile? in
-            if let profile = known.profiles[digest] ?? readArtifact(root: root, tenant: shopClient.tenant, digest: digest)
-                .flatMap({ try? decoder.decode(MachineProfile.self, from: $0) }) {
-                declarations.profiles[digest] = profile
-                return profile
+        client: HarnessClient, shopClient: HarnessClient, root: URL, known: Declarations, priorLedger: LedgerLogCache
+    ) async -> Snapshot {
+        async let workspaceTask = Task.detached { () -> (WorkspaceState?, String?, LedgerLogCache) in
+            do {
+                let state = WorkspaceState(json: try client.state())
+                let logURL = root.appendingPathComponent(client.tenant).appendingPathComponent("events.jsonl")
+                let ledger = LedgerEvent.readIncremental(from: logURL, cache: priorLedger)
+                return (state, nil, ledger)
+            } catch let failure {
+                return (nil, failure.localizedDescription, LedgerLogCache())
             }
-            return nil
-        }.sorted { $0.name < $1.name }
-        let book = shopState?.priceBook.flatMap { digest -> PriceBook? in
-            guard let book = known.books[digest] ?? readArtifact(root: root, tenant: shopClient.tenant, digest: digest)
-                .flatMap({ try? decoder.decode(PriceBook.self, from: $0) }) else { return nil }
-            declarations.books[digest] = book
-            return book
-        }
-        return Snapshot(state: state, shopState: shopState, events: events, profiles: profiles, priceBook: book,
+        }.value
+        async let shopTask = Task.detached { () -> (WorkspaceState?, String?, [MachineProfile], PriceBook?, Declarations) in
+            var shopError: String?
+            var shopState: WorkspaceState?
+            do {
+                shopState = WorkspaceState(json: try shopClient.state())
+            } catch let failure {
+                shopError = failure.localizedDescription
+            }
+            let decoder = JSONDecoder()
+            var declarations = Declarations()
+            let profiles = (shopState?.machineProfiles.values.map { $0 } ?? []).compactMap { digest -> MachineProfile? in
+                if let profile = known.profiles[digest] ?? readArtifact(root: root, tenant: shopClient.tenant, digest: digest)
+                    .flatMap({ try? decoder.decode(MachineProfile.self, from: $0) }) {
+                    declarations.profiles[digest] = profile
+                    return profile
+                }
+                return nil
+            }.sorted { $0.name < $1.name }
+            let book = shopState?.priceBook.flatMap { digest -> PriceBook? in
+                guard let book = known.books[digest] ?? readArtifact(root: root, tenant: shopClient.tenant, digest: digest)
+                    .flatMap({ try? decoder.decode(PriceBook.self, from: $0) }) else { return nil }
+                declarations.books[digest] = book
+                return book
+            }
+            return (shopState, shopError, profiles, book, declarations)
+        }.value
+        let (state, error, ledger) = await workspaceTask
+        let (shopState, shopError, profiles, book, declarations) = await shopTask
+        return Snapshot(state: state, shopState: shopState, ledgerCache: ledger, profiles: profiles, priceBook: book,
                         declarations: declarations, error: error, shopError: shopError)
     }
 
@@ -427,7 +458,7 @@ final class WorkspaceStore: ObservableObject {
         guard digest.count == 64 else { return nil }
         let url = HarnessClient.artifactURL(root: root, tenant: tenant, digest: digest)
         guard let data = try? Data(contentsOf: url) else { return nil }
-        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let hash = Format.hexString(SHA256.hash(data: data))
         return hash == digest ? data : nil
     }
 
@@ -435,29 +466,49 @@ final class WorkspaceStore: ObservableObject {
         HarnessClient.artifactURL(root: dataRoot, tenant: tenant, digest: digest)
     }
 
+    /// Returns a cached report JSON immediately or loads and verifies it off the main thread.
     func report(_ digest: String?) -> JSON? {
         guard let digest else { return nil }
         if let cached = reportCache[digest] { return cached }
-        if missingReports.contains(digest) { return nil }
-        guard let data = Self.readArtifact(root: dataRoot, tenant: tenant, digest: digest),
-              let json = try? JSON.parse(data) else {
-            missingReports.insert(digest)
-            return nil
+        if missingReports.contains(digest) || loadingReports.contains(digest) { return nil }
+        loadingReports.insert(digest)
+        let root = dataRoot
+        let currentTenant = tenant
+        let workspace = workspaceKey
+        Task {
+            let parsed = await Task.detached { () -> JSON? in
+                guard let data = Self.readArtifact(root: root, tenant: currentTenant, digest: digest) else { return nil }
+                return try? JSON.parse(data)
+            }.value
+            self.loadingReports.remove(digest)
+            guard workspace == self.workspaceKey else { return }
+            if let parsed {
+                self.reportCache[digest] = parsed
+                self.missingReports.remove(digest)
+            } else {
+                self.missingReports.insert(digest)
+            }
+            self.objectWillChange.send()
         }
-        reportCache[digest] = json
-        return json
+        return nil
     }
 
     func inspection(for revision: String) -> InspectionReport? {
         guard let digest = state.latestEvidence("geometry.inspect", for: revision)?.report else { return nil }
         if let parsed = inspectionCache[digest] { return parsed }
-        let parsed = report(digest).map(InspectionReport.init(json:))
+        guard let json = report(digest) else { return nil }
+        let parsed = InspectionReport(json: json)
         inspectionCache[digest] = parsed
         return parsed
     }
 
     func dfm(for revision: String) -> DFMReport? {
-        report(state.latestEvidence("dfm.check", for: revision)?.report).map(DFMReport.init(json:))
+        guard let digest = state.latestEvidence("dfm.check", for: revision)?.report else { return nil }
+        if let parsed = dfmCache[digest] { return parsed }
+        guard let json = report(digest) else { return nil }
+        let parsed = DFMReport(json: json)
+        dfmCache[digest] = parsed
+        return parsed
     }
 
     func requirementOutcomes(for revision: String) -> [JSON] {
@@ -472,22 +523,45 @@ final class WorkspaceStore: ObservableObject {
         renderIndex = (defaults.dictionary(forKey: renderIndexKey) as? [String: String]) ?? [:]
     }
 
-    /// The drawing of a revision's geometry, rendering it once if needed.
+    /// The drawing of a revision's geometry, loading cached SVGs off the main thread and rendering once if needed.
     func drawing(for revision: RevisionRecord) -> Drawing? {
         guard let geometry = revision.artifacts["geometry"] else { return nil }
         if let cached = drawingCache[geometry] { return cached }
-        if let render = renderIndex[geometry],
-           let data = Self.readArtifact(root: dataRoot, tenant: tenant, digest: render) {
-            let drawing = Drawing(svg: data)
-            drawingCache[geometry] = drawing
-            return drawing
+        if let render = renderIndex[geometry] {
+            if !loadingDrawings.contains(geometry) {
+                loadingDrawings.insert(geometry)
+                let root = dataRoot
+                let currentTenant = tenant
+                let workspace = workspaceKey
+                Task {
+                    let parsed = await Task.detached { () -> Drawing? in
+                        guard let data = Self.readArtifact(root: root, tenant: currentTenant, digest: render) else { return nil }
+                        return Drawing(svg: data)
+                    }.value
+                    self.loadingDrawings.remove(geometry)
+                    guard workspace == self.workspaceKey else { return }
+                    if let parsed {
+                        self.drawingCache[geometry] = parsed
+                        self.objectWillChange.send()
+                    } else {
+                        self.renderIndex.removeValue(forKey: geometry)
+                        self.defaults.set(self.renderIndex, forKey: self.renderIndexKey)
+                        self.startRenderIfEligible(revision, geometry: geometry)
+                    }
+                }
+            }
+            return nil
         }
+        startRenderIfEligible(revision, geometry: geometry)
+        return nil
+    }
+
+    private func startRenderIfEligible(_ revision: RevisionRecord, geometry: String) {
         if !rendering.contains(geometry), renderGate.mayStart(geometry, seq: state.seq),
            state.latestEvidence("geometry.inspect", for: revision.id)?.passed == true {
             rendering.insert(geometry)
             Task { await self.render(revision, geometry: geometry) }
         }
-        return nil
     }
 
     func isRendering(_ revision: RevisionRecord) -> Bool {
@@ -502,16 +576,24 @@ final class WorkspaceStore: ObservableObject {
         }
         let id = revision.id
         let seq = state.seq
-        let result = await Task.detached { try? client.render(id) }.value
+        let root = dataRoot
+        let currentTenant = tenant
+        let workspace = workspaceKey
+        let rendered = await Task.detached { () -> (String, Drawing?)? in
+            guard let digest = try? client.render(id) else { return nil }
+            let drawing = Self.readArtifact(root: root, tenant: currentTenant, digest: digest).map(Drawing.init(svg:))
+            return (digest, drawing)
+        }.value
         rendering.remove(geometry)
-        if result == nil { renderGate.failed(geometry, seq: seq) } else { renderGate.succeeded(geometry) }
-        // `rendering` is not published: tell the views that the spinner has stopped.
-        objectWillChange.send()
-        if let result {
+        if rendered == nil { renderGate.failed(geometry, seq: seq) } else { renderGate.succeeded(geometry) }
+        if let (result, drawing) = rendered, workspace == workspaceKey {
+            if let drawing { drawingCache[geometry] = drawing }
             renderIndex[geometry] = result
             defaults.set(renderIndex, forKey: renderIndexKey)
             renderFinished = true
         }
+        // `rendering` is not published: tell the views that the spinner has stopped (and drawing arrived).
+        objectWillChange.send()
         // The drawing shows from the render index; the state is read once, when the batch of renders ends.
         if rendering.isEmpty, renderFinished {
             renderFinished = false
@@ -755,13 +837,40 @@ final class WorkspaceStore: ObservableObject {
             let workspace = workspaceKey
             let ids = state.quotes.map(\.id)
             if let client {
-                let statuses = await Task.detached { () -> [String: String] in
-                    var result: [String: String] = [:]
-                    for id in ids {
-                        result[id] = (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
+                let statuses: [String: String]
+                if ids.isEmpty {
+                    statuses = [:]
+                } else {
+                    statuses = await withTaskGroup(of: (String, String).self, returning: [String: String].self) { group in
+                        var nextIndex = 0
+                        let limit = min(6, ids.count)
+                        while nextIndex < limit {
+                            let id = ids[nextIndex]
+                            nextIndex += 1
+                            group.addTask {
+                                let status = await Task.detached {
+                                    (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
+                                }.value
+                                return (id, status)
+                            }
+                        }
+                        var result: [String: String] = Dictionary(minimumCapacity: ids.count)
+                        for await (id, status) in group {
+                            result[id] = status
+                            if nextIndex < ids.count {
+                                let id = ids[nextIndex]
+                                nextIndex += 1
+                                group.addTask {
+                                    let status = await Task.detached {
+                                        (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
+                                    }.value
+                                    return (id, status)
+                                }
+                            }
+                        }
+                        return result
                     }
-                    return result
-                }.value
+                }
                 // A read asked for meanwhile runs next and lands instead.
                 if workspace == workspaceKey, !statusFlight.dirty {
                     quoteStatus = statuses

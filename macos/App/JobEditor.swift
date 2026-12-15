@@ -263,7 +263,7 @@ struct JobEditorSheet: View {
                                      values: itemBinding(section.key, id: item.id, stamp: placed.form.stamp),
                                      findings: { key in answer.findings(section.key, item: placed.index, field: key) }, onAction: open)
                         if let rows = placed.form.rows {
-                            EditorRows(rows: rows, values: rowsBinding(section.key, id: item.id),
+                            EditorRows(rows: rows, item: wholeItemBinding(section.key, id: item.id),
                                        problems: answer.findings(section.key, item: placed.index, field: "rows"))
                         }
                         EditorProblems(problems: answer.general(section.key, item: placed.index))
@@ -403,8 +403,8 @@ struct JobEditorSheet: View {
         })
     }
 
-    private func rowsBinding(_ section: String, id: UUID) -> Binding<[[String]]> {
-        Binding(get: { item(section, id)?.rows ?? [] }, set: { setItem(section, id, \.rows, $0) })
+    private func wholeItemBinding(_ section: String, id: UUID) -> Binding<JobEditorItem> {
+        Binding(get: { item(section, id) ?? JobEditorItem() }, set: { replaceItem(section, id, $0) })
     }
 
     private func item(_ section: String, _ id: UUID) -> JobEditorItem? {
@@ -415,6 +415,11 @@ struct JobEditorSheet: View {
     private func setItem<T>(_ section: String, _ id: UUID, _ part: WritableKeyPath<JobEditorItem, T>, _ value: T) {
         guard let index = draft?.lists[section]?.firstIndex(where: { $0.id == id }) else { return }
         draft?.lists[section]?[index][keyPath: part] = value
+    }
+
+    private func replaceItem(_ section: String, _ id: UUID, _ updated: JobEditorItem) {
+        guard let index = draft?.lists[section]?.firstIndex(where: { $0.id == id }) else { return }
+        draft?.lists[section]?[index] = updated
     }
 
     private func editItems(_ section: String, _ change: (inout [JobEditorItem]) -> Void) {

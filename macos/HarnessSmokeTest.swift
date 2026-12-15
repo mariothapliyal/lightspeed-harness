@@ -58,6 +58,7 @@ struct HarnessSmokeTest {
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         let stlFixture = URL(fileURLWithPath: CommandLine.arguments[3])
         let jobFixtures = URL(fileURLWithPath: CommandLine.arguments[4], isDirectory: true)
+        try optimizationRules(root: root)
         let harness = Harness(
             executable: app.appendingPathComponent("Contents/MacOS/lsh"),
             storage: root.appendingPathComponent("Lightspeed data")
@@ -2466,6 +2467,146 @@ struct HarnessSmokeTest {
         let replayed = try workspace.verify()
         let shopReplayed = try shop.verify()
         precondition(replayed.ok && shopReplayed.ok, "Both logs replay with the release")
+    }
+
+    /// Tests for the indexed models, incremental ledger log reader, fast hex encoder, drawing quadrant
+    /// identities, and stable job-editor row identities.
+    static func optimizationRules(root: URL) throws {
+        // 1. Format.hexString matches SHA256 lowercase hex across arbitrary byte values.
+        let sampleBytes = Data((0...255).map(UInt8.init))
+        let digest = SHA256.hash(data: sampleBytes)
+        let expectedHex = digest.map { String(format: "%02x", $0) }.joined()
+        precondition(Format.hexString(digest) == expectedHex, "Format.hexString must match SHA256 lowercase hex")
+        precondition(Format.hexString([UInt8]()) == "", "Empty sequence encodes as empty hex string")
+        precondition(Format.hexString([0x00, 0x0a, 0x7f, 0xff]) == "000a7fff", "Hex digits encode leading zeroes and lowercase letters")
+
+        // 2. WorkspaceState indexed lookups match full scans, including quotes(for:) synthetic fallback.
+        let state = WorkspaceState(json: .object([
+            "seq": .number(4),
+            "parts": .object([
+                "p1": .object(["name": .string("Bracket"), "revisions": .array([.string("r1"), .string("r2")])]),
+                "p2": .object(["name": .string("Plate"), "revisions": .array([.string("r3")])])
+            ]),
+            "revisions": .object([
+                "r1": .object(["part": .string("p1")]),
+                "r2": .object(["part": .string("p1")]),
+                "r3": .object(["part": .string("p2")])
+            ]),
+            "evidence": .object([
+                "e1": .object(["revision": .string("r1"), "check": .string("geometry.inspect"), "passed": .bool(false)]),
+                "e2": .object(["revision": .string("r1"), "check": .string("geometry.inspect"), "passed": .bool(true)]),
+                "e3": .object(["revision": .string("r1"), "check": .string("dfm.check"), "passed": .bool(true)])
+            ]),
+            "evidence_order": .array([.string("e1"), .string("e2"), .string("e3")]),
+            "requirements": .object([
+                "req1": .object(["content": .object(["part": .string("p1"), "requirement": .object(["kind": .string("material"), "spec": .string("6061")])])]),
+                "req2": .object(["content": .object(["part": .string("p2"), "requirement": .object(["kind": .string("material"), "spec": .string("7075")])])])
+            ]),
+            "questions": .object([
+                "q1": .object(["content": .object(["part": .string("p1"), "text": .string("Finish?")])])
+            ]),
+            "quotes": .object([
+                "qt1": .object(["revision": .string("r1"), "created_at_ms": .number(1000)]),
+                "qt2": .object(["revision": .string("r2"), "created_at_ms": .number(2000)]),
+                "qt3": .object(["revision": .string("r3"), "created_at_ms": .number(3000)])
+            ])
+        ]))
+        guard let p1 = state.part("p1"), let p2 = state.part("p2") else {
+            preconditionFailure("Indexed part lookup must find stored parts")
+        }
+        precondition(state.part("missing") == nil, "Unknown part lookup returns nil")
+        precondition(state.evidence(for: "r1").map(\.id) == ["e3", "e2", "e1"], "Evidence for revision stays newest-first")
+        precondition(state.latestEvidence(for: "r1").map(\.id) == ["e3", "e2"], "Latest evidence keeps newest per check")
+        precondition(state.requirements(for: "p1").map(\.id) == ["req1"] && state.requirements(for: "p2").map(\.id) == ["req2"],
+                     "Requirements index partitions by part")
+        precondition(state.questions(for: "p1").map(\.id) == ["q1"] && state.questions(for: "p2").isEmpty,
+                     "Questions index partitions by part")
+        precondition(state.quotes(for: p1).map(\.id) == ["qt2", "qt1"] && state.quotes(for: p2).map(\.id) == ["qt3"],
+                     "Quotes index returns newest-first quotes for each part")
+        let syntheticPart = PartRecord(id: "p1", name: "Bracket", revisions: ["r1"])
+        precondition(state.quotes(for: syntheticPart).map(\.id) == ["qt1"],
+                     "Synthetic PartRecord with subset revisions falls back cleanly")
+
+        // 3. ProductsModel indexed product & builds lookups.
+        let products = ProductsModel(json: .object([
+            "products": .object([
+                "prod-a": .object(["name": .string("Alpha"), "revisions": .array([.string("pr1"), .string("pr2")])]),
+                "prod-b": .object(["name": .string("Beta"), "revisions": .array([.string("pr3")])])
+            ]),
+            "builds": .object(["builds": .object([
+                "b1": .object(["product_revision": .string("pr1"), "quantity": .number(1), "started": .object(["at_ms": .number(1000)])]),
+                "b2": .object(["product_revision": .string("pr2"), "quantity": .number(5), "started": .object(["at_ms": .number(2000)])]),
+                "b3": .object(["product_revision": .string("pr3"), "quantity": .number(2), "started": .object(["at_ms": .number(3000)])])
+            ])])
+        ]))
+        guard let prodA = products.product("prod-a"), let prodB = products.product("prod-b") else {
+            preconditionFailure("Indexed product lookup must find stored products")
+        }
+        precondition(products.builds(of: prodA).map(\.id) == ["b2", "b1"] && products.builds(of: prodB).map(\.id) == ["b3"],
+                     "Indexed builds(of:) preserves newest-first ordering per product")
+
+        // 4. Drawing SVG bounds and distinct per-quadrant renderIDs.
+        let svg = Data("""
+        <svg>
+          <polyline points="10,20 110,70"/>
+          <polyline points="420,30 520,80"/>
+          <polyline points="15,410 65,460"/>
+          <polyline points="410,420 510,520"/>
+        </svg>
+        """.utf8)
+        let d1 = Drawing(svg: svg)
+        let d2 = Drawing(svg: svg)
+        precondition(d1 == d2, "Two drawings parsed from identical SVG remain equal despite distinct renderIDs")
+        let ids = Set(Drawing.View.allCases.map { d1.lines($0).renderID })
+        precondition(ids.count == 4, "Every quadrant of a Drawing must have a unique renderID")
+        precondition(abs(d1.lines(.top).bounds.width - 100) < 1e-9 && abs(d1.lines(.top).bounds.height - 50) < 1e-9,
+                     "Top quadrant bounds must be exact")
+        precondition(abs(d1.lines(.iso).bounds.minX - 10) < 1e-9 && abs(d1.lines(.iso).bounds.height - 100) < 1e-9,
+                     "Isometric quadrant bounds must be offset to local quadrant coordinates")
+
+        // 5. Incremental LedgerLogCache reader: initial, unchanged hit, append tail, and truncation fallback.
+        let logURL = root.appendingPathComponent("incremental-events.jsonl")
+        let line1 = #"{"seq":1,"at_ms":1000,"actor":"alice","digest":"d1","kind":{"type":"part_created","name":"A"}}"# + "\n"
+        let line2 = #"{"seq":2,"at_ms":2000,"actor":"alice","digest":"d2","kind":{"type":"part_created","name":"B"}}"# + "\n"
+        let line3 = #"{"seq":3,"at_ms":3000,"actor":"bob","digest":"d3","kind":{"type":"quote_recorded"}}"# + "\n"
+        try Data(line1.utf8).write(to: logURL)
+        defer { try? FileManager.default.removeItem(at: logURL) }
+        let c1 = LedgerEvent.readIncremental(from: logURL, cache: LedgerLogCache())
+        precondition(c1.events.map(\.seq) == [1] && c1.event(seq: 1)?.actor == "alice" && c1.offset == UInt64(line1.utf8.count),
+                     "Initial incremental read parses line 1 and caches byte offset")
+        let c1Hit = LedgerEvent.readIncremental(from: logURL, cache: c1)
+        precondition(c1Hit == c1, "Unchanged log file returns identical cache")
+        let handle = try FileHandle(forWritingTo: logURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data((line2 + line3).utf8))
+        try handle.close()
+        let c2 = LedgerEvent.readIncremental(from: logURL, cache: c1)
+        precondition(c2.events.map(\.seq) == [1, 2, 3] && c2.event(seq: 3)?.actor == "bob"
+                     && c2.offset == UInt64((line1 + line2 + line3).utf8.count),
+                     "Appended lines are read incrementally and indexed by seq")
+        // Overwriting with a shorter log forces full re-read fallback.
+        try Data(line1.utf8).write(to: logURL)
+        let c3 = LedgerEvent.readIncremental(from: logURL, cache: c2)
+        precondition(c3.events.map(\.seq) == [1] && c3.event(seq: 2) == nil,
+                     "Truncated log falls back cleanly to a full read")
+
+        // 6. JobEditorItem stable rowIDs across append, middle deletion, and cell edit.
+        var item = JobEditorItem(values: ["id": "drill-1"], rows: [["10", "20"], ["30", "40"], ["50", "60"]])
+        let beforeIDs = item.identifiedRows.map(\.id)
+        precondition(beforeIDs.count == 3 && Set(beforeIDs).count == 3, "Each row receives a unique stable UUID")
+        item.removeRow(id: beforeIDs[1])
+        precondition(item.identifiedRows.map(\.id) == [beforeIDs[0], beforeIDs[2]]
+                     && item.rows == [["10", "20"], ["50", "60"]],
+                     "Removing a middle row keeps the surviving rows' exact UUIDs")
+        item.setRowCell(id: beforeIDs[2], column: 1, text: "99")
+        precondition(item.rowCell(id: beforeIDs[2], column: 1) == "99" && item.rows == [["10", "20"], ["50", "99"]],
+                     "Cell edits by row UUID target the surviving row accurately")
+        item.appendRow(["70", "80"])
+        precondition(item.identifiedRows.count == 3 && item.identifiedRows[0].id == beforeIDs[0]
+                     && item.identifiedRows[1].id == beforeIDs[2],
+                     "Appending a row preserves existing row UUIDs")
+        let sameValues = JobEditorItem(values: ["id": "drill-1"], rows: [["10", "20"], ["50", "99"], ["70", "80"]])
+        precondition(item == sameValues, "JobEditorItem equality stays value-based and ignores rowIDs")
     }
 }
 

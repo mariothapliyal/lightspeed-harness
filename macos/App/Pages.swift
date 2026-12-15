@@ -414,9 +414,11 @@ struct PartsPage: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             Divided()
-            ForEach(parts) { part in
-                PartTableRow(part: part)
-                if part.id != parts.last?.id { Divided() }
+            LazyVStack(spacing: 0) {
+                ForEach(parts) { part in
+                    PartTableRow(part: part)
+                    if part.id != parts.last?.id { Divided() }
+                }
             }
             if parts.isEmpty {
                 Text("No parts match.").font(Typeface.caption).foregroundStyle(Palette.tertiary).padding(20)
@@ -531,9 +533,11 @@ struct QuotesPage: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
             Divided()
-            ForEach(quotes) { quote in
-                quoteRow(quote)
-                if quote.id != quotes.last?.id { Divided() }
+            LazyVStack(spacing: 0) {
+                ForEach(quotes) { quote in
+                    quoteRow(quote)
+                    if quote.id != quotes.last?.id { Divided() }
+                }
             }
         }
         .card(padding: 0)
