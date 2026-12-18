@@ -81,7 +81,7 @@ private struct ToolpathPanels: View {
                     views(shown)
                     ToolpathLegend()
                     ToolpathHeightStrip(path: path, shown: shown, marked: marked) { time in
-                        if let move = path.mark(path.move(at: time)) { mark = move }
+                        if let move = path.mark(path.move(at: time)) { choose(move) }
                     }
                     .frame(height: 170)
                     readout
@@ -96,6 +96,13 @@ private struct ToolpathPanels: View {
 
     /// Shows every operation when the filter hides the marked move, however it was marked.
     private func reveal() { filter = path.filter(filter, showing: marked) }
+
+    /// Marks a move and shows it. The filter is reset here, not only when the mark changes: marking the
+    /// move already marked, after the filter was changed to hide it, writes the same mark.
+    private func choose(_ value: ToolpathMark) {
+        mark = value
+        filter = path.filter(filter, revealing: value)
+    }
 
     private var operationLines: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -161,7 +168,8 @@ private struct ToolpathPanels: View {
     }
 
     private var findings: some View {
-        Panel("Findings on the toolpath", subtitle: "Each finding that names a move is marked in all three views; choose one to mark its move") {
+        let shown = path.shown(filter)
+        return Panel("Findings on the toolpath", subtitle: "Each finding that names a move is marked in all three views; choose one to mark its move") {
             VStack(alignment: .leading, spacing: 0) {
                 if path.findingsTruncated {
                     AlertRow(text: "Only the findings the hub records one by one are listed and marked.", tone: .warning)
@@ -171,8 +179,10 @@ private struct ToolpathPanels: View {
                     Text("No findings.").font(Typeface.caption).foregroundStyle(Palette.secondary)
                 }
                 ForEach(path.findings) { finding in
-                    ToolpathFindingRow(finding: finding, path: path, selected: finding.move != nil && finding.move == marked) {
-                        mark = .finding(finding.id)
+                    // Marked and in view; a marked move the filter hides can be marked again to show it.
+                    let selected = finding.move.map { $0 == marked && shown.contains($0) } ?? false
+                    ToolpathFindingRow(finding: finding, path: path, selected: selected) {
+                        choose(.finding(finding.id))
                     }
                     if finding.id != path.findings.last?.id { Divided() }
                 }

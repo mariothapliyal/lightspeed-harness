@@ -15,8 +15,9 @@ struct JobPage: View {
     @State private var tab = JobTab.run
     @State private var sheet: JobSheet?
     @State private var editor: JobEditorStart?
-    /// The move the Toolpath tab marks, kept while the job page is open; the tab and "Show on toolpath" on the Run tab set it.
-    @State private var toolpathMark: ToolpathMark?
+    /// The move the Toolpath tab marks, kept while the job page is open with the result it was made on;
+    /// the tab and "Show on toolpath" on the Run tab set it. Another result shown marks nothing.
+    @State private var toolpathMark: KeptToolpathMark?
 
     var body: some View {
         let answer = store.jobAnswer(jobID, version: version)
@@ -39,10 +40,10 @@ struct JobPage: View {
                     switch tab {
                     case .declaration: JobDeclarationTab(declaration: shown)
                     case .run: JobRunTab(resultID: resultID, declaration: shown, sheet: $sheet) { finding in
-                        toolpathMark = .finding(finding.id)
+                        toolpathMark = resultID.map { KeptToolpathMark(result: $0, mark: .finding(finding.id)) }
                         tab = .toolpath
                     }
-                    case .toolpath: JobToolpathTab(resultID: resultID, mark: $toolpathMark)
+                    case .toolpath: JobToolpathTab(resultID: resultID, mark: toolpathMark(on: resultID))
                     case .tools: JobToolsTab(resultID: resultID, declaration: shown)
                     case .gate: JobGateTab(resultID: resultID, sheet: $sheet, tab: $tab)
                     case .sheet: JobSetupSheetTab(resultID: resultID)
@@ -69,6 +70,12 @@ struct JobPage: View {
             default: break
             }
         }
+    }
+
+    /// The kept mark as the Toolpath tab of one result reads and writes it.
+    private func toolpathMark(on resultID: String?) -> Binding<ToolpathMark?> {
+        Binding(get: { toolpathMark?.mark(on: resultID) },
+                set: { mark in toolpathMark = resultID.flatMap { id in mark.map { KeptToolpathMark(result: id, mark: $0) } } })
     }
 
     private func subtitle(_ declaration: JobDeclaration?) -> String {

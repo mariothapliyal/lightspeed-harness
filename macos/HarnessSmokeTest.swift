@@ -1321,6 +1321,14 @@ struct HarnessSmokeTest {
         precondition(path.filter("a", showing: 4) == nil && path.filter("b", showing: 4) == "b"
                      && path.filter(nil, showing: 4) == nil && path.filter("a", showing: nil) == "a",
                      "A filter that hides the marked move gives way to every operation")
+        // Marking the finding already marked, after the filter was changed to hide its move, still shows it.
+        precondition(path.filter("a", revealing: .finding("f2")) == nil && path.filter("b", revealing: .finding("f2")) == "b"
+                     && path.filter("a", revealing: .finding("f3")) == "a",
+                     "Every act of marking shows the move, even with the mark unchanged")
+        // A kept mark belongs to the result it was made on: another result's move 3 of operation a is not this one.
+        let kept = KeptToolpathMark(result: "r1", mark: .move(operation: "a", index: 3))
+        precondition(kept.mark(on: "r1") == .move(operation: "a", index: 3) && kept.mark(on: "r2") == nil && kept.mark(on: nil) == nil,
+                     "A mark made on one result marks nothing on another")
 
         let stopped = JobToolpath(metadata: .object(["planned": .bool(false), "text": .string("No plan."),
                                                      "stopped_stage_title": .string("Compile the manifest")]))
