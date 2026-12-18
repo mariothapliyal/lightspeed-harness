@@ -1187,7 +1187,7 @@ printf 'ISO-10303-21;\nEND-ISO-10303-21;\n' > "$1/out/p.step"
             fs::write(&count, n.to_string()).unwrap();
             worker.read_assembly(b"ISO-10303-21;")
         };
-        assert!(MAX_OUTPUTS < 100 && 100 < MAX_LINES);
+        const { assert!(MAX_OUTPUTS < 100 && 100 < MAX_LINES) };
         assert_eq!(read(100).unwrap().len(), 100);
         let refused = read(MAX_LINES + 1).unwrap_err().to_string();
         assert!(
