@@ -837,39 +837,22 @@ final class WorkspaceStore: ObservableObject {
             let workspace = workspaceKey
             let ids = state.quotes.map(\.id)
             if let client {
-                let statuses: [String: String]
-                if ids.isEmpty {
-                    statuses = [:]
-                } else {
-                    statuses = await withTaskGroup(of: (String, String).self, returning: [String: String].self) { group in
-                        var nextIndex = 0
-                        let limit = min(6, ids.count)
-                        while nextIndex < limit {
-                            let id = ids[nextIndex]
-                            nextIndex += 1
-                            group.addTask {
-                                let status = await Task.detached {
-                                    (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
-                                }.value
-                                return (id, status)
-                            }
+                // At most six `lsh` queries run at once, however many quotes there are.
+                let gate = ConcurrencyGate(limit: 6)
+                let statuses = await withTaskGroup(of: (String, String).self, returning: [String: String].self) { group in
+                    for id in ids {
+                        group.addTask {
+                            await gate.acquire()
+                            let status = await Task.detached {
+                                (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
+                            }.value
+                            await gate.release()
+                            return (id, status)
                         }
-                        var result: [String: String] = Dictionary(minimumCapacity: ids.count)
-                        for await (id, status) in group {
-                            result[id] = status
-                            if nextIndex < ids.count {
-                                let id = ids[nextIndex]
-                                nextIndex += 1
-                                group.addTask {
-                                    let status = await Task.detached {
-                                        (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
-                                    }.value
-                                    return (id, status)
-                                }
-                            }
-                        }
-                        return result
                     }
+                    var result: [String: String] = Dictionary(minimumCapacity: ids.count)
+                    for await (id, status) in group { result[id] = status }
+                    return result
                 }
                 // A read asked for meanwhile runs next and lands instead.
                 if workspace == workspaceKey, !statusFlight.dirty {

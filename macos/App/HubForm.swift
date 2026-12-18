@@ -171,10 +171,11 @@ struct EditorRows: View {
         self._localIDs = State(initialValue: [])
     }
 
-    private var activeIDs: [UUID] { externalIDs?.wrappedValue ?? localIDs }
+    /// The row identities: the item's own when editing an item, else ones kept by this view.
+    private var ids: Binding<[UUID]> { externalIDs ?? $localIDs }
 
     private var entries: [JobEditorItem.IdentifiedRow] {
-        let ids = activeIDs
+        let ids = ids.wrappedValue
         return values.indices.map { idx in
             JobEditorItem.IdentifiedRow(id: idx < ids.count ? ids[idx] : UUID(), index: idx)
         }
@@ -241,41 +242,28 @@ struct EditorRows: View {
 
     private func appendRow() {
         let blank = Array(repeating: "", count: rows.columns.count)
-        if let externalIDs {
-            var ids = externalIDs.wrappedValue
-            if ids.count < values.count { ids.append(contentsOf: (ids.count..<values.count).map { _ in UUID() }) }
-            ids.append(UUID())
-            externalIDs.wrappedValue = ids
-        } else {
-            syncLocalIDs(to: values.count)
-            localIDs.append(UUID())
-        }
+        var updated = ids.wrappedValue
+        if updated.count < values.count { updated.append(contentsOf: (updated.count..<values.count).map { _ in UUID() }) }
+        updated.append(UUID())
+        ids.wrappedValue = updated
         values.append(blank)
     }
 
     private func removeRow(id rowID: UUID, fallbackIndex: Int) {
-        if let externalIDs {
-            var ids = externalIDs.wrappedValue
-            let idx = ids.firstIndex(of: rowID) ?? fallbackIndex
-            guard idx < values.count else { return }
-            if idx < ids.count { ids.remove(at: idx) }
-            externalIDs.wrappedValue = ids
-            values.remove(at: idx)
-        } else {
-            syncLocalIDs(to: values.count)
-            let idx = localIDs.firstIndex(of: rowID) ?? fallbackIndex
-            guard idx < values.count else { return }
-            if idx < localIDs.count { localIDs.remove(at: idx) }
-            values.remove(at: idx)
-        }
+        var updated = ids.wrappedValue
+        let idx = updated.firstIndex(of: rowID) ?? fallbackIndex
+        guard idx < values.count else { return }
+        if idx < updated.count { updated.remove(at: idx) }
+        ids.wrappedValue = updated
+        values.remove(at: idx)
     }
 
     private func cell(_ rowID: UUID, _ fallbackIndex: Int, _ column: Int) -> Binding<String> {
         Binding(get: {
-            let idx = activeIDs.firstIndex(of: rowID) ?? fallbackIndex
+            let idx = ids.wrappedValue.firstIndex(of: rowID) ?? fallbackIndex
             return idx < values.count && column < values[idx].count ? values[idx][column] : ""
         }, set: { text in
-            let idx = activeIDs.firstIndex(of: rowID) ?? fallbackIndex
+            let idx = ids.wrappedValue.firstIndex(of: rowID) ?? fallbackIndex
             guard idx < values.count else { return }
             var updated = values[idx]
             while updated.count <= column { updated.append("") }

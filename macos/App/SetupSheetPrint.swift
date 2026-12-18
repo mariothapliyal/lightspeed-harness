@@ -245,10 +245,7 @@ final class SetupSheetTextView: NSTextView {
         view.isVerticallyResizable = false
         view.isHorizontallyResizable = false
         view.appearance = NSAppearance(named: .aqua)
-        view.headLine = "Setup sheet, job \(sheet.job). \(sheet.releaseLine)"
-        view.footRows = sheet.hashRows
-        view.renderedSheet = sheet
-        view.setAccessibilityLabel("Setup sheet for job \(sheet.job)")
+        view.describe(sheet)
         return view
     }
 
@@ -258,14 +255,17 @@ final class SetupSheetTextView: NSTextView {
         let rendered = SetupSheetDocument.rendered(sheet)
         textStorage?.setAttributedString(rendered.text)
         frame.size.height = rendered.height
+        describe(sheet)
+    }
+
+    /// The page head, foot and label for this sheet.
+    @MainActor
+    private func describe(_ sheet: JobSetupSheet) {
         headLine = "Setup sheet, job \(sheet.job). \(sheet.releaseLine)"
         footRows = sheet.hashRows
         renderedSheet = sheet
         setAccessibilityLabel("Setup sheet for job \(sheet.job)")
     }
-
-    /// The height the whole sheet takes at the A4 text width.
-    var contentHeight: CGFloat { frame.height }
 
     /// Where each printed page starts, worked out from the laid-out lines so no line is cut.
     private var pageTops: [CGFloat] = []

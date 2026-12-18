@@ -927,7 +927,6 @@ struct Drawing: Sendable, Equatable {
         var minY: [CGFloat] = [ .infinity, .infinity, .infinity, .infinity ]
         var maxX: [CGFloat] = [ -.infinity, -.infinity, -.infinity, -.infinity ]
         var maxY: [CGFloat] = [ -.infinity, -.infinity, -.infinity, -.infinity ]
-        var hasPoint = [false, false, false, false]
         var cursor = text.startIndex
         while let start = text.range(of: "points=\"", range: cursor..<text.endIndex),
               let end = text.range(of: "\"", range: start.upperBound..<text.endIndex) {
@@ -953,7 +952,6 @@ struct Drawing: Sendable, Equatable {
             }
             if local.count == 2, local[0] == local[1] { continue }
             views[index].polylines.append(local)
-            hasPoint[index] = true
             var loX = minX[index], loY = minY[index], hiX = maxX[index], hiY = maxY[index]
             for point in local {
                 if point.x < loX { loX = point.x }
@@ -966,7 +964,7 @@ struct Drawing: Sendable, Equatable {
             maxX[index] = hiX
             maxY[index] = hiY
         }
-        for i in 0..<4 where hasPoint[i] {
+        for i in 0..<4 where !views[i].polylines.isEmpty {
             views[i].bounds = CGRect(x: minX[i], y: minY[i], width: maxX[i] - minX[i], height: maxY[i] - minY[i])
         }
     }
