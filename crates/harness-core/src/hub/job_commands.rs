@@ -206,6 +206,7 @@ impl Hub {
                 Some(cam) => sheet::setup_sheet(&env, cam, &result)?,
                 None => no_engine(),
             },
+            JobCommand::Toolpath { result } => crate::job::toolpath::toolpath(&env, &result)?,
             JobCommand::Gate { result } => match self.cam() {
                 Some(cam) => {
                     let machine = |name: &str| self.machine_record(shop, name);

@@ -38,6 +38,9 @@ pub(super) enum Action {
     Result { result: String },
     /// Show the setup sheet of one pipeline result, for the person at the machine.
     SetupSheet { result: String },
+    /// Show the planned toolpath of one pipeline result, in part coordinates:
+    /// stock, envelope, fixtures, each operation's moves and the findings.
+    Toolpath { result: String },
     /// Read the release gate for one pipeline result, condition by condition.
     /// Exits 3 when the gate does not pass. Never prints the program.
     Gate { result: String },
@@ -151,6 +154,9 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             result: Digest::parse(&result)?,
         },
         Action::SetupSheet { result } => JobCommand::SetupSheet {
+            result: Digest::parse(&result)?,
+        },
+        Action::Toolpath { result } => JobCommand::Toolpath {
             result: Digest::parse(&result)?,
         },
         Action::Gate { result } => JobCommand::Gate {
