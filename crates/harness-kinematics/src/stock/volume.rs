@@ -131,17 +131,25 @@ pub(super) fn refined_bounds(stock: &Stock) -> VolumeBounds {
     let ax = AxisCoords::from_axis(xs);
     let ay = AxisCoords::from_axis(ys);
     let az = AxisCoords::from_axis(zs);
-    let total_shift = ax.shift() + ay.shift() + az.shift();
-
-    let (certain, possible) = match (&ax, &ay, &az) {
+    // The shifts only apply to the compact path: it sums integers scaled down by
+    // each axis's shift. The wide path works in unshifted binary64 units, so as
+    // soon as any axis is wide every axis must fall back to it with no shift.
+    let (certain, possible, total_shift) = match (&ax, &ay, &az) {
         (
             AxisCoords::Compact {
                 lo: x_lo, hi: x_hi, ..
             },
             AxisCoords::Compact { widths: dy_all, .. },
             AxisCoords::Compact { widths: dz_all, .. },
-        ) => refined_bounds_compact(stock, xs.len(), ys.len(), x_lo, x_hi, dy_all, dz_all),
-        _ => refined_bounds_wide(stock, xs, ys, zs),
+        ) => {
+            let (c, p) =
+                refined_bounds_compact(stock, xs.len(), ys.len(), x_lo, x_hi, dy_all, dz_all);
+            (c, p, ax.shift() + ay.shift() + az.shift())
+        }
+        _ => {
+            let (c, p) = refined_bounds_wide(stock, xs, ys, zs);
+            (c, p, 0)
+        }
     };
 
     let (certain_lo, possible_hi) = if total_shift <= VOLUME_TO_BINARY64_SHIFT {
@@ -346,6 +354,40 @@ mod tests {
     use crate::stock::TargetRefinement;
     use crate::Vec3;
 
+    fn assert_matches_wide_reference(stock: &Stock) {
+        let fast = refined_bounds(stock);
+        let [xs, ys, zs] = stock.axes.each_ref();
+        let (c_ref, p_ref) = refined_bounds_wide(stock, xs, ys, zs);
+        let divisor = BigUint::from(1u8) << VOLUME_TO_BINARY64_SHIFT;
+        assert_eq!(
+            fast.certain_mm3.to_bits(),
+            rounded(&c_ref, &divisor).lo.to_bits()
+        );
+        assert_eq!(
+            fast.possible_mm3.to_bits(),
+            rounded(&p_ref, &divisor).hi.to_bits()
+        );
+    }
+
+    fn wide_axes(stock: &Stock) -> usize {
+        stock
+            .axes
+            .iter()
+            .filter(|axis| matches!(AxisCoords::from_axis(axis), AxisCoords::Wide))
+            .count()
+    }
+
+    fn mix_materials(stock: &mut Stock) {
+        // Mix Empty, Possible, and Certain cells across layers.
+        for (i, cell) in stock.cells.iter_mut().enumerate() {
+            if i % 7 == 0 {
+                *cell = Material::Empty;
+            } else if i % 5 == 0 {
+                *cell = Material::Possible;
+            }
+        }
+    }
+
     #[test]
     fn compact_refined_bounds_matches_wide_reference_bit_for_bit() {
         let (mut stock, _target) = Stock::box_with_refined_target(
@@ -360,25 +402,83 @@ mod tests {
             },
         )
         .unwrap();
-        // Mix Empty, Possible, and Certain cells across layers.
-        for (i, cell) in stock.cells.iter_mut().enumerate() {
-            if i % 7 == 0 {
-                *cell = Material::Empty;
-            } else if i % 5 == 0 {
-                *cell = Material::Possible;
+        assert_eq!(wide_axes(&stock), 0);
+        mix_materials(&mut stock);
+        assert_matches_wide_reference(&stock);
+    }
+
+    /// A target face at a tiny coordinate makes that axis wide while the others
+    /// stay compact. The compact axes' shifts used to be applied to the unshifted
+    /// wide sums, giving negative volumes.
+    #[test]
+    fn mixed_compact_and_wide_axes_match_wide_reference_bit_for_bit() {
+        let refinement = TargetRefinement {
+            band_mm: 2.0,
+            max_cell_mm: 1.0,
+        };
+        let (blank, target) = Stock::box_with_refined_target(
+            [Vec3(-12.0, -8.0, -4.0), Vec3(47.0, 32.0, 18.0)],
+            [Vec3(-15.0, -10.0, -5.0), Vec3(50.0, 35.0, 20.0)],
+            [12, 10, 8],
+            [Vec3(1e-20, -2.0, 1.0), Vec3(24.0, 14.0, 9.0)],
+            [Vec3(-5.0, -3.0, 0.0), Vec3(25.0, 15.0, 10.0)],
+            refinement,
+        )
+        .unwrap();
+        assert_eq!(wide_axes(&blank), 1);
+        // The values origin/main reports for this exact case.
+        let bounds = blank.volume_bounds();
+        assert_eq!(bounds.certain_mm3, 36806.24999999999);
+        assert_eq!(bounds.possible_mm3, 73125.0);
+        let bounds = target.volume_bounds();
+        assert_eq!(bounds.certain_mm3, 3071.9999999999995);
+        assert_eq!(bounds.possible_mm3, 5400.0);
+        assert_matches_wide_reference(&blank);
+        assert_matches_wide_reference(&target);
+
+        // Random grids with zero, one and two wide axes.
+        let mut seed: u64 = 0x5eed_1234_abcd_0001;
+        let mut next = |lo: f64, hi: f64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            lo + (hi - lo) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        let mut seen = [0usize; 3];
+        for case in 0..60 {
+            let tiny = [1e-20, 3.7e-33, 1e-300, 5.4e-20][case % 4];
+            let wide = case % 3;
+            let mut ti_lo = [next(-6.0, -1.0), next(-4.0, -1.0), next(0.5, 2.0)];
+            for axis in ti_lo.iter_mut().take(wide) {
+                *axis = tiny;
             }
+            let ti_hi = [next(20.0, 24.0), next(12.0, 14.0), next(7.0, 9.0)];
+            let divisions = [
+                4 + next(0.0, 10.0) as u32,
+                4 + next(0.0, 10.0) as u32,
+                4 + next(0.0, 8.0) as u32,
+            ];
+            let Ok((mut stock, mut target)) = Stock::box_with_refined_target(
+                [Vec3(-12.0, -8.0, -4.0), Vec3(47.0, 32.0, 18.0)],
+                [Vec3(-15.0, -10.0, -5.0), Vec3(50.0, 35.0, 20.0)],
+                divisions,
+                [
+                    Vec3(ti_lo[0], ti_lo[1], ti_lo[2]),
+                    Vec3(ti_hi[0], ti_hi[1], ti_hi[2]),
+                ],
+                [Vec3(-8.0, -6.0, -2.0), Vec3(26.0, 16.0, 11.0)],
+                refinement,
+            ) else {
+                continue;
+            };
+            seen[wide_axes(&stock).min(2)] += 1;
+            assert_matches_wide_reference(&stock);
+            assert_matches_wide_reference(&target);
+            mix_materials(&mut stock);
+            mix_materials(&mut target);
+            assert_matches_wide_reference(&stock);
+            assert_matches_wide_reference(&target);
         }
-        let fast = refined_bounds(&stock);
-        let [xs, ys, zs] = stock.axes.each_ref();
-        let (c_ref, p_ref) = refined_bounds_wide(&stock, xs, ys, zs);
-        let divisor = BigUint::from(1u8) << VOLUME_TO_BINARY64_SHIFT;
-        assert_eq!(
-            fast.certain_mm3.to_bits(),
-            rounded(&c_ref, &divisor).lo.to_bits()
-        );
-        assert_eq!(
-            fast.possible_mm3.to_bits(),
-            rounded(&p_ref, &divisor).hi.to_bits()
-        );
+        assert!(seen.iter().all(|&n| n > 0), "coverage {seen:?}");
     }
 }
