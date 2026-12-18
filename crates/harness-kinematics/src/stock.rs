@@ -101,14 +101,33 @@ pub(super) fn next_grid_id() -> u64 {
     NEXT_GRID_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Stock {
     axes: [Vec<I>; 3],
     cells: Vec<Material>,
     uniform_volume: Option<GridVolume>,
     outer_envelope: [Vec3; 2],
     last_verified_cut: Option<Box<VerifiedCutEnd>>,
+    /// Identifies this one instance, never a copy: every constructor and every
+    /// clone takes a fresh id. In-place changes only remove material (a session
+    /// move, or its rollback to the state before that move), so a verification
+    /// session may reuse "clear of this stock" for the same id. A clone can be
+    /// cut differently from (or keep material removed from) its source, so it
+    /// must never share the id.
     pub(super) grid_id: u64,
+}
+
+impl Clone for Stock {
+    fn clone(&self) -> Self {
+        Self {
+            axes: self.axes.clone(),
+            cells: self.cells.clone(),
+            uniform_volume: self.uniform_volume.clone(),
+            outer_envelope: self.outer_envelope,
+            last_verified_cut: self.last_verified_cut.clone(),
+            grid_id: next_grid_id(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -234,7 +253,6 @@ impl Stock {
         let mut target = self.clone();
         target.outer_envelope = outer;
         target.last_verified_cut = None;
-        target.grid_id = next_grid_id();
         target.classify_blank(|cell| {
             if (0..3).any(|i| {
                 if exact_edges {

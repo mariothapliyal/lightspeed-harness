@@ -1353,3 +1353,82 @@ fn verification_session_in_place_matches_verify_move_and_rolls_back_on_finding()
     assert_eq!(r2.contacts, ref_bad.contacts);
     assert_eq!(live.volume_bounds(), vol_before_bad);
 }
+
+/// A session's "part-frame bodies are clear of this stock" must not carry over
+/// to a different stock with more material, even one cloned from the same blank.
+#[test]
+fn verification_session_does_not_reuse_stock_clearance_for_a_stock_with_more_material() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    let original = Stock::new(Vec3(8.0, -5.0, -5.0), Vec3(18.0, 5.0, 0.0), [40, 40, 20]).unwrap();
+    let target = original
+        .box_on_grid(
+            [Vec3(8.0, -5.0, -5.0), Vec3(18.0, 5.0, -4.0)],
+            [Vec3(8.0, -5.0, -5.0), Vec3(18.0, 5.0, -4.0)],
+        )
+        .unwrap();
+    // A small fixture inside one cell that a single plunge clears.
+    let jaw_centre = Vec3(13.125, 0.125, -0.375);
+    let bodies = [body("jaw", BodyFrame::Part, jaw_centre, 0.05)];
+    let mut setup = setup(&machine, &tool, &target);
+    setup.bodies = &bodies;
+    let pocketed = original
+        .cut_at(
+            &tool,
+            harness_kinematics::ToolPose {
+                tip_mm: Vec3(13.125, 0.125, -1.0),
+                axis: Vec3(0.0, 0.0, 1.0),
+            },
+        )
+        .unwrap();
+    // A traverse well above the stock, so only the fixture can touch it.
+    let mut start = joint(0.0, 0.0);
+    start.linear_mm[2] = 20.0;
+    let mut end = start.clone();
+    end.linear_mm[0] = 5.0;
+    let traverse = JointMove {
+        start: &start,
+        end: &end,
+        duration_s: 2.0,
+        kind: MoveKind::Traverse,
+        mode: MotionMode::Feed,
+    };
+    let jaw_hits_stock = |contacts: &[harness_kinematics::verify::Contact]| {
+        contacts
+            .iter()
+            .any(|c| c.obstacle == Obstacle::Stock && c.moving_body.as_deref() == Some("jaw"))
+    };
+    assert!(setup
+        .verify_move(traverse, &pocketed)
+        .unwrap()
+        .contacts
+        .is_empty());
+    assert!(jaw_hits_stock(
+        &setup.verify_move(traverse, &original).unwrap().contacts
+    ));
+
+    let mut session = setup.prepare().unwrap();
+    let mut live = pocketed.clone();
+    let report = session.verify_move_in_place(traverse, &mut live).unwrap();
+    assert!(report.applied && report.contacts.is_empty(), "{report:?}");
+    let mut unpocketed = original.clone();
+    let report = session
+        .verify_move_in_place(traverse, &mut unpocketed)
+        .unwrap();
+    assert!(!report.applied);
+    assert!(jaw_hits_stock(&report.contacts), "{report:?}");
+    // The pocketed stock itself (not a clone) must also not lend its clearance.
+    let mut session = setup.prepare().unwrap();
+    let mut pocketed = pocketed;
+    assert!(
+        session
+            .verify_move_in_place(traverse, &mut pocketed)
+            .unwrap()
+            .applied
+    );
+    let mut original = original;
+    let report = session
+        .verify_move_in_place(traverse, &mut original)
+        .unwrap();
+    assert!(jaw_hits_stock(&report.contacts), "{report:?}");
+}
