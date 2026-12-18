@@ -431,7 +431,6 @@ class ModelAgent:
                 capture_output=True,
                 timeout=3600,
                 check=False,
-                env={"PATH": os.environ.get("PATH", os.defpath)},
             )
         except subprocess.TimeoutExpired as error:
             raise RuntimeError("model command timed out after 3600s") from error

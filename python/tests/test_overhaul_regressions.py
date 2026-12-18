@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import random
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from lightspeed_agent import fieldcraft, specify_pmi
+from lightspeed_agent import fieldcraft, product_suite, specify_pmi
 
 WORKERS = Path(__file__).resolve().parents[1] / "workers"
 if str(WORKERS) not in sys.path:
@@ -96,6 +99,48 @@ class FieldCraftRegressionTests(unittest.TestCase):
             self.assertEqual(axis, [0.0, 0.0, 2.5])
             self.assertAlmostEqual(length, 10.0 * math.pi)
             self.assertEqual(len(on), 2)
+
+
+    def test_unplaced_faces_ignores_a_bad_length_on_an_unrelated_edge(self) -> None:
+        # Only a rim's length is read, as on main: a bad length on an edge
+        # between two other faces does not stop the search.
+        body = {
+            "vertices": [
+                {"name": "disc|wall~0", "point": [10.0, 0.0, 0.0]},
+                {"name": "a|b~0", "point": [0.0, 5.0, 0.0]},
+            ],
+            "edges": [
+                {"name": "disc|wall~0", "length": 20.0 * math.pi},
+                {"name": "a|b~0", "length": "not a number"},
+                {"name": "a|b~1"},
+            ],
+        }
+
+        def fake_centre(face: str) -> dict:
+            if face == "disc":
+                return {"from": "centroid", "point": [0.0, 0.0, 0.0]}
+            if face == "wall":
+                return {"from": "circle", "point": [0.0, 0.0, 2.5]}
+            return {"from": "other", "point": [0.0, 0.0, 0.0]}
+
+        result = fieldcraft.unplaced_faces(body, [], fake_centre)
+        self.assertEqual(list(result), ["disc"])
+        [(axis, length, on)] = result["disc"][2]
+        self.assertEqual((axis, length, on), ([0.0, 0.0, 2.5], 20.0 * math.pi, [[10.0, 0.0, 0.0]]))
+
+
+class ModelAgentRegressionTests(unittest.TestCase):
+    def test_the_model_command_inherits_the_environment(self) -> None:
+        # A real model command needs HOME, API keys and proxy settings.
+        report = "import os, sys; sys.stderr.write(os.environ.get('LSH_TEST_MODEL_KEY', 'missing')); sys.exit(3)"
+        agent = product_suite.ModelAgent(
+            [sys.executable, "-c", report], name="probe", model="probe", allow_live_model=True
+        )
+        brief = product_suite.Brief(text="t", parts={"A1": "plate"}, arrangement="single")
+        with mock.patch.dict(os.environ, {"LSH_TEST_MODEL_KEY": "kept"}):
+            with self.assertRaises(RuntimeError) as raised:
+                agent.attempt(brief, None, random.Random(0))  # type: ignore[arg-type]
+        self.assertIn("exited 3: kept", str(raised.exception))
 
 
 class WorkerRegressionTests(unittest.TestCase):

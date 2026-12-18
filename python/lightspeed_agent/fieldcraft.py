@@ -969,18 +969,17 @@ def unplaced_faces(body: Any, faces: list[dict], centre: Any) -> dict[str, tuple
                 seen_in_v.add(face)
                 face_vertex_ids.setdefault(face, []).append(vid)
     face_vertex_sets: dict[str, set[int]] = {f: set(ids) for f, ids in face_vertex_ids.items()}
-    edges_by_face: dict[str, list[tuple[str, float]]] = {}
+    # An edge's length is read only when it is used, as a rim of an unplaced
+    # face, so a bad length on an unrelated edge does not stop the search.
+    edges_by_face: dict[str, list[tuple[str, Any]]] = {}
     for edge in body.get("edges", []):
         pair = str(edge.get("name", "")).split("~")[0].split("|")
         if len(pair) != 2:
             continue
         a, b = pair
-        length = number(edge["length"])
-        if a == b:
-            edges_by_face.setdefault(a, []).append((b, length))
-        else:
-            edges_by_face.setdefault(a, []).append((b, length))
-            edges_by_face.setdefault(b, []).append((a, length))
+        edges_by_face.setdefault(a, []).append((b, edge))
+        if a != b:
+            edges_by_face.setdefault(b, []).append((a, edge))
     replies: dict[str, Any] = {}
 
     def centre_of(face: str) -> Any:
@@ -997,7 +996,7 @@ def unplaced_faces(body: Any, faces: list[dict], centre: Any) -> dict[str, tuple
             continue
         rims = []
         f_vids = face_vertex_ids.get(face, ())
-        for wall, length in edges_by_face.get(face, ()):
+        for wall, edge in edges_by_face.get(face, ()):
             axis = centre_of(wall)
             if isinstance(axis, dict) and axis.get("from") == "circle":
                 wall_vset = face_vertex_sets.get(wall)
@@ -1005,7 +1004,7 @@ def unplaced_faces(body: Any, faces: list[dict], centre: Any) -> dict[str, tuple
                     on = [vertex_points[vid] for vid in f_vids if vid in wall_vset]
                 else:
                     on = []
-                rims.append(([number(c) for c in axis.get("point", [])], length, on))
+                rims.append(([number(c) for c in axis.get("point", [])], number(edge["length"]), on))
         unplaced[face] = (points, [number(c) for c in reply.get("point", [])], rims)
     return unplaced
 
