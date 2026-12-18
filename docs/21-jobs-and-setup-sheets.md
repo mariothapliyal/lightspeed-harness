@@ -404,7 +404,7 @@ Each holds until Mario says otherwise.
 10. **Top and side views sit beside each other at one scale**, not stacked, so both and the strip fit at the default window size; the views fit to the operation filter.
 11. **The side view's heights are the shown operation's**, or the first operation's when all are shown.
 12. **Colour only for meaning**: the toolpath in the theme accent, findings in the severity colours, everything else in the theme's ink and greys.
-13. **The marked move is not kept** when the person leaves the tab or another result is shown, except one set by "Show on toolpath", which is marked again when the tab opens.
+13. **The marked move is kept on the job page**: leaving the tab and coming back shows the same move marked, and "Show on toolpath" replaces it. The operation filter and the hover start afresh for each result shown. A mark that names a finding or move the result shown does not have marks nothing.
 14. **The strip takes the mouse through a small AppKit view**, so the first click marks a move and the run skill's posted clicks reach it.
 
 Not done: no clicking in the top or side view to mark a move, no zoom or pan in the views, no 3D view, no tool holder or shank drawn, no stock removal shown.
