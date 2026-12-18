@@ -2566,9 +2566,9 @@ struct HarnessSmokeTest {
 
         // 5. Incremental LedgerLogCache reader: initial, unchanged hit, append tail, and truncation fallback.
         let logURL = root.appendingPathComponent("incremental-events.jsonl")
-        let line1 = #"{"seq":1,"at_ms":1000,"actor":"alice","digest":"d1","kind":{"type":"part_created","name":"A"}}"# + "\n"
-        let line2 = #"{"seq":2,"at_ms":2000,"actor":"alice","digest":"d2","kind":{"type":"part_created","name":"B"}}"# + "\n"
-        let line3 = #"{"seq":3,"at_ms":3000,"actor":"bob","digest":"d3","kind":{"type":"quote_recorded"}}"# + "\n"
+        let line1 = #"{"seq":1,"at_ms":1000,"actor":"alice","prev":"d0","digest":"d1","kind":{"type":"part_created","name":"A"}}"# + "\n"
+        let line2 = #"{"seq":2,"at_ms":2000,"actor":"alice","prev":"d1","digest":"d2","kind":{"type":"part_created","name":"B"}}"# + "\n"
+        let line3 = #"{"seq":3,"at_ms":3000,"actor":"bob","prev":"d2","digest":"d3","kind":{"type":"quote_recorded"}}"# + "\n"
         try Data(line1.utf8).write(to: logURL)
         defer { try? FileManager.default.removeItem(at: logURL) }
         let c1 = LedgerEvent.readIncremental(from: logURL, cache: LedgerLogCache())
@@ -2589,6 +2589,39 @@ struct HarnessSmokeTest {
         let c3 = LedgerEvent.readIncremental(from: logURL, cache: c2)
         precondition(c3.events.map(\.seq) == [1] && c3.event(seq: 2) == nil,
                      "Truncated log falls back cleanly to a full read")
+        // A line left after the head by an interrupted writer is cut off by the hub and replaced by
+        // different, longer entries. The next read must match a fresh full read, with no trace of it.
+        let phantom = #"{"seq":3,"at_ms":3000,"actor":"eve","prev":"d2","digest":"x3","kind":{"type":"quote_recorded"}}"# + "\n"
+        let real3 = #"{"seq":3,"at_ms":3500,"actor":"carol","prev":"d2","digest":"r3","kind":{"type":"part_created","name":"Longer C"}}"# + "\n"
+        let real4 = #"{"seq":4,"at_ms":4000,"actor":"carol","prev":"r3","digest":"r4","kind":{"type":"quote_recorded"}}"# + "\n"
+        let headURL = root.appendingPathComponent("events.head")
+        for withHead in [false, true] {
+            try Data((line1 + line2).utf8).write(to: logURL)
+            if withHead {
+                try Data(#"{"seq":2,"digest":"d2"}"#.utf8).write(to: headURL)
+            } else {
+                try? FileManager.default.removeItem(at: headURL)
+            }
+            let append = try FileHandle(forWritingTo: logURL)
+            try append.seekToEnd()
+            try append.write(contentsOf: Data(phantom.utf8))
+            try append.close()
+            let cached = LedgerEvent.readIncremental(from: logURL, cache: LedgerLogCache())
+            precondition(cached.events.map(\.seq) == (withHead ? [1, 2] : [1, 2, 3]),
+                         "Only the entries the head commits are cached, and every entry when there is no head")
+            let rewrite = try FileHandle(forWritingTo: logURL)
+            try rewrite.truncate(atOffset: UInt64((line1 + line2).utf8.count))
+            try rewrite.seekToEnd()
+            try rewrite.write(contentsOf: Data((real3 + real4).utf8))
+            try rewrite.close()
+            if withHead { try Data(#"{"seq":4,"digest":"r4"}"#.utf8).write(to: headURL) }
+            let reread = LedgerEvent.readIncremental(from: logURL, cache: cached)
+            let fresh = LedgerEvent.readIncremental(from: logURL, cache: LedgerLogCache())
+            precondition(reread == fresh && reread.events.map(\.digest) == ["d1", "d2", "r3", "r4"]
+                         && reread.event(seq: 3)?.actor == "carol",
+                         "A rewritten tail is read again in full and holds no phantom entry")
+        }
+        try? FileManager.default.removeItem(at: headURL)
 
         // 6. JobEditorItem stable rowIDs across append, middle deletion, and cell edit.
         var item = JobEditorItem(values: ["id": "drill-1"], rows: [["10", "20"], ["30", "40"], ["50", "60"]])

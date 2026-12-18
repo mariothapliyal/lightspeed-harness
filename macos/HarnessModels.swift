@@ -1339,6 +1339,8 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
     let actor: String
     let type: String
     let digest: String
+    /// The digest of the entry before this one, as the hub chains them.
+    let prev: String
     let kind: JSON
 
     var id: Int { seq }
@@ -1351,6 +1353,7 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         kind = json["kind"] ?? .null
         type = kind["type"]?.string ?? "event"
         digest = json["digest"]?.string ?? ""
+        prev = json["prev"]?.string ?? ""
     }
 
     var category: Category {
@@ -1438,9 +1441,14 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         return data.split(separator: UInt8(ascii: "\n")).compactMap { LedgerEvent(line: Data($0)) }
     }
 
-    /// Reads only newly appended lines from an append-only `events.jsonl` when the file grew in place,
-    /// falling back to a full read if the file changed, shrank, or had a non-monotonic sequence number.
+    /// Reads only newly appended lines from `events.jsonl` when the file grew in place, and falls back
+    /// to a full read whenever the new lines do not provably continue the cached ones.
+    ///
+    /// The hub commits entries by naming the newest one in `events.head`, and cuts the log back to
+    /// that point before it appends, so lines past the head may be replaced. Like the hub, this reads
+    /// the head first and keeps only the entries it commits; with no readable head it keeps every entry.
     static func readIncremental(from url: URL, cache: LedgerLogCache) -> LedgerLogCache {
+        let committed = committedSeq(beside: url)
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let sizeNum = attrs[.size] as? NSNumber else {
             return LedgerLogCache(url: url)
@@ -1452,38 +1460,82 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
             return cache
         }
         if cache.url == url, cache.inode == inode, fileSize > cache.offset, cache.offset > 0,
+           let last = cache.events.last, committed.map({ $0 >= last.seq }) ?? true,
            let handle = try? FileHandle(forReadingFrom: url) {
             defer { try? handle.close() }
-            if (try? handle.seek(toOffset: cache.offset)) != nil,
-               let tail = try? handle.readToEnd(),
-               !tail.isEmpty,
-               tail.last == UInt8(ascii: "\n") {
-                let added = tail.split(separator: UInt8(ascii: "\n")).compactMap { LedgerEvent(line: Data($0)) }
-                let monotonic = added.first.flatMap { first in cache.events.last.map { first.seq > $0.seq } } ?? true
-                if monotonic {
-                    var next = cache
-                    next.offset = cache.offset + UInt64(tail.count)
-                    next.modTime = modTime
-                    next.events.reserveCapacity(next.events.count + added.count)
-                    for event in added {
-                        next.indexBySeq[event.seq] = next.events.count
-                        next.events.append(event)
-                    }
-                    return next
+            // Read from one byte early: the cached part must still end at a line break here.
+            if (try? handle.seek(toOffset: cache.offset - 1)) != nil,
+               let data = try? handle.readToEnd(),
+               data.first == UInt8(ascii: "\n"),
+               let tail = continuation(of: last, in: data.dropFirst(), committed: committed) {
+                var next = cache
+                next.offset = cache.offset + UInt64(tail.bytes)
+                next.modTime = modTime
+                next.events.reserveCapacity(next.events.count + tail.events.count)
+                for event in tail.events {
+                    next.indexBySeq[event.seq] = next.events.count
+                    next.events.append(event)
                 }
+                return next
             }
         }
         guard let data = try? Data(contentsOf: url) else { return LedgerLogCache(url: url) }
-        let parsed = data.split(separator: UInt8(ascii: "\n")).compactMap { LedgerEvent(line: Data($0)) }
-        var index: [Int: Int] = Dictionary(minimumCapacity: parsed.count)
-        for (i, event) in parsed.enumerated() {
-            index[event.seq] = i
+        var parsed: [LedgerEvent] = []
+        var index: [Int: Int] = [:]
+        var offset = 0
+        for (line, end) in completeLines(data[...]) {
+            guard let event = LedgerEvent(line: Data(line)) else {
+                offset = end
+                continue
+            }
+            if let committed, event.seq > committed { break }
+            index[event.seq] = parsed.count
+            parsed.append(event)
+            offset = end
         }
-        let committedOffset: UInt64 = data.last == UInt8(ascii: "\n") ? UInt64(data.count) : 0
         return LedgerLogCache(
-            url: url, inode: inode, modTime: modTime, offset: committedOffset,
+            url: url, inode: inode, modTime: modTime, offset: UInt64(offset),
             events: parsed, indexBySeq: index
         )
+    }
+
+    /// The newest committed entry's number from the `events.head` beside the log, or nil when
+    /// there is no head to read.
+    private static func committedSeq(beside log: URL) -> Int? {
+        let head = log.deletingLastPathComponent().appendingPathComponent("events.head")
+        guard let data = try? Data(contentsOf: head), let json = try? JSON.parse(data) else { return nil }
+        return json["seq"]?.int
+    }
+
+    /// The new entries in `data`, read after the cached entry `last`, and the bytes they take up.
+    /// Nil when any line fails to parse or does not follow the one before it, so the caller reads
+    /// the whole log again. Stops before a line that is not finished or not committed yet.
+    private static func continuation(
+        of last: LedgerEvent, in data: Data.SubSequence, committed: Int?
+    ) -> (events: [LedgerEvent], bytes: Int)? {
+        var events: [LedgerEvent] = []
+        var previous = last
+        var consumed = 0
+        for (line, end) in completeLines(data) {
+            guard let event = LedgerEvent(line: Data(line)),
+                  event.seq == previous.seq + 1, event.prev == previous.digest else { return nil }
+            if let committed, event.seq > committed { break }
+            events.append(event)
+            previous = event
+            consumed = end - data.startIndex
+        }
+        return (events, consumed)
+    }
+
+    /// Each line of `data` that ends in a line break, without the break, with the index just past it.
+    private static func completeLines(_ data: Data.SubSequence) -> [(line: Data.SubSequence, end: Int)] {
+        var lines: [(Data.SubSequence, Int)] = []
+        var start = data.startIndex
+        while let newline = data[start...].firstIndex(of: UInt8(ascii: "\n")) {
+            if newline > start { lines.append((data[start..<newline], newline + 1)) }
+            start = newline + 1
+        }
+        return lines
     }
 }
 
