@@ -72,15 +72,46 @@ fn unit(axis: &str) -> &'static str {
     }
 }
 
+/// A small distance with enough decimals to be more than nothing: up to
+/// twelve, then "less than" the smallest of those.
+fn small(value: f64) -> String {
+    for decimals in 3..=12 {
+        let text = format!("{:.*}", decimals, value.abs());
+        if !text.trim_end_matches(['0', '.']).is_empty() {
+            return text.trim_end_matches('0').trim_end_matches('.').to_owned();
+        }
+    }
+    "less than 0.000000000001".to_owned()
+}
+
 fn violation_text(v: &Violation) -> String {
     let unit = unit(&v.axis);
-    let mut text = format!(
-        "the tool would be at {axis} {position}{unit}, outside the machine's {axis} travel of {min} to {max}{unit}",
-        axis = v.axis,
-        position = number(v.position),
-        min = number(v.min),
-        max = number(v.max),
-    );
+    // The end of the travel the tool passed, as the engine checks it: kept
+    // the margin inside each end.
+    let (low, high) = (v.min + v.margin, v.max - v.margin);
+    let (end, past) = if v.position > high {
+        (high, v.position - high)
+    } else {
+        (low, low - v.position)
+    };
+    let mut text = if number(v.position) == number(end) && past > 0.0 {
+        // Rounded, the position would read as the end it passed: say by how much.
+        format!(
+            "the tool would go {past}{unit} past the machine's {axis} travel of {min} to {max}{unit}",
+            axis = v.axis,
+            past = small(past),
+            min = number(v.min),
+            max = number(v.max),
+        )
+    } else {
+        format!(
+            "the tool would be at {axis} {position}{unit}, outside the machine's {axis} travel of {min} to {max}{unit}",
+            axis = v.axis,
+            position = number(v.position),
+            min = number(v.min),
+            max = number(v.max),
+        )
+    };
     if v.margin > 0.0 {
         text.push_str(&format!(
             " (kept {margin}{unit} inside each end)",
@@ -149,6 +180,23 @@ mod tests {
             stopped_text(engine).unwrap(),
             "Operation op2 cannot be planned: the tool would be at Z 410.25 mm, outside the machine's Z travel of 0 to 400 mm (kept 1.5 mm inside each end); and the tool would be at B \u{2212}95°, outside the machine's B travel of \u{2212}90 to 90°. Move the work offset or shrink the cut."
         );
+    }
+
+    #[test]
+    fn a_tiny_overshoot_says_how_far_past_the_travel_it_goes() {
+        let engine = r#"operation "op1-face" kinematic failure: target pose (tip=Vec3(400.0000004, 0.0, 35.0), axis=Vec3(0.0, 0.0, 1.0)) is unreachable; travel violations: [LimitViolation { axis: "X", position: 400.0000004, travel: Travel { min: 0.0, max: 400.0, margin: 0.0 } }]"#;
+        assert_eq!(
+            stopped_text(engine).unwrap(),
+            "Operation op1-face cannot be planned: the tool would go 0.0000004 mm past the machine's X travel of 0 to 400 mm. Move the work offset or shrink the cut."
+        );
+        // Below the low end, and inside a margin.
+        let engine = r#"operation "op2" kinematic failure: target pose (tip=Vec3(1.0, 2.0, 3.0), axis=Vec3(0.0, 0.0, 1.0)) is unreachable; travel violations: [LimitViolation { axis: "Y", position: 1.49999, travel: Travel { min: 0.0, max: 300.0, margin: 1.5 } }]"#;
+        assert_eq!(
+            stopped_text(engine).unwrap(),
+            "Operation op2 cannot be planned: the tool would go 0.00001 mm past the machine's Y travel of 0 to 300 mm (kept 1.5 mm inside each end). Move the work offset or shrink the cut."
+        );
+        assert_eq!(small(1e-15), "less than 0.000000000001");
+        assert_eq!(small(0.0042), "0.004");
     }
 
     #[test]
