@@ -152,6 +152,11 @@ fn parse_seq(bytes: &[u8]) -> Option<u64> {
         .map(|head| head.seq)
 }
 
+/// The newest entry as this handle last wrote it, or as it read it under the
+/// tenant's lock just before writing. Only appends fill it: a read may be long
+/// before the next append, and earlier entries could be damaged in place
+/// meanwhile without changing the log's length or head record, so the first
+/// append by a handle always reads and verifies the whole log.
 #[derive(Clone)]
 struct CachedHead {
     head: Head,
@@ -355,24 +360,6 @@ impl FsEventLog {
         Ok(self.read_committed(tenant)?.0)
     }
 
-    fn cache_head(
-        &self,
-        tenant: &TenantId,
-        head: Head,
-        committed_len: u64,
-        head_bytes: Option<Vec<u8>>,
-    ) {
-        if let Ok(slot) = self.head_slot(tenant) {
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some(CachedHead {
-                    head,
-                    committed_len,
-                    head_bytes,
-                });
-            }
-        }
-    }
-
     /// Reads and verifies the whole committed log, returning events, committed
     /// byte length, and head digest.
     pub(crate) fn read_committed_with_offset(
@@ -391,9 +378,7 @@ impl FsEventLog {
                 digest: Digest::zero(),
             },
         };
-        let digest = head.digest.clone();
-        self.cache_head(tenant, head, len, head_bytes);
-        Ok((events, len, digest))
+        Ok((events, len, head.digest))
     }
 
     /// Reads only newly appended events after `(known_seq, known_digest, known_offset)`,
@@ -425,12 +410,10 @@ impl FsEventLog {
             if let Some((events, committed_len)) =
                 self.try_read_tail(tenant, &head, known_seq, known_digest, known_offset)?
             {
-                let head_digest = head.digest.clone();
-                self.cache_head(tenant, head, committed_len, head_bytes);
                 return Ok(TailRead::Delta {
                     events,
                     committed_len,
-                    head_digest,
+                    head_digest: head.digest,
                 });
             }
         }
@@ -446,12 +429,10 @@ impl FsEventLog {
                 digest: Digest::zero(),
             },
         };
-        let head_digest = final_head.digest.clone();
-        self.cache_head(tenant, final_head, committed_len, head_bytes);
         Ok(TailRead::Full {
             events,
             committed_len,
-            head_digest,
+            head_digest: final_head.digest,
         })
     }
 
@@ -845,6 +826,50 @@ mod tests {
         });
         assert!(matches!(
             log.read(&tenant()),
+            Err(Error::DamagedLog { seq: 2, .. })
+        ));
+    }
+
+    /// A handle that has only read must verify the whole log before its first
+    /// append: an entry damaged in place after the read, at the same size,
+    /// leaves the length and the head record unchanged.
+    #[test]
+    fn an_entry_edited_in_place_after_a_read_is_refused_on_append() {
+        let dir = tempfile::tempdir().unwrap();
+        log_with_three(dir.path());
+        let actor = ActorId::parse("mario").unwrap();
+        let same_size = |log: &FsEventLog, from: &str, to: &str| {
+            let before = fs::metadata(log.path(&tenant())).unwrap().len();
+            rewrite(log, |mut lines| {
+                lines[1] = lines[1].replace(from, to);
+                lines
+            });
+            assert_eq!(fs::metadata(log.path(&tenant())).unwrap().len(), before);
+        };
+
+        let reader = FsEventLog::new(dir.path());
+        reader.read_committed_with_offset(&tenant()).unwrap();
+        same_size(&reader, "\"name\":\"b\"", "\"name\":\"x\"");
+        assert!(matches!(
+            reader.append(&tenant(), &actor, 9, part_created("d")),
+            Err(Error::DamagedLog { seq: 2, .. })
+        ));
+
+        // The same through a tail read that finds new entries.
+        same_size(&reader, "\"name\":\"x\"", "\"name\":\"b\"");
+        let tail = FsEventLog::new(dir.path());
+        let (events, len, digest) = tail.read_committed_with_offset(&tenant()).unwrap();
+        FsEventLog::new(dir.path())
+            .append(&tenant(), &actor, 9, part_created("d"))
+            .unwrap();
+        let last = events.last().unwrap().body.seq;
+        assert!(matches!(
+            tail.read_tail_since(&tenant(), last, &digest, len).unwrap(),
+            TailRead::Delta { .. }
+        ));
+        same_size(&tail, "\"name\":\"b\"", "\"name\":\"y\"");
+        assert!(matches!(
+            tail.append(&tenant(), &actor, 10, part_created("e")),
             Err(Error::DamagedLog { seq: 2, .. })
         ));
     }
