@@ -490,8 +490,12 @@ impl ProductCommand {
                 | Self::Verify(
                     VerificationCommand::RunChecks { .. } | VerificationCommand::Matrix { .. }
                 )
-                | Self::Study(StudyCommand::Conclude { .. })
-                | Self::Gate(GateCommand::Check { .. } | GateCommand::Pass { .. })
+                | Self::Study(StudyCommand::AddCandidate { .. } | StudyCommand::Conclude { .. })
+                | Self::Gate(
+                    GateCommand::Check { .. }
+                        | GateCommand::Accept { .. }
+                        | GateCommand::Pass { .. }
+                )
                 | Self::Impact { .. }
                 | Self::Revise { .. }
                 | Self::Update { .. }

@@ -1499,3 +1499,133 @@ fn a_tool_is_defined_loaded_worn_and_checked_for_a_job_from_the_command_line() {
         "worn"
     );
 }
+
+/// study.add and gate.accept judge costs and staleness from the shop quotes
+/// valid now, as study.conclude and gate.check do: a made line priced only by
+/// a quote is costed when a candidate is added, and a finding gate.check lists
+/// as acceptable is accepted.
+#[test]
+fn a_study_candidate_and_a_gate_acceptance_see_the_valid_shop_quotes() {
+    let lsh = Lsh::new();
+    lsh.approver("mario");
+    let shop = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_lsh"))
+            .args(["--root", lsh.root.path().to_str().unwrap()])
+            .args(["--tenant", "shop", "--actor", "mario", "--shop", "shop"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    let prof_path = lsh.root.path().join("mill.json");
+    std::fs::write(
+        &prof_path,
+        r#"{"name":"mill","travel_mm":[120,80,50],"materials":["6061-T6"],"tools":[{"diameter_mm":20,"reach_mm":15}]}"#,
+    )
+    .unwrap();
+    let book_path = lsh.root.path().join("prices.json");
+    std::fs::write(
+        &book_path,
+        r#"{"materials":{"6061-T6":{"density_kg_m3":2700,"price_per_kg_cents":1000,"removal_rate_mm3_min":5000}},"machine_rate_cents_per_hour":{"mill":6000},"setup_cents":250,"per_hole_minutes":0.25,"stock_allowance_mm_per_side":1,"gst_basis_points":1500,"validity_days":2}"#,
+    )
+    .unwrap();
+    shop(&["declare-machine-profile", prof_path.to_str().unwrap()]);
+    shop(&["declare-price-book", book_path.to_str().unwrap()]);
+
+    lsh.ok(&["create-part", "block", "Block"]);
+    let step = lsh.add("block.step", "model/step");
+    let part = lsh.ok(&[
+        "create-revision",
+        "block",
+        "--artifact",
+        &format!("geometry={step}"),
+        "--material",
+        "6061-T6",
+        "--quantity",
+        "1",
+    ])["metadata"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["inspect-geometry", &part]);
+    let note_path = lsh.root.path().join("intake.txt");
+    std::fs::write(&note_path, "Material: 6061-T6\n").unwrap();
+    let note = lsh.ok(&[
+        "add-artifact",
+        note_path.to_str().unwrap(),
+        "--media-type",
+        "text/plain",
+    ])["artifacts"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let intake = lsh.ok(&["read-intake", "block", &note]);
+    lsh.ok(&[
+        "confirm-requirement",
+        intake["metadata"]["requirements"][0].as_str().unwrap(),
+    ]);
+    lsh.ok(&["check-requirements", &part]);
+    lsh.ok(&["--shop", "shop", "check-dfm", &part]);
+    lsh.ok(&["--shop", "shop", "request-quote", &part, "--quantity", "1"]);
+
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let lines = lsh.write(
+        "lines.json",
+        serde_json::json!([{ "designator": "A1", "item": { "part_revision": part }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }]),
+    );
+    let revision = lsh.ok(&["product", "revise", "stand", &lines])["metadata"]["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A study ranked by cost: the only price is the quote.
+    let study = lsh.write(
+        "study.json",
+        serde_json::json!({
+            "product": "stand", "question": "Which costs least?", "fixed": [],
+            "measures": [{ "measure": "cost_at", "build_quantity": 1, "better": "lower" }],
+            "budget": { "max_candidates": 2, "wall_minutes": 30 }
+        }),
+    );
+    lsh.ok(&["study", "open", "cost", &study]);
+    let added = lsh.ok(&["--shop", "shop", "study", "add", "cost", &revision]);
+    assert_eq!(added["metadata"]["ranked"], true, "{added:#}");
+
+    // A hub-checked cost requirement relies on the quote; at pilot it is the
+    // acceptable "not measured" finding, and gate.accept takes it.
+    let requirement = lsh.write(
+        "requirement.json",
+        serde_json::json!({
+            "product": "stand", "statement": "Costs at most $10,000.00 ex GST.", "source": "Brief",
+            "method": "analysis", "check": { "check": "cost_at_most", "build_quantity": 1, "cents_ex_gst": 1_000_000 }
+        }),
+    );
+    let id = lsh.ok(&["requirement", "add", &requirement])["metadata"]["requirement"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["requirement", "confirm", &id]);
+    lsh.ok(&["--shop", "shop", "requirement", "check", &revision]);
+    let key = format!("requirement:{id}:not_measured");
+    let (_, checked) = lsh.run(&["--shop", "shop", "gate", "check", &revision, "pilot"]);
+    let listed = checked["metadata"]["missing"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{checked:#}"))
+        .iter()
+        .find(|condition| condition["key"] == key.as_str())
+        .unwrap_or_else(|| panic!("{key} not in {checked:#}"))
+        .clone();
+    assert_eq!(listed["acceptable"], true, "{listed:#}");
+    lsh.ok(&[
+        "--shop",
+        "shop",
+        "gate",
+        "accept",
+        &revision,
+        "pilot",
+        "--finding",
+        &key,
+        "--reason",
+        "Checked by analysis from the shop quote.",
+    ]);
+}
