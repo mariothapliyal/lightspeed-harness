@@ -1,7 +1,7 @@
 ---
 title: "Harness: jobs and setup sheets"
 status: "Steps A1, A2, B, C and D built: jobs, the release gate, export and the setup sheet in the hub and the Mac app; decisions pending"
-last_updated_utc: "2026-12-18"
+last_updated_utc: "2026-12-19"
 ---
 
 # Jobs and setup sheets: spec and plan
@@ -386,7 +386,7 @@ The launch option takes `-openTab toolpath` on `job/<id>`, and the run skill's d
 
 `metadata` holds `format` (`lightspeed-toolpath-1`), `planned`, `frame` (`part`) and `frame_text`; `stock` (record id, `kind` box or round bar, `outer` and `inner` boxes); `envelope` (`inner` and `outer`); `fixtures` (record id, frame, `drawn`, `box` or the reason it is not drawn); `operations` in order (id, tool record id and number, cutter diameter, spindle speed, largest feed and plunge feed, the declared heights, `start_s`, time, and `moves`: index, kind `rapid` or `feed`, `start`, `end`, `feed_mm_min` or null, `duration_s`); `move_count` and `move_cap`; `cycle_time` (the plan's estimate) and `moves_time` (the sum of the move durations); `findings` (as `job.result` names them, with `placed` and `placed_text`); `findings_truncated`. A result with no plan answers `planned: false` with `stopped_stage`, `stopped_stage_title`, `stopped_error` (in plain words where the hub knows the engine's text), `stopped_engine_error` (the engine's words) and `text`. Boxes are `{min, max}` in millimetres.
 
-Tests: `crates/harness-cli/tests/job_toolpath.rs` (the sample job's moves against the stored plan, move for move; another tenant refused; a stored plan damaged on disk refused; a result stopped at compile; a clamp in the cutter's path placed on move 4 from both stage 5 and stage 8), unit tests in `toolpath.rs` (placing, an operation id holding a dot, the bound, a round bar's box), and `toolpathRules` plus a read against the packaged `lsh` in `macos/HarnessSmokeTest.swift` (parsing, bounds, strip mapping, move lookup with moves of no duration, the readout, marks and the filter they reset, label spreading).
+Tests: `crates/harness-cli/tests/job_toolpath.rs` (the sample job's moves against the stored plan, move for move; another tenant refused; a stored plan damaged on disk refused; a result stopped at compile; a clamp in the cutter's path placed on move 4 from both stage 5 and stage 8), unit tests in `toolpath.rs` (placing, an operation id holding a dot, the bound, a round bar's box), and `toolpathRules` plus a read against the packaged `lsh` in `macos/HarnessSmokeTest.swift` (parsing, bounds, strip mapping, move lookup with moves of no duration, the readout, marks and the filter they reset, a mark kept for its own result only, label spreading).
 
 ### Decisions on the toolpath tab
 
@@ -404,7 +404,7 @@ Each holds until Mario says otherwise.
 10. **Top and side views sit beside each other at one scale**, not stacked, so both and the strip fit at the default window size; the views fit to the operation filter.
 11. **The side view's heights are the shown operation's**, or the first operation's when all are shown.
 12. **Colour only for meaning**: the toolpath in the theme accent, findings in the severity colours, everything else in the theme's ink and greys.
-13. **The marked move is kept on the job page**: every way of marking (the strip, a finding's Mark, "Show on toolpath") writes it to the job page, so leaving the tab and coming back shows the same move marked, and the latest mark wins. The operation filter and the hover start afresh for each result shown. A mark that names a finding or move the result shown does not have marks nothing.
+13. **The marked move is kept on the job page**: every way of marking (the strip, a finding's Mark, "Show on toolpath") writes it to the job page with the result it was made on, so leaving the tab and coming back shows the same move marked, and the latest mark wins. Each act of marking shows the move, setting the operation filter back to all operations when it hides the move, even when that move was marked already. The operation filter and the hover start afresh for each result shown. While another result or version is shown, the mark marks nothing, so a move is never marked by its operation and index in a result it was not made on.
 14. **The strip takes the mouse through a small AppKit view**, so the first click marks a move and the run skill's posted clicks reach it.
 
 Not done: no clicking in the top or side view to mark a move, no zoom or pan in the views, no 3D view, no tool holder or shank drawn, no stock removal shown.

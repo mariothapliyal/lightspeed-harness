@@ -1093,10 +1093,6 @@ pub fn answer(
     Ok((answer.meta("needed", needed), refusal))
 }
 
-/// Every export of a result, oldest first.
-/// The gate's state now, one word, and its line in the hub's words. A
-/// release made earlier never makes a gate that fails now read as good:
-/// `released` stays a separate fact.
 /// What did not pass, by name: each failed check, then each failed
 /// condition with its number and title, pointing to the lists that hold them.
 fn failed_words(failed_checks: &[&str], conditions: &[Value]) -> String {
@@ -1133,6 +1129,9 @@ fn failed_words(failed_checks: &[&str], conditions: &[Value]) -> String {
     out.join(" ")
 }
 
+/// The gate's state now, one word, and its line in the hub's words. A
+/// release made earlier never makes a gate that fails now read as good:
+/// `released` stays a separate fact.
 fn headline(read: &ReadEnv, id: &Digest, evaluation: &Evaluation) -> (&'static str, String) {
     let last = read
         .state
@@ -1167,6 +1166,7 @@ fn headline(read: &ReadEnv, id: &Digest, evaluation: &Evaluation) -> (&'static s
     }
 }
 
+/// Every export of a result, oldest first.
 pub(crate) fn releases_value(read: &ReadEnv, id: &Digest) -> Vec<Value> {
     read.state
         .jobs

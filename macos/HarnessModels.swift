@@ -4461,6 +4461,16 @@ enum ToolpathMark: Sendable, Equatable {
     case move(operation: String, index: Int)
 }
 
+/// The job page's mark with the result it was made on. It marks only while that result is shown, so a
+/// move marked on one result never marks the move with the same operation and index in another.
+struct KeptToolpathMark: Sendable, Equatable {
+    let result: String
+    let mark: ToolpathMark
+
+    /// The mark for the result shown, or nil when it was made on another result.
+    func mark(on shown: String?) -> ToolpathMark? { shown == result ? mark : nil }
+}
+
 /// The planned toolpath of one result, as `lsh job toolpath` gives it (docs/21-jobs-and-setup-sheets.md,
 /// the toolpath read): boxes and tool tip positions in part coordinates, in millimetres, as the engine
 /// stored them. The geometry maths the Toolpath tab draws with lives here, so the smoke test can check it.
@@ -4757,6 +4767,12 @@ struct JobToolpath: Sendable, Equatable {
     func filter(_ filter: String?, showing position: Int?) -> String? {
         guard let position, filter != nil, !shown(filter).contains(position) else { return filter }
         return nil
+    }
+
+    /// The operation filter after marking: every act of marking shows the move, even when the mark is
+    /// the one already kept and the filter was changed since to hide it.
+    func filter(_ filter: String?, revealing mark: ToolpathMark?) -> String? {
+        self.filter(filter, showing: position(mark))
     }
 
     /// One line for a marked move: operation, move, kind, start and end, feed and time.
