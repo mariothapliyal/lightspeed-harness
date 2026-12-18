@@ -2760,7 +2760,9 @@ mod tests {
         let (result, good) = write_released_program(
             released,
             &mut file,
-            Path::new("/dev/stdout"),
+            // Names a device, as `/dev/stdout` does, but never the test
+            // runner's own output, which may be a regular file.
+            Path::new("/dev/null"),
             true,
             text,
             |file, bytes| file.write_all(bytes),

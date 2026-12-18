@@ -368,17 +368,10 @@ impl FsEventLog {
     ) -> Result<(Vec<Event>, u64, Digest)> {
         let head_bytes = self.head_bytes(tenant)?;
         let (events, len) = self.read_against(tenant, head_bytes.as_deref())?;
-        let head = match events.last() {
-            Some(last) => Head {
-                seq: last.body.seq,
-                digest: last.digest.clone(),
-            },
-            None => Head {
-                seq: 0,
-                digest: Digest::zero(),
-            },
-        };
-        Ok((events, len, head.digest))
+        let digest = events
+            .last()
+            .map_or_else(Digest::zero, |last| last.digest.clone());
+        Ok((events, len, digest))
     }
 
     /// Reads only newly appended events after `(known_seq, known_digest, known_offset)`,
@@ -419,20 +412,13 @@ impl FsEventLog {
         }
         // Fallback: full verified read against the head we already read.
         let (events, committed_len) = self.read_against(tenant, head_bytes.as_deref())?;
-        let final_head = match events.last() {
-            Some(last) => Head {
-                seq: last.body.seq,
-                digest: last.digest.clone(),
-            },
-            None => Head {
-                seq: 0,
-                digest: Digest::zero(),
-            },
-        };
+        let head_digest = events
+            .last()
+            .map_or_else(Digest::zero, |last| last.digest.clone());
         Ok(TailRead::Full {
             events,
             committed_len,
-            head_digest: final_head.digest,
+            head_digest,
         })
     }
 

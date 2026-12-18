@@ -100,7 +100,6 @@ class FieldCraftRegressionTests(unittest.TestCase):
             self.assertAlmostEqual(length, 10.0 * math.pi)
             self.assertEqual(len(on), 2)
 
-
     def test_unplaced_faces_ignores_a_bad_length_on_an_unrelated_edge(self) -> None:
         # Only a rim's length is read, as on main: a bad length on an edge
         # between two other faces does not stop the search.

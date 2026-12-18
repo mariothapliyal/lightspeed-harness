@@ -1517,20 +1517,16 @@ fn a_study_candidate_and_a_gate_acceptance_see_the_valid_shop_quotes() {
             .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
     };
-    let prof_path = lsh.root.path().join("mill.json");
-    std::fs::write(
-        &prof_path,
-        r#"{"name":"mill","travel_mm":[120,80,50],"materials":["6061-T6"],"tools":[{"diameter_mm":20,"reach_mm":15}]}"#,
-    )
-    .unwrap();
-    let book_path = lsh.root.path().join("prices.json");
-    std::fs::write(
-        &book_path,
-        r#"{"materials":{"6061-T6":{"density_kg_m3":2700,"price_per_kg_cents":1000,"removal_rate_mm3_min":5000}},"machine_rate_cents_per_hour":{"mill":6000},"setup_cents":250,"per_hole_minutes":0.25,"stock_allowance_mm_per_side":1,"gst_basis_points":1500,"validity_days":2}"#,
-    )
-    .unwrap();
-    shop(&["declare-machine-profile", prof_path.to_str().unwrap()]);
-    shop(&["declare-price-book", book_path.to_str().unwrap()]);
+    let profile = lsh.write(
+        "mill.json",
+        serde_json::json!({"name":"mill","travel_mm":[120,80,50],"materials":["6061-T6"],"tools":[{"diameter_mm":20,"reach_mm":15}]}),
+    );
+    let book = lsh.write(
+        "prices.json",
+        serde_json::json!({"materials":{"6061-T6":{"density_kg_m3":2700,"price_per_kg_cents":1000,"removal_rate_mm3_min":5000}},"machine_rate_cents_per_hour":{"mill":6000},"setup_cents":250,"per_hole_minutes":0.25,"stock_allowance_mm_per_side":1,"gst_basis_points":1500,"validity_days":2}),
+    );
+    shop(&["declare-machine-profile", &profile]);
+    shop(&["declare-price-book", &book]);
 
     lsh.ok(&["create-part", "block", "Block"]);
     let step = lsh.add("block.step", "model/step");

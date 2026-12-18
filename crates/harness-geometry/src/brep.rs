@@ -1657,12 +1657,13 @@ fn has_floor(model: &Model, edges: &[HashMap<u64, Vec<usize>>], cylinder: &Cylin
         if caps.is_empty() {
             // An unsewn export gives the floor its own copy of the rim edge, so
             // no face shares an edge id with the bore: look at every face.
-            caps = (0..faces.len())
-                .filter(|&at| {
-                    faces.get(at).is_some_and(|face| {
-                        cap(face) && face.loops.iter().flatten().any(|step| rim(&step.curve))
-                    })
+            caps = faces
+                .iter()
+                .enumerate()
+                .filter(|(_, face)| {
+                    cap(face) && face.loops.iter().flatten().any(|step| rim(&step.curve))
                 })
+                .map(|(at, _)| at)
                 .collect();
         }
         if caps.is_empty() {
