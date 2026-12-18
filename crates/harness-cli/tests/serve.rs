@@ -181,6 +181,62 @@ fn serve_http_refuses_an_unsandboxed_design_worker_for_more_than_one_tenant() {
     assert!(text.contains("more than one tenant"), "{text}");
 }
 
+/// The shop is not a customer tenant: one customer with --shop and an
+/// unsandboxed design worker is still a one-tenant server, and starts.
+#[test]
+fn serve_http_with_one_customer_and_a_shop_starts_with_an_unsandboxed_design_worker() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let declaration = dir.path().join("worker.json");
+    std::fs::write(
+        &declaration,
+        json!({
+            "name": "stand-in",
+            "version": "1",
+            "command": ["/bin/true"],
+            "sandbox": "none",
+            "timeout_seconds": 5
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let credentials = dir.path().join("credentials.json");
+    std::fs::write(
+        &credentials,
+        r#"{"buyer-tok":{"tenant":"buyer","actor":"agent"}}"#,
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lsh"))
+        .arg("--root")
+        .arg(dir.path().join("root"))
+        .arg("--design-worker")
+        .arg(&declaration)
+        .args([
+            "serve-http",
+            "--shop",
+            "shop",
+            "--bind",
+            "127.0.0.1:0",
+            "--credentials",
+        ])
+        .arg(&credentials)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut first_line = String::new();
+    stderr.read_line(&mut first_line).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        first_line.starts_with("Listening on http://"),
+        "{first_line}"
+    );
+}
+
 #[test]
 fn serve_http_logs_bound_address_serves_tools_and_refuses_shop_tokens() {
     use std::io::{BufRead, BufReader, Read};

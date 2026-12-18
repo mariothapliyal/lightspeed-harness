@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
 use harness_core::assembly::{AssemblyFacts, AssemblyWorker, PlacedPart, TreePart};
 use harness_core::design::{DesignWorker, RebuildInput, WorkerId, MAX_OUTPUTS};
+use harness_core::product::MAX_LINES;
 use harness_core::{Digest, Error};
 use serde::Deserialize;
 
@@ -1116,8 +1117,13 @@ impl AssemblyWorker for ProcessWorker {
             },
             |out| {
                 let tree: TreeFile = self.read_report(&out.join("tree.json"))?;
-                if tree.parts.len() > MAX_OUTPUTS {
-                    return Err(self.bad(format!("it produced more than {MAX_OUTPUTS} outputs")));
+                // The hub imports at most MAX_LINES distinct parts (one product
+                // line each); refuse a longer tree before reading its files.
+                if tree.parts.len() > MAX_LINES {
+                    return Err(self.bad(format!(
+                        "its tree lists {} parts; 1 to {MAX_LINES} can be imported",
+                        tree.parts.len()
+                    )));
                 }
                 let mut parts = Vec::with_capacity(tree.parts.len());
                 for entry in tree.parts {
@@ -1148,6 +1154,47 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// An assembly may have up to MAX_LINES parts (the product line limit),
+    /// not the design worker's MAX_OUTPUTS.
+    #[test]
+    fn an_assembly_tree_is_limited_by_the_product_line_limit() {
+        let folder = tempfile::tempdir().unwrap();
+        let count = folder.path().join("count");
+        let script = folder.path().join("worker.sh");
+        fs::write(
+            &script,
+            format!(
+                r#"n=$(cat '{}')
+printf 'ISO-10303-21;\nEND-ISO-10303-21;\n' > "$1/out/p.step"
+{{ printf '{{"parts":['; i=0; while [ $i -lt $n ]; do
+  [ $i -gt 0 ] && printf ','
+  printf '{{"file":"p.step","name":"p%d","placements":[]}}' $i
+  i=$((i+1)); done; printf ']}}'; }} > "$1/out/tree.json"
+"#,
+                count.display()
+            ),
+        )
+        .unwrap();
+        let declaration = folder.path().join("worker.json");
+        let text = serde_json::json!({
+            "name": "w", "version": "1", "command": ["/bin/sh", script],
+            "sandbox": "none", "timeout_seconds": 60
+        });
+        fs::write(&declaration, text.to_string()).unwrap();
+        let worker = ProcessWorker::load("assembly worker", &declaration).unwrap();
+        let read = |n: usize| {
+            fs::write(&count, n.to_string()).unwrap();
+            worker.read_assembly(b"ISO-10303-21;")
+        };
+        assert!(MAX_OUTPUTS < 100 && 100 < MAX_LINES);
+        assert_eq!(read(100).unwrap().len(), 100);
+        let refused = read(MAX_LINES + 1).unwrap_err().to_string();
+        assert!(
+            refused.contains(&format!("1 to {MAX_LINES} can be imported")),
+            "{refused}"
+        );
+    }
 
     #[test]
     fn a_pinned_file_changed_after_loading_is_refused_rather_than_run_under_the_old_version() {
