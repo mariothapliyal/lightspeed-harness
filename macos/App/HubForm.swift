@@ -152,6 +152,34 @@ struct EditorRows: View {
     let rows: JobEditorRows
     @Binding var values: [[String]]
     let problems: [String]
+    private let externalIDs: Binding<[UUID]>?
+    @State private var localIDs: [UUID]
+
+    init(rows: JobEditorRows, values: Binding<[[String]]>, problems: [String]) {
+        self.rows = rows
+        self._values = values
+        self.problems = problems
+        self.externalIDs = nil
+        self._localIDs = State(initialValue: values.wrappedValue.map { _ in UUID() })
+    }
+
+    init(rows: JobEditorRows, item: Binding<JobEditorItem>, problems: [String]) {
+        self.rows = rows
+        self._values = Binding(get: { item.wrappedValue.rows }, set: { item.wrappedValue.rows = $0 })
+        self.problems = problems
+        self.externalIDs = Binding(get: { item.wrappedValue.rowIDs }, set: { item.wrappedValue.rowIDs = $0 })
+        self._localIDs = State(initialValue: [])
+    }
+
+    /// The row identities: the item's own when editing an item, else ones kept by this view.
+    private var ids: Binding<[UUID]> { externalIDs ?? $localIDs }
+
+    private var entries: [JobEditorItem.IdentifiedRow] {
+        let ids = ids.wrappedValue
+        return values.indices.map { idx in
+            JobEditorItem.IdentifiedRow(id: idx < ids.count ? ids[idx] : UUID(), index: idx)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -172,25 +200,25 @@ struct EditorRows: View {
             }
             // Drawn as they scroll into view: a drill may have up to the hub's limit of holes.
             LazyVStack(alignment: .leading, spacing: 6) {
-            ForEach(values.indices, id: \.self) { index in
-                HStack(spacing: 8) {
-                    Text("\(index + 1)").font(Typeface.mono(11)).foregroundStyle(Palette.tertiary).frame(width: 22, alignment: .trailing)
-                    ForEach(rows.columns.indices, id: \.self) { column in
-                        TextField("", text: cell(index, column)).fieldStyle().font(Typeface.mono(12))
-                            .frame(minWidth: Self.cellMin, maxWidth: Self.cellMax)
+                ForEach(entries) { entry in
+                    HStack(spacing: 8) {
+                        Text("\(entry.index + 1)").font(Typeface.mono(11)).foregroundStyle(Palette.tertiary).frame(width: 22, alignment: .trailing)
+                        ForEach(rows.columns.indices, id: \.self) { column in
+                            TextField("", text: cell(entry.id, entry.index, column)).fieldStyle().font(Typeface.mono(12))
+                                .frame(minWidth: Self.cellMin, maxWidth: Self.cellMax)
+                        }
+                        Button {
+                            removeRow(id: entry.id, fallbackIndex: entry.index)
+                        } label: {
+                            Image(systemName: "minus.circle")
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Palette.secondary)
                     }
-                    Button {
-                        values.remove(at: index)
-                    } label: {
-                        Image(systemName: "minus.circle")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Palette.secondary)
                 }
             }
-            }
             Button {
-                values.append(Array(repeating: "", count: rows.columns.count))
+                appendRow()
             } label: {
                 Label(rows.addTitle, systemImage: "plus")
             }
@@ -198,17 +226,49 @@ struct EditorRows: View {
             .disabled(values.count >= rows.max)
             EditorProblems(problems: problems)
         }
+        .onChange(of: values.count) { newCount in
+            guard externalIDs == nil else { return }
+            syncLocalIDs(to: newCount)
+        }
     }
 
-    private func cell(_ row: Int, _ column: Int) -> Binding<String> {
+    private func syncLocalIDs(to count: Int) {
+        if localIDs.count < count {
+            localIDs.append(contentsOf: (localIDs.count..<count).map { _ in UUID() })
+        } else if localIDs.count > count {
+            localIDs.removeLast(localIDs.count - count)
+        }
+    }
+
+    private func appendRow() {
+        let blank = Array(repeating: "", count: rows.columns.count)
+        var updated = ids.wrappedValue
+        if updated.count < values.count { updated.append(contentsOf: (updated.count..<values.count).map { _ in UUID() }) }
+        updated.append(UUID())
+        ids.wrappedValue = updated
+        values.append(blank)
+    }
+
+    private func removeRow(id rowID: UUID, fallbackIndex: Int) {
+        var updated = ids.wrappedValue
+        let idx = updated.firstIndex(of: rowID) ?? fallbackIndex
+        guard idx < values.count else { return }
+        if idx < updated.count { updated.remove(at: idx) }
+        ids.wrappedValue = updated
+        values.remove(at: idx)
+    }
+
+    private func cell(_ rowID: UUID, _ fallbackIndex: Int, _ column: Int) -> Binding<String> {
         Binding(get: {
-            row < values.count && column < values[row].count ? values[row][column] : ""
+            let idx = ids.wrappedValue.firstIndex(of: rowID) ?? fallbackIndex
+            return idx < values.count && column < values[idx].count ? values[idx][column] : ""
         }, set: { text in
-            guard row < values.count else { return }
-            var updated = values[row]
+            let idx = ids.wrappedValue.firstIndex(of: rowID) ?? fallbackIndex
+            guard idx < values.count else { return }
+            var updated = values[idx]
             while updated.count <= column { updated.append("") }
             updated[column] = text
-            values[row] = updated
+            values[idx] = updated
         })
     }
 }

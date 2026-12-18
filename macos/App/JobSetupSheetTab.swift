@@ -79,11 +79,11 @@ private struct SetupSheetPaper: View {
     let sheet: JobSetupSheet
 
     var body: some View {
-        let view = SetupSheetTextView.make(sheet)
+        let rendered = SetupSheetDocument.rendered(sheet)
         HStack {
             Spacer(minLength: 0)
             SheetTextHost(sheet: sheet)
-                .frame(width: view.frame.width, height: view.contentHeight)
+                .frame(width: SetupSheetLayout.textWidth, height: rendered.height)
                 .padding(.horizontal, SetupSheetLayout.sideMargin)
                 .padding(.vertical, SetupSheetLayout.sideMargin)
                 .background(Color.white)
@@ -99,9 +99,6 @@ private struct SheetTextHost: NSViewRepresentable {
     func makeNSView(context: Context) -> SetupSheetTextView { SetupSheetTextView.make(sheet) }
 
     func updateNSView(_ view: SetupSheetTextView, context: Context) {
-        let fresh = SetupSheetTextView.make(sheet)
-        if let storage = view.textStorage, let text = fresh.textStorage, storage != text {
-            storage.setAttributedString(text)
-        }
+        view.apply(sheet)
     }
 }

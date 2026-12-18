@@ -217,22 +217,24 @@ struct ActivityPage: View {
             if events.isEmpty {
                 EmptyState(icon: "list.bullet.rectangle", title: "No events", message: "Events appear as you import parts and run checks.")
             } else {
-                ForEach(groupedDays(events), id: \.0) { day, items in
-                    MonoLabel(day.formatted(date: .complete, time: .omitted)).padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
-                    ForEach(items) { event in
-                        Button { selected = event.seq } label: {
-                            HStack(spacing: 12) {
-                                Text("#\(event.seq)").font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary).frame(width: 42, alignment: .leading)
-                                EventLine(event: event)
-                                Text(event.date.formatted(date: .omitted, time: .standard)).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(groupedDays(events), id: \.0) { day, items in
+                        MonoLabel(day.formatted(date: .complete, time: .omitted)).padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
+                        ForEach(items) { event in
+                            Button { selected = event.seq } label: {
+                                HStack(spacing: 12) {
+                                    Text("#\(event.seq)").font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary).frame(width: 42, alignment: .leading)
+                                    EventLine(event: event)
+                                    Text(event.date.formatted(date: .omitted, time: .standard)).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(selected == event.seq ? Palette.raised : Color.clear)
+                                .rowHover(radius: 0, enabled: selected != event.seq)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(selected == event.seq ? Palette.raised : Color.clear)
-                            .rowHover(radius: 0, enabled: selected != event.seq)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -248,13 +250,14 @@ struct ActivityPage: View {
     }
 
     private var detail: some View {
-        Panel("Event", accessory: {
-            if let event = store.events.first(where: { $0.seq == selected }) {
+        let selectedEvent = selected.flatMap { store.event(seq: $0) }
+        return Panel("Event", accessory: {
+            if let event = selectedEvent {
                 Button { copyToPasteboard(event.kind.prettyText) } label: { Label("Copy JSON", systemImage: "doc.on.doc") }
                     .buttonStyle(GhostButtonStyle(compact: true))
             }
         }) {
-            if let event = store.events.first(where: { $0.seq == selected }) {
+            if let event = selectedEvent {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(event.title).font(Typeface.ui(14, .semibold)).foregroundStyle(Palette.text)
                     KeyValueRow(key: "Sequence", value: "#\(event.seq)")
