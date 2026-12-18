@@ -1,12 +1,20 @@
 //! The manifest check `lsh` gives the hub for the job editor: it compiles a
 //! resolved manifest exactly as a run's first stage does, with
-//! `harness-cam`'s own compiler, and says where the first problem sits. It
-//! records nothing, and it is not part of the engine: the engine revision
-//! does not change with it.
+//! `harness-cam`'s own compiler, then, for a job small enough, plans it as
+//! the second stage does, and says where the first problem sits. It records
+//! nothing, and it is not part of the engine: the engine revision does not
+//! change with it.
 
 use harness_cam::manifest::{CompileError, JobManifest};
-use harness_core::job::editor::{ManifestCheck, ManifestProblem, ProblemPlace};
+use harness_cam::{move_bound, plan_job, PlanError};
+use harness_core::job::editor::{ManifestCheck, ManifestChecked, ManifestProblem, ProblemPlace};
+use harness_core::job::plain;
+use harness_core::job::toolpath::MAX_TOOLPATH_MOVES;
 use harness_core::Error;
+
+/// The most moves the check plans: the toolpath read's bound. Above it the
+/// draft is compiled only, and the editor says travel is checked by the run.
+const MAX_DRAFT_PLAN_MOVES: usize = MAX_TOOLPATH_MOVES;
 
 /// The manifest fields an operation's compile refusal may name, longest
 /// first so that `plunge_feed_mm_min` is not read as `feed_mm_min`.
@@ -104,20 +112,67 @@ fn place(error: &CompileError) -> ProblemPlace {
     }
 }
 
+/// Where a planning refusal sits: on the operation it names.
+fn plan_place(error: &PlanError) -> ProblemPlace {
+    match error {
+        PlanError::MissingTool { op_id, .. } => ProblemPlace::Operation {
+            id: op_id.clone(),
+            field: Some("tool_record_id".to_owned()),
+        },
+        PlanError::Motion { op_id, .. }
+        | PlanError::CuttingPhysics { op_id, .. }
+        | PlanError::EmptyOperation { op_id } => ProblemPlace::Operation {
+            id: op_id.clone(),
+            field: None,
+        },
+        PlanError::Canonical(_) => ProblemPlace::Job,
+    }
+}
+
 /// The compile check of the job editor.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CompileCheck;
 
 impl ManifestCheck for CompileCheck {
-    fn check(&self, resolved: &[u8]) -> Result<Option<ManifestProblem>, Error> {
+    fn check(&self, resolved: &[u8]) -> Result<ManifestChecked, Error> {
         let manifest: JobManifest = serde_json::from_slice(resolved)
             .map_err(|error| Error::invalid("job manifest", error.to_string()))?;
-        Ok(match manifest.compile() {
-            Ok(_) => None,
-            Err(error) => Some(ManifestProblem {
-                text: format!("Compile: {error}."),
-                place: place(&error),
-            }),
+        let compiled = match manifest.compile() {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                return Ok(ManifestChecked {
+                    problem: Some(ManifestProblem {
+                        text: format!("Compile: {error}."),
+                        place: place(&error),
+                    }),
+                    planned: false,
+                })
+            }
+        };
+        // A bound worked out from the declarations alone, before anything is
+        // planned, so a huge draft is never planned on each keystroke.
+        if move_bound(&compiled) > MAX_DRAFT_PLAN_MOVES as f64 {
+            return Ok(ManifestChecked::default());
+        }
+        Ok(match plan_job(&compiled) {
+            Ok(_) => ManifestChecked {
+                problem: None,
+                planned: true,
+            },
+            Err(error) => {
+                let engine = error.to_string();
+                let text = match plain::stopped_text(&engine) {
+                    Some(sentence) => sentence,
+                    None => format!("Plan: {engine}."),
+                };
+                ManifestChecked {
+                    problem: Some(ManifestProblem {
+                        text,
+                        place: plan_place(&error),
+                    }),
+                    planned: false,
+                }
+            }
         })
     }
 }

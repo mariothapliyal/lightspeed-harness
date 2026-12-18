@@ -1,7 +1,7 @@
 ---
 title: "Harness: job editor"
 status: "Steps M1 and M2 built and merged, with a fix pass after review: a job editor in the hub, lsh and the Mac app. Steps S (machine setups), C (cutting numbers from the tool library, material force data) and O (opening the app at a page) built on branch feat/job-machine-setups, with a fix pass after review, and the screens of S and C looked at in Studio light and dark. Design pending Mario's approval"
-last_updated_utc: "2026-12-15"
+last_updated_utc: "2026-12-18"
 ---
 
 # Job editor: spec and plan
@@ -16,7 +16,7 @@ This page continues [jobs and setup sheets](21-jobs-and-setup-sheets.md), which 
 
 ## What the person can do in the app
 
-1. On the Jobs page, press **New job…** to open the editor on an empty draft.
+1. On the Jobs page, press **New job…** to open the editor on a new draft, with the work offset at the origin along the machine's X and Z and the stock corner at the origin already filled ([decision 27](#decisions-for-mario-1)).
 2. On a job's page, press **New version…** to open the editor filled from the version shown.
 3. Fill in each section: job, machine and controller, work offset, stock and grid, finished part envelope, fixtures, tools and operations. Each section lists the hub's choices (parts, revisions, shop machines, setups, stock records, fixture records, tool assemblies, cutting data, operation kinds) and its units.
 4. Read each problem under the field it is about, in the hub's words, a moment after each change. The list of sections on the left shows how many problems each section has.
@@ -58,9 +58,11 @@ The hub also sends its words for the editor's own parts: the sheet's title ("New
 2. Each section's own rules: a job id the hub accepts, an existing job for the same part, a stock grid under the run's cap of 2,000,000 cells, each fixture record and each tool assembly named once, each station used once.
 3. The composed job file, through the same function `job.import` runs (`check_import` in `crates/harness-core/src/job.rs`): the file is parsed, read by the engine, checked against the tenant, the revision and the shop's records, and resolved against the tool library. `check_import` stops at its first problem, and that one problem is placed against the section it names (machine, tools, stock, fixtures, or else job), not against a field. Steps 1 and 2 catch what the person can type wrong first, so this step is a backstop.
 4. A job file with the same meaning as a stored version is a problem: "This is the same job file as version N of job X: nothing has changed." The two are compared with every number read as a float, so spacing, key order and the spelling of a number (35 or 35.0) do not count as a change.
-5. Compile, as a run's first stage does, when the hub has a manifest checker (`lsh` gives it one). Its first problem is placed against the section, operation or field it names.
+5. Compile, as a run's first stage does, when the hub has a manifest checker (`lsh` gives it one), and then, when the job is small enough, plan its toolpaths as the second stage does, which finds a move outside the machine's travel ([decision 26](#decisions-for-mario-1)). The first problem is placed against the section, operation or field it names; a planning problem is in the plain words the Run tab uses. The ready line says whether the toolpaths were planned, and that collisions with the stock and fixtures are checked when the job runs.
 
 Only when all five find nothing is the draft ready.
+
+In the app, the help of fields that share a row (an axis's travel, rate and margin; the gauge line's X, Y and Z) is shown under the row at the row's width, once when the fields share it and else one line per field led by its label, so narrow fields are not stacked with long text. The setup form's axis help is the same for X, Y and Z, so the hub gives it on the X axis row only.
 
 ### Sections and fields
 
@@ -338,7 +340,7 @@ These are the values of the sample job file `crates/harness-cli/tests/fixtures/j
 | Spindle | Slowest speed (`min_rpm`), Fastest speed (`max_rpm`) | rpm | more than 0, at most 200 000; slowest no more than fastest | none | Compile |
 | | Power (`max_power_kw`) | kW | more than 0, at most 1000 | none | Compile needs it positive |
 | | Torque (`max_torque_nm`) | N·m | more than 0, at most 10 000 | none | Compile needs it positive |
-| | Gauge line with every axis at 0 (`gauge_x`, `gauge_y`, `gauge_z`) | mm | -10 000 to 10 000 | none | The profile's `spindle_nose_mm` point: where the gauge line is with every linear axis at 0, in the same machine frame as the travel and the work offset origin. Not the controller's home position |
+| | Gauge line with every axis at 0 (`gauge_x`, `gauge_y`, `gauge_z`) | mm | -10 000 to 10 000 | none | The profile's `spindle_nose_mm` point: where the gauge line is with every linear axis at 0, in the same machine frame as the travel and the work offset origin. Not the controller's home position. One help, shared by X, Y and Z, says the gauge line is the spindle's reference point that tool lengths are measured from |
 | Spindle nose outline | Rows of height above the gauge line and radius (`nose`) | mm, mm | 2 to 64 rows; the first at height 0; heights never fall; the last above 0; radius more than 0, at most 1000; height at most 1000 | none | `ToolAssembly::new` and the import's "starts at z 0" rule |
 | Controller | Linear decimals (`linear_decimals`) | | 3 to 6 | 4 | Compile |
 | | Feed decimals (`feed_decimals`) | | 1 to 4 | 1 | Compile |
@@ -736,6 +738,8 @@ None of these is final until Mario approves it. The numbers continue from [the d
 23. **The order of the steps.** Default: S, then C, then O, as the task set them. Until O is built, the screens of S and C are looked at in Step O's screenshots, not as each step ends. Other option: build O first, so each step's screens can be opened with `-openRoute` and `-openSheet` as it is built.
 24. **A declared setup that shares an imported version's qualification key with another nose or other controller settings.** Default: a problem on the setup field, so the job cannot be recorded with it until the setup is declared again under a new profile version, as the declare rule already requires between two declared setups. Other option: a note only, which lets the steps recorded for the imported version count for a nose or decimals never qualified.
 25. **A number typed before the operation's tool is chosen.** Default: once a tool is chosen, it is a problem until it is typed again or cleared, because the hub cannot tell which tool the person meant it for. Other option: the app stamps it with the first tool chosen, which needs a rule in the app about when to rewrite a stamp.
+26. **The draft check plans the toolpaths.** Default: after compile, `lsh`'s checker (`crates/harness-cli/src/job_check.rs`) plans the draft with `harness_cam::plan_job` when the engine's own move bound, worked out from the declarations before anything is planned, is at most 20000 moves (the toolpath read's bound), so a move outside the machine's travel is a problem on its operation before the job is recorded. Larger drafts are compiled only, and the ready line says travel and collisions are checked when the job runs. No engine source changed. Not measured: how long planning 20000 moves takes on each check. Other option: compile only and say so in the ready line.
+27. **A new job starts with the obvious values.** Default: `lsh job draft` with no file starts from `Draft::new_job` (`NEW_JOB_VALUES` in `crates/harness-core/src/job/editor.rs`): work-offset origin 0, 0, 0, X direction 1, 0, 0, Z direction 0, 0, 1, and stock corner 0, 0, 0, each typed over freely. Sizes, heights, grid divisions and envelopes are left blank. A new version starts from its stored version, never from these. Other option: fills shown beside empty fields, as cutting numbers are.
 
 ### Build order
 

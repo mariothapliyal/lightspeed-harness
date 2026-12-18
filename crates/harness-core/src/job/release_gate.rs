@@ -1024,6 +1024,9 @@ pub fn answer(
         .filter(|c| c["state"] == "failed")
         .map(|c| c["number"].to_string())
         .collect();
+    // The same failures by name, once, for a person: the refusal above
+    // names conditions by number only, as export and `lsh` give it.
+    let failed_text = (!passed).then(|| failed_words(&failed_checks, &conditions));
     let refusal = (!passed).then(|| {
         let mut parts = Vec::new();
         if !failed_checks.is_empty() {
@@ -1071,6 +1074,7 @@ pub fn answer(
         .meta("passed", passed)
         .meta("state", state)
         .meta("state_text", state_text)
+        .meta("failed_text", failed_text)
         .meta("shop", env.shop_tenant.map(TenantId::as_str))
         .meta("before_gate", checks)
         .meta("conditions", conditions)
@@ -1093,6 +1097,42 @@ pub fn answer(
 /// The gate's state now, one word, and its line in the hub's words. A
 /// release made earlier never makes a gate that fails now read as good:
 /// `released` stays a separate fact.
+/// What did not pass, by name: each failed check, then each failed
+/// condition with its number and title, pointing to the lists that hold them.
+fn failed_words(failed_checks: &[&str], conditions: &[Value]) -> String {
+    let mut out = Vec::new();
+    if !failed_checks.is_empty() {
+        out.push(format!(
+            "Failed before the gate: {}. Each is under Checks before the gate.",
+            failed_checks.join("; ")
+        ));
+    }
+    let failed: Vec<String> = conditions
+        .iter()
+        .filter(|c| c["state"] == "failed")
+        .map(|c| {
+            format!(
+                "{} ({})",
+                c["number"],
+                c["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_end_matches('.')
+            )
+        })
+        .collect();
+    if !failed.is_empty() {
+        out.push(format!(
+            "Not met: condition {}. Each is under Release gate below, and what would put it right under Still needed.",
+            failed.join("; condition ")
+        ));
+    }
+    if out.is_empty() {
+        out.push("The gate could not be run now; Still needed says why.".to_owned());
+    }
+    out.join(" ")
+}
+
 fn headline(read: &ReadEnv, id: &Digest, evaluation: &Evaluation) -> (&'static str, String) {
     let last = read
         .state

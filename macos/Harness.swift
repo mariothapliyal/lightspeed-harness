@@ -817,6 +817,13 @@ extension HarnessClient {
         try command(["job", "setup-sheet"], positionals: [result])
     }
 
+    /// The planned toolpath of one result, in part coordinates: the stock, envelope and fixtures as
+    /// boxes, each operation's moves as the engine stored them, and the findings placed on their moves.
+    /// A result that stopped before planning answers with the stage it stopped at. Writes nothing.
+    func jobToolpath(_ result: String) throws -> Reply {
+        try command(["job", "toolpath"], positionals: [result])
+    }
+
     /// The release gate for one result, condition by condition, with the checks before it and what the
     /// hub would accept now. Exit code 3 means the gate did not pass. Writes nothing, and never holds
     /// the program.

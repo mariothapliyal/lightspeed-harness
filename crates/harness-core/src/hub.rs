@@ -363,6 +363,7 @@ impl Command {
                         | JobCommand::Show { .. }
                         | JobCommand::ShowResult { .. }
                         | JobCommand::SetupSheet { .. }
+                        | JobCommand::Toolpath { .. }
                         | JobCommand::Gate { .. }
                         | JobCommand::ShopRecords
                         | JobCommand::Draft { .. }
@@ -450,6 +451,29 @@ mod tests {
         {
             assert!(Command::is_known_kind(kind));
             assert!(seen.insert(kind), "duplicate command kind {kind}");
+        }
+    }
+
+    #[test]
+    fn the_job_reads_that_write_nothing_do_not_wait_on_the_tenant_lock() {
+        use crate::ids::Digest;
+        use crate::job::JobCommand;
+
+        let result = Digest::of(b"r");
+        for command in [
+            JobCommand::ShowResult {
+                result: result.clone(),
+            },
+            JobCommand::SetupSheet {
+                result: result.clone(),
+            },
+            JobCommand::Toolpath {
+                result: result.clone(),
+            },
+            JobCommand::Gate { result },
+        ] {
+            let kind = command.kind();
+            assert!(Command::Job(command).is_read_only(), "{kind}");
         }
     }
 

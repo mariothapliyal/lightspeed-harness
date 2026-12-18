@@ -96,13 +96,43 @@ pub struct DraftItem {
     pub rows: Vec<Vec<String>>,
 }
 
+/// The values a new job starts with: the ones almost every job types the
+/// same. The work offset at the origin with its X and Z directions along
+/// the machine's, and the stock's lower corner at the origin. Nothing that
+/// depends on the part, the stock or the machine is filled.
+pub const NEW_JOB_VALUES: [(&str, &str); 12] = [
+    ("origin_x", "0"),
+    ("origin_y", "0"),
+    ("origin_z", "0"),
+    ("x_axis_x", "1"),
+    ("x_axis_y", "0"),
+    ("x_axis_z", "0"),
+    ("z_axis_x", "0"),
+    ("z_axis_y", "0"),
+    ("z_axis_z", "1"),
+    ("corner_x", "0"),
+    ("corner_y", "0"),
+    ("corner_z", "0"),
+];
+
 impl Draft {
-    /// An empty draft: a new job from nothing.
+    /// An empty draft: nothing typed.
     pub fn empty() -> Self {
         Self {
             format: DRAFT_FORMAT.to_owned(),
             ..Self::default()
         }
+    }
+
+    /// The draft a new job starts from: empty but for [`NEW_JOB_VALUES`].
+    /// A new version starts from its stored version instead, never this.
+    pub fn new_job() -> Self {
+        let mut draft = Self::empty();
+        draft.values = NEW_JOB_VALUES
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        draft
     }
 }
 
@@ -133,10 +163,19 @@ pub struct ManifestProblem {
     pub place: ProblemPlace,
 }
 
-/// Compiles a resolved manifest as a run's first stage does, and gives its
-/// first problem. `lsh` gives the hub one; it records nothing.
+/// What the manifest check found: its first problem, and whether it planned
+/// the toolpaths (it does not for a job too large to plan quickly).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManifestChecked {
+    pub problem: Option<ManifestProblem>,
+    pub planned: bool,
+}
+
+/// Compiles a resolved manifest as a run's first stage does and, when it is
+/// small enough, plans it as the second does, and gives its first problem.
+/// `lsh` gives the hub one; it records nothing.
 pub trait ManifestCheck: Send + Sync {
-    fn check(&self, resolved: &[u8]) -> Result<Option<ManifestProblem>>;
+    fn check(&self, resolved: &[u8]) -> Result<ManifestChecked>;
 }
 
 /// A job version already imported, read by the hub for the setups and
@@ -3442,17 +3481,18 @@ fn place_problem(problem: ManifestProblem, draft: &Draft, findings: &mut Vec<Fin
 
 /// Runs the import's own checks on a composed job file and, when the hub
 /// has one, the compile check, putting each problem in `findings`. Gives the
-/// job file when the import accepts it, and whether it compiled.
+/// job file when the import accepts it, whether the check passed, and
+/// whether it planned the toolpaths.
 fn check_composed(
     env: &EditorEnv,
     draft: &Draft,
     bytes: Vec<u8>,
     file: &Value,
     findings: &mut Vec<Finding>,
-) -> Result<(Option<Vec<u8>>, Option<bool>)> {
+) -> Result<(Option<Vec<u8>>, Option<bool>, bool)> {
     if bytes.len() > MAX_JOB_FILE_BYTES {
         findings.push(Finding::general("job", format!("The job file would be {} bytes, more than the {MAX_JOB_FILE_BYTES} byte limit. Use fewer holes or operations.", bytes.len())));
-        return Ok((None, None));
+        return Ok((None, None, false));
     }
     let checked = match check_import(env.cam, env.tenant, env.state, env.shop, &bytes) {
         Ok(Some(checked)) => checked,
@@ -3460,11 +3500,11 @@ fn check_composed(
         // with no shop; the machine section has said so already.
         Ok(None) => {
             findings.push(Finding::general("machine", super::NO_SHOP));
-            return Ok((None, None));
+            return Ok((None, None, false));
         }
         Err(error) => {
             findings.push(Finding::general(import_section(&error), sentence(&error)));
-            return Ok((None, None));
+            return Ok((None, None, false));
         }
     };
     let content = meaning(file)?;
@@ -3479,18 +3519,18 @@ fn check_composed(
             ));
         }
     }
-    let compiled = match env.check {
+    let (compiled, planned) = match env.check {
         Some(check) => {
-            let problem = check.check(&checked.resolved)?;
-            let compiled = problem.is_none();
-            if let Some(problem) = problem {
+            let answer = check.check(&checked.resolved)?;
+            let compiled = answer.problem.is_none();
+            if let Some(problem) = answer.problem {
                 place_problem(problem, draft, findings);
             }
-            Some(compiled)
+            (Some(compiled), answer.planned)
         }
-        None => None,
+        None => (None, false),
     };
-    Ok((Some(bytes), compiled))
+    Ok((Some(bytes), compiled, planned))
 }
 
 /// The editor's answer for a draft: the form, every problem against its
@@ -3569,6 +3609,7 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
 
     let mut job_file = None;
     let mut compiled = None;
+    let mut planned = false;
     if let (
         Some(job),
         Some((machine, setup)),
@@ -3592,7 +3633,8 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
             let (bytes, file) = compose(
                 env.tenant, job, machine, setup, offset, stock, target, fixtures, tools, operations,
             )?;
-            (job_file, compiled) = check_composed(env, draft, bytes, &file, &mut findings)?;
+            (job_file, compiled, planned) =
+                check_composed(env, draft, bytes, &file, &mut findings)?;
         }
     }
     let ready = findings.is_empty() && job_file.is_some();
@@ -3610,7 +3652,8 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
     let problems = findings.len();
     let ready_text = if ready {
         match compiled {
-            Some(true) => "Ready to record. The hub composed the job file, ran the import's checks on it and compiled it as a run's first stage does.".to_owned(),
+            Some(true) if planned => "Ready to record. The hub composed the job file, ran the import's checks on it, compiled it and planned its toolpaths within the machine's travel as a run does. Collisions with the stock and fixtures are checked when the job runs.".to_owned(),
+            Some(true) => "Ready to record. The hub composed the job file, ran the import's checks on it and compiled it as a run's first stage does. The job is too large to plan here, so travel and collisions are checked when the job runs.".to_owned(),
             _ => "Ready to record. The hub composed the job file and ran the import's checks on it. This hub cannot compile it, so compile problems show only when the job runs.".to_owned(),
         }
     } else if problems == 1 {
@@ -3647,6 +3690,7 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
         .meta("ready", ready)
         .meta("ready_text", ready_text)
         .meta("compiled", compiled)
+        .meta("planned", planned)
         .meta("record_title", record_title)
         .meta("job", job_word)
         .meta("version", version.map(|d| d.as_str().to_owned()))

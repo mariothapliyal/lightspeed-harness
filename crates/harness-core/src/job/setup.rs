@@ -1020,6 +1020,9 @@ fn profile_version_fill(
 
 const AXIS_NAMES: [&str; 3] = ["X", "Y", "Z"];
 
+/// What the gauge line is and which position the form asks for.
+pub const GAUGE_HELP: &str = "The gauge line is the spindle's reference point that tool lengths are measured from. Give its X, Y and Z with every linear axis at 0, in the same machine frame as the travel and the work offset origin; not the controller's home position.";
+
 const AXES_NOTE: &str = "Travel and the gauge line are machine positions, in the frame where every axis reads 0. On the sample machine X runs from -150 to 150 mm, a 300 mm span centred on 0, and the gauge line is at X 0, Y 0, Z 90 mm with every axis at 0. Jog to each end of an axis and read its machine position from the controller. The job's work offset origin is given in the same frame.";
 
 /// A section's rows, read as numbers, each problem against the rows.
@@ -1324,38 +1327,38 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
                 ),
             )]
         });
-        axis_fields.push(
-            Field::number(&format!("{key}_min"), "Travel from", "mm")
-                .row(&row)
-                .help("A machine position, -10000 to 10000 mm."),
+        // The help is the same for every axis, so it is given once, under the
+        // first axis's row, and the others' rows are left plain.
+        let help = |field: Field, text: &str| if index == 0 { field.help(text) } else { field };
+        axis_fields.push(help(
+            Field::number(&format!("{key}_min"), "Travel from", "mm").row(&row),
+            "A machine position, -10000 to 10000 mm.",
+        ));
+        let mut to = help(
+            Field::number(&format!("{key}_max"), "Travel to", "mm").row(&row),
+            "More than travel from. The span may be no longer than the shop machine's travel.",
         );
-        let mut to = Field::number(&format!("{key}_max"), "Travel to", "mm")
-            .row(&row)
-            .help(
-                "More than travel from. The span may be no longer than the shop machine's travel.",
-            );
         if let Some(facts) = machine_fact {
             to = to.facts(facts);
         }
         axis_fields.push(to);
-        axis_fields.push(
+        axis_fields.push(help(
             filled(
                 Field::number(&format!("{key}_margin"), "Margin", "mm").row(&row),
                 &format!("{key}_margin"),
-            )
-            .help("0 to less than half the travel."),
-        );
-        axis_fields.push(
-            Field::number(&format!("{key}_rate"), "Fastest rate", "mm/min")
-                .row(&row)
-                .help("More than 0, at most 200000 mm/min."),
-        );
-        axis_fields.push(
+            ),
+            "0 to less than half the travel.",
+        ));
+        axis_fields.push(help(
+            Field::number(&format!("{key}_rate"), "Fastest rate", "mm/min").row(&row),
+            "More than 0, at most 200000 mm/min.",
+        ));
+        axis_fields.push(help(
             Field::number(&format!("{key}_accel"), "Acceleration", "mm/s²")
                 .row(&row)
-                .optional()
-                .help("Optional. Leave it blank if you do not know it: move times are then worked from the rates alone, so they are shorter than the machine takes. It is part of the profile digest, so a later change is a new profile version."),
-        );
+                .optional(),
+            "Optional. Leave it blank if you do not know it: move times are then worked from the rates alone, so they are shorter than the machine takes. It is part of the profile digest, so a later change is a new profile version.",
+        ));
     }
     let axes_ok = reader.ok;
     axes_section.fields = axis_fields;
@@ -1380,13 +1383,13 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
         Field::number("max_power_kw", "Power", "kW").help("More than 0, at most 1000 kW."),
         Field::number("max_torque_nm", "Torque", "N·m").help("More than 0, at most 10000 N·m."),
     ];
+    // One help for the row, the same on each axis, so the app shows it once.
     for axis in AXIS_NAMES {
-        let mut field = Field::number(&format!("gauge_{}", axis.to_lowercase()), axis, "mm")
-            .row("Gauge line with every axis at 0");
-        if axis == "Z" {
-            field = field.help("Where the gauge line is with every linear axis at 0, in the same machine frame as the travel and the work offset origin. Not the controller's home position.");
-        }
-        spindle_fields.push(field);
+        spindle_fields.push(
+            Field::number(&format!("gauge_{}", axis.to_lowercase()), axis, "mm")
+                .row("Gauge line with every axis at 0")
+                .help(GAUGE_HELP),
+        );
     }
     spindle_section.fields = spindle_fields;
 

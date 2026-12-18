@@ -38,6 +38,9 @@ pub(super) enum Action {
     Result { result: String },
     /// Show the setup sheet of one pipeline result, for the person at the machine.
     SetupSheet { result: String },
+    /// Show the planned toolpath of one pipeline result, in part coordinates:
+    /// stock, envelope, fixtures, each operation's moves and the findings.
+    Toolpath { result: String },
     /// Read the release gate for one pipeline result, condition by condition.
     /// Exits 3 when the gate does not pass. Never prints the program.
     Gate { result: String },
@@ -78,7 +81,8 @@ pub(super) enum Action {
     DeclareFixture { fixture: String, spec: PathBuf },
     /// List the stock and fixture records of this tenant (the shop).
     ShopRecords,
-    /// The job editor: check a draft (an empty one when no file is given)
+    /// The job editor: check a draft (a new job's, with the hub's starting
+    /// values for the work offset and stock corner, when no file is given)
     /// and answer with the form, every problem against its field, and the
     /// job file it composes. Writes nothing, unless `--record` is given:
     /// then, only when the draft has no problem, its job file is imported
@@ -153,6 +157,9 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
         Action::SetupSheet { result } => JobCommand::SetupSheet {
             result: Digest::parse(&result)?,
         },
+        Action::Toolpath { result } => JobCommand::Toolpath {
+            result: Digest::parse(&result)?,
+        },
         Action::Gate { result } => JobCommand::Gate {
             result: Digest::parse(&result)?,
         },
@@ -202,8 +209,9 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
                 (Some(file), None) => JobCommand::Draft {
                     draft: draft_file("draft file", &file, MAX_DRAFT_BYTES)?,
                 },
+                // A new job: the hub's starting values, typed over freely.
                 (None, None) => JobCommand::Draft {
-                    draft: Draft::empty(),
+                    draft: Draft::new_job(),
                 },
             };
             let command = Box::new(Command::Job(command));

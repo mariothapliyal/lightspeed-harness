@@ -274,7 +274,7 @@ struct ModelTree: View {
                 HStack {
                     MonoLabel("Browser")
                     Spacer()
-                    MonoLabel("\(store.state.parts.count) parts")
+                    MonoLabel(Format.counted(store.state.parts.count, "part"))
                 }
                 .padding(.horizontal, 10).padding(.vertical, 8)
                 ForEach(store.state.parts) { part in partNode(part) }

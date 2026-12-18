@@ -90,12 +90,10 @@ struct JobGateTab: View {
             }
             Text(gate.stateText).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            Text(gate.summary).font(Typeface.caption).foregroundStyle(Palette.secondary)
+            // Once: what did not pass, by name. Export's own refusal, which names the conditions by
+            // number only, stays on the disabled button's help.
+            Text(gate.failedText ?? gate.summary).font(Typeface.caption).foregroundStyle(Palette.secondary)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            if let export = gate.allows("export"), !export.allowed, let reason = export.reason {
-                Text(reason).font(Typeface.caption).foregroundStyle(Palette.secondary)
-                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            }
             // Stored releases, with their digests, are in the Releases panel below.
             HStack(spacing: 14) {
                 if let program = gate.program { MonoLabel("Program \(Format.short(program, 16))") }

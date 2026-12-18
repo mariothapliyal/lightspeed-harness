@@ -25,6 +25,7 @@ pub mod editor;
 pub mod engine;
 pub mod export;
 pub mod forces;
+pub mod plain;
 pub mod reads;
 pub mod records;
 pub mod release;
@@ -33,6 +34,7 @@ pub mod reports;
 pub mod setup;
 pub mod sheet;
 pub mod stock;
+pub mod toolpath;
 
 pub use engine::{
     AxisSpan, CamEngine, EngineRun, GateEvidence, GateInput, GateOutcome, LibraryTool,
@@ -92,6 +94,9 @@ pub enum JobCommand {
     ShowResult { result: Digest },
     /// The setup sheet of one pipeline result. Writes nothing.
     SetupSheet { result: Digest },
+    /// The planned toolpath of one pipeline result, in part coordinates,
+    /// with the stock, envelope, fixtures and findings. Writes nothing.
+    Toolpath { result: Digest },
     /// The release gate's answer for one pipeline result, condition by
     /// condition. Writes nothing, and never returns the program text.
     Gate { result: Digest },
@@ -164,6 +169,7 @@ impl JobCommand {
             Self::Show { .. } => "job.show",
             Self::ShowResult { .. } => "job.result",
             Self::SetupSheet { .. } => "job.setup_sheet",
+            Self::Toolpath { .. } => "job.toolpath",
             Self::Gate { .. } => "job.gate",
             Self::AcceptFinding { .. } => "job.accept_finding",
             Self::Approve { .. } => "job.approve",
@@ -208,6 +214,7 @@ pub const COMMAND_KINDS: &[&str] = &[
     "job.show",
     "job.result",
     "job.setup_sheet",
+    "job.toolpath",
     "job.gate",
     "job.accept_finding",
     "job.approve",

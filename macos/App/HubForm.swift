@@ -26,6 +26,11 @@ struct EditorFields: View {
                         HStack(alignment: .fieldTop, spacing: 10) {
                             ForEach(group.fields, id: \.key) { field in fieldView(field, inRow: true) }
                         }
+                        // The fields' help under the row, at the row's width, not squeezed under each field.
+                        ForEach(JobEditorField.rowHelp(group.fields), id: \.self) { help in
+                            Text(help).font(Typeface.caption).foregroundStyle(Palette.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 } else {
                     ForEach(group.fields, id: \.key) { field in fieldView(field, inRow: false) }
@@ -125,7 +130,7 @@ struct EditorField: View {
                 Text("\(fact.label): \(fact.value)").font(Typeface.caption).foregroundStyle(Palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let help = field.help {
+            if let help = field.help, !inRow {
                 Text(help).font(Typeface.caption).foregroundStyle(Palette.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }

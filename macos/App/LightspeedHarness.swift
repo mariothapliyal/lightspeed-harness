@@ -319,7 +319,7 @@ struct Sidebar: View {
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(accent.opacity(0.14)))
             VStack(alignment: .leading, spacing: 1) {
                 Text(store.tenant).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(1)
-                MonoLabel("\(store.state.parts.count) parts · \(store.actor)")
+                MonoLabel("\(Format.counted(store.state.parts.count, "part")) · \(store.actor)")
             }
             Spacer(minLength: 0)
             SettingsButton {

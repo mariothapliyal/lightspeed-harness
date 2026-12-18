@@ -40,6 +40,25 @@ fn a_job_made_from_nothing_is_the_job_file_import_accepts_and_runs_clean() {
         ]
     );
     assert_eq!(empty["metadata"]["ready"], false);
+    // A new job starts with the work offset at the origin along the
+    // machine's axes and the stock corner at the origin, and nothing else.
+    let started = &empty["metadata"]["draft"]["values"];
+    assert_eq!(
+        started,
+        &json!({
+            "origin_x": "0", "origin_y": "0", "origin_z": "0",
+            "x_axis_x": "1", "x_axis_y": "0", "x_axis_z": "0",
+            "z_axis_x": "0", "z_axis_y": "0", "z_axis_z": "1",
+            "corner_x": "0", "corner_y": "0", "corner_z": "0",
+        })
+    );
+    let findings = empty["metadata"]["findings"].as_array().unwrap();
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["section"] == "work_offset" && f["field"] == "origin_x"),
+        "{findings:#?}"
+    );
     has_finding(&empty, "job", None, Some("job_id"), "Enter the job id.");
     has_finding(
         &empty,
@@ -93,6 +112,11 @@ fn a_job_made_from_nothing_is_the_job_file_import_accepts_and_runs_clean() {
     assert_eq!(meta["findings"], json!([]), "{answer:#}");
     assert_eq!(meta["ready"], true);
     assert_eq!(meta["compiled"], true);
+    assert_eq!(meta["planned"], true);
+    assert!(meta["ready_text"]
+        .as_str()
+        .unwrap()
+        .contains("planned its toolpaths within the machine's travel as a run does. Collisions with the stock and fixtures are checked when the job runs."));
     assert_eq!(meta["record_title"], "Record job job-face-plate-02");
     // The job file is the sample's, with the new job id, and nothing else changed.
     let text = meta["job_file"].as_str().unwrap();
@@ -994,4 +1018,32 @@ fn a_hub_with_no_compile_check_says_so_when_the_draft_is_ready() {
         "Ready to record. The hub composed the job file and ran the import's checks on it. This hub cannot compile it, so compile problems show only when the job runs."
     );
     assert!(answer.metadata["job_file"].is_string());
+}
+
+#[test]
+fn a_draft_whose_cut_leaves_the_machine_travel_is_not_ready_and_says_why_plainly() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let (setup_id, material) = offered(&lsh, &revision);
+    let mut draft = draft_from_nothing("job-off-travel", &revision, &setup_id, &material);
+    // The work offset 200 mm along X puts the face cut past the X travel.
+    draft["values"]["origin_x"] = json!("200");
+    let answer = lsh.draft(&draft);
+    has_finding(
+        &answer,
+        "operations",
+        Some(0),
+        None,
+        "Operation op1-face-top cannot be planned: the tool would be at X ",
+    );
+    assert_eq!(answer["metadata"]["compiled"], false);
+    assert_eq!(answer["metadata"]["planned"], false);
 }
