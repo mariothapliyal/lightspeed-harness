@@ -1284,10 +1284,11 @@ mod tests {
                 "GET /v1/tools HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer token\r\n\r\n"
             )
             .unwrap();
-            // Let the server answer and close its side before the stray bytes.
-            thread::sleep(Duration::from_millis(100));
+            // Let the server answer and close its side before the stray bytes,
+            // well inside its 250 ms linger.
+            thread::sleep(Duration::from_millis(30));
             let _ = socket.write_all(b"GET /v1/tools HTTP/1.1\r\n\r\n");
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(20));
             let mut out = Vec::new();
             let read = socket.read_to_end(&mut out);
             let text = String::from_utf8_lossy(&out);
