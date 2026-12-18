@@ -90,15 +90,6 @@ fn records(text: &str) -> Result<RawCsv, ReadError> {
                         }
                     }
                 }
-                Some('\r') if quoted => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                        line += 1;
-                        field.push('\n');
-                    } else {
-                        return Err(error(line, "carriage return without a line feed"));
-                    }
-                }
                 Some(c) if quoted => {
                     if c == '\n' {
                         line += 1;
@@ -385,12 +376,24 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, ReadError> {
 mod tests {
     use super::*;
 
+    /// A quoted field keeps its text as written, as on main: a bare carriage
+    /// return is part of the text, and a line break inside quotes keeps its CR.
     #[test]
-    fn quoted_bare_cr_is_rejected_while_crlf_is_accepted() {
+    fn a_quoted_field_keeps_carriage_returns_as_written() {
+        let fields = |text: &str| -> Vec<Vec<String>> {
+            records(text)
+                .unwrap()
+                .records
+                .into_iter()
+                .map(|record| record.fields)
+                .collect()
+        };
         let bare = "name,value,unit,note\nwidth,10,mm,\"a\rb\"\n";
-        assert!(matches!(parse(bare), Err(ReadError::Csv { .. })));
+        assert_eq!(fields(bare)[1][3], "a\rb");
+        assert!(parse(bare).is_ok());
 
         let crlf = "name,value,unit,note\r\nwidth,10,mm,\"a\r\nb\"\r\n";
+        assert_eq!(fields(crlf)[1][3], "a\r\nb");
         assert!(parse(crlf).is_ok());
     }
 }

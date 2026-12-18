@@ -302,6 +302,27 @@ fn independent_decoder_rejects_unsafe_modal_states_and_catches_coordinate_tamper
         decode_program(&compiled, &nested_comment),
         Err(DecodeError::Syntax { .. })
     ));
+    // CRLF line ends decode as LF ones do, but a bare CR is refused, also
+    // when it is the last byte of the file.
+    let crlf = posted.text.replace('\n', "\r\n");
+    assert_eq!(
+        decode_program(&compiled, &crlf).unwrap().segments,
+        decode_program(&compiled, &posted.text).unwrap().segments
+    );
+    for bare in [
+        format!("{}\r", posted.text),
+        format!("{}\r", posted.text.trim_end_matches('\n')),
+        format!("{}\r", crlf.trim_end_matches("\r\n")),
+    ] {
+        assert!(
+            matches!(
+                decode_program(&compiled, &bare),
+                Err(DecodeError::Syntax { .. })
+            ),
+            "{:?}",
+            bare.get(bare.len().saturating_sub(8)..)
+        );
+    }
     let no_end = posted.text.replace("M30", "(removed end)");
     assert!(matches!(
         decode_program(&compiled, &no_end),

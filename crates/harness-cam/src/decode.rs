@@ -345,8 +345,15 @@ fn decode_iso_rs274(
 
     let rotary_tol = 0.5 * 10_f64.powi(-i32::from(dialect.rotary_decimals)) + 1e-6;
 
+    // Only a CR that ends a CRLF pair is dropped: a bare CR, including one at
+    // the end of the file, stays in the line and is refused as a syntax error.
+    let last_line = nc_text.split('\n').count() - 1;
     for (idx, raw_line) in nc_text.split('\n').enumerate() {
-        let line_text = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line_text = if idx < last_line {
+            raw_line.strip_suffix('\r').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
         let line_no = idx + 1;
         let Some(words) = lex_line(line_no, line_text)? else {
             continue;

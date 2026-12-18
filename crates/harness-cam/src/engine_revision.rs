@@ -50,10 +50,13 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // In-place VerificationSession with tight axial AABB, Z-aligned fast path,
     // PreparedTransform hoisting, shared Stage 5/8 grids, zero-alloc compile
     // validation, exact exponent-normalized refined_bounds, oriented RoundBar
-    // tolerance floor, and peak-velocity rotary move duration bound.
+    // tolerance floor, and peak-velocity rotary move duration bound. Before
+    // release: refined volumes on grids that mix compact and wide axes, a
+    // fresh stock id for every clone, and a bare CR at the end of a program
+    // refused again.
     (
         7,
-        "113a5bfea12a8dadd6b84bdba5e9b74003c9d01a397077aefda97951b86aefd0",
+        "5bb7532e11aec4e3f7a61e1d76e52419697bb048371673985fc73cb6bbffdec1",
     ),
 ];
 
