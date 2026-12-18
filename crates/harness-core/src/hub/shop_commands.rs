@@ -403,6 +403,7 @@ impl Hub {
         shop: ShopRef<'_>,
         revision: Digest,
         quantity: Option<u32>,
+        now_ms: u64,
     ) -> Result<Plan> {
         let Some((tenant, shop)) = shop else {
             return Ok(shop_required());
@@ -494,7 +495,7 @@ impl Hub {
             result.findings = excluded;
             return Ok(Plan::new(result));
         };
-        let created_at_ms = self.clock.now_ms();
+        let created_at_ms = now_ms;
         let expires_at_ms = created_at_ms
             .checked_add(u64::from(book.validity_days) * DAY_MS)
             .ok_or_else(|| Error::invalid("quote", "expiry time is out of range"))?;
@@ -535,9 +536,10 @@ impl Hub {
         state: &TenantState,
         shop: ShopRef<'_>,
         quote: &Digest,
+        now_ms: u64,
     ) -> Result<Plan> {
         let content = find_quote(state, quote)?;
-        let status = quote_status(state, shop, content, self.clock.now_ms())?;
+        let status = quote_status(state, shop, content, now_ms)?;
         Ok(Plan::new(quote_result(quote, content, status)?))
     }
 
@@ -547,14 +549,14 @@ impl Hub {
         shop: ShopRef<'_>,
         a: &Digest,
         b: &Digest,
+        now_ms: u64,
     ) -> Result<Plan> {
         let from = find_quote(state, a)?;
         let to = find_quote(state, b)?;
-        let now = self.clock.now_ms();
         Ok(Plan::new(ToolResult::success("Compared both quotes: the deltas show B minus A.")
             .meta("currency", "NZD")
-            .meta("a", json!({ "quote": a, "status": quote_status(state, shop, from, now)?, "price": from.price }))
-            .meta("b", json!({ "quote": b, "status": quote_status(state, shop, to, now)?, "price": to.price }))
+            .meta("a", json!({ "quote": a, "status": quote_status(state, shop, from, now_ms)?, "price": from.price }))
+            .meta("b", json!({ "quote": b, "status": quote_status(state, shop, to, now_ms)?, "price": to.price }))
             .meta("deltas", serde_json::to_value(from.price.compare(&to.price)?)?)
             .meta("quantity_delta", i64::from(to.price.quantity) - i64::from(from.price.quantity))))
     }

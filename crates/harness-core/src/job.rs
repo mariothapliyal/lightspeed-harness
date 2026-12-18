@@ -288,15 +288,24 @@ impl JobFile {
         }
         let value: Value = serde_json::from_slice(bytes)
             .map_err(|error| Error::invalid("job file", format!("it is not JSON: {error}")))?;
+        Self::from_value(value, Some(bytes))
+    }
+
+    /// Reads a job file from an already-parsed JSON `Value`, avoiding a second parse.
+    pub(crate) fn from_value(value: Value, raw_bytes: Option<&[u8]>) -> Result<Self> {
         let Value::Object(object) = &value else {
             return Err(Error::invalid("job file", "it is not a JSON object"));
         };
         let Some(format) = object.get("format") else {
+            let manifest = match raw_bytes {
+                Some(bytes) => bytes.to_vec(),
+                None => serde_json::to_vec(&value)?,
+            };
             return Ok(Self {
                 machine: None,
                 spindle_nose: None,
                 library_tools: Vec::new(),
-                manifest: bytes.to_vec(),
+                manifest,
             });
         };
         if format.as_str() != Some(JOB_FILE_FORMAT) {

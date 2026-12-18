@@ -1566,7 +1566,21 @@ struct HarnessSmokeTest {
             preconditionFailure("The fixture is a wrapped job file")
         }
         manifest["job_id"] = .string("job-face-plate-slow")
-        manifest["verification_subdivisions"] = .number(512)
+        manifest["verification_subdivisions"] = .number(1024)
+        if case .object(var stock) = manifest["stock"] {
+            stock["divisions"] = .array([.number(64), .number(48), .number(24)])
+            stock["refinement"] = .null
+            manifest["stock"] = .object(stock)
+        }
+        if case .array(var ops) = manifest["operations"], !ops.isEmpty,
+           case .object(var op0) = ops[0],
+           case .object(var strategy) = op0["strategy"] {
+            strategy["max_stepdown_mm"] = .number(0.2)
+            strategy["stepover_mm"] = .number(1.0)
+            op0["strategy"] = .object(strategy)
+            ops[0] = .object(op0)
+            manifest["operations"] = .array(ops)
+        }
         slow["manifest"] = .object(manifest)
         _ = try workspace.jobImport(write("slow", .object(slow)))
         let token = ProcessCancelToken()

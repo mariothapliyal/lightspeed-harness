@@ -47,6 +47,17 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         6,
         "1a12d6159c6a4db8d69b8404eac02a43b2915ebd6c443839c9381240ba811ded",
     ),
+    // In-place VerificationSession with tight axial AABB, Z-aligned fast path,
+    // PreparedTransform hoisting, shared Stage 5/8 grids, zero-alloc compile
+    // validation, exact exponent-normalized refined_bounds, oriented RoundBar
+    // tolerance floor, and peak-velocity rotary move duration bound. Before
+    // release: refined volumes on grids that mix compact and wide axes, a
+    // fresh stock id for every clone, and a bare CR at the end of a program
+    // refused again.
+    (
+        7,
+        "5bb7532e11aec4e3f7a61e1d76e52419697bb048371673985fc73cb6bbffdec1",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].

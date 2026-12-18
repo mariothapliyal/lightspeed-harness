@@ -254,6 +254,9 @@ impl<'a> HttpServer<'a> {
             let _ = write_response(stream, response.status, response.allow, &response.body);
         }
         let _ = stream.shutdown(Shutdown::Write);
+        // Always drain before closing, even when the request was read to its
+        // end: a client may still send trailing or pipelined bytes, and closing
+        // with them unread resets the connection, which can discard the answer.
         if !expired {
             discard_unread(stream);
         }
@@ -729,12 +732,13 @@ fn write_response(
     let allow_header = allow
         .map(|methods| format!("Allow: {methods}\r\n"))
         .unwrap_or_default();
-    let body = body.to_string();
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\n{auth}{allow_header}X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+    let body = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let headers = format!(
+        "HTTP/1.1 {status} {reason}\r\n{auth}{allow_header}X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    stream.write_all(response.as_bytes())
+    stream.write_all(headers.as_bytes())?;
+    stream.write_all(&body)
 }
 
 fn bad_request() -> (u16, Value) {
@@ -1254,6 +1258,44 @@ mod tests {
             read_chunks(&mut reader, &mut body, 10_000),
             Err(BodyError::TooLarge)
         ));
+    }
+
+    /// A request read to its end can still be followed by bytes the client
+    /// sends later. Closing with them unread resets the connection, which can
+    /// discard the answer, so the server drains before it closes.
+    #[test]
+    fn trailing_bytes_after_a_complete_request_do_not_lose_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(server.listener.incoming().take(1), MAX_WORKERS)
+                    .unwrap();
+            });
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            write!(
+                socket,
+                "GET /v1/tools HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer token\r\n\r\n"
+            )
+            .unwrap();
+            // Let the server answer and close its side before the stray bytes,
+            // well inside its 250 ms linger.
+            thread::sleep(Duration::from_millis(30));
+            let _ = socket.write_all(b"GET /v1/tools HTTP/1.1\r\n\r\n");
+            thread::sleep(Duration::from_millis(20));
+            let mut out = Vec::new();
+            let read = socket.read_to_end(&mut out);
+            let text = String::from_utf8_lossy(&out);
+            assert!(read.is_ok(), "{read:?} after {} bytes", out.len());
+            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+            assert!(text.contains("\"tools\""), "{text}");
+        });
     }
 
     #[test]

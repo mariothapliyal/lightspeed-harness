@@ -322,11 +322,25 @@ pub fn compute_tolerance_floor(compiled: &CompiledManifest) -> ToleranceFloor {
             let d = outer[1] - outer[0];
             [d.0, d.1, d.2]
         }
-        StockBlankShape::RoundBar { outer, .. } => [
-            2.0 * outer.radius_mm,
-            2.0 * outer.radius_mm,
-            outer.max_axial_mm - outer.min_axial_mm,
-        ],
+        StockBlankShape::RoundBar {
+            origin_mm,
+            axis,
+            outer,
+            ..
+        } => {
+            if let Ok([min, max]) =
+                harness_kinematics::stock::Stock::round_bar_envelope(*origin_mm, *axis, *outer)
+            {
+                let d = max - min;
+                [d.0, d.1, d.2]
+            } else {
+                [
+                    2.0 * outer.radius_mm,
+                    2.0 * outer.radius_mm,
+                    outer.max_axial_mm - outer.min_axial_mm,
+                ]
+            }
+        }
     };
     let max_cell = (0..3)
         .map(|i| spans[i] / f64::from(manifest.stock.divisions[i].max(1)))
@@ -350,11 +364,19 @@ pub(crate) fn verify_operation_stream(
     compiled: &CompiledManifest,
     stage: VerificationStage,
     operations: &[StreamOperation<'_>],
+    shared_grids: Option<&crate::manifest::VerificationGrids>,
 ) -> Result<StreamVerificationResult, VerifyError> {
     let manifest = compiled.manifest();
-    let grids = compiled.build_verification_grids()?;
+    let owned_grids;
+    let grids = match shared_grids {
+        Some(g) => g,
+        None => {
+            owned_grids = compiled.build_verification_grids()?;
+            &owned_grids
+        }
+    };
     let initial_stock_volume = RecordedVolumeBounds::from(grids.blank.volume_bounds());
-    let mut current_stock = grids.blank;
+    let mut current_stock = grids.blank.clone();
     let rotary_workpieces = compiled.effective_rotary_workpieces();
 
     let bodies: Vec<Body<'_>> = manifest
@@ -402,10 +424,15 @@ pub(crate) fn verify_operation_stream(
             cutting_limits: op.cutting_limits,
             subdivisions: manifest.verification_subdivisions,
         };
+        let mut session = setup.prepare().map_err(|source| VerifyError::Verifier {
+            op_id: op.label.to_owned(),
+            move_index: 0,
+            source,
+        })?;
 
         // Check initial tool-change / home posture before sweeping moves.
-        let home_report = setup
-            .verify_move(
+        let home_report = session
+            .verify_move_in_place(
                 JointMove {
                     start: op.home_joints,
                     end: op.home_joints,
@@ -413,7 +440,7 @@ pub(crate) fn verify_operation_stream(
                     kind: MoveKind::Traverse,
                     mode: MotionMode::Feed,
                 },
-                &current_stock,
+                &mut current_stock,
             )
             .map_err(|source| VerifyError::Verifier {
                 op_id: op.label.to_owned(),
@@ -421,7 +448,7 @@ pub(crate) fn verify_operation_stream(
                 source,
             })?;
         recorded_scope = RecordedScope::from(home_report.scope);
-        if !home_report.limits.is_empty() || !home_report.contacts.is_empty() {
+        if !home_report.applied {
             for limit in &home_report.limits {
                 let (sev, detail) = classify_limit(limit);
                 findings.push(make_finding(
@@ -451,8 +478,8 @@ pub(crate) fn verify_operation_stream(
         }
 
         for mv in &op.moves {
-            let report = setup
-                .verify_move(
+            let report = session
+                .verify_move_in_place(
                     JointMove {
                         start: mv.start,
                         end: mv.end,
@@ -460,7 +487,7 @@ pub(crate) fn verify_operation_stream(
                         kind: mv.kind,
                         mode: mv.mode,
                     },
-                    &current_stock,
+                    &mut current_stock,
                 )
                 .map_err(|source| VerifyError::Verifier {
                     op_id: op.label.to_owned(),
@@ -494,9 +521,7 @@ pub(crate) fn verify_operation_stream(
                 )?);
             }
 
-            if let Some(next) = report.next_stock {
-                current_stock = next;
-            } else {
+            if !report.applied {
                 simulation_completed = false;
                 break 'ops;
             }
@@ -666,6 +691,14 @@ pub fn verify_plan(
     compiled: &CompiledManifest,
     plan: &PlannedJob,
 ) -> Result<VerificationBundle, VerifyError> {
+    verify_plan_with_grids(compiled, plan, None)
+}
+
+pub(crate) fn verify_plan_with_grids(
+    compiled: &CompiledManifest,
+    plan: &PlannedJob,
+    shared_grids: Option<&crate::manifest::VerificationGrids>,
+) -> Result<VerificationBundle, VerifyError> {
     if &plan.manifest_digest != compiled.digest() {
         return Err(VerifyError::ManifestMismatch {
             expected: compiled.digest().clone(),
@@ -699,7 +732,12 @@ pub fn verify_plan(
         })
         .collect();
 
-    let mut result = verify_operation_stream(compiled, VerificationStage::Stage5Plan, &stream)?;
+    let mut result = verify_operation_stream(
+        compiled,
+        VerificationStage::Stage5Plan,
+        &stream,
+        shared_grids,
+    )?;
     for op in &plan.operations {
         check_operation_physics(compiled, op, &mut result.findings)?;
     }

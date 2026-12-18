@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use harness_core::geometry::{SectionKind, ThinSection};
 use harness_core::Digest;
 
-use super::{canonical_direction, contains, in_plane_axes, polygon, tidy, Model, Surface};
+use super::{canonical_direction, in_plane_axes, polygon, tidy, Model, Surface};
 use crate::vector::{add, dot, scale, Vec3};
 
 /// A section counts as thin when its governing span is at least this many thicknesses.
@@ -33,7 +33,9 @@ struct Plane {
     offset: f64,
     u: Vec3,
     v: Vec3,
-    loops: Vec<Vec<Vec3>>,
+    loops_2d: Vec<Vec<[f64; 2]>>,
+    low: [f64; 2],
+    high: [f64; 2],
 }
 
 /// The faces of one direction, gridded, and the solid they belong to.
@@ -50,7 +52,7 @@ struct Flat {
     /// Whether the outward normal is the class direction.
     up: bool,
     height: f64,
-    loops: Vec<Vec<Vec3>>,
+    loops_2d: Vec<Vec<[f64; 2]>>,
     low: [f64; 2],
     high: [f64; 2],
 }
@@ -69,6 +71,54 @@ impl Interval {
 
 /// A face's outward normal, height along its class direction and outline.
 type Entry = (Vec3, f64, Vec<Vec<Vec3>>);
+
+fn project_loops(
+    loops: &[Vec<Vec3>],
+    u: Vec3,
+    v: Vec3,
+) -> (Vec<Vec<[f64; 2]>>, [f64; 2], [f64; 2]) {
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    let projected = loops
+        .iter()
+        .map(|ring| {
+            ring.iter()
+                .map(|&p| {
+                    let x = dot(p, u);
+                    let y = dot(p, v);
+                    low[0] = low[0].min(x);
+                    high[0] = high[0].max(x);
+                    low[1] = low[1].min(y);
+                    high[1] = high[1].max(y);
+                    [x, y]
+                })
+                .collect()
+        })
+        .collect();
+    (projected, low, high)
+}
+
+fn contains_2d(loops: &[Vec<[f64; 2]>], point: [f64; 2]) -> bool {
+    let mut inside = false;
+    let px = point[0];
+    let py = point[1];
+    for ring in loops {
+        let n = ring.len();
+        if n < 2 {
+            continue;
+        }
+        let mut prev = ring[n - 1];
+        for &cur in ring {
+            let (ax, ay) = (prev[0], prev[1]);
+            let (bx, by) = (cur[0], cur[1]);
+            if (ay > py) != (by > py) && px < ax + (py - ay) * (bx - ax) / (by - ay) {
+                inside = !inside;
+            }
+            prev = cur;
+        }
+    }
+    inside
+}
 
 pub(super) fn thin_sections(model: &Model) -> Vec<ThinSection> {
     let mut found = BTreeMap::new();
@@ -90,12 +140,15 @@ pub(super) fn thin_sections(model: &Model) -> Vec<ThinSection> {
                 continue;
             }
             let (u, v) = in_plane_axes(outward);
+            let (loops_2d, low, high) = project_loops(&loops, u, v);
             planes.push(Plane {
                 outward,
                 offset: dot(frame.origin, outward),
                 u,
                 v,
-                loops: loops.clone(),
+                loops_2d,
+                low,
+                high,
             });
             if !(outward[2].abs() > 1.0 - 1e-9 || outward[2].abs() < 1e-9) {
                 continue;
@@ -115,11 +168,11 @@ pub(super) fn thin_sections(model: &Model) -> Vec<ThinSection> {
             let flats: Vec<Flat> = entries
                 .into_iter()
                 .map(|(outward, height, loops)| {
-                    let (low, high) = bounds(&loops, u, v);
+                    let (loops_2d, low, high) = project_loops(&loops, u, v);
                     Flat {
                         up: dot(outward, direction) > 0.0,
                         height,
-                        loops,
+                        loops_2d,
                         low,
                         high,
                     }
@@ -133,25 +186,13 @@ pub(super) fn thin_sections(model: &Model) -> Vec<ThinSection> {
     found.into_values().collect()
 }
 
-fn bounds(loops: &[Vec<Vec3>], u: Vec3, v: Vec3) -> ([f64; 2], [f64; 2]) {
-    let mut low = [f64::INFINITY; 2];
-    let mut high = [f64::NEG_INFINITY; 2];
-    for &p in loops.iter().flatten() {
-        for (axis, direction) in [u, v].into_iter().enumerate() {
-            let x = dot(p, direction);
-            low[axis] = low[axis].min(x);
-            high[axis] = high[axis].max(x);
-        }
-    }
-    (low, high)
-}
-
-/// Grid lines along one axis: every outline corner, at least [`MIN_CELLS`] across.
-fn lines(flats: &[Flat], axis: Vec3, tol: f64) -> Vec<f64> {
+/// Grid lines along one axis (`coord`: 0 for u, 1 for v): every outline corner,
+/// at least [`MIN_CELLS`] across.
+fn lines(flats: &[Flat], coord: usize, tol: f64) -> Vec<f64> {
     let mut values: Vec<f64> = flats
         .iter()
-        .flat_map(|f| f.loops.iter().flatten())
-        .map(|&p| dot(p, axis))
+        .flat_map(|f| f.loops_2d.iter().flatten())
+        .map(|p| p[coord])
         .collect();
     values.sort_by(f64::total_cmp);
     values.dedup_by(|a, b| (*a - *b).abs() <= tol);
@@ -238,39 +279,49 @@ fn direction_sections(
         .map(|f| (f.high[0] - f.low[0]).max(f.high[1] - f.low[1]))
         .fold(1.0, f64::max);
     let tol = 1e-7 * extent;
-    let (us, vs) = (lines(flats, u, tol), lines(flats, v, tol));
+    let (us, vs) = (lines(flats, 0, tol), lines(flats, 1, tol));
     if us.len() < 2 || vs.len() < 2 {
         return Vec::new();
     }
+    let nu = us.len() - 1;
+    let nv = vs.len() - 1;
+    let u_centres: Vec<f64> = (0..nu).map(|i| 0.5 * (us[i] + us[i + 1])).collect();
+    let v_centres: Vec<f64> = (0..nv).map(|j| 0.5 * (vs[j] + vs[j + 1])).collect();
+    let mut cell_hits: Vec<Vec<(f64, bool)>> = vec![Vec::new(); nu * nv];
+    for f in flats {
+        let i0 = u_centres.partition_point(|&c| c < f.low[0]);
+        let i1 = u_centres.partition_point(|&c| c <= f.high[0]);
+        let j0 = v_centres.partition_point(|&c| c < f.low[1]);
+        let j1 = v_centres.partition_point(|&c| c <= f.high[1]);
+        for (i, &cu) in u_centres.iter().enumerate().take(i1).skip(i0) {
+            let row = i * nv;
+            for (j, &cv) in v_centres.iter().enumerate().take(j1).skip(j0) {
+                if contains_2d(&f.loops_2d, [cu, cv]) {
+                    cell_hits[row + j].push((f.height, f.up));
+                }
+            }
+        }
+    }
     let mut grid = Grid {
-        cells: vec![Vec::new(); (us.len() - 1) * (vs.len() - 1)],
+        cells: vec![Vec::new(); nu * nv],
         us,
         vs,
     };
-    let nv = grid.nv();
-    for i in 0..grid.nu() {
-        for j in 0..nv {
-            let p = grid.centre(i, j);
-            let mut hits: Vec<(f64, bool)> = flats
-                .iter()
-                .filter(|f| {
-                    (0..2).all(|a| p[a] >= f.low[a] && p[a] <= f.high[a])
-                        && contains(&f.loops, u, v, p)
-                })
-                .map(|f| (f.height, f.up))
-                .collect();
-            hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut bottom = None;
-            for (height, up) in hits {
-                if !up {
-                    bottom = Some(height);
-                } else if let Some(b) = bottom.take() {
-                    if height - b > tol {
-                        grid.cells[i * nv + j].push(Interval {
-                            bottom: b,
-                            top: height,
-                        });
-                    }
+    for (idx, mut hits) in cell_hits.into_iter().enumerate() {
+        if hits.is_empty() {
+            continue;
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut bottom = None;
+        for (height, up) in hits {
+            if !up {
+                bottom = Some(height);
+            } else if let Some(b) = bottom.take() {
+                if height - b > tol {
+                    grid.cells[idx].push(Interval {
+                        bottom: b,
+                        top: height,
+                    });
                 }
             }
         }
@@ -527,12 +578,12 @@ fn held_across(class: &Class, point: Vec3, outward: Vec3, beside: [f64; 2]) -> b
             && (dot(point, plane.outward) - plane.offset).abs() <= reach
             && beside.into_iter().any(|offset| {
                 let probe = add(point, scale(class.direction, offset));
-                contains(
-                    &plane.loops,
-                    plane.u,
-                    plane.v,
-                    [dot(probe, plane.u), dot(probe, plane.v)],
-                )
+                let p = [dot(probe, plane.u), dot(probe, plane.v)];
+                p[0] >= plane.low[0]
+                    && p[0] <= plane.high[0]
+                    && p[1] >= plane.low[1]
+                    && p[1] <= plane.high[1]
+                    && contains_2d(&plane.loops_2d, p)
             })
     })
 }
@@ -597,6 +648,8 @@ fn fill_small_holes(
 }
 
 /// The usable rectangle of cells with the largest area: (i0, i1, j0, j1, area).
+/// Exact O(w * h) monotone-stack histogram algorithm over weighted row widths
+/// and column depths.
 fn largest_rectangle(
     usable: &[bool],
     w: usize,
@@ -604,31 +657,68 @@ fn largest_rectangle(
     width: impl Fn(usize) -> f64,
     depth: impl Fn(usize) -> f64,
 ) -> Option<(usize, usize, usize, usize, f64)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut pre_u = Vec::with_capacity(w + 1);
+    pre_u.push(0.0);
+    for i in 0..w {
+        pre_u.push(pre_u[i] + width(i));
+    }
+    let mut pre_v = Vec::with_capacity(h + 1);
+    pre_v.push(0.0);
+    for j in 0..h {
+        pre_v.push(pre_v[j] + depth(j));
+    }
+
+    let mut top_row = vec![usize::MAX; h];
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(h);
     let mut best: Option<(usize, usize, usize, usize, f64)> = None;
-    for i0 in 0..w {
-        let mut columns = vec![true; h];
-        let mut span_u = 0.0;
-        for i1 in i0..w {
-            span_u += width(i1);
-            for (j, open) in columns.iter_mut().enumerate() {
-                *open = *open && usable[i1 * h + j];
+
+    for i1 in 0..w {
+        let row_offset = i1 * h;
+        for (j, slot) in top_row.iter_mut().enumerate() {
+            if usable[row_offset + j] {
+                if *slot == usize::MAX {
+                    *slot = i1;
+                }
+            } else {
+                *slot = usize::MAX;
             }
-            let mut j = 0;
-            while j < h {
-                if !columns[j] {
-                    j += 1;
-                    continue;
+        }
+        stack.clear();
+        for j in 0..=h {
+            let cur_top = if j < h { top_row[j] } else { usize::MAX };
+            let mut start_j = j;
+            while let Some(&(prev_j, prev_top)) = stack.last() {
+                if prev_top < cur_top {
+                    stack.pop();
+                    let span_u = pre_u[i1 + 1] - pre_u[prev_top];
+                    let span_v = pre_v[j] - pre_v[prev_j];
+                    let area = span_u * span_v;
+                    let candidate = (prev_top, i1, prev_j, j - 1, area);
+                    let better = match best {
+                        None => true,
+                        Some(b) => {
+                            if area > b.4 * (1.0 + 1e-12) {
+                                true
+                            } else if b.4 <= area * (1.0 + 1e-12) {
+                                (candidate.0, candidate.1, candidate.2) < (b.0, b.1, b.2)
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if better {
+                        best = Some(candidate);
+                    }
+                    start_j = prev_j;
+                } else {
+                    break;
                 }
-                let start = j;
-                let mut span_v = 0.0;
-                while j < h && columns[j] {
-                    span_v += depth(j);
-                    j += 1;
-                }
-                let area = span_u * span_v;
-                if best.is_none_or(|b| area > b.4 * (1.0 + 1e-12)) {
-                    best = Some((i0, i1, start, j - 1, area));
-                }
+            }
+            if cur_top != usize::MAX && stack.last().is_none_or(|&(_, t)| t > cur_top) {
+                stack.push((start_j, cur_top));
             }
         }
     }
@@ -814,4 +904,85 @@ fn rectangle_section(
         middle_mm: Some(reach_middle.map(|c| c + 0.0)),
     };
     Some((section, [u_first, u_last, v_first, v_last]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::largest_rectangle;
+
+    fn brute_force_largest_rectangle(
+        usable: &[bool],
+        w: usize,
+        h: usize,
+        width: impl Fn(usize) -> f64,
+        depth: impl Fn(usize) -> f64,
+    ) -> Option<(usize, usize, usize, usize, f64)> {
+        let mut best: Option<(usize, usize, usize, usize, f64)> = None;
+        for i0 in 0..w {
+            let mut open = vec![true; h];
+            let mut span_u = 0.0;
+            for i1 in i0..w {
+                span_u += width(i1);
+                let mut run_start = None;
+                let mut span_v = 0.0;
+                for j in 0..h {
+                    open[j] = open[j] && usable[i1 * h + j];
+                    if open[j] {
+                        let start = *run_start.get_or_insert(j);
+                        span_v += depth(j);
+                        let area = span_u * span_v;
+                        if best.is_none_or(|b| area > b.4) {
+                            best = Some((i0, i1, start, j, area));
+                        }
+                    } else {
+                        run_start = None;
+                        span_v = 0.0;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn monotone_stack_largest_rectangle_matches_brute_force() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..64 {
+            let w = 1 + (next() as usize % 14);
+            let h = 1 + (next() as usize % 14);
+            let widths: Vec<f64> = (0..w).map(|_| 0.25 + (next() % 20) as f64 * 0.37).collect();
+            let depths: Vec<f64> = (0..h).map(|_| 0.25 + (next() % 20) as f64 * 0.41).collect();
+            let density = match case % 4 {
+                0 => 20,
+                1 => 50,
+                2 => 80,
+                _ => 100,
+            };
+            let usable: Vec<bool> = (0..w * h).map(|_| (next() % 100) < density).collect();
+
+            let fast = largest_rectangle(&usable, w, h, |i| widths[i], |j| depths[j]);
+            let slow = brute_force_largest_rectangle(&usable, w, h, |i| widths[i], |j| depths[j]);
+            match (fast, slow) {
+                (None, None) => {}
+                (Some((a0, a1, b0, b1, fa)), Some((_, _, _, _, sa))) => {
+                    assert!(
+                        (fa - sa).abs() <= 1e-9 * sa.max(1.0),
+                        "case {case}: fast={fa} slow={sa}"
+                    );
+                    for i in a0..=a1 {
+                        for j in b0..=b1 {
+                            assert!(usable[i * h + j], "case {case}: cell ({i},{j}) not usable");
+                        }
+                    }
+                }
+                _ => panic!("case {case}: mismatch fast={fast:?} slow={slow:?}"),
+            }
+        }
+    }
 }

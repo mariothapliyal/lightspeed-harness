@@ -68,6 +68,15 @@ pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Mesh> {
     })
 }
 
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_lower))
+}
+
 fn looks_ascii(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
@@ -83,8 +92,9 @@ fn looks_ascii(bytes: &[u8]) -> bool {
     if !starts_solid {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.contains("facet") || lower.contains("endsolid")
+    let raw = trimmed.as_bytes();
+    contains_ascii_case_insensitive(raw, b"facet")
+        || contains_ascii_case_insensitive(raw, b"endsolid")
 }
 
 fn binary(bytes: &[u8]) -> Result<Vec<[f32; 3]>> {
@@ -173,8 +183,9 @@ pub fn inspect(mesh: &Mesh) -> Inspection {
     let mut area = 0.0;
     let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     let mut degenerate = 0;
-    let mut edges: HashMap<(usize, usize), i32> = HashMap::new();
-    let mut uses: HashMap<(usize, usize), u32> = HashMap::new();
+    // Single table storing (orientation_balance, use_count) per undirected edge.
+    let mut edges: HashMap<(usize, usize), (i32, u32)> =
+        HashMap::with_capacity(mesh.triangles.len().saturating_mul(3) / 2);
     let origin = mesh.vertices.first().copied().unwrap_or([0.0; 3]);
     for &[a, b, c] in &mesh.triangles {
         let (pa, pb, pc) = (mesh.vertices[a], mesh.vertices[b], mesh.vertices[c]);
@@ -194,23 +205,28 @@ pub fn inspect(mesh: &Mesh) -> Inspection {
                 continue;
             }
             let key = (from.min(to), from.max(to));
-            *edges.entry(key).or_default() += if from < to { 1 } else { -1 };
-            *uses.entry(key).or_default() += 1;
+            let entry = edges.entry(key).or_insert((0, 0));
+            entry.0 += if from < to { 1 } else { -1 };
+            entry.1 += 1;
         }
     }
     if degenerate > 0 {
         findings.push(format!("{degenerate} triangles have no area."));
     }
-    let open = uses.values().filter(|&&count| count != 2).count();
+    let mut open = 0usize;
+    let mut flipped = 0usize;
+    for &(balance, count) in edges.values() {
+        if count != 2 {
+            open += 1;
+        } else if balance != 0 {
+            flipped += 1;
+        }
+    }
     if open > 0 {
         findings.push(format!(
             "{open} edges are not shared by exactly two triangles, so the mesh is not closed."
         ));
     }
-    let flipped = edges
-        .iter()
-        .filter(|(key, &balance)| uses.get(key) == Some(&2) && balance != 0)
-        .count();
     if flipped > 0 {
         findings.push(format!(
             "{flipped} edges join triangles that face opposite ways."
@@ -233,6 +249,12 @@ pub fn inspect(mesh: &Mesh) -> Inspection {
     }
 }
 
+enum EdgeNormals {
+    One(Vec3),
+    Two(Vec3, Vec3),
+    Many,
+}
+
 /// Edges between triangles that meet at more than 20 degrees, and open
 /// edges, as line segments for drawing.
 pub fn sharp_edges(mesh: &Mesh) -> Vec<Vec<Vec3>> {
@@ -240,18 +262,30 @@ pub fn sharp_edges(mesh: &Mesh) -> Vec<Vec<Vec3>> {
         let [a, b, c] = t.map(|i| mesh.vertices[i]);
         crate::vector::unit(cross(sub(b, a), sub(c, a))).unwrap_or([0.0; 3])
     };
-    let mut faces: HashMap<(usize, usize), Vec<Vec3>> = HashMap::new();
+    let mut faces: HashMap<(usize, usize), EdgeNormals> =
+        HashMap::with_capacity(mesh.triangles.len().saturating_mul(3) / 2);
     for triangle in &mesh.triangles {
         let n = normal(triangle);
         for (from, to) in [(0, 1), (1, 2), (2, 0)] {
             let (a, b) = (triangle[from], triangle[to]);
-            faces.entry((a.min(b), a.max(b))).or_default().push(n);
+            faces
+                .entry((a.min(b), a.max(b)))
+                .and_modify(|slot| {
+                    *slot = match *slot {
+                        EdgeNormals::One(first) => EdgeNormals::Two(first, n),
+                        EdgeNormals::Two(_, _) | EdgeNormals::Many => EdgeNormals::Many,
+                    };
+                })
+                .or_insert(EdgeNormals::One(n));
         }
     }
     let threshold = 20f64.to_radians().cos();
     let mut keys: Vec<_> = faces
         .iter()
-        .filter(|(_, normals)| normals.len() != 2 || dot(normals[0], normals[1]) < threshold)
+        .filter(|(_, normals)| match normals {
+            EdgeNormals::Two(n0, n1) => dot(*n0, *n1) < threshold,
+            EdgeNormals::One(_) | EdgeNormals::Many => true,
+        })
         .map(|(key, _)| *key)
         .collect();
     keys.sort_unstable();

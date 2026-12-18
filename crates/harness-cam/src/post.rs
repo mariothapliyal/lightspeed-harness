@@ -119,20 +119,34 @@ fn post_iso_rs274(
 
     let mut active_tool: Option<u32> = None;
     let mut active_rpm_word: Option<String> = None;
-    let mut last_coords: Option<Vec<String>> = None;
+    let mut last_coords = String::new();
+    let mut has_last_coords = false;
+    let mut coord_buf = String::with_capacity(64);
 
-    let format_coords = |x: f64, y: f64, z: f64, rotaries: &[f64]| -> Vec<String> {
-        let mut words = Vec::with_capacity(3 + rotary_letters.len());
-        words.push(format!("X{}", format_fixed(x, dialect.linear_decimals)));
-        words.push(format!("Y{}", format_fixed(y, dialect.linear_decimals)));
-        words.push(format!("Z{}", format_fixed(z, dialect.linear_decimals)));
+    let write_fixed = |buf: &mut String, value: f64, decimals: u8| {
+        let prec = usize::from(decimals);
+        let scale = 10_f64.powi(i32::from(decimals));
+        let cleaned = if (value * scale).abs() < 0.5 {
+            0.0
+        } else {
+            value
+        };
+        let _ = write!(buf, "{cleaned:.prec$}");
+    };
+
+    let format_coords = |buf: &mut String, x: f64, y: f64, z: f64, rotaries: &[f64]| {
+        buf.clear();
+        buf.push('X');
+        write_fixed(buf, x, dialect.linear_decimals);
+        buf.push_str(" Y");
+        write_fixed(buf, y, dialect.linear_decimals);
+        buf.push_str(" Z");
+        write_fixed(buf, z, dialect.linear_decimals);
         for (&letter, &angle) in rotary_letters.iter().zip(rotaries) {
-            words.push(format!(
-                "{letter}{}",
-                format_fixed(angle, dialect.rotary_decimals)
-            ));
+            buf.push(' ');
+            buf.push(letter);
+            write_fixed(buf, angle, dialect.rotary_decimals);
         }
-        words
     };
 
     let home = manifest.home_position_part_mm;
@@ -153,24 +167,33 @@ fn post_iso_rs274(
                 let _ = writeln!(out, "G43 H{}", op.tool_number);
             }
             let _ = writeln!(out, "S{rpm_str} M03");
-            let home_words = format_coords(home.0, home.1, home.2, &op.home_joints.rotary_deg);
-            let _ = writeln!(out, "G00 {}", home_words.join(" "));
+            format_coords(
+                &mut coord_buf,
+                home.0,
+                home.1,
+                home.2,
+                &op.home_joints.rotary_deg,
+            );
+            let _ = writeln!(out, "G00 {coord_buf}");
             active_tool = Some(op.tool_number);
             active_rpm_word = Some(rpm_str);
-            last_coords = Some(home_words);
+            last_coords.clear();
+            last_coords.push_str(&coord_buf);
+            has_last_coords = true;
         } else if active_rpm_word.as_deref() != Some(rpm_str.as_str()) {
             let _ = writeln!(out, "S{rpm_str} M03");
             active_rpm_word = Some(rpm_str);
         }
 
         for mv in &op.moves {
-            let target_words = format_coords(
+            format_coords(
+                &mut coord_buf,
                 mv.end_part_tip_mm.0,
                 mv.end_part_tip_mm.1,
                 mv.end_part_tip_mm.2,
                 &mv.end_joints.rotary_deg,
             );
-            if last_coords.as_ref() == Some(&target_words) {
+            if has_last_coords && last_coords == coord_buf {
                 return Err(PostError::SubResolutionMove {
                     op_id: op.operation_id.clone(),
                     move_index: mv.index,
@@ -178,18 +201,23 @@ fn post_iso_rs274(
             }
             match mv.kind {
                 PlannedMoveKind::RapidTraverse => {
-                    let _ = writeln!(out, "G00 {}", target_words.join(" "));
+                    let _ = writeln!(out, "G00 {coord_buf}");
                 }
                 PlannedMoveKind::FeedCut => {
                     let feed = mv.feed_mm_min.ok_or_else(|| PostError::MissingFeedRate {
                         op_id: op.operation_id.clone(),
                         move_index: mv.index,
                     })?;
-                    let feed_str = format_fixed(feed, dialect.feed_decimals);
-                    let _ = writeln!(out, "G01 {} F{feed_str}", target_words.join(" "));
+                    out.push_str("G01 ");
+                    out.push_str(&coord_buf);
+                    out.push_str(" F");
+                    write_fixed(&mut out, feed, dialect.feed_decimals);
+                    out.push('\n');
                 }
             }
-            last_coords = Some(target_words);
+            last_coords.clear();
+            last_coords.push_str(&coord_buf);
+            has_last_coords = true;
         }
     }
 

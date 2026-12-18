@@ -40,6 +40,23 @@ def _rotate(matrix, vector):
     return [sum(matrix[row][col] * vector[col] for col in range(3)) for row in range(3)]
 
 
+def _cluster_cylinders(entries, tol=_TOUCH_MM):
+    """Groups cylindrical face records sharing axis direction, base point, and radius within `tol`."""
+    clusters = []
+    for d, base, radius, lo, hi, turn in entries:
+        for cluster in clusters:
+            if (
+                abs(cluster["radius"] - radius) <= tol
+                and math.dist(cluster["axis"], d) <= tol
+                and math.dist(cluster["base"], base) <= tol
+            ):
+                cluster["faces"].append((lo, hi, turn))
+                break
+        else:
+            clusters.append({"axis": d, "base": base, "radius": radius, "faces": [(lo, hi, turn)]})
+    return clusters
+
+
 def _holes(shape):
     """Cylindrical faces whose material is outside them, in the shape's own coordinates.
 
@@ -53,7 +70,7 @@ def _holes(shape):
     from OCP.GeomAbs import GeomAbs_Cylinder
     from OCP.gp import gp_Pnt, gp_Vec
 
-    found = {}
+    entries = []
     for face in shape.faces():
         surface = BRepAdaptor_Surface(face.wrapped)
         if surface.GetType() != GeomAbs_Cylinder:
@@ -85,11 +102,10 @@ def _holes(shape):
         base_along = sum(o[i] * d[i] for i in range(3))
         base = [o[i] - base_along * d[i] for i in range(3)]
         lo, hi = v0 + base_along, v1 + base_along
-        key = tuple(round(value, 4) for value in (*d, *base, radius))
         turn = abs(surface.LastUParameter() - surface.FirstUParameter())
-        found.setdefault(key, {"axis": d, "base": base, "radius": radius, "faces": []})["faces"].append((lo, hi, turn))
+        entries.append((d, base, radius, lo, hi, turn))
     holes = []
-    for cylinder in found.values():
+    for cylinder in _cluster_cylinders(entries):
         # Cut the axis at every face end; an interval is round when the faces
         # over it turn a full circle between them (a fillet or a slot end does
         # not). Round intervals that touch make one run.

@@ -143,10 +143,10 @@ pub fn call(
                 ))
             }
             Err(error) => {
-                return Ok(ToolResult::refusal(
+                return Err(CallError::Internal(Box::new(ToolResult::refusal(
                     format!("Refused: the tenant's sourcing policy could not be read: {error}"),
                     "Run lsh verify on the hub to find the fault. Nothing was changed.",
-                ))
+                ))))
             }
         }
     }
@@ -1008,5 +1008,22 @@ mod tests {
         assert_eq!(res.summary, "Run geometry.inspect first.");
         assert_eq!(res.findings, ["Missing geometry.inspect evidence."]);
         assert_eq!(res.recovery_hint.as_deref(), Some("Use dfm.check next."));
+    }
+
+    #[test]
+    fn staff_damaged_log_during_approver_check_returns_internal_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = harness_core::TenantId::parse("acme").unwrap();
+        let actor = harness_core::ActorId::parse("alice").unwrap();
+        let tenant_dir = dir.path().join("acme");
+        std::fs::create_dir_all(&tenant_dir).unwrap();
+        std::fs::write(tenant_dir.join("events.head"), b"not-json").unwrap();
+        let hub = Hub::open(dir.path());
+        let identity = Identity::staff(tenant, actor);
+        let outcome = call(&hub, &identity, "capabilities.get", &json!({}));
+        assert!(
+            matches!(outcome, Err(CallError::Internal(_))),
+            "expected CallError::Internal for damaged log, got {outcome:?}"
+        );
     }
 }

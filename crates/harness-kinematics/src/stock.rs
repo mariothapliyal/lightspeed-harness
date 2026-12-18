@@ -93,13 +93,41 @@ pub enum StockError {
     Kinematics(#[from] SolveError),
 }
 
-#[derive(Debug, Clone)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_GRID_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_grid_id() -> u64 {
+    NEXT_GRID_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug)]
 pub struct Stock {
     axes: [Vec<I>; 3],
     cells: Vec<Material>,
     uniform_volume: Option<GridVolume>,
     outer_envelope: [Vec3; 2],
     last_verified_cut: Option<Box<VerifiedCutEnd>>,
+    /// Identifies this one instance, never a copy: every constructor and every
+    /// clone takes a fresh id. In-place changes only remove material (a session
+    /// move, or its rollback to the state before that move), so a verification
+    /// session may reuse "clear of this stock" for the same id. A clone can be
+    /// cut differently from (or keep material removed from) its source, so it
+    /// must never share the id.
+    pub(super) grid_id: u64,
+}
+
+impl Clone for Stock {
+    fn clone(&self) -> Self {
+        Self {
+            axes: self.axes.clone(),
+            cells: self.cells.clone(),
+            uniform_volume: self.uniform_volume.clone(),
+            outer_envelope: self.outer_envelope,
+            last_verified_cut: self.last_verified_cut.clone(),
+            grid_id: next_grid_id(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -117,15 +145,7 @@ impl Stock {
     pub fn new(min_mm: Vec3, max_mm: Vec3, divisions: [u32; 3]) -> Result<Self, StockError> {
         let min = components(min_mm);
         let max = components(max_mm);
-        if (0..3).any(|i| !min[i].is_finite() || !max[i].is_finite() || min[i] >= max[i]) {
-            return Err(StockError::Bounds);
-        }
-        let count = divisions
-            .into_iter()
-            .try_fold(1usize, |count, n| count.checked_mul(n as usize))
-            .filter(|&count| (1..=MAX_CELLS).contains(&count))
-            .ok_or(StockError::Resolution)?;
-        let volume = GridVolume::new(min, max, count).ok_or(StockError::Bounds)?;
+        let (count, volume) = validate_uniform_grid(min_mm, max_mm, divisions)?;
         let axes = std::array::from_fn(|i| {
             let edge = |j| match j {
                 0 => I::point(min[i]),
@@ -151,6 +171,7 @@ impl Stock {
             uniform_volume: Some(volume),
             outer_envelope: [min_mm, max_mm],
             last_verified_cut: None,
+            grid_id: next_grid_id(),
         })
     }
 
@@ -183,9 +204,31 @@ impl Stock {
         }
     }
 
-    /// Declare an independent rectangular material region on this stock's grid,
-    /// for example a protected target. The grid must enclose the outer box.
-    pub fn box_on_grid(&self, inner: [Vec3; 2], outer: [Vec3; 2]) -> Result<Self, StockError> {
+    /// Validates a bounded rectangular blank and target bounds without
+    /// allocating the cell grid.
+    pub fn validate_box_with_bounds(
+        inner: [Vec3; 2],
+        outer: [Vec3; 2],
+        divisions: [u32; 3],
+        target_inner: [Vec3; 2],
+        target_outer: [Vec3; 2],
+    ) -> Result<(), StockError> {
+        if !box_contains(outer, inner) {
+            return Err(StockError::Envelope);
+        }
+        let _ = validate_uniform_grid(outer[0], outer[1], divisions)?;
+        if !box_contains(outer, target_outer) || !box_contains(target_outer, target_inner) {
+            return Err(StockError::Envelope);
+        }
+        Ok(())
+    }
+
+    /// Validates that a box fits on this stock's grid without allocating a copy.
+    pub fn validate_box_on_grid(
+        &self,
+        inner: [Vec3; 2],
+        outer: [Vec3; 2],
+    ) -> Result<(), StockError> {
         let [min, max] = inner.map(components);
         let [outer_min, outer_max] = outer.map(components);
         if !(0..3).all(|i| {
@@ -197,6 +240,15 @@ impl Stock {
         }) {
             return Err(StockError::Envelope);
         }
+        Ok(())
+    }
+
+    /// Declare an independent rectangular material region on this stock's grid,
+    /// for example a protected target. The grid must enclose the outer box.
+    pub fn box_on_grid(&self, inner: [Vec3; 2], outer: [Vec3; 2]) -> Result<Self, StockError> {
+        self.validate_box_on_grid(inner, outer)?;
+        let [min, max] = inner.map(components);
+        let [outer_min, outer_max] = outer.map(components);
         let exact_edges = self.uniform_volume.is_none();
         let mut target = self.clone();
         target.outer_envelope = outer;
@@ -217,6 +269,74 @@ impl Stock {
             }
         });
         Ok(target)
+    }
+
+    /// Returns the oriented axis-aligned bounding box `[min_mm, max_mm]` enclosing
+    /// a round bar with the given origin, unit axis, and outer cylinder extent.
+    pub fn round_bar_envelope(
+        origin_mm: Vec3,
+        axis: Vec3,
+        outer: CylinderExtent,
+    ) -> Result<[Vec3; 2], StockError> {
+        if !origin_mm.is_finite() || !axis.is_finite() || (axis.norm() - 1.0).abs() > EPS {
+            return Err(StockError::CylinderAxis);
+        }
+        if !outer.is_valid() {
+            return Err(StockError::Envelope);
+        }
+        let axis_components = components(axis);
+        let aligned = (0..3)
+            .find(|&i| axis_components[(i + 1) % 3] == 0.0 && axis_components[(i + 2) % 3] == 0.0)
+            .map(|i| {
+                let origin = components(origin_mm)[i];
+                let direction = axis_components[i];
+                (i, outer.aligned_caps(origin, direction))
+            });
+        let placement = Placement {
+            tip: vector(origin_mm),
+            axis: normalize(vector(axis)),
+        };
+        let envelope: Vector = std::array::from_fn(|i| {
+            if let Some((j, [lo, hi])) = aligned {
+                if i == j {
+                    return I::new(lo.lo, hi.hi);
+                }
+            }
+            let axial = I::new(outer.min_axial_mm, outer.max_axial_mm) * placement.axis[i];
+            let radial = I::point(outer.radius_mm)
+                * norm([
+                    placement.axis[(i + 1) % 3],
+                    placement.axis[(i + 2) % 3],
+                    I::point(0.0),
+                ]);
+            placement.tip[i] + axial + I::new(-radial.hi, radial.hi)
+        });
+        let [x, y, z] = envelope;
+        Ok([Vec3(x.lo, y.lo, z.lo), Vec3(x.hi, y.hi, z.hi)])
+    }
+
+    /// Validates a round bar blank and target bounds without allocating the cell grid.
+    pub fn validate_round_bar(
+        origin_mm: Vec3,
+        axis: Vec3,
+        inner: CylinderExtent,
+        outer: CylinderExtent,
+        divisions: [u32; 3],
+        target_inner: [Vec3; 2],
+        target_outer: [Vec3; 2],
+    ) -> Result<(), StockError> {
+        if !origin_mm.is_finite() || !axis.is_finite() || (axis.norm() - 1.0).abs() > EPS {
+            return Err(StockError::CylinderAxis);
+        }
+        if !inner.is_valid() || !outer.is_valid() || !outer.contains(inner) {
+            return Err(StockError::Envelope);
+        }
+        let env = Self::round_bar_envelope(origin_mm, axis, outer)?;
+        let _ = validate_uniform_grid(env[0], env[1], divisions)?;
+        if !box_contains(env, target_outer) || !box_contains(target_outer, target_inner) {
+            return Err(StockError::Envelope);
+        }
+        Ok(())
     }
 
     /// Bound a round blank by coaxial inner and outer cylinders. The caller
@@ -250,23 +370,8 @@ impl Stock {
             tip: vector(origin_mm),
             axis: normalize(vector(axis)),
         };
-        let envelope: Vector = std::array::from_fn(|i| {
-            if let Some((j, _, [lo, hi])) = aligned {
-                if i == j {
-                    return I::new(lo.lo, hi.hi);
-                }
-            }
-            let axial = I::new(outer.min_axial_mm, outer.max_axial_mm) * placement.axis[i];
-            let radial = I::point(outer.radius_mm)
-                * norm([
-                    placement.axis[(i + 1) % 3],
-                    placement.axis[(i + 2) % 3],
-                    I::point(0.0),
-                ]);
-            placement.tip[i] + axial + I::new(-radial.hi, radial.hi)
-        });
-        let [x, y, z] = envelope;
-        let mut stock = Self::new(Vec3(x.lo, y.lo, z.lo), Vec3(x.hi, y.hi, z.hi), divisions)?;
+        let [env_min, env_max] = Self::round_bar_envelope(origin_mm, axis, outer)?;
+        let mut stock = Self::new(env_min, env_max, divisions)?;
         stock.classify_blank(|cell| {
             let (z, r) = placement.cutter_coordinates(cell);
             let (outside_caps, inside_caps) =
@@ -341,7 +446,7 @@ impl Stock {
         let mut next = self.clone();
         let cutter = Cutter::new(tool);
         let placement = Placement::from_control_point(vector(pose.tip_mm), vector(pose.axis), tool);
-        next.subtract(&cutter, placement, placement, placement);
+        next.subtract(&cutter, placement, placement, placement, None);
         Ok(next)
     }
 
@@ -388,36 +493,145 @@ impl Stock {
         };
         let cutter = Cutter::new(tool);
         let mut next = self.clone();
+        if motion.is_stationary() {
+            let at = motion.at(I::point(0.0));
+            next.subtract(&cutter, at, at, at, None);
+            return Ok(next);
+        }
         let mut from = motion.at(I::point(0.0));
         for [span, _, to] in spans(subdivisions) {
             let to = motion.at(to);
-            next.subtract(&cutter, motion.at(span), from, to);
+            next.subtract(&cutter, motion.at(span), from, to, None);
             from = to;
         }
         Ok(next)
     }
 
-    fn subtract(&mut self, cutter: &Cutter, span: Placement, from: Placement, to: Placement) {
-        let ranges = self.cell_ranges(
-            span.tip
-                .map(|tip| tip + I::new(-cutter.reach, cutter.reach)),
-        );
-        let [(x0, x1), (y0, y1), (z0, z1)] = ranges;
+    fn subtract(
+        &mut self,
+        cutter: &Cutter,
+        span: Placement,
+        from: Placement,
+        to: Placement,
+        mut undo: Option<&mut Vec<(usize, Material)>>,
+    ) {
+        let Some(bounds) = cutter.bounds_in_grid(span) else {
+            return;
+        };
+        let [(x0, x1), (y0, y1), (z0, z1)] = self.cell_ranges(bounds);
+        if x0 >= x1 || y0 >= y1 || z0 >= z1 {
+            return;
+        }
         let [nx, ny, _] = self.axes.each_ref().map(Vec::len);
-        for z in z0..z1 {
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let state = &mut self.cells[(z * ny + y) * nx + x];
-                    if *state == Material::Empty {
+
+        // Ultra-fast Z-aligned 3-axis path: axial Z depends only on cell[2],
+        // and radial r^2 = dx^2 + dy^2 splits into separable X and Y arrays.
+        if let Some(sign) = span.z_axis_sign() {
+            let x_count = x1 - x0;
+            let mut dx_span_sq = Vec::with_capacity(x_count);
+            let mut dx_from_sq = Vec::with_capacity(x_count);
+            let mut dx_to_sq = Vec::with_capacity(x_count);
+            for &cx in &self.axes[0][x0..x1] {
+                dx_span_sq.push((cx - span.tip[0]).square());
+                dx_from_sq.push((cx - from.tip[0]).square());
+                dx_to_sq.push((cx - to.tip[0]).square());
+            }
+            let z_coord = |cz: I, tip_z: I| {
+                if sign > 0.0 {
+                    cz - tip_z
+                } else {
+                    tip_z - cz
+                }
+            };
+            for z in z0..z1 {
+                let cz = self.axes[2][z];
+                let z_span = z_coord(cz, span.tip[2]);
+                let Some(max_r_sq_hi) = cutter.max_touch_r_sq_for_z(z_span) else {
+                    continue;
+                };
+                let z_from = z_coord(cz, from.tip[2]);
+                let z_to = z_coord(cz, to.tip[2]);
+                let from_cover_r_sq = cutter.cover_r_sq_for_z(z_from);
+                let to_cover_r_sq = cutter.cover_r_sq_for_z(z_to);
+                let z_base = z * ny;
+                for y in y0..y1 {
+                    let cy = self.axes[1][y];
+                    let dy_span_sq = (cy - span.tip[1]).square();
+                    if dy_span_sq.lo > max_r_sq_hi {
                         continue;
                     }
-                    let cell = [self.axes[0][x], self.axes[1][y], self.axes[2][z]];
-                    if cutter.covers(cell, from) || cutter.covers(cell, to) {
-                        *state = Material::Empty;
-                    } else if *state == Material::Certain && cutter.may_touch(cell, span) {
-                        *state = Material::Possible;
+                    let dy_from_sq = from_cover_r_sq.map(|_| (cy - from.tip[1]).square());
+                    let dy_to_sq = to_cover_r_sq.map(|_| (cy - to.tip[1]).square());
+                    let row_base = (z_base + y) * nx;
+                    for ix in 0..x_count {
+                        let idx = row_base + x0 + ix;
+                        let prev = self.cells[idx];
+                        if prev == Material::Empty {
+                            continue;
+                        }
+                        if (dx_span_sq[ix] + dy_span_sq).lo > max_r_sq_hi {
+                            continue;
+                        }
+                        let covered = from_cover_r_sq
+                            .zip(dy_from_sq)
+                            .is_some_and(|(r_sq_lo, dy)| (dx_from_sq[ix] + dy).hi <= r_sq_lo)
+                            || to_cover_r_sq
+                                .zip(dy_to_sq)
+                                .is_some_and(|(r_sq_lo, dy)| (dx_to_sq[ix] + dy).hi <= r_sq_lo);
+                        if covered {
+                            if let Some(log) = undo.as_deref_mut() {
+                                log.push((idx, prev));
+                            }
+                            self.cells[idx] = Material::Empty;
+                        } else if prev == Material::Certain {
+                            if let Some(log) = undo.as_deref_mut() {
+                                log.push((idx, prev));
+                            }
+                            self.cells[idx] = Material::Possible;
+                        }
                     }
                 }
+            }
+            return;
+        }
+
+        // General 5-axis path: test may_touch(span) FIRST before endpoint covers.
+        for z in z0..z1 {
+            let cz = self.axes[2][z];
+            let z_base = z * ny;
+            for y in y0..y1 {
+                let cy = self.axes[1][y];
+                let row_base = (z_base + y) * nx;
+                for x in x0..x1 {
+                    let idx = row_base + x;
+                    let prev = self.cells[idx];
+                    if prev == Material::Empty {
+                        continue;
+                    }
+                    let cell = [self.axes[0][x], cy, cz];
+                    if !cutter.may_touch(cell, span) {
+                        continue;
+                    }
+                    if cutter.covers(cell, from) || cutter.covers(cell, to) {
+                        if let Some(log) = undo.as_deref_mut() {
+                            log.push((idx, prev));
+                        }
+                        self.cells[idx] = Material::Empty;
+                    } else if prev == Material::Certain {
+                        if let Some(log) = undo.as_deref_mut() {
+                            log.push((idx, prev));
+                        }
+                        self.cells[idx] = Material::Possible;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn rollback(&mut self, undo: &[(usize, Material)]) {
+        for &(idx, prev) in undo.iter().rev() {
+            if let Some(slot) = self.cells.get_mut(idx) {
+                *slot = prev;
             }
         }
     }
@@ -431,6 +645,25 @@ impl Stock {
             )
         })
     }
+}
+
+fn validate_uniform_grid(
+    min_mm: Vec3,
+    max_mm: Vec3,
+    divisions: [u32; 3],
+) -> Result<(usize, GridVolume), StockError> {
+    let min = components(min_mm);
+    let max = components(max_mm);
+    if (0..3).any(|i| !min[i].is_finite() || !max[i].is_finite() || min[i] >= max[i]) {
+        return Err(StockError::Bounds);
+    }
+    let count = divisions
+        .into_iter()
+        .try_fold(1usize, |count, n| count.checked_mul(n as usize))
+        .filter(|&count| (1..=MAX_CELLS).contains(&count))
+        .ok_or(StockError::Resolution)?;
+    let volume = GridVolume::new(min, max, count).ok_or(StockError::Bounds)?;
+    Ok((count, volume))
 }
 
 fn spans(subdivisions: u32) -> impl Iterator<Item = [I; 3]> {
@@ -467,6 +700,23 @@ fn normalize(axis: Vector) -> Vector {
     axis.map(|a| (a / length).clamp(-1.0, 1.0))
 }
 
+/// Sound axis-aligned bounding box in part coordinates enclosing a body of
+/// revolution spanning `z_range` along `span.axis` with outer radius `max_radius_hi`.
+fn axial_bounds_in_grid(z_range: [f64; 2], max_radius_hi: f64, span: Placement) -> Vector {
+    let z_span = I::new(z_range[0], z_range[1]);
+    std::array::from_fn(|i| {
+        let axial = span.axis[i] * z_span;
+        let perp_hi = (I::point(1.0) - span.axis[i].square()).clamp(0.0, 1.0).hi;
+        let perp = if perp_hi == 0.0 {
+            0.0
+        } else {
+            perp_hi.sqrt().next_up()
+        };
+        let radial = (I::point(perp) * I::point(max_radius_hi)).hi;
+        span.tip[i] + axial + I::new(-radial, radial)
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Placement {
     tip: Vector,
@@ -479,6 +729,37 @@ impl Placement {
         let offset = I::point(tool.control_point_offset_mm());
         let tip = std::array::from_fn(|i| control_point[i] - axis[i] * offset);
         Self { tip, axis }
+    }
+
+    /// Returns `Some(1.0)` when the tool axis is exactly `+Z`, `Some(-1.0)` when
+    /// `-Z`, and `None` otherwise.
+    fn z_axis_sign(self) -> Option<f64> {
+        let zero = I::point(0.0);
+        if self.axis[0] == zero && self.axis[1] == zero {
+            if self.axis[2] == I::point(1.0) {
+                return Some(1.0);
+            }
+            if self.axis[2] == I::point(-1.0) {
+                return Some(-1.0);
+            }
+        }
+        None
+    }
+
+    fn axial_z(self, cell: Vector) -> I {
+        let [a, b, c] = self.axis;
+        (cell[0] - self.tip[0]) * a + (cell[1] - self.tip[1]) * b + (cell[2] - self.tip[2]) * c
+    }
+
+    fn cutter_z_and_r_sq(self, cell: Vector) -> (I, I) {
+        let d: Vector = std::array::from_fn(|i| cell[i] - self.tip[i]);
+        let [a, b, c] = self.axis;
+        let z = d[0] * a + d[1] * b + d[2] * c;
+        let cx = d[1] * c - d[2] * b;
+        let cy = d[2] * a - d[0] * c;
+        let cz = d[0] * b - d[1] * a;
+        let r_sq = cx.square() + cy.square() + cz.square();
+        (z, r_sq)
     }
 
     fn cutter_coordinates(self, cell: Vector) -> (I, I) {
@@ -518,7 +799,8 @@ impl Frustum {
 struct Cutter {
     frusta: Vec<Frustum>,
     cutting_length: f64,
-    reach: f64,
+    z_range: Option<[f64; 2]>,
+    max_radius_hi: f64,
     inward: I,
     outward: I,
 }
@@ -527,7 +809,8 @@ impl Cutter {
     fn new(tool: &ToolAssembly) -> Self {
         let profile = &tool.segments()[0].profile;
         let [inward, outward] = tool.cutter_radial_tolerance_mm().map(I::point);
-        let frusta = profile
+        let cutting_length = tool.cutting_length_mm();
+        let frusta: Vec<Frustum> = profile
             .windows(2)
             .map(|p| Frustum {
                 z0: p[0].z_mm,
@@ -536,35 +819,65 @@ impl Cutter {
                 r1: p[1].radius_mm,
             })
             .collect();
-        let reach = profile
-            .iter()
-            .map(|p| (I::point(p.z_mm) + I::point(p.radius_mm) + outward).hi)
-            .fold(0.0, f64::max);
+        let mut z_lo = f64::INFINITY;
+        let mut z_hi = f64::NEG_INFINITY;
+        let mut max_radius_hi = 0.0_f64;
+        for f in &frusta {
+            let end = f.z1.min(cutting_length);
+            if f.z0 <= end {
+                z_lo = z_lo.min(f.z0);
+                z_hi = z_hi.max(end);
+                let r_hi = (f.radius_over(I::new(f.z0, end)) + outward).hi;
+                max_radius_hi = max_radius_hi.max(r_hi);
+            }
+        }
+        let z_range = (z_lo <= z_hi).then_some([z_lo, z_hi]);
         Self {
             frusta,
-            cutting_length: tool.cutting_length_mm(),
-            reach,
+            cutting_length,
+            z_range,
+            max_radius_hi,
             inward,
             outward,
         }
     }
 
-    fn covers(&self, cell: Vector, at: Placement) -> bool {
-        let (z, r) = at.cutter_coordinates(cell);
-        let Some(first) = self.frusta.first() else {
-            return false;
-        };
-        let min_z = first.z0;
-        let max_z = self
-            .frusta
-            .last()
-            .map_or(min_z, |f| f.z1)
-            .min(self.cutting_length);
+    fn bounds_in_grid(&self, span: Placement) -> Option<Vector> {
+        let z_range = self.z_range?;
+        Some(axial_bounds_in_grid(z_range, self.max_radius_hi, span))
+    }
+
+    /// Maximum squared outer radius over frusta overlapping `z`, or `None` if no
+    /// cutting frustum overlaps `z`.
+    fn max_touch_r_sq_for_z(&self, z: I) -> Option<f64> {
+        let [z_lo, z_hi] = self.z_range?;
+        if z.hi < z_lo || z.lo > z_hi {
+            return None;
+        }
+        let mut best: Option<f64> = None;
+        for f in &self.frusta {
+            let end = f.z1.min(self.cutting_length);
+            if f.z0 <= end && z.hi >= f.z0 && z.lo <= end {
+                let r_hi = (f.radius_over(z.clamp(f.z0, end)) + self.outward)
+                    .hi
+                    .max(0.0);
+                let r_sq_hi = I::point(r_hi).square().hi;
+                best = Some(best.map_or(r_sq_hi, |cur| cur.max(r_sq_hi)));
+            }
+        }
+        best
+    }
+
+    /// Squared inner radius that covers the entire axial interval `z`, or `None`
+    /// if `z` is not fully covered axially by contiguous cutting frusta.
+    fn cover_r_sq_for_z(&self, z: I) -> Option<f64> {
+        let [min_z, max_z] = self.z_range?;
         if z.lo < min_z || z.hi > max_z || z.lo > z.hi {
-            return false;
+            return None;
         }
         let mut covered_to = z.lo;
         let mut matched_any = false;
+        let mut min_r_sq_lo = f64::INFINITY;
         for f in &self.frusta {
             let f_hi = f.z1.min(self.cutting_length);
             if f.z0 >= f_hi || f_hi < z.lo {
@@ -574,26 +887,32 @@ impl Cutter {
                 break;
             }
             if f.z0 > covered_to {
-                return false;
+                return None;
             }
             let overlap = z.clamp(f.z0, f_hi);
-            if r.hi > (f.radius_over(overlap) - self.inward).lo.max(0.0) {
-                return false;
-            }
+            let r_lo = (f.radius_over(overlap) - self.inward).lo.max(0.0);
+            min_r_sq_lo = min_r_sq_lo.min(I::point(r_lo).square().lo);
             covered_to = covered_to.max(f_hi);
             matched_any = true;
         }
-        matched_any && covered_to >= z.hi
+        (matched_any && covered_to >= z.hi).then_some(min_r_sq_lo)
+    }
+
+    fn covers(&self, cell: Vector, at: Placement) -> bool {
+        let z = at.axial_z(cell);
+        let Some(r_sq_lo) = self.cover_r_sq_for_z(z) else {
+            return false;
+        };
+        let (_, r_sq) = at.cutter_z_and_r_sq(cell);
+        r_sq.hi <= r_sq_lo
     }
 
     fn may_touch(&self, cell: Vector, span: Placement) -> bool {
-        let (z, r) = span.cutter_coordinates(cell);
-        self.frusta.iter().any(|f| {
-            let end = f.z1.min(self.cutting_length);
-            f.z0 <= end
-                && z.hi >= f.z0
-                && z.lo <= end
-                && r.lo <= (f.radius_over(z.clamp(f.z0, end)) + self.outward).hi
-        })
+        let z = span.axial_z(cell);
+        let Some(max_r_sq_hi) = self.max_touch_r_sq_for_z(z) else {
+            return false;
+        };
+        let (_, r_sq) = span.cutter_z_and_r_sq(cell);
+        r_sq.lo <= max_r_sq_hi
     }
 }

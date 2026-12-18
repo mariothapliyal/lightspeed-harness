@@ -321,7 +321,6 @@ fn decode_iso_rs274(
         })
         .collect::<Result<_, _>>()?;
 
-    let normalized = nc_text.replace("\r\n", "\n");
     let program_digest = Digest::of(nc_text.as_bytes());
 
     let mut distance_mode: Option<DistanceMode> = None;
@@ -346,7 +345,15 @@ fn decode_iso_rs274(
 
     let rotary_tol = 0.5 * 10_f64.powi(-i32::from(dialect.rotary_decimals)) + 1e-6;
 
-    for (idx, line_text) in normalized.split('\n').enumerate() {
+    // Only a CR that ends a CRLF pair is dropped: a bare CR, including one at
+    // the end of the file, stays in the line and is refused as a syntax error.
+    let last_line = nc_text.split('\n').count() - 1;
+    for (idx, raw_line) in nc_text.split('\n').enumerate() {
+        let line_text = if idx < last_line {
+            raw_line.strip_suffix('\r').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
         let line_no = idx + 1;
         let Some(words) = lex_line(line_no, line_text)? else {
             continue;
@@ -1151,6 +1158,16 @@ pub fn reverify_decoded(
     decoded: &DecodedProgram,
     stage5: &VerificationBundle,
 ) -> Result<ReverificationReport, VerifyError> {
+    reverify_decoded_with_grids(compiled, plan, decoded, stage5, None)
+}
+
+pub(crate) fn reverify_decoded_with_grids(
+    compiled: &CompiledManifest,
+    plan: &PlannedJob,
+    decoded: &DecodedProgram,
+    stage5: &VerificationBundle,
+    shared_grids: Option<&crate::manifest::VerificationGrids>,
+) -> Result<ReverificationReport, VerifyError> {
     if &plan.manifest_digest != compiled.digest() {
         return Err(VerifyError::ManifestMismatch {
             expected: compiled.digest().clone(),
@@ -1273,7 +1290,12 @@ pub fn reverify_decoded(
         }
     }
 
-    let result = verify_operation_stream(compiled, VerificationStage::Stage8Decoded, &stream)?;
+    let result = verify_operation_stream(
+        compiled,
+        VerificationStage::Stage8Decoded,
+        &stream,
+        shared_grids,
+    )?;
 
     let mut disagreements = Vec::new();
     if result.scope != stage5.scope {

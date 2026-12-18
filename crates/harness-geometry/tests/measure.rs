@@ -1049,3 +1049,16 @@ fn blind_holes_meeting_one_cross_hole_from_both_sides_are_not_one_through_hole()
         [([1.0, 0.0, 0.0], 10.0, 50.0, Some(true))]
     );
 }
+
+#[test]
+fn a_blind_hole_whose_floor_has_its_own_copy_of_the_rim_edge_is_not_through() {
+    // blind_hole.step with the floor's rim given a second, identical edge:
+    // the floor shares no edge id with the bore, as in an unsewn export.
+    for name in ["blind_hole.step", "blind_hole_unsewn.step"] {
+        let features = inspect(name, "model/step", None).features;
+        let [hole] = features.as_slice() else {
+            panic!("{name}: {features:?}");
+        };
+        assert_eq!(hole.through, Some(false), "{name}: {hole:?}");
+    }
+}
