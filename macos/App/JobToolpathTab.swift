@@ -23,7 +23,8 @@ struct JobToolpathTab: View {
             HubAnswer(answer: store.jobToolpathAnswer(resultID)) { metadata in
                 let path = JobToolpath(metadata: metadata)
                 if path.planned {
-                    ToolpathPanels(path: path, mark: $mark)
+                    // A new result starts with nothing marked and every operation shown.
+                    ToolpathPanels(path: path, mark: $mark).id(path.result)
                 } else {
                     Panel("No toolpath") {
                         VStack(alignment: .leading, spacing: 8) {
