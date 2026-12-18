@@ -1917,7 +1917,10 @@ struct HarnessSmokeTest {
         let empty = JobEditorAnswer(reply: try workspace.jobDraft(nil))
         precondition(empty.sections.map(\.key) == ["job", "machine", "work_offset", "stock", "target", "fixtures", "tools", "operations"],
                      "The empty draft has every section, in the hub's order: \(empty.sections.map(\.key))")
-        precondition(!empty.ready && !empty.findings.isEmpty && empty.draft?.values.isEmpty == true, "Nothing is filled in and nothing is ready")
+        precondition(!empty.ready && !empty.findings.isEmpty
+                     && empty.draft?.values == ["origin_x": "0", "origin_y": "0", "origin_z": "0", "x_axis_x": "1", "x_axis_y": "0", "x_axis_z": "0",
+                                                "z_axis_x": "0", "z_axis_y": "0", "z_axis_z": "1", "corner_x": "0", "corner_y": "0", "corner_z": "0"],
+                     "A new job starts with only the hub's work offset and stock corner filled, and nothing is ready: \(String(describing: empty.draft?.values))")
 
         // The first job on the machine is imported once; its setup and cutting data are then offered.
         _ = try workspace.jobImport(fixtures.appendingPathComponent("job-face-plate.json"))
