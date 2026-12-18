@@ -4710,6 +4710,7 @@ fn the_gate_says_its_state_now_and_an_earlier_release_never_makes_a_failing_gate
         "The gate passes now. Nothing has been exported yet."
     );
     assert_eq!(read.metadata["released"], false);
+    assert_eq!(read.metadata["failed_text"], Value::Null);
     ok(export(&hub, &id));
     let read = gate(&hub, &id);
     assert_eq!(read.metadata["state"], "passed");
@@ -4730,6 +4731,13 @@ fn the_gate_says_its_state_now_and_an_earlier_release_never_makes_a_failing_gate
     assert_eq!(
         read.metadata["state_text"],
         "The gate does not pass now. Last exported 2026-12-11T14:40:00.000Z by mario. Something it rests on has changed since: do not export it again until each failure is put right."
+    );
+    // What failed is named once, by condition title, not only by number.
+    let failed = read.metadata["failed_text"].as_str().unwrap();
+    assert!(
+        failed.starts_with("Not met: condition 7 (Tool, stock and fixture records exist for what the manifest names)")
+            && failed.ends_with("Each is under Release gate below, and what would put it right under Still needed."),
+        "{failed}"
     );
     assert_eq!(allowed(&read, "export")["allowed"], false);
 }

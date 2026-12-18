@@ -3483,6 +3483,8 @@ struct JobGate: Sendable, Equatable {
     /// An earlier release does not change it.
     let state: String
     let stateText: String
+    /// What did not pass, by name, once, when the gate does not pass.
+    let failedText: String?
     /// Whether this result was ever exported: a separate fact from the gate's state now.
     let released: Bool
     let program: String?
@@ -3509,6 +3511,7 @@ struct JobGate: Sendable, Equatable {
         passed = metadata["passed"]?.bool ?? false
         state = metadata["state"]?.string ?? "unknown"
         stateText = metadata["state_text"]?.string ?? ""
+        failedText = metadata["failed_text"]?.string
         released = metadata["released"]?.bool ?? false
         program = metadata["program"]?.string
         releaseIfExported = metadata["release_digest"]?.string
