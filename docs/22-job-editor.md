@@ -62,7 +62,7 @@ The hub also sends its words for the editor's own parts: the sheet's title ("New
 
 Only when all five find nothing is the draft ready.
 
-In the app, the help of fields that share a row (an axis's travel, rate and margin; the gauge line's X, Y and Z) is shown under the row at the row's width, once when the fields share it and else one line per field led by its label, so narrow fields are not stacked with long text.
+In the app, the help of fields that share a row (an axis's travel, rate and margin; the gauge line's X, Y and Z) is shown under the row at the row's width, once when the fields share it and else one line per field led by its label, so narrow fields are not stacked with long text. The setup form's axis help is the same for X, Y and Z, so the hub gives it on the X axis row only.
 
 ### Sections and fields
 

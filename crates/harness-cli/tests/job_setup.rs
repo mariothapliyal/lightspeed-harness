@@ -138,6 +138,9 @@ fn the_empty_setup_form_comes_whole_from_the_hub_and_writes_nothing() {
     assert_eq!(x_max["unit"], "mm");
     assert_eq!(x_max["row"], "X axis");
     assert!(x_max["help"].as_str().unwrap().contains("travel"));
+    // The same help is not repeated under the Y and Z rows.
+    assert_eq!(field(&axes["fields"], "y_max").get("help"), None);
+    assert_eq!(field(&axes["fields"], "z_rate").get("help"), None);
     // The gauge line's X, Y and Z share one help, which says what the gauge
     // line is and which position is asked for, so the app shows it once.
     let spindle = section(&empty, "spindle");

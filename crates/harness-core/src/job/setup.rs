@@ -1327,38 +1327,38 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
                 ),
             )]
         });
-        axis_fields.push(
-            Field::number(&format!("{key}_min"), "Travel from", "mm")
-                .row(&row)
-                .help("A machine position, -10000 to 10000 mm."),
+        // The help is the same for every axis, so it is given once, under the
+        // first axis's row, and the others' rows are left plain.
+        let help = |field: Field, text: &str| if index == 0 { field.help(text) } else { field };
+        axis_fields.push(help(
+            Field::number(&format!("{key}_min"), "Travel from", "mm").row(&row),
+            "A machine position, -10000 to 10000 mm.",
+        ));
+        let mut to = help(
+            Field::number(&format!("{key}_max"), "Travel to", "mm").row(&row),
+            "More than travel from. The span may be no longer than the shop machine's travel.",
         );
-        let mut to = Field::number(&format!("{key}_max"), "Travel to", "mm")
-            .row(&row)
-            .help(
-                "More than travel from. The span may be no longer than the shop machine's travel.",
-            );
         if let Some(facts) = machine_fact {
             to = to.facts(facts);
         }
         axis_fields.push(to);
-        axis_fields.push(
+        axis_fields.push(help(
             filled(
                 Field::number(&format!("{key}_margin"), "Margin", "mm").row(&row),
                 &format!("{key}_margin"),
-            )
-            .help("0 to less than half the travel."),
-        );
-        axis_fields.push(
-            Field::number(&format!("{key}_rate"), "Fastest rate", "mm/min")
-                .row(&row)
-                .help("More than 0, at most 200000 mm/min."),
-        );
-        axis_fields.push(
+            ),
+            "0 to less than half the travel.",
+        ));
+        axis_fields.push(help(
+            Field::number(&format!("{key}_rate"), "Fastest rate", "mm/min").row(&row),
+            "More than 0, at most 200000 mm/min.",
+        ));
+        axis_fields.push(help(
             Field::number(&format!("{key}_accel"), "Acceleration", "mm/s²")
                 .row(&row)
-                .optional()
-                .help("Optional. Leave it blank if you do not know it: move times are then worked from the rates alone, so they are shorter than the machine takes. It is part of the profile digest, so a later change is a new profile version."),
-        );
+                .optional(),
+            "Optional. Leave it blank if you do not know it: move times are then worked from the rates alone, so they are shorter than the machine takes. It is part of the profile digest, so a later change is a new profile version.",
+        ));
     }
     let axes_ok = reader.ok;
     axes_section.fields = axis_fields;
