@@ -1309,6 +1309,16 @@ struct HarnessSmokeTest {
         precondition(ToolpathScale.fit([CGSize(width: 50, height: 40)], in: [CGSize(width: 520, height: 420)], inset: 10) == 10,
                      "The fit leaves the inset on every side")
 
+        // Marks: kept by operation and index, so they outlive the view; a filter that hides one is dropped.
+        precondition(path.position(.finding("f2")) == 4 && path.position(.finding("f3")) == nil
+                     && path.position(.move(operation: "a", index: 3)) == 3 && path.position(.move(operation: "z", index: 0)) == nil
+                     && path.position(nil) == nil, "A mark names a finding's move or a move by operation and index")
+        precondition(path.mark(4) == .move(operation: "b", index: 0) && path.mark(9) == nil && path.mark(nil) == nil
+                     && path.position(path.mark(2)) == 2, "A marked move is kept as its operation and index")
+        precondition(path.filter("a", showing: 4) == nil && path.filter("b", showing: 4) == "b"
+                     && path.filter(nil, showing: 4) == nil && path.filter("a", showing: nil) == "a",
+                     "A filter that hides the marked move gives way to every operation")
+
         let stopped = JobToolpath(metadata: .object(["planned": .bool(false), "text": .string("No plan."),
                                                      "stopped_stage_title": .string("Compile the manifest")]))
         precondition(!stopped.planned && stopped.moves.isEmpty && stopped.move(at: 1) == nil && stopped.text == "No plan."

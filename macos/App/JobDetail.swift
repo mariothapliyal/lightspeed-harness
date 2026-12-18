@@ -15,7 +15,7 @@ struct JobPage: View {
     @State private var tab = JobTab.run
     @State private var sheet: JobSheet?
     @State private var editor: JobEditorStart?
-    /// The move the Toolpath tab marks, set by "Show on toolpath" on the Run tab.
+    /// The move the Toolpath tab marks, kept while the job page is open; the tab and "Show on toolpath" on the Run tab set it.
     @State private var toolpathMark: ToolpathMark?
 
     var body: some View {

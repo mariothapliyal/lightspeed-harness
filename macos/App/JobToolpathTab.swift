@@ -7,12 +7,6 @@ import SwiftUI
 // click or drag on the strip, a finding row, or "Show on toolpath" on the Run tab marks it. Every
 // number is the hub's, read from the stored plan; the app plans nothing.
 
-/// What the Toolpath tab marks when it opens or is told to: a finding by its id, or a move.
-enum ToolpathMark: Equatable {
-    case finding(String)
-    case move(operation: String, index: Int)
-}
-
 struct JobToolpathTab: View {
     let resultID: String?
     @Binding var mark: ToolpathMark?
@@ -46,10 +40,12 @@ struct JobToolpathTab: View {
 
 private struct ToolpathPanels: View {
     let path: JobToolpath
+    /// The job page's mark. The strip, a finding's Mark and "Show on toolpath" all write it, so the
+    /// marked move stays while the job page is open (docs/21, decision 13).
     @Binding var mark: ToolpathMark?
     @State private var filter: String?
-    @State private var marked: Int?
-    @State private var hover: Double?
+
+    private var marked: Int? { path.position(mark) }
 
     var body: some View {
         let shown = path.shown(filter)
@@ -68,8 +64,8 @@ private struct ToolpathPanels: View {
                     operationLines
                     views(shown)
                     ToolpathLegend()
-                    ToolpathHeightStrip(path: path, shown: shown, marked: marked, hover: $hover) { time in
-                        marked = path.move(at: time)
+                    ToolpathHeightStrip(path: path, shown: shown, marked: marked) { time in
+                        if let move = path.mark(path.move(at: time)) { mark = move }
                     }
                     .frame(height: 170)
                     readout
@@ -78,18 +74,12 @@ private struct ToolpathPanels: View {
             }
             findings
         }
-        .onAppear { apply(mark) }
-        .onChange(of: mark) { apply($0) }
+        .onAppear(perform: reveal)
+        .onChange(of: mark) { _ in reveal() }
     }
 
-    private func apply(_ mark: ToolpathMark?) {
-        switch mark {
-        case .finding(let id): marked = path.findings.first { $0.id == id }?.move ?? marked
-        case .move(let operation, let index): marked = path.move(operation: operation, index: index) ?? marked
-        case nil: break
-        }
-        if let marked, let filter, !path.shown(filter).contains(marked) { self.filter = nil }
-    }
+    /// Shows every operation when the filter hides the marked move, however it was marked.
+    private func reveal() { filter = path.filter(filter, showing: marked) }
 
     private var operationLines: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -162,8 +152,7 @@ private struct ToolpathPanels: View {
                 }
                 ForEach(path.findings) { finding in
                     ToolpathFindingRow(finding: finding, path: path, selected: finding.move != nil && finding.move == marked) {
-                        marked = finding.move
-                        if let move = finding.move, let filter, !path.shown(filter).contains(move) { self.filter = nil }
+                        mark = .finding(finding.id)
                     }
                     if finding.id != path.findings.last?.id { Divided() }
                 }
@@ -317,9 +306,9 @@ private struct ToolpathDrawing: View {
             context.stroke(rapids, with: .color(quiet.opacity(0.8)), style: StrokeStyle(lineWidth: 0.8, dash: [4, 3]))
             context.stroke(feeds, with: .color(accent), style: StrokeStyle(lineWidth: 1.1, lineJoin: .round))
 
-            // Findings on their moves.
+            // Findings on the moves shown.
             for finding in path.findings {
-                guard let index = finding.move else { continue }
+                guard let index = finding.move, shown.contains(index) else { continue }
                 let move = path.moves[index]
                 let a = at(move.start), b = at(move.end)
                 let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
@@ -334,7 +323,7 @@ private struct ToolpathDrawing: View {
             }
 
             // The marked move, with the cutter at its end.
-            if let marked, path.moves.indices.contains(marked) {
+            if let marked, shown.contains(marked) {
                 let move = path.moves[marked]
                 let a = at(move.start), b = at(move.end)
                 var line = Path()
@@ -496,8 +485,9 @@ private struct ToolpathHeightStrip: View {
     let path: JobToolpath
     let shown: Range<Int>
     let marked: Int?
-    @Binding var hover: Double?
     let choose: (Double) -> Void
+    /// The program time under the pointer, for the feed written above the band.
+    @State private var hover: Double?
     @Environment(\.accent) private var accent
 
     private static let left: CGFloat = 62, right: CGFloat = 16

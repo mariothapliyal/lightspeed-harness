@@ -4434,6 +4434,13 @@ struct LaunchTarget: Sendable, Equatable {
 
 // MARK: - Toolpath
 
+/// What the Toolpath tab marks: a finding by its id, or a move by its operation and the plan's index.
+/// The job page keeps it, so leaving the tab and coming back shows the same move marked.
+enum ToolpathMark: Sendable, Equatable {
+    case finding(String)
+    case move(operation: String, index: Int)
+}
+
 /// The planned toolpath of one result, as `lsh job toolpath` gives it (docs/21-jobs-and-setup-sheets.md,
 /// the toolpath read): boxes and tool tip positions in part coordinates, in millimetres, as the engine
 /// stored them. The geometry maths the Toolpath tab draws with lives here, so the smoke test can check it.
@@ -4696,6 +4703,29 @@ struct JobToolpath: Sendable, Equatable {
     func move(operation: String, index: Int) -> Int? {
         guard let found = operations.first(where: { $0.id == operation }) else { return nil }
         return found.moves.first { moves[$0].index == index }
+    }
+
+    /// The position in `moves` a mark names; nil when this result has no such finding or move, so a
+    /// mark kept from another result marks nothing.
+    func position(_ mark: ToolpathMark?) -> Int? {
+        switch mark {
+        case .finding(let id): findings.first { $0.id == id }?.move
+        case .move(let operation, let index): move(operation: operation, index: index)
+        case nil: nil
+        }
+    }
+
+    /// The mark for a position in `moves`: its operation and the plan's index, which outlive this view.
+    func mark(_ position: Int?) -> ToolpathMark? {
+        guard let position, moves.indices.contains(position) else { return nil }
+        return .move(operation: operations[moves[position].operation].id, index: moves[position].index)
+    }
+
+    /// The operation filter that keeps a marked move in view: the one given, or every operation when
+    /// the given one hides the move.
+    func filter(_ filter: String?, showing position: Int?) -> String? {
+        guard let position, filter != nil, !shown(filter).contains(position) else { return filter }
+        return nil
     }
 
     /// One line for a marked move: operation, move, kind, start and end, feed and time.
