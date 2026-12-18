@@ -254,7 +254,10 @@ impl<'a> HttpServer<'a> {
             let _ = write_response(stream, response.status, response.allow, &response.body);
         }
         let _ = stream.shutdown(Shutdown::Write);
-        if !expired && !response.fully_read {
+        // Always drain before closing, even when the request was read to its
+        // end: a client may still send trailing or pipelined bytes, and closing
+        // with them unread resets the connection, which can discard the answer.
+        if !expired {
             discard_unread(stream);
         }
     }
@@ -323,11 +326,7 @@ impl<'a> HttpServer<'a> {
         };
         if path == "/v1/tools" {
             if method == "GET" {
-                let no_body = matches!(header(headers, "Content-Length"), Ok(None) | Ok(Some("0")))
-                    && matches!(header(headers, "Transfer-Encoding"), Ok(None));
-                let mut resp = HttpResponse::new(200, json!({"tools": tools_for(identity.role())}));
-                resp.fully_read = no_body;
-                return resp;
+                return HttpResponse::new(200, json!({"tools": tools_for(identity.role())}));
             }
             return HttpResponse::method_not_allowed(
                 "GET",
@@ -414,34 +413,32 @@ impl<'a> HttpServer<'a> {
             Err(BodyError::TooLarge) => return too_large(),
             Err(BodyError::Invalid) => return HttpResponse::from_tuple(bad_request()),
         }
-        let mut resp = match serde_json::from_slice(&body) {
-            Err(_) => HttpResponse::from_tuple(refusal(
+        let Ok(arguments) = serde_json::from_slice(&body) else {
+            return HttpResponse::from_tuple(refusal(
                 400,
                 "Invalid JSON body.",
                 "Send a JSON object of tool arguments.",
-            )),
-            Ok(arguments) => match call(self.hub, identity, name, &arguments) {
-                Ok(result) => HttpResponse::new(200, json!(result)),
-                Err(CallError::Internal(result)) => HttpResponse::new(500, json!(result)),
-                Err(CallError::UnknownTool) => HttpResponse::from_tuple(refusal(
-                    404,
-                    "Unknown tool.",
-                    "List the available tools with GET /v1/tools.",
-                )),
-                Err(CallError::InvalidArguments(message)) => HttpResponse::from_tuple(refusal(
-                    400,
-                    &message,
-                    "Use the tool schema from GET /v1/tools.",
-                )),
-                Err(CallError::Fault(message)) => HttpResponse::from_tuple(refusal(
-                    500,
-                    &message,
-                    "This is a fault in the gateway, not in the request. Nothing was changed.",
-                )),
-            },
+            ));
         };
-        resp.fully_read = true;
-        resp
+        match call(self.hub, identity, name, &arguments) {
+            Ok(result) => HttpResponse::new(200, json!(result)),
+            Err(CallError::Internal(result)) => HttpResponse::new(500, json!(result)),
+            Err(CallError::UnknownTool) => HttpResponse::from_tuple(refusal(
+                404,
+                "Unknown tool.",
+                "List the available tools with GET /v1/tools.",
+            )),
+            Err(CallError::InvalidArguments(message)) => HttpResponse::from_tuple(refusal(
+                400,
+                &message,
+                "Use the tool schema from GET /v1/tools.",
+            )),
+            Err(CallError::Fault(message)) => HttpResponse::from_tuple(refusal(
+                500,
+                &message,
+                "This is a fault in the gateway, not in the request. Nothing was changed.",
+            )),
+        }
     }
 }
 
@@ -449,7 +446,6 @@ struct HttpResponse {
     status: u16,
     allow: Option<&'static str>,
     body: Value,
-    fully_read: bool,
 }
 
 impl HttpResponse {
@@ -458,7 +454,6 @@ impl HttpResponse {
             status,
             allow: None,
             body,
-            fully_read: false,
         }
     }
 
@@ -472,7 +467,6 @@ impl HttpResponse {
             status,
             allow: Some(allow),
             body,
-            fully_read: false,
         }
     }
 }
@@ -1264,6 +1258,43 @@ mod tests {
             read_chunks(&mut reader, &mut body, 10_000),
             Err(BodyError::TooLarge)
         ));
+    }
+
+    /// A request read to its end can still be followed by bytes the client
+    /// sends later. Closing with them unread resets the connection, which can
+    /// discard the answer, so the server drains before it closes.
+    #[test]
+    fn trailing_bytes_after_a_complete_request_do_not_lose_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(server.listener.incoming().take(1), MAX_WORKERS)
+                    .unwrap();
+            });
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            write!(
+                socket,
+                "GET /v1/tools HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer token\r\n\r\n"
+            )
+            .unwrap();
+            // Let the server answer and close its side before the stray bytes.
+            thread::sleep(Duration::from_millis(100));
+            let _ = socket.write_all(b"GET /v1/tools HTTP/1.1\r\n\r\n");
+            thread::sleep(Duration::from_millis(50));
+            let mut out = Vec::new();
+            let read = socket.read_to_end(&mut out);
+            let text = String::from_utf8_lossy(&out);
+            assert!(read.is_ok(), "{read:?} after {} bytes", out.len());
+            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+            assert!(text.contains("\"tools\""), "{text}");
+        });
     }
 
     #[test]
