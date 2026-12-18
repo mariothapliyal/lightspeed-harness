@@ -40,7 +40,7 @@ struct OverviewPage: View {
     }
 
     private var subtitle: String {
-        "\(Date().formatted(date: .complete, time: .omitted)) · \(store.state.parts.count) parts in \(store.tenant)"
+        "\(Date().formatted(date: .complete, time: .omitted)) · \(Format.counted(store.state.parts.count, "part")) in \(store.tenant)"
     }
 
     private var kpis: some View {
@@ -51,7 +51,7 @@ struct OverviewPage: View {
         let validEx = valid.compactMap { $0.price?.total?.exGST }.reduce(0, +)
         let validIncl = valid.compactMap { $0.price?.total?.inclGST }.reduce(0, +)
         return HStack(spacing: Metric.gutter) {
-            StatTile(label: "Parts", value: "\(state.parts.count)", caption: "\(state.revisions.count) revisions", icon: "cube")
+            StatTile(label: "Parts", value: "\(state.parts.count)", caption: Format.counted(state.revisions.count, "revision"), icon: "cube")
             StatTile(label: "Checks passed", value: evidence.isEmpty ? "—" : "\(passed)", unit: evidence.isEmpty ? nil : "/ \(evidence.count)",
                      caption: evidence.isEmpty ? "No checks yet" : "\(Int((Double(passed) / Double(evidence.count) * 100).rounded()))% pass rate",
                      tone: evidence.isEmpty ? .neutral : (passed == evidence.count ? .positive : .warning), icon: "checkmark.seal")

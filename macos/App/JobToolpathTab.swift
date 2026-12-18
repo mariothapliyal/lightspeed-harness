@@ -100,11 +100,11 @@ private struct ToolpathPanels: View {
     private var operationLines: some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(path.operations) { operation in
-                Text("\(operation.id) · \(operation.toolNumber.map { "T\($0) " } ?? "")\(operation.tool) · cutter \(operation.cutterText) · \(operation.spindleText) · feed up to \(operation.feedText) · \(operation.moves.count) moves · \(operation.timeText)")
+                Text("\(operation.id) · \(operation.toolNumber.map { "T\($0) " } ?? "")\(operation.tool) · cutter \(operation.cutterText) · \(operation.spindleText) · feed up to \(operation.feedText) · \(Format.counted(operation.moves.count, "move")) · \(operation.timeText)")
                     .font(Typeface.mono(11)).foregroundStyle(filter == nil || filter == operation.id ? Palette.text : Palette.tertiary)
                     .textSelection(.enabled)
             }
-            Text("Program time \(path.cycleTimeText) as the plan estimates it · \(path.moves.count) moves")
+            Text("Program time \(path.cycleTimeText) as the plan estimates it · \(Format.counted(path.moves.count, "move"))")
                 .font(Typeface.caption).foregroundStyle(Palette.secondary)
         }
     }

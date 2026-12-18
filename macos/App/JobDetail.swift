@@ -132,6 +132,9 @@ struct JobPage: View {
                 .help(runAllowed?.reason ?? "Run the CAM pipeline on the version shown: compile, plan, verify, post, decode, compare and re-verify")
             }
         }
+        // Each button's words on one line, even in the smallest window.
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder private func pickers(_ declaration: JobDeclaration, resultID: String?) -> some View {

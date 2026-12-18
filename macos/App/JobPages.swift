@@ -99,7 +99,7 @@ struct JobsPage: View {
     private func summary(_ jobs: [JobRow]) -> some View {
         let count = { (state: String) in jobs.filter { $0.state == state }.count }
         return HStack(spacing: Metric.gutter) {
-            StatTile(label: "Jobs", value: "\(jobs.count)", caption: "\(jobs.map(\.versions).reduce(0, +)) versions imported",
+            StatTile(label: "Jobs", value: "\(jobs.count)", caption: "\(Format.counted(jobs.map(\.versions).reduce(0, +), "version")) imported",
                      icon: "list.bullet.clipboard")
             StatTile(label: "Clean", value: "\(count("clean"))", caption: "Latest result clean, as the hub says",
                      tone: count("clean") > 0 ? .positive : .neutral, icon: "checkmark.circle")

@@ -1709,6 +1709,11 @@ struct HubCache: Sendable {
 // MARK: - Formatting
 
 enum Format {
+    /// A count with its noun, singular for one: "1 version", "2 versions".
+    static func counted(_ count: Int, _ noun: String, plural: String? = nil) -> String {
+        "\(count) \(count == 1 ? noun : plural ?? noun + "s")"
+    }
+
     /// The quantity a quote is asked for: the one typed in the Quote step when it reads, else the revision's own.
     static func quoteQuantity(typed: String?, revision: Int?) -> Int? {
         if let typed, let count = wholeCount(typed), count > 0 { return count }

@@ -1829,6 +1829,9 @@ struct HarnessSmokeTest {
                         == ["From: One.", "Rate: Two."]
                      && JobEditorField.rowHelp([rowField("a", "X", "Same."), rowField("b", "Y", nil)]) == ["X: Same."],
                      "A row's help is shown once under it when its fields share it, else per field with its label")
+        precondition(Format.counted(1, "version") == "1 version" && Format.counted(2, "version") == "2 versions"
+                     && Format.counted(0, "part") == "0 parts" && Format.counted(1, "body", plural: "bodies") == "1 body"
+                     && Format.counted(3, "body", plural: "bodies") == "3 bodies", "A count reads singular for one")
         let toggle = answer.sections[0].fields[1]
         precondition(toggle.on == "true" && toggle.off == "false" && answer.words.title == "New version of job j1"
                      && answer.words.optional == "optional" && answer.words.choose == "Choose…" && answer.words.checking == "Asking.",
