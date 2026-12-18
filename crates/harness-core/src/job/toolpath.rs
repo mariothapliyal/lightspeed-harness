@@ -237,37 +237,49 @@ fn heights_value(operation: Option<&Value>) -> Value {
 }
 
 /// Where a finding sits on the plan: its operation and the move's index in
-/// that operation. Stage 5 names the plan's own operation and index. Stage 8
-/// names `decoded.<operation>` and the move's place in the whole decoded
-/// program, which follows the plan move for move when the program matched
-/// the plan, so the index is counted back into the operation.
-fn place(plan: &PlanView, operation: Option<&str>, index: Option<u64>) -> Option<(usize, u64)> {
+/// that operation. The finding's stage says how it names the move, never the
+/// operation id's text, since an id may itself hold a dot. Stage 5 names the
+/// plan's own operation and index. Stage 8 names `decoded.<operation>` and
+/// the move's place in the whole decoded program, which follows the plan move
+/// for move when the program matched the plan, so the index is counted back
+/// into the operation. Any other stage is not placed.
+fn place(
+    plan: &PlanView,
+    stage: &str,
+    operation: Option<&str>,
+    index: Option<u64>,
+) -> Option<(usize, u64)> {
     let (operation, index) = (operation?, index?);
-    if let Some(decoded) = operation.strip_prefix("decoded.") {
-        let mut before = 0u64;
-        for (at, op) in plan.operations.iter().enumerate() {
-            let count = op.moves.len() as u64;
-            if op.operation_id == decoded {
-                let local = index.checked_sub(before)?;
-                return op
-                    .moves
-                    .iter()
-                    .any(|mv| mv.index == local)
-                    .then_some((at, local));
-            }
-            before += count;
+    match stage {
+        "stage5_plan" => {
+            let at = plan
+                .operations
+                .iter()
+                .position(|op| op.operation_id == operation)?;
+            plan.operations[at]
+                .moves
+                .iter()
+                .any(|mv| mv.index == index)
+                .then_some((at, index))
         }
-        return None;
+        "stage8_decoded" => {
+            let decoded = operation.strip_prefix("decoded.")?;
+            let mut before = 0u64;
+            for (at, op) in plan.operations.iter().enumerate() {
+                if op.operation_id == decoded {
+                    let local = index.checked_sub(before)?;
+                    return op
+                        .moves
+                        .iter()
+                        .any(|mv| mv.index == local)
+                        .then_some((at, local));
+                }
+                before += op.moves.len() as u64;
+            }
+            None
+        }
+        _ => None,
     }
-    let at = plan
-        .operations
-        .iter()
-        .position(|op| op.operation_id == operation)?;
-    plan.operations[at]
-        .moves
-        .iter()
-        .any(|mv| mv.index == index)
-        .then_some((at, index))
 }
 
 /// The refusal for a plan over the bound, or None when it fits.
@@ -401,7 +413,12 @@ pub fn toolpath_bounded(env: &ReadEnv, id: &Digest, cap: usize) -> Result<ToolRe
         .findings
         .iter()
         .map(|finding| {
-            let placed = place(&plan, finding.operation.as_deref(), finding.move_index);
+            let placed = place(
+                &plan,
+                &finding.stage,
+                finding.operation.as_deref(),
+                finding.move_index,
+            );
             json!({
                 "id": finding.id,
                 "stage": finding.stage,
@@ -489,23 +506,41 @@ mod tests {
         }
     }
 
+    const S5: &str = "stage5_plan";
+    const S8: &str = "stage8_decoded";
+
     #[test]
     fn a_stage_5_finding_is_placed_on_its_own_operation_and_index() {
         let plan = plan(&[("a", 3), ("b", 4)]);
-        assert_eq!(place(&plan, Some("b"), Some(2)), Some((1, 2)));
-        assert_eq!(place(&plan, Some("b"), Some(4)), None);
-        assert_eq!(place(&plan, Some("c"), Some(0)), None);
-        assert_eq!(place(&plan, Some("a"), None), None);
+        assert_eq!(place(&plan, S5, Some("b"), Some(2)), Some((1, 2)));
+        assert_eq!(place(&plan, S5, Some("b"), Some(4)), None);
+        assert_eq!(place(&plan, S5, Some("c"), Some(0)), None);
+        assert_eq!(place(&plan, S5, Some("a"), None), None);
+        assert_eq!(place(&plan, "stage9", Some("a"), Some(0)), None);
     }
 
     #[test]
     fn a_stage_8_finding_is_counted_back_from_the_whole_program_into_its_operation() {
         let plan = plan(&[("a", 3), ("b", 4)]);
-        assert_eq!(place(&plan, Some("decoded.b"), Some(5)), Some((1, 2)));
-        assert_eq!(place(&plan, Some("decoded.a"), Some(2)), Some((0, 2)));
+        assert_eq!(place(&plan, S8, Some("decoded.b"), Some(5)), Some((1, 2)));
+        assert_eq!(place(&plan, S8, Some("decoded.a"), Some(2)), Some((0, 2)));
         // Index 3 is the first move of b, not of a.
-        assert_eq!(place(&plan, Some("decoded.a"), Some(3)), None);
-        assert_eq!(place(&plan, Some("decoded.b"), Some(1)), None);
+        assert_eq!(place(&plan, S8, Some("decoded.a"), Some(3)), None);
+        assert_eq!(place(&plan, S8, Some("decoded.b"), Some(1)), None);
+    }
+
+    #[test]
+    fn an_operation_id_with_a_dot_is_placed_by_the_findings_stage_not_its_text() {
+        let plan = plan(&[("op1", 3), ("decoded.op1", 4)]);
+        // Stage 5 names the operation "decoded.op1" itself.
+        assert_eq!(place(&plan, S5, Some("decoded.op1"), Some(1)), Some((1, 1)));
+        assert_eq!(place(&plan, S5, Some("op1"), Some(1)), Some((0, 1)));
+        // Stage 8 names "decoded.decoded.op1" for the operation "decoded.op1".
+        assert_eq!(
+            place(&plan, S8, Some("decoded.decoded.op1"), Some(4)),
+            Some((1, 1))
+        );
+        assert_eq!(place(&plan, S8, Some("decoded.op1"), Some(1)), Some((0, 1)));
     }
 
     #[test]
