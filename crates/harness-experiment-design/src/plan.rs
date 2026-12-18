@@ -310,11 +310,42 @@ impl Grid {
         let mut rows: Vec<Vec<usize>> = (0..count)
             .map(|row| columns.iter().map(|col| col[row]).collect())
             .collect();
-        // Resolve duplicate rows deterministically by swapping column entries
-        // between rows while preserving exact column level counts.
         let n = rows.len();
         let f = self.factors.len();
+        // The same seed always picks the same arms: first resolve duplicates
+        // exactly as earlier releases did, swapping one column entry with a
+        // later row. Only when that leaves duplicates does the fuller search
+        // below run.
         let mut seen: HashSet<Vec<usize>> = HashSet::with_capacity(n);
+        for i in 0..n {
+            if seen.insert(rows[i].clone()) {
+                continue;
+            }
+            'first: for col in 0..f {
+                for j in (i + 1)..n {
+                    let (a, b) = (rows[i][col], rows[j][col]);
+                    if a == b {
+                        continue;
+                    }
+                    rows[i][col] = b;
+                    rows[j][col] = a;
+                    if !seen.contains(&rows[i]) && rows[i] != rows[j] {
+                        seen.insert(rows[i].clone());
+                        break 'first;
+                    }
+                    rows[i][col] = a;
+                    rows[j][col] = b;
+                }
+            }
+        }
+        // A processed row never changes again, so every row is distinct
+        // exactly when every row went into `seen`.
+        if seen.len() == n {
+            return rows;
+        }
+        // Resolve the remaining duplicate rows deterministically by swapping
+        // column entries between rows while preserving exact column level counts.
+        seen.clear();
         let mut in_seen = vec![false; n];
         let mut dups = Vec::new();
         for (i, row) in rows.iter().enumerate() {
@@ -505,6 +536,99 @@ fn splitmix64(state: &mut u64) -> u64 {
 mod tests {
     use super::*;
     use crate::grid::{Factor, Grid, Level};
+
+    /// origin/main's latin hypercube, kept to check the same seed still picks
+    /// the same arms wherever it gave no duplicates.
+    fn latin_hypercube_main(grid: &Grid, seed: u64, count: usize) -> Vec<Vec<usize>> {
+        let mut state = seed;
+        let columns: Vec<Vec<usize>> = grid
+            .factors
+            .iter()
+            .map(|factor| {
+                let levels = factor.levels.len();
+                let mut col: Vec<usize> = (0..count).map(|i| i % levels).collect();
+                fisher_yates(&mut col, &mut state);
+                col
+            })
+            .collect();
+        let mut rows: Vec<Vec<usize>> = (0..count)
+            .map(|row| columns.iter().map(|col| col[row]).collect())
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..rows.len() {
+            if seen.insert(rows[i].clone()) {
+                continue;
+            }
+            'resolve: for col in 0..grid.factors.len() {
+                for j in (i + 1)..rows.len() {
+                    if rows[i][col] == rows[j][col] {
+                        continue;
+                    }
+                    let mut cand_i = rows[i].clone();
+                    let mut cand_j = rows[j].clone();
+                    std::mem::swap(&mut cand_i[col], &mut cand_j[col]);
+                    if !seen.contains(&cand_i) && cand_i != cand_j {
+                        rows[i] = cand_i;
+                        rows[j] = cand_j;
+                        seen.insert(rows[i].clone());
+                        break 'resolve;
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn latin_hypercube_matches_main_wherever_main_had_no_duplicates() {
+        let numbers = |n: usize| (0..n).map(|i| Level::Number(i as f64)).collect::<Vec<_>>();
+        let mut state = 0x1a7_1e5u64;
+        let (mut same, mut resolved) = (0, 0);
+        for case in 0..3000 {
+            let factors = 1 + (splitmix64(&mut state) % 4) as usize;
+            let levels: Vec<usize> = (0..factors)
+                .map(|_| 2 + (splitmix64(&mut state) % 4) as usize)
+                .collect();
+            let total: usize = levels.iter().product();
+            let count = 1 + (splitmix64(&mut state) as usize) % total;
+            let seed = splitmix64(&mut state);
+            let grid = Grid::new(
+                levels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &n)| Factor::new(format!("f{i}"), numbers(n)))
+                    .collect::<Vec<_>>(),
+            );
+            let old = latin_hypercube_main(&grid, seed, count);
+            let new = grid.latin_hypercube(seed, count);
+            let distinct = |rows: &[Vec<usize>]| rows.iter().collect::<HashSet<_>>().len();
+            if distinct(&old) == count {
+                assert_eq!(new, old, "case {case}: levels {levels:?} count {count}");
+                same += 1;
+            } else {
+                assert_eq!(distinct(&new), count, "case {case}: levels {levels:?}");
+                for col in 0..factors {
+                    let tally = |rows: &[Vec<usize>]| {
+                        let mut t = vec![0; levels[col]];
+                        rows.iter().for_each(|row| t[row[col]] += 1);
+                        t
+                    };
+                    assert_eq!(tally(&new), tally(&old));
+                }
+                resolved += 1;
+            }
+        }
+        assert!(same > 0 && resolved > 0, "{same} {resolved}");
+
+        // The reported case: levels [4, 4], seed 15, 11 arms.
+        let grid = Grid::new(vec![
+            Factor::new("a", numbers(4)),
+            Factor::new("b", numbers(4)),
+        ]);
+        let old = latin_hypercube_main(&grid, 15, 11);
+        assert_eq!(old.iter().collect::<HashSet<_>>().len(), 11);
+        assert_eq!(grid.latin_hypercube(15, 11), old);
+    }
 
     #[test]
     fn latin_hypercube_resolves_all_duplicates_including_tail_rows() {
