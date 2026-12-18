@@ -152,11 +152,11 @@ fn parse_seq(bytes: &[u8]) -> Option<u64> {
         .map(|head| head.seq)
 }
 
-/// The newest entry as this handle last wrote it, or as it read it under the
-/// tenant's lock just before writing. Only appends fill it: a read may be long
-/// before the next append, and earlier entries could be damaged in place
-/// meanwhile without changing the log's length or head record, so the first
-/// append by a handle always reads and verifies the whole log.
+/// The newest entry as this handle last wrote it. Only a successful append
+/// fills it: a read, or an append that wrote nothing, may be long before the
+/// next append, and earlier entries could be damaged in place meanwhile
+/// without changing the log's length or head record. So until a handle has
+/// written, each append reads and verifies the whole log, as on main.
 #[derive(Clone)]
 struct CachedHead {
     head: Head,
@@ -651,11 +651,9 @@ impl FsEventLog {
                         digest: Digest::zero(),
                     },
                 };
-                *cached_head = Some(CachedHead {
-                    head: head.clone(),
-                    committed_len: len,
-                    head_bytes: current_head_bytes,
-                });
+                // Not cached here: this call may still write nothing (an
+                // empty or refused append), and only a write of its own lets
+                // a later append trust the head without reading again.
                 (head, len)
             }
         };
@@ -870,6 +868,20 @@ mod tests {
         same_size(&tail, "\"name\":\"b\"", "\"name\":\"y\"");
         assert!(matches!(
             tail.append(&tenant(), &actor, 10, part_created("e")),
+            Err(Error::DamagedLog { seq: 2, .. })
+        ));
+
+        // An append of nothing, as a read-only hub command makes, verifies
+        // but writes nothing, so it must not let the next append skip the read.
+        same_size(&tail, "\"name\":\"y\"", "\"name\":\"b\"");
+        let empty = FsEventLog::new(dir.path());
+        assert!(empty
+            .append_all(&tenant(), &actor, 11, None, vec![])
+            .unwrap()
+            .is_empty());
+        same_size(&empty, "\"name\":\"b\"", "\"name\":\"z\"");
+        assert!(matches!(
+            empty.append(&tenant(), &actor, 12, part_created("f")),
             Err(Error::DamagedLog { seq: 2, .. })
         ));
     }
