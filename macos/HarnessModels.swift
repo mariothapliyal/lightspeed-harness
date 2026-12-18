@@ -3974,6 +3974,14 @@ struct JobEditorField: Sendable, Equatable {
         action = JobEditorAction(json: json["action"])
     }
 
+    /// The help of a row's fields, shown under the row: once when every field has the same help,
+    /// else one line per field that has any, led by its label.
+    static func rowHelp(_ fields: [JobEditorField]) -> [String] {
+        let helps = fields.compactMap(\.help)
+        if let first = helps.first, helps.count == fields.count, helps.allSatisfy({ $0 == first }) { return [first] }
+        return fields.compactMap { field in field.help.map { "\(field.label): \($0)" } }
+    }
+
     /// Fields in the hub's order, with neighbours that name the same row grouped on one line.
     static func groups(_ fields: [JobEditorField]) -> [JobEditorFieldGroup] {
         var out: [JobEditorFieldGroup] = []

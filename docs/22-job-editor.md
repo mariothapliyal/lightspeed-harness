@@ -62,6 +62,8 @@ The hub also sends its words for the editor's own parts: the sheet's title ("New
 
 Only when all five find nothing is the draft ready.
 
+In the app, the help of fields that share a row (an axis's travel, rate and margin; the gauge line's X, Y and Z) is shown under the row at the row's width, once when the fields share it and else one line per field led by its label, so narrow fields are not stacked with long text.
+
 ### Sections and fields
 
 | Section | Fields | Where the choices come from |
@@ -338,7 +340,7 @@ These are the values of the sample job file `crates/harness-cli/tests/fixtures/j
 | Spindle | Slowest speed (`min_rpm`), Fastest speed (`max_rpm`) | rpm | more than 0, at most 200 000; slowest no more than fastest | none | Compile |
 | | Power (`max_power_kw`) | kW | more than 0, at most 1000 | none | Compile needs it positive |
 | | Torque (`max_torque_nm`) | N·m | more than 0, at most 10 000 | none | Compile needs it positive |
-| | Gauge line with every axis at 0 (`gauge_x`, `gauge_y`, `gauge_z`) | mm | -10 000 to 10 000 | none | The profile's `spindle_nose_mm` point: where the gauge line is with every linear axis at 0, in the same machine frame as the travel and the work offset origin. Not the controller's home position |
+| | Gauge line with every axis at 0 (`gauge_x`, `gauge_y`, `gauge_z`) | mm | -10 000 to 10 000 | none | The profile's `spindle_nose_mm` point: where the gauge line is with every linear axis at 0, in the same machine frame as the travel and the work offset origin. Not the controller's home position. One help, shared by X, Y and Z, says the gauge line is the spindle's reference point that tool lengths are measured from |
 | Spindle nose outline | Rows of height above the gauge line and radius (`nose`) | mm, mm | 2 to 64 rows; the first at height 0; heights never fall; the last above 0; radius more than 0, at most 1000; height at most 1000 | none | `ToolAssembly::new` and the import's "starts at z 0" rule |
 | Controller | Linear decimals (`linear_decimals`) | | 3 to 6 | 4 | Compile |
 | | Feed decimals (`feed_decimals`) | | 1 to 4 | 1 | Compile |

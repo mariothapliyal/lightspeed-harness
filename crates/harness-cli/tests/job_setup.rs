@@ -138,6 +138,21 @@ fn the_empty_setup_form_comes_whole_from_the_hub_and_writes_nothing() {
     assert_eq!(x_max["unit"], "mm");
     assert_eq!(x_max["row"], "X axis");
     assert!(x_max["help"].as_str().unwrap().contains("travel"));
+    // The gauge line's X, Y and Z share one help, which says what the gauge
+    // line is and which position is asked for, so the app shows it once.
+    let spindle = section(&empty, "spindle");
+    let gauge: Vec<&Value> = ["gauge_x", "gauge_y", "gauge_z"]
+        .iter()
+        .map(|key| field(&spindle["fields"], key))
+        .collect();
+    let help = gauge[0]["help"].as_str().unwrap();
+    assert!(
+        help.contains("reference point that tool lengths are measured from"),
+        "{help}"
+    );
+    assert!(gauge
+        .iter()
+        .all(|f| f["help"] == help && f["row"] == gauge[0]["row"]));
     let margin = field(&axes["fields"], "x_margin");
     assert_eq!(margin["fill"]["value"], "0");
     assert_eq!(margin["fill"]["from"], "The template's default");

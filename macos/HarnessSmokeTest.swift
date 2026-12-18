@@ -1820,6 +1820,15 @@ struct HarnessSmokeTest {
         let groups = JobEditorField.groups(answer.sections[0].fields)
         precondition(groups.map { $0.row } == [nil, nil, "Origin"] && groups[2].fields.map { $0.key } == ["origin_x", "origin_y"],
                      "Neighbours on one row are grouped under the row's name")
+        func rowField(_ key: String, _ label: String, _ help: String?) -> JobEditorField {
+            JobEditorField(json: .object(["key": .string(key), "label": .string(label), "kind": .string("number"),
+                                          "help": help.map(JSON.string) ?? .null]))!
+        }
+        precondition(JobEditorField.rowHelp([rowField("a", "X", "Same."), rowField("b", "Y", "Same.")]) == ["Same."]
+                     && JobEditorField.rowHelp([rowField("a", "From", "One."), rowField("b", "To", nil), rowField("c", "Rate", "Two.")])
+                        == ["From: One.", "Rate: Two."]
+                     && JobEditorField.rowHelp([rowField("a", "X", "Same."), rowField("b", "Y", nil)]) == ["X: Same."],
+                     "A row's help is shown once under it when its fields share it, else per field with its label")
         let toggle = answer.sections[0].fields[1]
         precondition(toggle.on == "true" && toggle.off == "false" && answer.words.title == "New version of job j1"
                      && answer.words.optional == "optional" && answer.words.choose == "Choose…" && answer.words.checking == "Asking.",
