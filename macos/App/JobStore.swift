@@ -89,6 +89,12 @@ extension WorkspaceStore {
         return hubInfo("job-sheet:\(tenant):\(result)") { try $0.jobSetupSheet(result) }
     }
 
+    /// The planned toolpath of one result, as the hub reads it from the stored plan and manifest.
+    func jobToolpathAnswer(_ result: String) -> JSON? {
+        let tenant = tenant
+        return hubInfo("job-toolpath:\(tenant):\(result)") { try $0.jobToolpath(result) }
+    }
+
     /// The release gate of one result, condition by condition, with what the hub would accept now.
     func jobGateAnswer(_ result: String) -> JSON? {
         let tenant = tenant

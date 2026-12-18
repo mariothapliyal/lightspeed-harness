@@ -98,7 +98,7 @@ To see a change in data, write it through `lsh` (below), then press `key r cmd s
 The app reads three launch arguments once at start, the way it reads `-dataRoot` and `-interfaceTheme`: `-openRoute`, `-openTab` and `-openSheet` (the rules are in `LaunchTarget` in `macos/HarnessModels.swift`, and in docs/22). Without them the app opens as before. The driver passes them as `--open`, `--tab` and `--sheet`:
 
 - `--open`: any page by its route: `overview`, `parts`, `part/<id>`, `products`, `product/<id>`, `quotes`, `shop`, `tools`, `tool/<id>`, `jobs`, `job/<id>`, `research`, `activity`.
-- `--tab`: on `job/<id>`: `declaration`, `run`, `tools`, `gate`, `sheet`, `history`. On `tools`: `tools`, `machines`, `library`, `check`. On `product/<id>`: `bom`, `cost`, `sourcing`, `build`, `requirements`.
+- `--tab`: on `job/<id>`: `declaration`, `run`, `toolpath`, `tools`, `gate`, `sheet`, `history`. On `tools`: `tools`, `machines`, `library`, `check`. On `product/<id>`: `bom`, `cost`, `sourcing`, `build`, `requirements`.
 - `--sheet`: `new-job` (on `jobs` or `job/<id>`), `new-version` (on `job/<id>`), `declare-setup/<machine>` (on `tools`, Machines tab), `declare-material-forces` (on `tools`, Library tab).
 
 A value the app does not take is left out, and the app writes a line starting "Lightspeed Harness launch option:" to its standard error, which the driver prints after `launch`. For example `launch light studio --open tools --tab gate --sheet print` opens the Tools page on its first tab and prints:
@@ -113,6 +113,12 @@ These were run and looked at:
 ```bash
 python3 .claude/skills/run-lightspeed-harness/driver.py launch light studio --open job/job-face-plate-01 --tab gate && python3 .claude/skills/run-lightspeed-harness/driver.py ss gate
 ```
+
+```bash
+python3 .claude/skills/run-lightspeed-harness/driver.py launch dark studio --open job/job-face-plate-01 --tab toolpath && python3 .claude/skills/run-lightspeed-harness/driver.py ss toolpath
+```
+
+The Toolpath tab's height strip takes a `click` (it is an AppKit view, so posted clicks reach it): after `scroll 1` at the default window size, `click 1111 440` marks a move about three quarters through the program.
 
 ```bash
 python3 .claude/skills/run-lightspeed-harness/driver.py launch dark studio --open tools --tab check --size 1080x712 && python3 .claude/skills/run-lightspeed-harness/driver.py ss check-small

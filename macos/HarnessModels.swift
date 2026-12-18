@@ -4312,7 +4312,7 @@ struct LaunchTarget: Sendable, Equatable {
         /// The tabs of the page, as `-openTab` names them, in the page's order.
         var tabs: [String] {
             switch self {
-            case .job: ["declaration", "run", "tools", "gate", "sheet", "history"]
+            case .job: ["declaration", "run", "toolpath", "tools", "gate", "sheet", "history"]
             case .tools: ["tools", "machines", "library", "check"]
             case .product: ["bom", "cost", "sourcing", "build", "requirements"]
             default: []
@@ -4429,5 +4429,352 @@ struct LaunchTarget: Sendable, Equatable {
             }
         }
         return (LaunchTarget(page: page, id: id, tab: openTab ?? openSheet?.tab, sheet: openSheet), problems)
+    }
+}
+
+// MARK: - Toolpath
+
+/// The planned toolpath of one result, as `lsh job toolpath` gives it (docs/21-jobs-and-setup-sheets.md,
+/// the toolpath read): boxes and tool tip positions in part coordinates, in millimetres, as the engine
+/// stored them. The geometry maths the Toolpath tab draws with lives here, so the smoke test can check it.
+struct JobToolpath: Sendable, Equatable {
+    struct Point: Sendable, Equatable {
+        var x: Double, y: Double, z: Double
+
+        init(x: Double, y: Double, z: Double) {
+            self.x = x
+            self.y = y
+            self.z = z
+        }
+
+        init?(_ json: JSON?) {
+            guard let values = json?.array?.compactMap(\.double), values.count == 3,
+                  values.allSatisfy(\.isFinite) else { return nil }
+            self.init(x: values[0], y: values[1], z: values[2])
+        }
+
+        /// The coordinate along a model axis: 0 is X, 1 Y, 2 Z.
+        subscript(axis: Int) -> Double { axis == 0 ? x : axis == 1 ? y : z }
+
+        /// "X 0 Y -6 Z 12" with the hub's three decimals at most.
+        var text: String { "X \(JobToolpath.number(x)) Y \(JobToolpath.number(y)) Z \(JobToolpath.number(z))" }
+    }
+
+    /// An axis-aligned box in part coordinates.
+    struct Box: Sendable, Equatable {
+        var min: Point, max: Point
+
+        init(min: Point, max: Point) {
+            self.min = min
+            self.max = max
+        }
+
+        init?(_ json: JSON?) {
+            guard let low = Point(json?["min"]), let high = Point(json?["max"]) else { return nil }
+            self.init(min: low, max: high)
+        }
+
+        init(points: [Point]) {
+            var box = Box(min: Point(x: .infinity, y: .infinity, z: .infinity),
+                          max: Point(x: -.infinity, y: -.infinity, z: -.infinity))
+            for point in points { box.add(point) }
+            self = box
+        }
+
+        var isEmpty: Bool { !(min.x <= max.x && min.y <= max.y && min.z <= max.z) }
+
+        mutating func add(_ point: Point) {
+            min = Point(x: Swift.min(min.x, point.x), y: Swift.min(min.y, point.y), z: Swift.min(min.z, point.z))
+            max = Point(x: Swift.max(max.x, point.x), y: Swift.max(max.y, point.y), z: Swift.max(max.z, point.z))
+        }
+
+        mutating func add(_ box: Box?) {
+            guard let box, !box.isEmpty else { return }
+            add(box.min)
+            add(box.max)
+        }
+
+        /// The box seen along one view: its extent on the view's right and up axes.
+        func rect(right: Int, up: Int) -> CGRect {
+            CGRect(x: min[right], y: min[up], width: max[right] - min[right], height: max[up] - min[up])
+        }
+    }
+
+    enum Kind: String, Sendable { case rapid, feed }
+
+    struct Move: Identifiable, Sendable, Equatable {
+        /// The move's place in the whole program, from 0.
+        let id: Int
+        /// The position of its operation in `operations`.
+        let operation: Int
+        /// The move's index in its operation, as the plan numbers it.
+        let index: Int
+        let kind: Kind
+        let start: Point
+        let end: Point
+        let feed: Double?
+        let duration: Double
+        /// Seconds from the program start to the start of this move, summed from the plan's durations.
+        let startTime: Double
+
+        var endTime: Double { startTime + duration }
+    }
+
+    struct Height: Sendable, Equatable {
+        let label: String
+        let z: Double
+    }
+
+    struct Operation: Identifiable, Sendable, Equatable {
+        let id: String
+        let tool: String
+        let toolNumber: Int?
+        let cutterDiameter: Double?
+        let cutterText: String
+        let spindleText: String
+        let feedText: String
+        let timeText: String
+        /// Clearance, retract, top and floor heights the operation declares, top first.
+        let heights: [Height]
+        /// The positions of its moves in `moves`.
+        let moves: Range<Int>
+    }
+
+    struct Fixture: Identifiable, Sendable, Equatable {
+        let id: String
+        let frame: String
+        let box: Box?
+        let text: String
+    }
+
+    struct Finding: Identifiable, Sendable, Equatable {
+        let id: String
+        let stage: String
+        let severity: String
+        let code: String
+        let detail: String?
+        let operation: String?
+        let moveIndex: Int?
+        /// The move it is marked on, as a position in `moves`; nil when it names no move of the plan.
+        let move: Int?
+        let placedText: String
+    }
+
+    let result: String
+    let planned: Bool
+    /// For a result with no plan: the hub's sentence, the stage it stopped at, and the engine's error.
+    let text: String
+    let stoppedStageTitle: String?
+    let stoppedError: String?
+    let frameText: String
+    let stockKind: String?
+    let stockText: String
+    let stockOuter: Box?
+    let stockInner: Box?
+    let envelopeText: String
+    let envelopeInner: Box?
+    let envelopeOuter: Box?
+    let fixtures: [Fixture]
+    let operations: [Operation]
+    let moves: [Move]
+    let findings: [Finding]
+    let findingsTruncated: Bool
+    let cycleTimeText: String
+    /// The sum of every move's duration: the length of the height strip.
+    let totalTime: Double
+
+    init(metadata: JSON) {
+        result = metadata["result"]?.string ?? ""
+        planned = metadata["planned"]?.bool ?? false
+        text = metadata["text"]?.string ?? ""
+        stoppedStageTitle = metadata["stopped_stage_title"]?.string
+        stoppedError = metadata["stopped_error"]?.string
+        frameText = metadata["frame_text"]?.string ?? ""
+        let stock = metadata["stock"]
+        stockKind = stock?["kind"]?.string
+        stockText = stock?["text"]?.string ?? ""
+        stockOuter = Box(stock?["outer"])
+        stockInner = Box(stock?["inner"])
+        let envelope = metadata["envelope"]
+        envelopeText = envelope?["text"]?.string ?? ""
+        envelopeInner = Box(envelope?["inner"])
+        envelopeOuter = Box(envelope?["outer"])
+        fixtures = (metadata["fixtures"]?.array ?? []).map { json in
+            Fixture(id: json["record_id"]?.string ?? "", frame: json["frame"]?.string ?? "",
+                    box: json["drawn"]?.bool == true ? Box(json["box"]) : nil, text: json["text"]?.string ?? "")
+        }
+        var moves: [Move] = []
+        var operations: [Operation] = []
+        var clock = 0.0
+        for (position, json) in (metadata["operations"]?.array ?? []).enumerated() {
+            let first = moves.count
+            for move in json["moves"]?.array ?? [] {
+                guard let start = Point(move["start"]), let end = Point(move["end"]) else { continue }
+                let duration = max(0, move["duration_s"]?.double ?? 0)
+                moves.append(Move(id: moves.count, operation: position, index: move["index"]?.int ?? moves.count - first,
+                                  kind: Kind(rawValue: move["kind"]?.string ?? "") ?? .feed, start: start, end: end,
+                                  feed: move["feed_mm_min"]?.double, duration: duration, startTime: clock))
+                clock += duration
+            }
+            let heights = [("Clearance", "clearance"), ("Retract", "retract"), ("Top", "top"), ("Floor", "bottom")]
+                .compactMap { label, key in json["heights"]?[key]?["value"]?.double.map { Height(label: label, z: $0) } }
+            operations.append(Operation(
+                id: json["id"]?.string ?? "", tool: json["tool_record_id"]?.string ?? "", toolNumber: json["tool_number"]?.int,
+                cutterDiameter: json["cutter_diameter"]?["value"]?.double,
+                cutterText: json["cutter_diameter"]?["text"]?.string ?? "not declared",
+                spindleText: json["spindle_speed"]?["text"]?.string ?? "—", feedText: json["max_feed"]?["text"]?.string ?? "—",
+                timeText: json["time"]?["text"]?.string ?? "—", heights: heights, moves: first..<moves.count))
+        }
+        self.moves = moves
+        self.operations = operations
+        totalTime = clock
+        let byOperation = Dictionary(operations.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        findings = (metadata["findings"]?.array ?? []).map { json in
+            let placed = json["placed"]
+            var move: Int?
+            if let name = placed?["operation"]?.string, let at = byOperation[name], let index = placed?["move_index"]?.int {
+                move = operations[at].moves.first { moves[$0].index == index }
+            }
+            return Finding(id: json["id"]?.string ?? "", stage: json["stage"]?.string ?? "", severity: json["severity"]?.string ?? "",
+                           code: json["code"]?.string ?? "", detail: json["detail"]?.string, operation: json["operation"]?.string,
+                           moveIndex: json["move_index"]?.int, move: move, placedText: json["placed_text"]?.string ?? "")
+        }
+        findingsTruncated = metadata["findings_truncated"]?.bool ?? false
+        cycleTimeText = metadata["cycle_time"]?["text"]?.string ?? "—"
+    }
+
+    /// The hub's number text: three decimals at most, trailing zeros dropped.
+    static func number(_ value: Double) -> String {
+        var text = String(format: "%.3f", value)
+        while text.contains(".") && (text.hasSuffix("0") || text.hasSuffix(".")) { text.removeLast() }
+        return text == "-0" ? "0" : text
+    }
+
+    /// The positions in `moves` an operation filter shows: every move, or one operation's.
+    func shown(_ operation: String?) -> Range<Int> {
+        guard let operation, let found = operations.first(where: { $0.id == operation }) else { return 0..<moves.count }
+        return found.moves
+    }
+
+    /// What the views must hold: the stock, the envelope, the fixtures drawn and the tool tip path shown,
+    /// widened by the largest cutter radius in the plane.
+    func bounds(_ operation: String? = nil) -> Box {
+        var box = Box(points: [])
+        box.add(stockOuter)
+        box.add(envelopeOuter)
+        for fixture in fixtures { box.add(fixture.box) }
+        var radius = 0.0
+        for index in shown(operation) {
+            box.add(moves[index].start)
+            box.add(moves[index].end)
+            radius = max(radius, (operations[moves[index].operation].cutterDiameter ?? 0) / 2)
+        }
+        guard !box.isEmpty else { return Box(min: Point(x: 0, y: 0, z: 0), max: Point(x: 1, y: 1, z: 1)) }
+        box.min = Point(x: box.min.x - radius, y: box.min.y - radius, z: box.min.z)
+        box.max = Point(x: box.max.x + radius, y: box.max.y + radius, z: box.max.z)
+        return box
+    }
+
+    /// The move under the program time `time`: the one running then. A move of no duration is never
+    /// under a time on its own; past the end it is the last move.
+    func move(at time: Double) -> Int? {
+        guard !moves.isEmpty else { return nil }
+        if time <= 0 { return moves.firstIndex { $0.duration > 0 } ?? 0 }
+        if time >= totalTime { return moves.count - 1 }
+        var low = 0, high = moves.count - 1
+        // The last move that starts at or before `time`.
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if moves[middle].startTime <= time { low = middle } else { high = middle - 1 }
+        }
+        // Moves of no duration share their start with the next; step back to the one that runs.
+        while low > 0 && moves[low].duration == 0 { low -= 1 }
+        return low
+    }
+
+    /// The move a finding names, by operation id and the plan's index in it.
+    func move(operation: String, index: Int) -> Int? {
+        guard let found = operations.first(where: { $0.id == operation }) else { return nil }
+        return found.moves.first { moves[$0].index == index }
+    }
+
+    /// One line for a marked move: operation, move, kind, start and end, feed and time.
+    func readout(_ position: Int) -> String {
+        guard moves.indices.contains(position) else { return "" }
+        let move = moves[position]
+        let operation = operations[move.operation]
+        let kind = move.kind == .rapid ? "rapid" : "feed cut"
+        let feed = move.feed.map { "feed \(JobToolpath.number($0)) mm/min" } ?? "no programmed feed"
+        return "Operation \(operation.id) · move \(move.index) of moves 0 to \(operation.moves.count - 1) · \(kind) · "
+            + "from \(move.start.text) to \(move.end.text) mm · \(feed) · "
+            + "\(JobToolpath.clock(move.startTime)) to \(JobToolpath.clock(move.endTime)) of \(JobToolpath.clock(totalTime))"
+    }
+
+    /// Elapsed time as minutes and seconds to a tenth: "1:05.3".
+    static func clock(_ seconds: Double) -> String {
+        let tenths = Int((max(0, seconds) * 10).rounded())
+        return String(format: "%d:%02d.%d", tenths / 600, (tenths / 10) % 60, tenths % 10)
+    }
+}
+
+/// Maps program time to the height strip's width and back.
+struct ToolpathStrip: Sendable, Equatable {
+    let total: Double
+    let left: Double
+    let width: Double
+
+    func x(_ time: Double) -> Double {
+        guard total > 0 else { return left }
+        return left + min(max(time / total, 0), 1) * width
+    }
+
+    func time(_ x: Double) -> Double {
+        guard width > 0 else { return 0 }
+        return min(max((x - left) / width, 0), 1) * total
+    }
+
+    /// Round tick spacing in seconds for about `count` ticks.
+    static func tick(total: Double, count: Int) -> Double {
+        guard total > 0, count > 0 else { return 1 }
+        return ToolpathScale.nice(total / Double(count))
+    }
+}
+
+enum ToolpathScale {
+    /// The nearest 1, 2 or 5 times a power of ten at or below `value`.
+    static func nice(_ value: Double) -> Double {
+        guard value.isFinite, value > 0 else { return 1 }
+        let power = pow(10, floor(log10(value)))
+        let digit = value / power
+        return (digit >= 5 ? 5 : digit >= 2 ? 2 : 1) * power
+    }
+
+    /// The scale, in points per millimetre, that fits both rectangles in their boxes with a margin.
+    static func fit(_ extents: [CGSize], in boxes: [CGSize], inset: Double) -> Double {
+        var scale = Double.infinity
+        for (extent, box) in zip(extents, boxes) {
+            let width = max(Double(extent.width), 1e-6), height = max(Double(extent.height), 1e-6)
+            scale = min(scale, (Double(box.width) - 2 * inset) / width, (Double(box.height) - 2 * inset) / height)
+        }
+        return scale.isFinite ? max(scale, 0.01) : 1
+    }
+
+    /// Labels placed along one axis at their wanted positions, pushed apart to `gap` without leaving
+    /// `low`...`high`. Returns the positions in the order given.
+    static func spread(_ wanted: [Double], gap: Double, low: Double, high: Double) -> [Double] {
+        let order = wanted.indices.sorted { wanted[$0] < wanted[$1] }
+        var placed = wanted
+        var last = -Double.infinity
+        for index in order {
+            placed[index] = max(wanted[index], last + gap, low)
+            last = placed[index]
+        }
+        // Pull back from the far end if the last ones were pushed past it.
+        var next = Double.infinity
+        for index in order.reversed() {
+            placed[index] = min(placed[index], next - gap, high)
+            next = placed[index]
+        }
+        return placed
     }
 }

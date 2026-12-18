@@ -53,6 +53,7 @@ struct HarnessSmokeTest {
         shopDraftRules()
         themeRules()
         jobModelRules()
+        toolpathRules()
 
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
@@ -1208,6 +1209,115 @@ struct HarnessSmokeTest {
     }
 
     /// What the job models read from the hub's JSON, before any hub is asked.
+    /// The Toolpath tab's model and geometry maths (docs/21-jobs-and-setup-sheets.md, the toolpath tab):
+    /// parsing the hub's read, the bounds the views fit, the strip's mapping between time and width,
+    /// and which move a strip position or a finding marks.
+    static func toolpathRules() {
+        func move(_ index: Int, _ kind: String, _ start: [Double], _ end: [Double], _ seconds: Double, feed: Double? = nil) -> JSON {
+            .object(["index": .number(Double(index)), "kind": .string(kind), "start": .array(start.map(JSON.number)),
+                     "end": .array(end.map(JSON.number)), "duration_s": .number(seconds), "feed_mm_min": feed.map(JSON.number) ?? .null])
+        }
+        func box(_ low: [Double], _ high: [Double]) -> JSON {
+            .object(["min": .array(low.map(JSON.number)), "max": .array(high.map(JSON.number))])
+        }
+        let read = JSON.object([
+            "result": .string("r1"), "planned": .bool(true), "frame_text": .string("Part coordinates"),
+            "stock": .object(["kind": .string("box"), "outer": box([0, 0, 0], [40, 30, 12]), "inner": box([0, 0, 0], [40, 30, 12])]),
+            "envelope": .object(["inner": box([0, 0, 0], [40, 30, 9.92]), "outer": box([0, 0, 0], [40, 30, 10.08])]),
+            "fixtures": .array([
+                .object(["record_id": .string("jaw"), "frame": .string("part"), "drawn": .bool(true), "box": box([-5, -12, -5], [45, 0, 7])]),
+                .object(["record_id": .string("probe"), "frame": .string("machine"), "drawn": .bool(false), "box": .null])
+            ]),
+            "operations": .array([
+                .object(["id": .string("a"), "tool_record_id": .string("em10"), "cutter_diameter": .object(["value": .number(10), "text": .string("10 mm")]),
+                         "heights": .object(["clearance": .object(["value": .number(20)]), "retract": .object(["value": .number(14)]),
+                                             "top": .null, "bottom": .object(["value": .number(10)])]),
+                         "moves": .array([
+                            move(0, "rapid", [0, 0, 35], [-6, -6, 20], 1),
+                            move(1, "feed", [-6, -6, 20], [-6, -6, 11], 2, feed: 300),
+                            move(2, "feed", [-6, -6, 11], [-6, -6, 11], 0, feed: 300),
+                            move(3, "feed", [-6, -6, 11], [46, -6, 11], 4, feed: 1200)
+                         ])]),
+                .object(["id": .string("b"), "tool_record_id": .string("em6"), "cutter_diameter": .object(["value": .number(6)]),
+                         "moves": .array([move(0, "rapid", [46, -6, 11], [50, 40, 20], 3)])])
+            ]),
+            "findings": .array([
+                .object(["id": .string("f1"), "stage": .string("stage5_plan"), "severity": .string("blocking"), "code": .string("fixture_collision"),
+                         "operation": .string("a"), "move_index": .number(3),
+                         "placed": .object(["operation": .string("a"), "move_index": .number(3)])]),
+                .object(["id": .string("f2"), "stage": .string("stage8_decoded"), "severity": .string("blocking"), "code": .string("fixture_collision"),
+                         "operation": .string("decoded.b"), "move_index": .number(4),
+                         "placed": .object(["operation": .string("b"), "move_index": .number(0)])]),
+                .object(["id": .string("f3"), "stage": .string("stage5_plan"), "severity": .string("uncertain"), "code": .string("stock_collision"),
+                         "operation": .string("a"), "move_index": .null, "placed": .null])
+            ])
+        ])
+        let path = JobToolpath(metadata: read)
+        precondition(path.planned && path.operations.map(\.id) == ["a", "b"] && path.moves.count == 5
+                     && path.operations[0].moves == 0..<4 && path.operations[1].moves == 4..<5
+                     && path.fixtures.map { $0.box != nil } == [true, false],
+                     "The toolpath read parses into operations, moves in program order and drawn fixtures")
+        precondition(path.operations[0].heights.map(\.label) == ["Clearance", "Retract", "Floor"]
+                     && path.operations[0].heights.map(\.z) == [20, 14, 10],
+                     "Only the heights an operation declares are drawn, top first")
+        precondition(path.totalTime == 10 && path.moves.map(\.startTime) == [0, 1, 3, 3, 7],
+                     "Each move starts when the one before it ends")
+        precondition(path.findings.map(\.move) == [3, 4, nil],
+                     "A finding is marked on the move the hub placed it on, by operation and plan index")
+        precondition(path.move(operation: "b", index: 0) == 4 && path.move(operation: "b", index: 1) == nil
+                     && path.move(operation: "c", index: 0) == nil, "A move is found by operation and index")
+
+        // Bounds: stock, envelope, drawn fixtures and the shown moves, widened by the cutter radius in X and Y.
+        let all = path.bounds()
+        precondition(all.min == JobToolpath.Point(x: -11, y: -17, z: -5) && all.max == JobToolpath.Point(x: 55, y: 45, z: 35),
+                     "Every move counts, with the largest cutter radius: \(all)")
+        let onlyB = path.bounds("b")
+        precondition(onlyB.min.x == -5 - 3 && onlyB.max.x == 50 + 3 && onlyB.max.z == 20,
+                     "A filter keeps the boxes and that operation's moves and cutter: \(onlyB)")
+        precondition(path.shown("b") == 4..<5 && path.shown(nil) == 0..<5 && path.shown("missing") == 0..<5,
+                     "The filter shows one operation or all")
+
+        // The strip: time to width and back, clamped to the program.
+        let strip = ToolpathStrip(total: path.totalTime, left: 40, width: 500)
+        precondition(strip.x(0) == 40 && strip.x(10) == 540 && strip.x(5) == 290 && strip.x(-3) == 40 && strip.x(99) == 540,
+                     "Time maps across the strip and stays on it")
+        precondition(strip.time(290) == 5 && strip.time(0) == 0 && strip.time(1000) == 10,
+                     "A strip position maps back to a time")
+        precondition(ToolpathStrip(total: 0, left: 10, width: 100).x(5) == 10, "An empty program draws at the strip's start")
+
+        // Which move a strip position marks: the one running then; one of no duration is skipped.
+        precondition(path.move(at: 0) == 0 && path.move(at: 0.5) == 0 && path.move(at: 1) == 1 && path.move(at: 2.9) == 1,
+                     "The move running at a time is marked")
+        precondition(path.move(at: 3) == 3 && path.move(at: 6.99) == 3,
+                     "A move of no duration is not marked from the strip: \(String(describing: path.move(at: 3)))")
+        precondition(path.move(at: 7) == 4 && path.move(at: 10) == 4 && path.move(at: 50) == 4 && path.move(at: -1) == 0,
+                     "Times at or past the ends mark the first and last moves")
+        precondition(path.move(at: strip.time(strip.x(8))) == 4, "Strip position and move lookup agree")
+
+        let line = path.readout(3)
+        precondition(line == "Operation a · move 3 of moves 0 to 3 · feed cut · from X -6 Y -6 Z 11 to X 46 Y -6 Z 11 mm · feed 1200 mm/min · 0:03.0 to 0:07.0 of 0:10.0",
+                     "The readout names operation, move, kind, ends, feed and time: \(line)")
+        precondition(path.readout(0).contains("rapid") && path.readout(0).contains("no programmed feed") && path.readout(9).isEmpty,
+                     "A rapid has no feed; a move that is not there reads as nothing")
+
+        precondition(ToolpathScale.nice(7) == 5 && ToolpathScale.nice(23) == 20 && ToolpathScale.nice(0.13) == 0.1 && ToolpathScale.nice(1) == 1,
+                     "Scale bars and ticks are 1, 2 or 5 times a power of ten")
+        let spread = ToolpathScale.spread([100, 104, 50, 200], gap: 12, low: 0, high: 300)
+        precondition(spread == [100, 112, 50, 200], "Close labels are pushed apart: \(spread)")
+        let squeezed = ToolpathScale.spread([95, 98], gap: 12, low: 0, high: 100)
+        precondition(squeezed == [88, 100], "Labels pushed past the end come back inside: \(squeezed)")
+        precondition(ToolpathScale.fit([CGSize(width: 50, height: 40)], in: [CGSize(width: 520, height: 420)], inset: 10) == 10,
+                     "The fit leaves the inset on every side")
+
+        let stopped = JobToolpath(metadata: .object(["planned": .bool(false), "text": .string("No plan."),
+                                                     "stopped_stage_title": .string("Compile the manifest")]))
+        precondition(!stopped.planned && stopped.moves.isEmpty && stopped.move(at: 1) == nil && stopped.text == "No plan."
+                     && stopped.stoppedStageTitle == "Compile the manifest",
+                     "A result with no plan has no moves and says why")
+        precondition(JobToolpath.number(-0.0001) == "0" && JobToolpath.number(9.92) == "9.92" && JobToolpath.number(12) == "12",
+                     "Numbers read as the hub writes them")
+    }
+
     static func jobModelRules() {
         precondition(JobText.of(.object(["value": .number(75.01), "unit": .string("mm"), "text": .string("75.01 mm")])) == "75.01 mm",
                      "A quantity shows the hub's own text")
@@ -1553,6 +1663,16 @@ struct HarnessSmokeTest {
                      && sheet.atTheMachine.count == 5 && sheet.footer.contains { $0.label == "Result" && $0.value == passedID }
                      && sheet.sheetDigest.count == 64 && sheet.findings.isEmpty,
                      "The setup sheet is the hub's, worded and numbered by it: \(sheetReply.metadata.prettyText)")
+        // The toolpath of the clean result, read through the client from the stored plan.
+        let toolpathReply = try workspace.jobToolpath(passedID)
+        let toolpath = JobToolpath(metadata: toolpathReply.metadata)
+        precondition(toolpathReply.ok && toolpath.planned && toolpath.operations.map(\.id) == ["op1-face-top"]
+                     && toolpath.operations[0].cutterDiameter == 10 && !toolpath.moves.isEmpty
+                     && toolpath.moves.contains { $0.kind == .rapid } && toolpath.moves.contains { $0.kind == .feed }
+                     && toolpath.stockOuter == JobToolpath.Box(min: .init(x: 0, y: 0, z: 0), max: .init(x: 40, y: 30, z: 12))
+                     && toolpath.fixtures.map(\.id) == ["vise-jaw-front", "vise-jaw-rear"] && toolpath.findings.isEmpty
+                     && toolpath.totalTime > 0 && toolpath.move(at: toolpath.totalTime / 2) != nil,
+                     "The toolpath of the sample job is the hub's: \(toolpathReply.summary)")
         let sheetAgain = JobSetupSheet(metadata: try workspace.jobSetupSheet(passedID).metadata)
         precondition(sheetAgain.sheetDigest == sheet.sheetDigest, "The same inputs give the same sheet digest")
         let noSheet = try refusal("A setup sheet of an unknown result is refused") {
@@ -2045,7 +2165,7 @@ struct HarnessSmokeTest {
                              && wrong.problems[0].hasPrefix(LaunchTarget.problemPrefix), "A page without tabs opens without one: \(route)")
             }
         }
-        precondition(LaunchTarget.Page.job.tabs == ["declaration", "run", "tools", "gate", "sheet", "history"]
+        precondition(LaunchTarget.Page.job.tabs == ["declaration", "run", "toolpath", "tools", "gate", "sheet", "history"]
                      && LaunchTarget.Page.tools.tabs == ["tools", "machines", "library", "check"]
                      && LaunchTarget.Page.product.tabs == ["bom", "cost", "sourcing", "build", "requirements"],
                      "The tabs are the pages' tabs, in order")

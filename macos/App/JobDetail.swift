@@ -5,7 +5,7 @@ import SwiftUI
 // its own, so Stop ends only that run. Every word and number shown is the hub's, and every action
 // is offered from the hub's `allowed` list.
 
-enum JobTab: String, Hashable { case declaration, run, tools, gate, sheet, history }
+enum JobTab: String, Hashable { case declaration, run, toolpath, tools, gate, sheet, history }
 
 struct JobPage: View {
     let jobID: String
@@ -15,6 +15,8 @@ struct JobPage: View {
     @State private var tab = JobTab.run
     @State private var sheet: JobSheet?
     @State private var editor: JobEditorStart?
+    /// The move the Toolpath tab marks, set by "Show on toolpath" on the Run tab.
+    @State private var toolpathMark: ToolpathMark?
 
     var body: some View {
         let answer = store.jobAnswer(jobID, version: version)
@@ -31,12 +33,16 @@ struct JobPage: View {
                 VStack(alignment: .leading, spacing: Metric.gutter) {
                     if let run = store.jobRun(jobID) { RunningStrip(jobID: jobID, run: run) }
                     pickers(shown, resultID: resultID)
-                    Segmented(options: [(JobTab.declaration, "DECLARATION"), (.run, "RUN"), (.tools, "TOOLS"),
+                    Segmented(options: [(JobTab.declaration, "DECLARATION"), (.run, "RUN"), (.toolpath, "TOOLPATH"), (.tools, "TOOLS"),
                                          (.gate, "GATE"), (.sheet, "SETUP SHEET"), (.history, "HISTORY")],
                               selection: $tab)
                     switch tab {
                     case .declaration: JobDeclarationTab(declaration: shown)
-                    case .run: JobRunTab(resultID: resultID, declaration: shown, sheet: $sheet)
+                    case .run: JobRunTab(resultID: resultID, declaration: shown, sheet: $sheet) { finding in
+                        toolpathMark = .finding(finding.id)
+                        tab = .toolpath
+                    }
+                    case .toolpath: JobToolpathTab(resultID: resultID, mark: $toolpathMark)
                     case .tools: JobToolsTab(resultID: resultID, declaration: shown)
                     case .gate: JobGateTab(resultID: resultID, sheet: $sheet, tab: $tab)
                     case .sheet: JobSetupSheetTab(resultID: resultID)
@@ -307,12 +313,14 @@ private struct JobRunTab: View {
     let resultID: String?
     let declaration: JobDeclaration
     @Binding var sheet: JobSheet?
+    /// Opens the Toolpath tab at a finding's move.
+    let showOnToolpath: (JobFinding) -> Void
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
         if let resultID {
             HubAnswer(answer: store.jobResultAnswer(resultID)) { metadata in
-                JobResultView(result: JobResult(metadata: metadata), sheet: $sheet)
+                JobResultView(result: JobResult(metadata: metadata), sheet: $sheet, showOnToolpath: showOnToolpath)
             }
         } else {
             Panel("Not run yet") {
@@ -330,6 +338,7 @@ private struct JobRunTab: View {
 private struct JobResultView: View {
     let result: JobResult
     @Binding var sheet: JobSheet?
+    let showOnToolpath: (JobFinding) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metric.gutter) {
@@ -401,6 +410,11 @@ private struct JobResultView: View {
                                     Spacer()
                                     MonoLabel([finding.operation.map { "operation \($0)" }, finding.move.map { "move \($0)" },
                                                readable(finding.stage)].compactMap { $0 }.joined(separator: " · "))
+                                    if finding.operation != nil && finding.move != nil {
+                                        Button("Show on toolpath") { showOnToolpath(finding) }
+                                            .buttonStyle(GhostButtonStyle(compact: true))
+                                            .help("Open the Toolpath tab with this finding's move marked")
+                                    }
                                 }
                                 if let detail = finding.detail {
                                     Text(detail).font(Typeface.caption).foregroundStyle(Palette.text).textSelection(.enabled)
