@@ -28,7 +28,7 @@ struct DrawingViewport: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            ViewportBackground()
+            ViewportBackground().equatable()
             content
             controls
         }
@@ -107,7 +107,7 @@ struct DrawingViewport: View {
 
     private func quadCell(_ drawing: Drawing, _ single: Drawing.View) -> some View {
         ZStack(alignment: .bottomLeading) {
-            ViewportBackground()
+            ViewportBackground().equatable()
             PartCanvas(lines: drawing.lines(single), view: single, inspection: inspection,
                        selectedFeature: hoveredFeature ?? selectedFeature, zoom: zoom, pan: pan, detailed: false)
             MonoLabel(single.title).padding(10)
@@ -179,11 +179,16 @@ struct DrawingViewport: View {
 }
 
 /// The surface behind the drawing for the active theme.
-struct ViewportBackground: View {
-    private let spec = ThemeSpec.current
+struct ViewportBackground: View, Equatable {
+    private let theme = ThemeSpec.current.theme
+
+    nonisolated static func == (lhs: ViewportBackground, rhs: ViewportBackground) -> Bool {
+        lhs.theme == rhs.theme
+    }
 
     var body: some View {
-        ZStack {
+        let spec = ThemeSpec.current
+        return ZStack {
             switch spec.viewport {
             case .drawing:
                 spec.paper
@@ -233,6 +238,31 @@ struct DotGrid: View {
     }
 }
 
+/// Caches untransformed SwiftUI `Path` geometry by `Drawing.Lines.renderID` so pan/zoom frames
+/// only apply an affine transform instead of iterating every polyline point in Swift.
+@MainActor
+private enum LinePathCache {
+    private static var entries: [UUID: Path] = [:]
+    private static var order: [UUID] = []
+
+    static func path(for lines: Drawing.Lines) -> Path {
+        if let cached = entries[lines.renderID] { return cached }
+        var path = Path()
+        for line in lines.polylines {
+            guard let first = line.first else { continue }
+            path.move(to: first)
+            for point in line.dropFirst() { path.addLine(to: point) }
+        }
+        entries[lines.renderID] = path
+        order.append(lines.renderID)
+        if order.count > 64 {
+            let evicted = order.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+        return path
+    }
+}
+
 /// Draws one view in the theme's style, with dimensions and feature marks.
 private struct PartCanvas: View {
     let lines: Drawing.Lines
@@ -253,10 +283,11 @@ private struct PartCanvas: View {
     }
 
     var body: some View {
-        Canvas { context, size in
+        let basePath = LinePathCache.path(for: lines)
+        return Canvas { context, size in
             guard !lines.bounds.isNull, lines.bounds.width + lines.bounds.height > 0 else { return }
             let transform = fit(in: size)
-            let path = Self.linePath(lines, transform)
+            let path = basePath.applying(transform)
             switch spec.viewport {
             case .drawing:
                 context.stroke(path, with: .color(spec.ink), lineWidth: detailed ? 1.25 : 1)
@@ -276,16 +307,6 @@ private struct PartCanvas: View {
                 drawFeatures(context: context, transform: transform, inspection: inspection, axes: axes)
             }
         }
-    }
-
-    static func linePath(_ lines: Drawing.Lines, _ transform: CGAffineTransform) -> Path {
-        var path = Path()
-        for line in lines.polylines {
-            guard let first = line.first else { continue }
-            path.move(to: first.applying(transform))
-            for point in line.dropFirst() { path.addLine(to: point.applying(transform)) }
-        }
-        return path
     }
 
     /// Samples dots along every edge, so the part reads as a point cloud.
@@ -470,11 +491,22 @@ private struct PartCanvas: View {
 
 /// A small shaded cube showing the view directions, as in CAD tools.
 private struct ViewCube: View {
+    private static let topFace = Path { p in
+        p.addLines([CGPoint(x: 30, y: 4), CGPoint(x: 56, y: 18), CGPoint(x: 30, y: 32), CGPoint(x: 4, y: 18)])
+        p.closeSubpath()
+    }
+    private static let leftFace = Path { p in
+        p.addLines([CGPoint(x: 4, y: 18), CGPoint(x: 30, y: 32), CGPoint(x: 30, y: 58), CGPoint(x: 4, y: 44)])
+        p.closeSubpath()
+    }
+    private static let rightFace = Path { p in
+        p.addLines([CGPoint(x: 30, y: 32), CGPoint(x: 56, y: 18), CGPoint(x: 56, y: 44), CGPoint(x: 30, y: 58)])
+        p.closeSubpath()
+    }
+
     var body: some View {
-        Canvas { context, _ in
-            let top = Path { p in p.addLines([CGPoint(x: 30, y: 4), CGPoint(x: 56, y: 18), CGPoint(x: 30, y: 32), CGPoint(x: 4, y: 18)]); p.closeSubpath() }
-            let left = Path { p in p.addLines([CGPoint(x: 4, y: 18), CGPoint(x: 30, y: 32), CGPoint(x: 30, y: 58), CGPoint(x: 4, y: 44)]); p.closeSubpath() }
-            let right = Path { p in p.addLines([CGPoint(x: 30, y: 32), CGPoint(x: 56, y: 18), CGPoint(x: 56, y: 44), CGPoint(x: 30, y: 58)]); p.closeSubpath() }
+        let top = Self.topFace, left = Self.leftFace, right = Self.rightFace
+        return Canvas { context, _ in
             context.fill(top, with: .color(Color(hex: 0xCFD3D8)))
             context.fill(left, with: .color(Color(hex: 0x9EA3AA)))
             context.fill(right, with: .color(Color(hex: 0x80858C)))
@@ -524,7 +556,7 @@ struct DrawingThumbnail: View {
 
     var body: some View {
         ZStack {
-            ViewportBackground()
+            ViewportBackground().equatable()
             if let drawing, !drawing.isEmpty {
                 ThumbCanvas(lines: drawing.lines(.iso))
             } else {
@@ -541,13 +573,14 @@ private struct ThumbCanvas: View {
     private let spec = ThemeSpec.current
 
     var body: some View {
-        Canvas { context, size in
+        let basePath = LinePathCache.path(for: lines)
+        return Canvas { context, size in
             guard !lines.bounds.isNull else { return }
             let scale = PartCanvas.fitScale(lines, in: size, inset: 14)
             let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                                               tx: size.width / 2 - lines.bounds.midX * scale,
                                               ty: size.height / 2 - lines.bounds.midY * scale)
-            context.stroke(PartCanvas.linePath(lines, transform), with: .color(spec.ink.opacity(0.9)), lineWidth: 0.9)
+            context.stroke(basePath.applying(transform), with: .color(spec.ink.opacity(0.9)), lineWidth: 0.9)
         }
     }
 }
