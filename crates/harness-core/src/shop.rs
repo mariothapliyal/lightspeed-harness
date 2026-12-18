@@ -281,38 +281,43 @@ fn joined_extent(hole: &Feature, other: &Feature) -> Option<(f64, f64)> {
         .then_some((low, high))
 }
 
-fn merge_bores(mut pending: Vec<Feature>) -> Vec<Feature> {
-    // Reverse so pop() processes input in original order.
-    pending.reverse();
-    let mut merged = Vec::with_capacity(pending.len());
-    while let Some(mut bore) = pending.pop() {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let diameter_tolerance = 2e-9 * (bore.diameter_mm / 2.0).max(1.0);
-            let mut i = pending.len();
-            while i > 0 {
-                i -= 1;
-                let section = &pending[i];
-                if (bore.diameter_mm - section.diameter_mm).abs() <= diameter_tolerance {
-                    if let Some((low, high)) = joined_extent(&bore, section) {
-                        let section = pending.swap_remove(i);
-                        let start = low.min(0.0);
-                        bore.length_mm = high.max(bore.length_mm) - start;
-                        for (origin, direction) in
-                            bore.axis_origin_mm.iter_mut().zip(bore.axis_direction)
-                        {
-                            *origin += start * direction;
-                        }
-                        bore.through = match (bore.through, section.through) {
-                            (Some(false), _) | (_, Some(false)) => Some(false),
-                            (Some(true), Some(true)) => Some(true),
-                            _ => None,
-                        };
-                        changed = true;
-                    }
-                }
+fn merge_bores(holes: Vec<Feature>) -> Vec<Feature> {
+    // In input order, each bore absorbs the earliest pending section it joins,
+    // then looks again from the front, since the longer bore may now reach a
+    // section it missed. Order and surviving ids are part of the DFM evidence.
+    // A taken section leaves a gap rather than shifting the rest along.
+    let mut pending: Vec<Option<Feature>> = holes.into_iter().map(Some).collect();
+    let mut merged = Vec::new();
+    for next in 0..pending.len() {
+        let Some(mut bore) = pending[next].take() else {
+            continue;
+        };
+        let diameter_tolerance = 2e-9 * (bore.diameter_mm / 2.0).max(1.0);
+        while let Some((index, (low, high))) =
+            pending[next + 1..]
+                .iter()
+                .enumerate()
+                .find_map(|(offset, section)| {
+                    let section = section.as_ref()?;
+                    ((bore.diameter_mm - section.diameter_mm).abs() <= diameter_tolerance)
+                        .then(|| joined_extent(&bore, section))
+                        .flatten()
+                        .map(|extent| (next + 1 + offset, extent))
+                })
+        {
+            let Some(section) = pending[index].take() else {
+                break;
+            };
+            let start = low.min(0.0);
+            bore.length_mm = high.max(bore.length_mm) - start;
+            for (origin, direction) in bore.axis_origin_mm.iter_mut().zip(bore.axis_direction) {
+                *origin += start * direction;
             }
+            bore.through = match (bore.through, section.through) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
         }
         merged.push(bore);
     }
@@ -396,6 +401,79 @@ mod reach_tests {
     use super::*;
     use crate::geometry::Measurements;
     use crate::LengthUnit;
+
+    /// origin/main's merge, kept to check the output (order and surviving ids)
+    /// is unchanged.
+    fn merge_bores_main(holes: Vec<Feature>) -> Vec<Feature> {
+        let mut pending: std::collections::VecDeque<_> = holes.into();
+        let mut merged = Vec::new();
+        while let Some(mut bore) = pending.pop_front() {
+            while let Some((index, (low, high))) =
+                pending.iter().enumerate().find_map(|(index, section)| {
+                    let diameter_tolerance = 2e-9 * (bore.diameter_mm / 2.0).max(1.0);
+                    ((bore.diameter_mm - section.diameter_mm).abs() <= diameter_tolerance)
+                        .then(|| joined_extent(&bore, section))
+                        .flatten()
+                        .map(|extent| (index, extent))
+                })
+            {
+                let Some(section) = pending.remove(index) else {
+                    break;
+                };
+                let start = low.min(0.0);
+                bore.length_mm = high.max(bore.length_mm) - start;
+                for (origin, direction) in bore.axis_origin_mm.iter_mut().zip(bore.axis_direction) {
+                    *origin += start * direction;
+                }
+                bore.through = match (bore.through, section.through) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                };
+            }
+            merged.push(bore);
+        }
+        merged
+    }
+
+    #[test]
+    fn merge_bores_matches_main_in_order_and_surviving_ids() {
+        let mut seed: u64 = 0x0b0e_5eed;
+        let mut below = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for case in 0..2000 {
+            let count = 1 + below(12) as usize;
+            let holes: Vec<Feature> = (0..count)
+                .map(|i| {
+                    // Few axes, diameters and short sections on a coarse
+                    // grid, so many sections touch and chains form.
+                    let axis = below(3);
+                    let sign = if below(2) == 0 { 1.0 } else { -1.0 };
+                    let mut direction = [0.0; 3];
+                    direction[2] = sign;
+                    let x = [0.0, 0.0, 10.0][axis as usize];
+                    Feature {
+                        id: format!("h{case}-{i}"),
+                        kind: FeatureKind::Hole,
+                        diameter_mm: [4.0, 4.0, 6.0][below(3) as usize],
+                        length_mm: 1.0 + below(4) as f64,
+                        through: [Some(true), Some(false), None][below(3) as usize],
+                        axis_origin_mm: [x, 0.0, below(10) as f64],
+                        axis_direction: direction,
+                    }
+                })
+                .collect();
+            assert_eq!(
+                merge_bores(holes.clone()),
+                merge_bores_main(holes.clone()),
+                "{holes:?}"
+            );
+        }
+    }
 
     #[test]
     fn split_faces_form_one_through_bore_for_diameter_and_reach() {
