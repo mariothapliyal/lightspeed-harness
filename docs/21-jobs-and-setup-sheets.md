@@ -1,7 +1,7 @@
 ---
 title: "Harness: jobs and setup sheets"
 status: "Steps A1, A2, B, C and D built: jobs, the release gate, export and the setup sheet in the hub and the Mac app; decisions pending"
-last_updated_utc: "2026-12-15"
+last_updated_utc: "2026-12-18"
 ---
 
 # Jobs and setup sheets: spec and plan
@@ -322,6 +322,7 @@ All are staff only. Customers are refused, like tooling. None is on the gateway.
 | `job.result` | `lsh job result <result>` | Workspace | Staff |
 | `job.gate` | `lsh job gate <result>` | Workspace | Staff |
 | `job.setup_sheet` | `lsh job setup-sheet <result>` | Workspace | Staff |
+| `job.toolpath` | `lsh job toolpath <result>` | Workspace | Staff |
 
 Which commands see the shop: `job.run` and `job.export` use the job path [above](#what-a-run-costs-and-where-it-waits). `job.result` (the tool check now), `job.gate` and `job.setup_sheet` read a shop snapshot (`reads_shop`). `run_shop_bound` and its price book and machine profile comparison stay as they are for `CheckDfm` and `RequestQuote`.
 
@@ -340,6 +341,7 @@ All values the app shows are in the JSON. Numbers come as `{value, unit, text}`,
 | `job.result` | `stages` (each done, stopped with its text, or not reached, with its digest); `findings` (severity, code, operation, move, detail, accepted by whom and why, or `cannot_accept` for uncertain ones); `operations` (time and cutting numbers: passes, step-down, radial engagement, surface speed, chip load, chip thickness, removal rate, power, torque, forces and deflection where computed, each with the spindle limit beside it); `tool_check` at run time and now; the work estimate; volumes; tolerance floor; engine revision and whether it is current; `recheck` history; `allowed` actions |
 | `job.gate` | `passed`; `before_gate` checks; `conditions` 1 to 8 with number, title, passed, failures and the inputs used (for example the qualification steps present); `approvals`; `acceptances`; `allowed` actions: export, approve, record the next qualification step, and `declare_stock` and `declare_fixture`, each with the record id the gate wants and the reason |
 | `job.setup_sheet` | The sheet ([below](#the-setup-sheet)) |
+| `job.toolpath` | The planned toolpath in part coordinates ([below](#the-toolpath-tab-and-its-read)) |
 
 `job.gate` needs the program text to check "Program unchanged" and to run `release`, whose `ExportBundle` holds the program. It makes the text in memory with `post`, uses it, and drops it. Neither the text nor the bundle is ever put in its JSON, and nothing is stored.
 
@@ -362,6 +364,50 @@ Before release the sheet is built from a result at read time and every page says
 | Time | Total estimated time, labelled as a model estimate that leaves out tool changes, spindle ramp, probing and operator steps | Plan |
 | At the machine | The five checks from [safety and release](09-safety-and-release.md#at-the-machine), with a tick box each | Fixed text in Rust |
 | Footer, every page | Job version digest, resolved manifest digest, program digest, result id, engine revision, release digest or "Not released", and `sheet_digest`, the canonical digest of the sheet's own content | Hub |
+
+## The toolpath tab and its read
+
+Built on 2026-12-18 on branch `feat/job-toolpath-preview`. The job page has a Toolpath tab after Run. It shows the planned tool tip path of the result on show, so a person can see where the tool goes before anything is released.
+
+### What a person sees
+
+- **Top view** (X right, Y up) and **side view from the front** (X right, Z up), beside each other at one scale. Each draws the stock box, the finished part envelope (the band between its inner and outer boxes lightly filled, the boxes dashed), each fixture declared in the part frame (hatched), part zero, and the tool tip path: feed cuts as solid accent lines, rapids dashed and lighter. Each has its title, an axis key and a 1, 2 or 5 mm scale bar. The side view adds the clearance, retract, top and floor heights of the operation shown as thin lines, labelled in its right margin and pushed apart when they are close.
+- **Height strip** under the views: tool tip Z against program time for the whole program, a feed band under it (feed or rapid), operation boundaries labelled where there is room, findings ticked, and time ticks. Hovering writes the feed under the pointer above the band.
+- **One marked move** shared by all three: a click or drag on the strip, a finding row's Mark, or "Show on toolpath" on a Run tab finding marks it. The views draw it heavy with the cutter at its end (a circle of the cutter diameter in the top view, an outline one diameter wide and one and a half tall in the side view). A readout line gives the operation, the move number, its kind, start and end, feed, and when it runs.
+- **Findings on the toolpath**: every recorded finding, with severity, code, operation, move, stage and detail. One that names a move of the plan is a triangle on that move in both views and a tick on the strip; one that does not says why it is not marked.
+- **Operation filter**: all operations, or one. The views show its moves (and fit to them); the strip still shows the whole program, with the other operations lighter.
+- **A result with no plan** shows "No toolpath" with the hub's sentence naming the stage it stopped at and the engine's error.
+
+The launch option takes `-openTab toolpath` on `job/<id>`, and the run skill's driver passes it as `launch --open job/<id> --tab toolpath`.
+
+### The read
+
+`job.toolpath` (`lsh job toolpath <result>`, `crates/harness-core/src/job/toolpath.rs`) reads the result's stored plan and resolved manifest through the artifact store, which refuses a file that no longer hashes to its digest. It refuses a plan that names another manifest or a plan digest other than the one the result recorded. It plans nothing and changes no number. It writes nothing.
+
+`metadata` holds `format` (`lightspeed-toolpath-1`), `planned`, `frame` (`part`) and `frame_text`; `stock` (record id, `kind` box or round bar, `outer` and `inner` boxes); `envelope` (`inner` and `outer`); `fixtures` (record id, frame, `drawn`, `box` or the reason it is not drawn); `operations` in order (id, tool record id and number, cutter diameter, spindle speed, largest feed and plunge feed, the declared heights, `start_s`, time, and `moves`: index, kind `rapid` or `feed`, `start`, `end`, `feed_mm_min` or null, `duration_s`); `move_count` and `move_cap`; `cycle_time` (the plan's estimate) and `moves_time` (the sum of the move durations); `findings` (as `job.result` names them, with `placed` and `placed_text`); `findings_truncated`. A result with no plan answers `planned: false` with `stopped_stage`, `stopped_stage_title`, `stopped_error` and `text`. Boxes are `{min, max}` in millimetres.
+
+Tests: `crates/harness-cli/tests/job_toolpath.rs` (the sample job's moves against the stored plan, move for move; another tenant refused; a stored plan damaged on disk refused; a result stopped at compile; a clamp in the cutter's path placed on move 4 from both stage 5 and stage 8), unit tests in `toolpath.rs` (placing, the bound, a round bar's box), and `toolpathRules` plus a read against the packaged `lsh` in `macos/HarnessSmokeTest.swift` (parsing, bounds, strip mapping, move lookup with moves of no duration, the readout, label spreading).
+
+### Decisions on the toolpath tab
+
+Each holds until Mario says otherwise.
+
+1. **The hub reads the plan and manifest itself**, through private views in `harness-core`, not through a new `CamEngine` method, so `harness-cam` and the engine revision do not change. The cost: if the engine's plan format changes, this read must change with it.
+2. **The bound is 20000 planned moves** across all operations (`MAX_TOOLPATH_MOVES`). Past it the read is refused whole with a plain message; no move is ever left out of a toolpath that is shown.
+3. **A result with no plan is a plain answer, not a refusal**: `planned: false` and the stage, so the tab can say it without an error.
+4. **Fixtures in a frame other than the part frame are not drawn** (they move with the machine); the tab lists each with its frame.
+5. **A round bar is drawn as the box around it**, worked out exactly from its axis and radius.
+6. **Stage 8 findings are placed by counting back**: stage 8 names `decoded.<operation>` and the move's place in the whole decoded program, so the hub subtracts the moves of the operations before it. A finding that names no move, or one the plan does not have, is listed but not marked.
+7. **Moves are numbered as the plan and the findings number them**, from 0 in each operation, so the readout and the Run tab's findings agree.
+8. **The strip draws each move as a straight line** from its start Z to its end Z over its duration, which is exact for linear moves; a plunge reads as a slope, not a step.
+9. **The strip's time is the sum of the plan's move durations.** The plan's own cycle time estimate is shown beside it, as the engine stored it.
+10. **Top and side views sit beside each other at one scale**, not stacked, so both and the strip fit at the default window size; the views fit to the operation filter.
+11. **The side view's heights are the shown operation's**, or the first operation's when all are shown.
+12. **Colour only for meaning**: the toolpath in the theme accent, findings in the severity colours, everything else in the theme's ink and greys.
+13. **The marked move is not kept** when the person leaves the tab or another result is shown, except one set by "Show on toolpath", which is marked again when the tab opens.
+14. **The strip takes the mouse through a small AppKit view**, so the first click marks a move and the run skill's posted clicks reach it.
+
+Not done: no clicking in the top or side view to mark a move, no zoom or pan in the views, no 3D view, no tool holder or shank drawn, no stock removal shown.
 
 ## The tool forms
 
@@ -846,3 +892,4 @@ Each has a default that holds until Mario says otherwise. They are also listed i
 | 18 | Does a change of engine revision void a result for export? | Yes, unless a recheck under the current revision agreed |
 | 19 | Must the shop machine fit the manifest's kinematics profile and the stock material? | Yes: axis spans within the machine's travel, the stock material in the machine's materials, and the cutting material name equal to the stock material. Qualification counts only for the shop machine it was recorded on |
 | 20 | May a job run or export with no shop configured? | No. Both are refused with a reason |
+| 21 | The toolpath tab's choices | The fourteen numbered in [decisions on the toolpath tab](#decisions-on-the-toolpath-tab) |
