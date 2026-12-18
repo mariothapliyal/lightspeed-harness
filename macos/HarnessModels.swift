@@ -3036,7 +3036,10 @@ struct JobStage: Identifiable, Sendable, Equatable {
     let title: String
     /// done, stopped or not_reached.
     let state: String
+    /// Why it stopped, in the hub's plain words where it knows the engine's text.
     let text: String?
+    /// The engine's own words for the stop.
+    let engineText: String?
     let digest: String?
 
     init(json: JSON) {
@@ -3044,6 +3047,7 @@ struct JobStage: Identifiable, Sendable, Equatable {
         title = json["title"]?.string ?? ""
         state = json["state"]?.string ?? ""
         text = json["text"]?.string
+        engineText = json["engine_text"]?.string
         digest = json["digest"]?.string
     }
 }

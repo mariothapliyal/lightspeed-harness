@@ -295,13 +295,19 @@ pub fn over_bound(id: &Digest, moves: usize, cap: usize) -> Option<ToolResult> {
 }
 
 fn stopped_answer(id: &Digest, content: &PipelineResult) -> ToolResult {
-    let (stage, title, error) = match &content.stopped {
+    let (stage, title, error, engine) = match &content.stopped {
         Some(stopped) => (
             stopped.stage.as_str(),
             stopped.stage.title(),
+            Value::from(super::plain::shown(&stopped.error)),
             Value::from(stopped.error.as_str()),
         ),
-        None => (Stage::Plan.as_str(), Stage::Plan.title(), Value::Null),
+        None => (
+            Stage::Plan.as_str(),
+            Stage::Plan.title(),
+            Value::Null,
+            Value::Null,
+        ),
     };
     let text = format!(
         "This result stopped at \"{}\", before the toolpaths were planned, so it has no toolpath.",
@@ -318,6 +324,7 @@ fn stopped_answer(id: &Digest, content: &PipelineResult) -> ToolResult {
     .meta("stopped_stage", stage)
     .meta("stopped_stage_title", title)
     .meta("stopped_error", error)
+    .meta("stopped_engine_error", engine)
     .meta("text", text)
 }
 

@@ -381,6 +381,7 @@ private struct JobResultView: View {
                         if let text = stage.text {
                             Text(text).font(Typeface.caption).foregroundStyle(Palette.critical).textSelection(.enabled)
                                 .padding(.leading, 30).fixedSize(horizontal: false, vertical: true)
+                                .help(stage.engineText.map { "The engine's words: \($0)" } ?? "")
                         }
                     }
                     .padding(.vertical, 7)

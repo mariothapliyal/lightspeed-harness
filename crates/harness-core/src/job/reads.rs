@@ -371,6 +371,7 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
             } else {
                 "not_reached"
             };
+            let stopped = content.stopped.as_ref().filter(|s| s.stage == stage.stage);
             let digest = match stage.stage {
                 Stage::Compile => Some(&content.manifest),
                 Stage::Plan => content.digests.plan.as_ref(),
@@ -383,7 +384,8 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
                 "stage": stage.stage,
                 "title": stage.stage.title(),
                 "state": state,
-                "text": content.stopped.as_ref().filter(|s| s.stage == stage.stage).map(|s| s.error.as_str()),
+                "text": stopped.map(|s| super::plain::shown(&s.error)),
+                "engine_text": stopped.map(|s| s.error.as_str()),
                 "digest": if stage.done { digest } else { None },
                 "output": stage.output,
             })

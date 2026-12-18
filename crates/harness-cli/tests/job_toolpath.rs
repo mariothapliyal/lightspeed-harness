@@ -1,8 +1,8 @@
 //! `lsh job toolpath` end to end (docs/21-jobs-and-setup-sheets.md, the
 //! toolpath read): the sample job's planned moves in part coordinates with
 //! its stock, envelope and fixtures; refused in another tenant; a plain
-//! answer for a result that stopped before the plan; and a damaged stored
-//! plan refused.
+//! answer for a result that stopped before the plan; a run stopped at the
+//! plan worded plainly; and a damaged stored plan refused.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -274,4 +274,43 @@ fn a_finding_that_names_a_move_is_placed_on_that_move() {
         read["metadata"]["fixtures"][0]["box"]["max"],
         json!([24.0, -1.0, 13.0])
     );
+}
+
+#[test]
+fn a_run_that_stops_at_the_plan_says_why_in_plain_words() {
+    let lsh = Lsh::new();
+    shop(&lsh);
+    let revision = revision(&lsh);
+    // The sample job with its work offset moved 200 mm along X, so the face
+    // cut leaves the machine's X travel of -150 to 150 mm less its 2 mm
+    // margin, which the engine names as the travel it checked.
+    let mut file = read_fixture("job-face-plate.json");
+    file["manifest"]["job_id"] = json!("job-face-plate-off-travel");
+    file["manifest"]["revision"] = json!(revision);
+    file["manifest"]["work_offset"]["origin_mm"] = json!([200.0, 0.0, 0.0]);
+    let path = lsh.write("off-travel.json", &file);
+    lsh.ok("acme", &["job", "import", &path]);
+    let (_, ran) = lsh.run("acme", &["job", "run", "job-face-plate-off-travel"]);
+    let result = ran["metadata"]["result"].as_str().unwrap().to_owned();
+    let (_, shown) = lsh.run("acme", &["job", "result", &result]);
+    let stage = shown["metadata"]["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stage| stage["state"] == "stopped")
+        .unwrap()
+        .clone();
+    assert_eq!(stage["stage"], "plan", "{stage:#}");
+    let engine = stage["engine_text"].as_str().unwrap();
+    assert!(engine.contains("travel violations"), "{engine}");
+    let text = stage["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Operation op1-face-top cannot be planned: the tool would be at X ")
+            && text.contains("outside the machine's X travel of \u{2212}148 to 148 mm.")
+            && text.ends_with("Move the work offset or shrink the cut."),
+        "{text}"
+    );
+    let toolpath = lsh.ok("acme", &["job", "toolpath", &result]);
+    assert_eq!(toolpath["metadata"]["stopped_error"], text);
+    assert_eq!(toolpath["metadata"]["stopped_engine_error"], engine);
 }
