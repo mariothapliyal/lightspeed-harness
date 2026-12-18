@@ -171,15 +171,19 @@ fn cutting_speed(
         findings.push(LimitFinding::InvalidCuttingLimits);
         return None;
     }
-    let distances = spans(setup.subdivisions).fold([I::point(0.0); 2], |max, [span, ..]| {
-        let distances = motion.cutting_motion(span);
-        std::array::from_fn(|i| {
-            I::new(
-                max[i].lo.max(distances[i].lo),
-                max[i].hi.max(distances[i].hi),
-            )
+    let distances = if !motion.has_rotary_motion() {
+        motion.cutting_motion(I::new(0.0, 1.0))
+    } else {
+        spans(setup.subdivisions).fold([I::point(0.0); 2], |max, [span, ..]| {
+            let distances = motion.cutting_motion(span);
+            std::array::from_fn(|i| {
+                I::new(
+                    max[i].lo.max(distances[i].lo),
+                    max[i].hi.max(distances[i].hi),
+                )
+            })
         })
-    });
+    };
     let mut cap = None;
     for (i, (distance, rate)) in distances.into_iter().zip(rates).enumerate() {
         let distance = distance * I::point(60.0);
@@ -243,19 +247,55 @@ fn exceeds(value: I, bound: I) -> Option<Evidence> {
     }
 }
 
-fn rest_to_rest_distance(duration: I, speed: I, acceleration: I) -> I {
-    let half = duration * I::point(0.5);
-    let ramp = speed / acceleration;
-    let triangle = || acceleration * half.square();
-    let trapezoid = || speed * (duration - ramp);
+fn rest_to_rest_point(duration: f64, speed: f64, acceleration: f64) -> I {
+    let d = I::point(duration);
+    let v = I::point(speed);
+    let a = I::point(acceleration);
+    let half = d * I::point(0.5);
+    let ramp = v / a;
     if half.hi <= ramp.lo {
-        triangle()
+        a * half.square()
     } else if half.lo >= ramp.hi {
-        trapezoid()
+        v * (d - ramp)
     } else {
-        let (a, b) = (triangle(), trapezoid());
-        I::new(a.lo.min(b.lo), a.hi.max(b.hi))
+        let tri = a * half.square();
+        let trap = v * (d - ramp);
+        I::new(tri.lo.min(trap.lo), tri.hi.max(trap.hi))
     }
+}
+
+/// Reachable rest-to-rest distance is monotonically increasing in duration,
+/// speed, and acceleration, so evaluating at the lower and upper corners gives
+/// a sound enclosure without interval-dependency bloat across the
+/// triangle/trapezoid transition.
+fn rest_to_rest_distance(duration: I, speed: I, acceleration: I) -> I {
+    if !duration.lo.is_finite()
+        || !speed.lo.is_finite()
+        || !acceleration.lo.is_finite()
+        || duration.lo < 0.0
+        || speed.lo < 0.0
+        || acceleration.lo <= 0.0
+    {
+        let half = duration * I::point(0.5);
+        let ramp = speed / acceleration;
+        let triangle = || acceleration * half.square();
+        let trapezoid = || speed * (duration - ramp);
+        return if half.hi <= ramp.lo {
+            triangle()
+        } else if half.lo >= ramp.hi {
+            trapezoid()
+        } else {
+            let (a, b) = (triangle(), trapezoid());
+            I::new(a.lo.min(b.lo), a.hi.max(b.hi))
+        };
+    }
+    let lo = rest_to_rest_point(duration.lo, speed.lo, acceleration.lo).lo;
+    let hi = if duration.hi.is_finite() && speed.hi.is_finite() && acceleration.hi.is_finite() {
+        rest_to_rest_point(duration.hi, speed.hi, acceleration.hi).hi
+    } else {
+        f64::INFINITY
+    };
+    I::new(lo, hi)
 }
 
 pub(super) fn check(

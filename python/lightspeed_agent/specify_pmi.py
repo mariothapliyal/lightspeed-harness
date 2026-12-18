@@ -25,6 +25,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from ._common import file_digest, read_bounded as _read_bounded
 from .hub import HubError, Refused
 
 SPECIFY_PMI_VERSION = "0.4.0"
@@ -68,14 +69,6 @@ class TimedOut(SpecifyPmiError):
     pass
 
 
-def file_digest(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        for block in iter(lambda: file.read(128 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def engine(sha256: str = SPECIFY_PMI_SHA256) -> dict:
     return {"name": "Specify PMI", "version": SPECIFY_PMI_VERSION, "sha256": sha256}
 
@@ -91,13 +84,7 @@ def pinned(binary: Path, sha256: str) -> Path:
 
 
 def read_bounded(path: Path, limit: int, what: str) -> bytes:
-    if not path.is_file():
-        raise SpecifyPmiError(f"{what} was not written")
-    with path.open("rb") as file:
-        data = file.read(limit + 1)
-    if len(data) > limit:
-        raise SpecifyPmiError(f"{what} is larger than {limit} bytes")
-    return data
+    return _read_bounded(path, limit, what, error_cls=SpecifyPmiError)
 
 
 def run(binary: Path, args: list[str], work: Path, timeout_s: float) -> None:
@@ -146,7 +133,9 @@ def report(raw: Any, source: str, sha256: str = SPECIFY_PMI_SHA256) -> dict:
          **({"faces": row["faces"]} if row.get("faces") else {})}
         for row in rows if isinstance(row, dict) and row.get("state") == "gap" and row.get("open")
     ]
-    sinks = [feature for feature in raw.get("features") or [] if feature.get("family") == "countersinks"]
+    features = raw.get("features") or []
+    sinks = [feature for feature in features if feature.get("family") == "countersinks"]
+    faces = face_table(raw)
     seen_q = {q["id"] for q in questions}
     for extra in extra_questions:
         if extra["id"] not in seen_q:
@@ -156,10 +145,10 @@ def report(raw: Any, source: str, sha256: str = SPECIFY_PMI_SHA256) -> dict:
         "evidence": "advisory",
         "engine": engine(sha256),
         "source_sha256": source,
-        "holes": [hole(feature, face_table(raw), sinks) for feature in raw.get("features") or []
+        "holes": [hole(feature, faces, sinks) for feature in features
                   if feature.get("family") == "holes"],
         "hole_patterns": {feature.get("id"): list(feature.get("members") or [])
-                          for feature in raw.get("features") or [] if feature.get("family") == "hole_patterns"},
+                          for feature in features if feature.get("family") == "hole_patterns"},
         "existing_pmi": raw.get("existing") or [],
         "requirements": drafts,
         "questions": questions,
@@ -186,6 +175,8 @@ def hole(feature: dict, faces: dict[int, dict] | None = None, sinks: list[dict] 
     axis = vector(record.get("axis"), "hole axis")
     if math.dist(axis, (0, 0, 0)) == 0:
         raise SpecifyPmiError("hole axis is zero")
+    own_recesses = recesses(record, faces)
+    own_sinks = set(own_sink_faces(record))
     return {
         "id": feature.get("id"),
         "diameter_mm": positive(record.get("diameter"), "hole diameter"),
@@ -193,10 +184,12 @@ def hole(feature: dict, faces: dict[int, dict] | None = None, sinks: list[dict] 
         "through": record.get("bottom") == "through",
         "axis_point_mm": vector(record.get("location"), "hole location"),
         "axis_direction": axis,
-        "recesses": recesses(record, faces),
+        "recesses": own_recesses,
         "countersinks": countersinks(record, faces) + [
             sink for other in sinks or []
-            if record.get("bottom") == "through" and at_an_end(record, other, faces) and not set(other.get("faces") or []) & set(own_sink_faces(record))
+            if record.get("bottom") == "through"
+            and not (set(other.get("faces") or []) & own_sinks)
+            and at_an_end(record, other, faces, own_recesses=own_recesses)
             for sink in countersinks(
                 {**record, "csink": {**(other.get("record") or {}), "faces": other.get("faces") or []}}, faces)],
     }
@@ -208,7 +201,8 @@ def own_sink_faces(record: dict) -> list:
 
 
 def at_an_end(record: dict, sink: dict, faces: dict[int, dict] | None = None,
-              tol: float = 1e-3, slack: float = 0.05) -> bool:
+              tol: float = 1e-3, slack: float = 0.05,
+              own_recesses: list[dict] | None = None) -> bool:
     """Whether the countersink feature `sink` opens one end of the hole: on its axis, pointing into
     the hole from that end (Specify PMI points a countersink's axis from its wide end to its narrow
     end, so one opening the next hole along across a gap points away from this one), no further beyond that end than its own depth, and sunk round a drill of the widest recess at
@@ -217,7 +211,7 @@ def at_an_end(record: dict, sink: dict, faces: dict[int, dict] | None = None,
     too."""
     stated = sink.get("record") or {}
     try:
-        own = recesses(record, faces)
+        own = recesses(record, faces) if own_recesses is None else own_recesses
         drill = finite(stated.get("drill_diameter"), "countersink drill diameter")
         bore = finite(record.get("diameter"), "hole diameter")
         axis = unit(vector(record.get("axis"), "hole axis"))
@@ -505,18 +499,59 @@ def referenced(plain: bytes) -> set[bytes]:
     return set(re.findall(rb"#(\d+)(?!\d)(?!\s*=)", unquoted(plain)))
 
 
-def material_items(plain: bytes) -> set[bytes]:
-    """The entities a part's material property states: the items of a representation that a
-    PROPERTY_DEFINITION_REPRESENTATION (or MATERIAL_PROPERTY_REPRESENTATION) gives a 'material
-    property' PROPERTY_DEFINITION (or a MATERIAL_PROPERTY) of a PRODUCT_DEFINITION or its shape."""
-    bare = unquoted(plain)
+class StepIndex:
+    """Single-pass parsed index of a STEP file's statements, uncommented/unquoted views,
+    and lazy entity-reference sets so quoting R requirements/callouts scans the file once."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        plain = bytearray(data)
+        bare = bytearray(data)
+        spans: list[tuple[int, int, bytes]] = []
+        start: int | None = None
+        entity_id: bytes = b""
+        for token in STEP_TOKEN.finditer(data):
+            tok = token.group()
+            first = tok[:1]
+            if first == b"/":
+                spaces = b" " * (token.end() - token.start())
+                plain[token.start():token.end()] = spaces
+                bare[token.start():token.end()] = spaces
+            elif first == b"'":
+                bare[token.start():token.end()] = b" " * (token.end() - token.start())
+            elif first == b"#" and start is None:
+                start = token.start()
+                matched = re.match(rb"#(\d+)", tok)
+                entity_id = matched.group(1) if matched else b""
+            elif first == b";" and start is not None:
+                spans.append((start, token.end(), entity_id))
+                start = None
+        self.plain = bytes(plain)
+        self.bare = bytes(bare)
+        self.spans = spans
+        self._referenced: set[bytes] | None = None
+        self._material_items: set[bytes] | None = None
+
+    def referenced(self) -> set[bytes]:
+        if self._referenced is None:
+            self._referenced = set(re.findall(rb"#(\d+)(?!\d)(?!\s*=)", self.bare))
+        return self._referenced
+
+    def material_items(self) -> set[bytes]:
+        if self._material_items is None:
+            self._material_items = _material_items_from(self.plain, self.bare, self.spans)
+        return self._material_items
+
+
+def _material_items_from(plain: bytes, bare: bytes, spans: list[tuple[int, int, bytes]]) -> set[bytes]:
     entities = {}
-    for start, end in statements(plain):
+    for start, end, _ in spans:
         found = re.match(rb"#(\d+)\s*=\s*([A-Z_0-9]+)\s*\(", bare[start:end])
         if found:
             refs = re.findall(rb"#(\d+)(?!\d)", bare[start + found.end():end])
             entities[found.group(1)] = (found.group(2), refs, plain[start + found.end():end])
     items = set()
+
     def of_part(ref: bytes) -> bool:
         of = entities.get(ref)
         if of and of[0] == b"PRODUCT_DEFINITION_SHAPE" and of[1]:
@@ -537,21 +572,48 @@ def material_items(plain: bytes) -> set[bytes]:
     return items
 
 
+def material_items(plain: bytes) -> set[bytes]:
+    """The entities a part's material property states: the items of a representation that a
+    PROPERTY_DEFINITION_REPRESENTATION (or MATERIAL_PROPERTY_REPRESENTATION) gives a 'material
+    property' PROPERTY_DEFINITION (or a MATERIAL_PROPERTY) of a PRODUCT_DEFINITION or its shape."""
+    idx = StepIndex(plain)
+    return idx.material_items()
+
+
 def one_statement(data: bytes, pattern: re.Pattern, wanted: Any = None,
-                  among: Any = None) -> tuple[int, int, str] | None:
+                  among: Any = None, *, index: StepIndex | None = None) -> tuple[int, int, str] | None:
     """The one statement `pattern` matches (whose first group is `wanted`, when given), or None.
     With `among`, a function of the uncommented file giving entity numbers, only those count."""
-    plain = uncommented(data)
-    allowed = among(plain) if among else None
-    hits = [(start, end) for start, end in statements(data)
-            if (found := pattern.search(plain, start, end))
-            and (wanted is None or float(found.group(1)) == wanted)
-            and (allowed is None or re.match(rb"#(\d+)", data[start:end]).group(1) in allowed)]
+    idx = index if index is not None else StepIndex(data)
+    if among is None:
+        allowed = None
+    elif among is referenced:
+        allowed = idx.referenced()
+    elif among is material_items:
+        allowed = idx.material_items()
+    else:
+        allowed = among(idx.plain)
+    hits: list[tuple[int, int]] = []
+    for start, end, entity_id in idx.spans:
+        if allowed is not None and entity_id not in allowed:
+            continue
+        found = pattern.search(idx.plain, start, end)
+        if not found:
+            continue
+        if wanted is not None:
+            try:
+                if float(found.group(1)) != wanted:
+                    continue
+            except ValueError:
+                continue
+        hits.append((start, end))
+        if len(hits) > 1:
+            return None
     if len(hits) != 1:
         return None
     start, end = hits[0]
     try:
-        return start, end, data[start:end].decode("utf-8")
+        return start, end, idx.data[start:end].decode("utf-8")
     except UnicodeDecodeError:
         return None
 
@@ -560,18 +622,27 @@ def step_text(value: str) -> bytes:
     return value.replace("'", "''").encode("utf-8")
 
 
-def quote(data: bytes, key: str, value: str) -> tuple[int, int, str] | None:
+_STEP_FLOAT_BYTES = rb"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+
+
+def quote(data: bytes, key: str, value: str, *, index: StepIndex | None = None) -> tuple[int, int, str] | None:
     """The one STEP statement that states `value` for `key`, as (start, end, excerpt), or None."""
     if key == "surface_finish" and (parsed := _RA_PATTERN.fullmatch(value.strip())):
         wanted = finite(float(parsed.group(1)), "roughness")
-        pattern = re.compile(rb"LENGTH_MEASURE\(\s*([-+0-9.Ee]+)\s*\).*"
+        pattern = re.compile(rb"LENGTH_MEASURE\(\s*(" + _STEP_FLOAT_BYTES + rb")\s*\).*"
                              rb"REPRESENTATION_ITEM\(\s*'characteristic value'\s*\)", re.S)
-        return one_statement(data, pattern, wanted, among=referenced)
+        return one_statement(data, pattern, wanted, among=referenced, index=index)
+    encoded = step_string(value)
+    raw_utf8 = step_text(value)
+    if encoded != raw_utf8:
+        lit = b"(?:" + re.escape(encoded) + b"|" + re.escape(raw_utf8) + b")"
+    else:
+        lit = re.escape(encoded)
     pattern = re.compile(rb"DESCRIPTIVE_REPRESENTATION_ITEM\s*\(\s*'(?:[^']|'')*'\s*,\s*'"
-                         + re.escape(step_text(value)) + rb"'\s*\)")
+                         + lit + rb"'\s*\)")
     # A material is quoted only from the part's material property; anything else from a statement
     # some other one uses, since an entity nothing uses states nothing.
-    return one_statement(data, pattern, among=material_items if key == "material" else referenced)
+    return one_statement(data, pattern, among=material_items if key == "material" else referenced, index=index)
 
 
 def step_string(text: str) -> bytes:
@@ -590,9 +661,9 @@ def step_string(text: str) -> bytes:
     return "".join(out).encode("ascii")
 
 
-def quote_callout(data: bytes, text: str) -> tuple[int, int, str] | None:
+def quote_callout(data: bytes, text: str, *, index: StepIndex | None = None) -> tuple[int, int, str] | None:
     """The one DRAUGHTING_CALLOUT whose name is `text`, as (start, end, excerpt), or None."""
-    return one_statement(data, re.compile(rb"DRAUGHTING_CALLOUT\('" + re.escape(step_string(text)) + rb"'"))
+    return one_statement(data, re.compile(rb"DRAUGHTING_CALLOUT\('" + re.escape(step_string(text)) + rb"'"), index=index)
 
 
 def callout_name(entry: dict) -> str | None:
@@ -682,10 +753,17 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
     data = read_bounded(step, MAX_STEP_BYTES, "the STEP file")
     if hashlib.sha256(data).hexdigest() != digest:
         raise SpecifyPmiError(f"the given STEP file is not the geometry of revision {revision}")
-    result = analyse(binary, step, sha256=sha256, timeout_s=timeout_s)
+    result = analyse(binary, step, sha256=sha256, timeout_s=timeout_s, scratch=hub.scratch())
     check = cross_check(result["holes"], reader_features(hub, part, step))
-    known = [(r["content"]["part"], r["content"]["requirement"], r["content"]["source"])
-             for r in state.get("requirements", {}).values()]
+    step_index = StepIndex(data)
+    known = {
+        (
+            r["content"]["part"],
+            json.dumps(r["content"]["requirement"], sort_keys=True),
+            json.dumps(r["content"]["source"], sort_keys=True),
+        )
+        for r in state.get("requirements", {}).values()
+    }
     held = {(slot(r["content"]["requirement"]), json.dumps(r["content"]["requirement"], sort_keys=True))
             for r in state.get("requirements", {}).values()
             if r["content"]["part"] == part and part_wide(r)
@@ -704,11 +782,13 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
     def keep(requirement: dict, quoted: tuple[int, int, str]) -> None:
         start, end, excerpt = quoted
         source = {"from": "artifact", "artifact": digest, "start": start, "end": end, "excerpt": excerpt}
-        if (part, requirement, source) in known:
+        req_key = (part, json.dumps(requirement, sort_keys=True), json.dumps(source, sort_keys=True))
+        if req_key in known:
             done["already_recorded"].append(excerpt)
             return
         added = hub._command(["add-file-requirement", f"--start={start}", f"--end={end}", f"--excerpt={excerpt}",
                               f"--requirement={json.dumps(requirement)}", "--", part, digest]).require()
+        known.add(req_key)
         done["requirements"].append(added.metadata["requirement"])
 
     unquoted = f"Specify PMI {SPECIFY_PMI_VERSION} read it, but no single line of the file states it to quote"
@@ -722,7 +802,7 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
                 f"requires {', '.join(other)}; which holds?",
                 "a part has one; the hub keeps both until a person settles it")
             continue
-        quoted = quote(data, key, value)
+        quoted = quote(data, key, value, index=step_index)
         if quoted is None:
             ask(f"The file states {key.replace('_', ' ')} {value!r}; confirm it.", unquoted)
             continue
@@ -730,7 +810,7 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
     for entry in result["existing_pmi"]:
         described = describe_pmi(entry)
         name = callout_name(entry)
-        quoted = quote_callout(data, name) if name else None
+        quoted = quote_callout(data, name, index=step_index) if name else None
         if quoted is None:
             ask(f"The file states {described}; confirm it.", unquoted)
             continue
@@ -771,13 +851,18 @@ def main(argv: list[str] | None = None) -> int:
     read.add_argument("--actor", default=os.environ.get("LSH_ACTOR"))
     read.add_argument("--lsh", help="the lsh program (default LSH_BIN or lsh on the PATH)")
     read.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
-    keep = sub.add_parser("record", help="record a revision's file PMI as requirements and its gaps as questions")
+    keep = sub.add_parser(
+        "record",
+        help="record a revision's file PMI as requirements and its gaps as questions",
+        allow_abbrev=False,
+    )
     keep.add_argument("revision")
     keep.add_argument("step", type=Path)
     keep.add_argument("--binary", type=Path, default=os.environ.get("LSH_SPECIFY_PMI"), required=False)
     keep.add_argument("--root", type=Path, required=True)
     keep.add_argument("--tenant", default=os.environ.get("LSH_TENANT"), required=False)
     keep.add_argument("--actor", default=os.environ.get("LSH_ACTOR"), required=False)
+    keep.add_argument("--lsh", help="the lsh program (default LSH_BIN or lsh on the PATH)")
     keep.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
     args = parser.parse_args(argv)
     if args.binary is None:
@@ -788,7 +873,7 @@ def main(argv: list[str] | None = None) -> int:
 
             if not args.tenant or not args.actor:
                 parser.error("record needs --tenant and --actor")
-            hub = Hub(args.root, args.tenant, args.actor)
+            hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
             print(json.dumps(record(hub, args.binary, args.revision, args.step, timeout_s=args.timeout), indent=2))
             return 0
         hub = None

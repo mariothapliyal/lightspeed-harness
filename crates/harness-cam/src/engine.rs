@@ -25,8 +25,8 @@ use crate::manifest::{
 use crate::plan::{move_bound, plan_job, PlannedJob};
 use crate::verify::CamFinding;
 use crate::{
-    compare_decoded_to_plan, decode_program, export_release, post_program, reverify_decoded,
-    verify_plan, DecodeAgreementReport, ReleaseRequest, ReverificationReport, VerificationBundle,
+    compare_decoded_to_plan, decode_program, export_release, post_program, DecodeAgreementReport,
+    ReleaseRequest, ReverificationReport, VerificationBundle,
 };
 
 /// The most cells the stock grid code accepts (`harness-kinematics`).
@@ -411,7 +411,14 @@ impl CamEngine for LocalCamEngine {
         run.plan = Some(bytes(&plan)?);
         run.facts.cycle_time_s = Some(Number::new(plan.estimated_cycle_time_s)?);
         run.operations = operations(&compiled, &plan);
-        let stage5 = match verify_plan(&compiled, &plan) {
+        let grids = match compiled.build_verification_grids() {
+            Ok(grids) => grids,
+            Err(error) => {
+                stop(&mut run, Stage::Verify, error);
+                return Ok(run);
+            }
+        };
+        let stage5 = match crate::verify::verify_plan_with_grids(&compiled, &plan, Some(&grids)) {
             Ok(stage5) => stage5,
             Err(error) => {
                 stop(&mut run, Stage::Verify, error);
@@ -445,7 +452,13 @@ impl CamEngine for LocalCamEngine {
         };
         run.agreement = Some(bytes(&agreement)?);
         run.facts.decode_matched = Some(agreement.matched);
-        let stage8 = match reverify_decoded(&compiled, &plan, &decoded, &stage5) {
+        let stage8 = match crate::decode::reverify_decoded_with_grids(
+            &compiled,
+            &plan,
+            &decoded,
+            &stage5,
+            Some(&grids),
+        ) {
             Ok(stage8) => stage8,
             Err(error) => {
                 stop(&mut run, Stage::Reverify, error);

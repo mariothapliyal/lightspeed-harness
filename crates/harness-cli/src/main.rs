@@ -1375,7 +1375,17 @@ fn write_released_program(
     text: &str,
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()>,
 ) -> (harness_core::ToolResult, bool) {
-    let written = empty_if_regular(file).and_then(|()| write(file, text.as_bytes()));
+    // Only a regular file is synced: a pipe or a device (`/dev/stdout`) has
+    // already taken the bytes, and syncing one fails after it has.
+    let written = empty_if_regular(file)
+        .and_then(|()| write(file, text.as_bytes()))
+        .and_then(|()| {
+            if file.metadata()?.is_file() {
+                file.sync_all()
+            } else {
+                Ok(())
+            }
+        });
     if let Err(error) = written {
         let cleared = clear_bad_program(out, existed);
         let program = released_program(&result);
@@ -2303,15 +2313,17 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         Some(worker) => hub.with_design_worker(Box::new(worker)),
         None => hub,
     };
-    let hub = match cli
+    let assembly_worker = cli
         .assembly_worker
         .as_ref()
         .filter(|_| uses_assembly_worker)
-    {
-        Some(declaration) => hub.with_assembly_worker(Box::new(worker::ProcessWorker::load(
-            "assembly worker",
-            declaration,
-        )?)),
+        .map(|declaration| worker::ProcessWorker::load("assembly worker", declaration))
+        .transpose()?;
+    let unsandboxed_assembly = assembly_worker
+        .as_ref()
+        .is_some_and(|worker| !harness_core::assembly::AssemblyWorker::id(worker).sandboxed);
+    let hub = match assembly_worker {
+        Some(worker) => hub.with_assembly_worker(Box::new(worker)),
         None => hub,
     };
     if let Action::ServeHttp {
@@ -2322,7 +2334,11 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     {
         let raw = read_bounded("credentials", credentials, MAX_CONFIG_BYTES)?;
         let credentials = Credentials::from_json(&raw)?;
-        check_shared_design_worker(credentials.tenant_count(), unsandboxed_design)?;
+        // Customer tenants only, as before: the shop's commands run no design
+        // or assembly source, and a token for the shop is refused below.
+        let tenants = credentials.tenant_count();
+        check_shared_design_worker(tenants, unsandboxed_design)?;
+        check_shared_assembly_worker(tenants, unsandboxed_assembly)?;
         let server = HttpServer::bind_with_body_limit(bind, &hub, credentials, *max_body_bytes)?;
         let address = server.local_addr()?;
         let _ = writeln!(io::stderr().lock(), "Listening on http://{address}");
@@ -2340,6 +2356,15 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             .ok_or_else(|| Error::invalid("actor", "set --actor or LSH_ACTOR"))?,
     )?;
     if let Action::ServeMcp { staff } = cli.action {
+        if hub.shop() == Some(&tenant) {
+            return Err(Error::invalid(
+                "tenant",
+                format!(
+                    "MCP gateway credentials must not grant access to the shop tenant {:?}",
+                    tenant.as_str()
+                ),
+            ));
+        }
         let identity = if staff {
             Identity::staff(tenant, actor)
         } else {
@@ -2555,6 +2580,18 @@ fn check_shared_design_worker(tenants: usize, unsandboxed: bool) -> Result<(), E
     Ok(())
 }
 
+/// An unsandboxed assembly worker runs with the server account's files, so
+/// it must not be shared across multiple tenants.
+fn check_shared_assembly_worker(tenants: usize, unsandboxed: bool) -> Result<(), Error> {
+    if tenants > 1 && unsandboxed {
+        return Err(Error::invalid(
+            "assembly worker",
+            "it is declared with \"sandbox\": \"none\", and the credentials name more than one tenant; serve one tenant, from an account that can reach only that tenant's files, or declare a sandboxed assembly worker",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2566,6 +2603,12 @@ mod tests {
         assert!(check_shared_design_worker(0, true).is_ok());
         assert!(matches!(
             check_shared_design_worker(2, true),
+            Err(Error::Invalid { .. })
+        ));
+        assert!(check_shared_assembly_worker(1, true).is_ok());
+        assert!(check_shared_assembly_worker(2, false).is_ok());
+        assert!(matches!(
+            check_shared_assembly_worker(2, true),
             Err(Error::Invalid { .. })
         ));
     }
@@ -2701,6 +2744,34 @@ mod tests {
             good_path.to_string_lossy().as_ref()
         );
         assert!(result.findings[0].starts_with("Written to"));
+    }
+
+    /// docs/21: --out may be a pipe. The bytes reach the reader and the export
+    /// succeeds; a pipe cannot be synced, and need not be.
+    #[test]
+    fn a_program_written_to_a_pipe_is_delivered_and_not_synced() {
+        let text = "G0 X0\nM30\n";
+        let program = Digest::of(text.as_bytes());
+        let released =
+            harness_core::ToolResult::success("Released.").meta("program", program.as_str());
+        let (mut reader, writer) = io::pipe().unwrap();
+        let mut file = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
+        assert!(file.sync_all().is_err(), "a pipe accepted a sync");
+        let (result, good) = write_released_program(
+            released,
+            &mut file,
+            // Names a device, as `/dev/stdout` does, but never the test
+            // runner's own output, which may be a regular file.
+            Path::new("/dev/null"),
+            true,
+            text,
+            |file, bytes| file.write_all(bytes),
+        );
+        drop(file);
+        assert!(good, "{:?}", result.findings);
+        let mut received = String::new();
+        io::Read::read_to_string(&mut reader, &mut received).unwrap();
+        assert_eq!(received, text);
     }
 
     #[test]

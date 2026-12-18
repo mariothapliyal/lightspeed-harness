@@ -632,7 +632,10 @@ impl TenantState {
 
     /// Applies an event that has already passed [`TenantState::check`].
     pub fn apply_kind(&mut self, kind: &EventKind, actor: &ActorId, at_ms: u64) -> Result<()> {
-        self.apply_kind_with_context(kind, actor, at_ms, None, self.seq.saturating_add(1))
+        let next = self.seq.saturating_add(1);
+        self.apply_kind_with_context(kind, actor, at_ms, None, next)?;
+        self.seq = next;
+        Ok(())
     }
 
     fn apply_kind_with_context(
@@ -716,8 +719,13 @@ impl TenantState {
                 }
             }
             EventKind::EvidenceRecorded { evidence, content } => {
-                self.evidence.insert(evidence.clone(), content.clone());
-                self.evidence_order.retain(|id| id != evidence);
+                let existed = self
+                    .evidence
+                    .insert(evidence.clone(), content.clone())
+                    .is_some();
+                if existed {
+                    self.evidence_order.retain(|id| id != evidence);
+                }
                 self.evidence_order.push(evidence.clone());
             }
             EventKind::Research { record } => self.research.apply(record, actor, at_ms)?,

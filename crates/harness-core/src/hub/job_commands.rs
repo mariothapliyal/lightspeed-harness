@@ -359,6 +359,7 @@ impl Hub {
         state: TenantState,
         job: JobId,
         version: Option<Digest>,
+        via_gateway: bool,
     ) -> Result<ToolResult> {
         let command = Command::Job(JobCommand::Run {
             job: job.clone(),
@@ -432,6 +433,12 @@ impl Hub {
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state_now = self.loaded(&mut cached, &context.tenant)?;
+        if via_gateway && state_now.products.sourcing.is_approver(&context.actor) {
+            return Ok(Self::gateway_approver_refusal(
+                &context.tenant,
+                &context.actor,
+            ));
+        }
         self.checked_link(context, state_now, &command)?;
         let shop_view_now = shop_now.as_ref().unwrap_or(state_now);
         let changed = |reason: String| {
@@ -533,6 +540,7 @@ impl Hub {
         cam: &dyn CamEngine,
         state: &TenantState,
         result: Digest,
+        via_gateway: bool,
     ) -> Result<ToolResult> {
         let command = Command::Job(JobCommand::Recheck {
             result: result.clone(),
@@ -589,6 +597,12 @@ impl Hub {
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state_now = self.loaded(&mut cached, &context.tenant)?;
+        if via_gateway && state_now.products.sourcing.is_approver(&context.actor) {
+            return Ok(Self::gateway_approver_refusal(
+                &context.tenant,
+                &context.actor,
+            ));
+        }
         self.checked_link(context, state_now, &command)?;
         let summary = match (agreed, engine_changed) {
             (true, _) => format!(

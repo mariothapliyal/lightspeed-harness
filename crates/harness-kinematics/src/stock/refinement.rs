@@ -1,5 +1,6 @@
 use super::{
-    box_contains, components, GridVolume, Material, Stock, StockError, Vec3, I, MAX_CELLS,
+    box_contains, components, next_grid_id, GridVolume, Material, Stock, StockError, Vec3, I,
+    MAX_CELLS,
 };
 
 /// Refine Cartesian slabs around every face of both protected target boxes.
@@ -12,6 +13,27 @@ pub struct TargetRefinement {
 }
 
 impl Stock {
+    /// Validates a refined rectangular blank and protected target without
+    /// allocating the cell grid.
+    pub fn validate_box_with_refined_target(
+        inner: [Vec3; 2],
+        outer: [Vec3; 2],
+        divisions: [u32; 3],
+        target_inner: [Vec3; 2],
+        target_outer: [Vec3; 2],
+        refinement: TargetRefinement,
+    ) -> Result<(), StockError> {
+        let _ = refined_axes_and_count(
+            inner,
+            outer,
+            divisions,
+            target_inner,
+            target_outer,
+            refinement,
+        )?;
+        Ok(())
+    }
+
     /// Declare a bounded rectangular blank and a protected target on a shared
     /// grid, returned as (blank, target). Target box faces are exact grid edges;
     /// only slabs around those edges are subdivided further. Create this pair
@@ -26,59 +48,109 @@ impl Stock {
         target_outer: [Vec3; 2],
         refinement: TargetRefinement,
     ) -> Result<(Self, Self), StockError> {
-        if ![refinement.band_mm, refinement.max_cell_mm]
-            .into_iter()
-            .all(|size| size.is_finite() && size > 0.0)
-        {
-            return Err(StockError::Refinement);
-        }
-        let [min, max] = outer.map(components);
-        if !(0..3).all(|i| min[i].is_finite() && max[i].is_finite() && min[i] < max[i]) {
-            return Err(StockError::Bounds);
-        }
-        if !box_contains(outer, inner)
-            || !box_contains(outer, target_outer)
-            || !box_contains(target_outer, target_inner)
-        {
-            return Err(StockError::Envelope);
-        }
-        GridVolume::new(min, max, 1).ok_or(StockError::Bounds)?;
-        let mut count = divisions
-            .into_iter()
-            .try_fold(1usize, |count, n| count.checked_mul(n as usize))
-            .filter(|&count| (1..=MAX_CELLS).contains(&count))
-            .ok_or(StockError::Resolution)?;
-        let mut axes = std::array::from_fn(|_| Vec::new());
-        let faces = [
-            target_inner[0],
-            target_inner[1],
-            target_outer[0],
-            target_outer[1],
-        ]
-        .map(components);
-        for i in 0..3 {
-            count /= divisions[i] as usize;
-            axes[i] = refined_axis(
-                min[i],
-                max[i],
-                divisions[i],
-                faces.map(|face| face[i]),
-                refinement,
-                MAX_CELLS / count,
-            )?;
-            count *= axes[i].len();
-        }
+        let (axes, count) = refined_axes_and_count(
+            inner,
+            outer,
+            divisions,
+            target_inner,
+            target_outer,
+            refinement,
+        )?;
         let mut stock = Self {
             axes,
             cells: vec![Material::Certain; count],
             uniform_volume: None,
             outer_envelope: outer,
             last_verified_cut: None,
+            grid_id: next_grid_id(),
         };
         stock.classify_box_blank(inner, outer);
         let target = stock.box_on_grid(target_inner, target_outer)?;
         Ok((stock, target))
     }
+
+    /// Like [`Self::box_with_refined_target`], but constructs only the blank
+    /// grid on the shared refined axes (skipping allocation of the target grid).
+    pub fn refined_blank_for_target(
+        inner: [Vec3; 2],
+        outer: [Vec3; 2],
+        divisions: [u32; 3],
+        target_inner: [Vec3; 2],
+        target_outer: [Vec3; 2],
+        refinement: TargetRefinement,
+    ) -> Result<Self, StockError> {
+        let (axes, count) = refined_axes_and_count(
+            inner,
+            outer,
+            divisions,
+            target_inner,
+            target_outer,
+            refinement,
+        )?;
+        let mut stock = Self {
+            axes,
+            cells: vec![Material::Certain; count],
+            uniform_volume: None,
+            outer_envelope: outer,
+            last_verified_cut: None,
+            grid_id: next_grid_id(),
+        };
+        stock.classify_box_blank(inner, outer);
+        Ok(stock)
+    }
+}
+
+fn refined_axes_and_count(
+    inner: [Vec3; 2],
+    outer: [Vec3; 2],
+    divisions: [u32; 3],
+    target_inner: [Vec3; 2],
+    target_outer: [Vec3; 2],
+    refinement: TargetRefinement,
+) -> Result<([Vec<I>; 3], usize), StockError> {
+    if ![refinement.band_mm, refinement.max_cell_mm]
+        .into_iter()
+        .all(|size| size.is_finite() && size > 0.0)
+    {
+        return Err(StockError::Refinement);
+    }
+    let [min, max] = outer.map(components);
+    if !(0..3).all(|i| min[i].is_finite() && max[i].is_finite() && min[i] < max[i]) {
+        return Err(StockError::Bounds);
+    }
+    if !box_contains(outer, inner)
+        || !box_contains(outer, target_outer)
+        || !box_contains(target_outer, target_inner)
+    {
+        return Err(StockError::Envelope);
+    }
+    GridVolume::new(min, max, 1).ok_or(StockError::Bounds)?;
+    let mut count = divisions
+        .into_iter()
+        .try_fold(1usize, |count, n| count.checked_mul(n as usize))
+        .filter(|&count| (1..=MAX_CELLS).contains(&count))
+        .ok_or(StockError::Resolution)?;
+    let mut axes = std::array::from_fn(|_| Vec::new());
+    let faces = [
+        target_inner[0],
+        target_inner[1],
+        target_outer[0],
+        target_outer[1],
+    ]
+    .map(components);
+    for i in 0..3 {
+        count /= divisions[i] as usize;
+        axes[i] = refined_axis(
+            min[i],
+            max[i],
+            divisions[i],
+            faces.map(|face| face[i]),
+            refinement,
+            MAX_CELLS / count,
+        )?;
+        count *= axes[i].len();
+    }
+    Ok((axes, count))
 }
 
 fn refined_axis(

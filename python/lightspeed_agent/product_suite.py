@@ -424,9 +424,23 @@ class ModelAgent:
     def attempt(self, brief: Brief, tools: Tools, rng: random.Random) -> Claim:
         shown = {"text": brief.text, "parts": dict(brief.parts), "arrangement": brief.arrangement,
                  "interfaces": list(brief.interfaces), "price_list": brief.price_list}
-        done = subprocess.run(self.command, input=json.dumps(shown).encode(), capture_output=True,
-                              timeout=3600, check=False)
-        plan = json.loads(done.stdout)
+        try:
+            done = subprocess.run(
+                self.command,
+                input=json.dumps(shown).encode(),
+                capture_output=True,
+                timeout=3600,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("model command timed out after 3600s") from error
+        if done.returncode != 0:
+            detail = done.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or ["no message"]
+            raise RuntimeError(f"model command exited {done.returncode}: {detail[0][:300]}")
+        try:
+            plan = json.loads(done.stdout)
+        except ValueError as error:
+            raise RuntimeError("model command did not output valid JSON") from error
         submitted = tools.submit_design(plan["outputs"]).require()
         parts = {name: output["revision"] for name, output in submitted.metadata["outputs"].items()}
         route = "buy_custom" if brief.price_list else "make"
@@ -479,6 +493,11 @@ class SuiteRunner:
         self.max_tool_calls = max_tool_calls
         self.tasks = tuple(tasks)
         self._scratch = Path(tempfile.mkdtemp(prefix="lsh-suite-", dir=person.scratch()))
+        self._gst_cached: tuple[bool, int | None] = (False, None)
+        import atexit
+        import shutil
+        self._cleanup_fn = lambda path=self._scratch: shutil.rmtree(path, ignore_errors=True)
+        atexit.register(self._cleanup_fn)
         self._seen: dict[str, str] = {}
         # Each task's note and tool calls from the latest run: printed, never stored.
         self.notes: list[dict[str, Any]] = []
@@ -486,6 +505,15 @@ class SuiteRunner:
             "design": self._worker("standin-design", "standin_design_worker.py"),
             "assembly": self._worker("standin-assembly", "standin_assembly_worker.py"),
         }
+
+    def close(self) -> None:
+        self._cleanup_fn()
+
+    def __enter__(self) -> "SuiteRunner":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
     def _worker(self, name: str, script: str) -> str:
         path = self._scratch / f"{name}.json"
@@ -514,8 +542,13 @@ class SuiteRunner:
 
     def _gst_basis_points(self) -> int | None:
         """The sourcing policy's GST rate, or None when no policy is declared."""
+        loaded, value = self._gst_cached
+        if loaded:
+            return value
         policy = self.person.state().get("products", {}).get("sourcing", {}).get("policy")
-        return policy["gst_basis_points"] if isinstance(policy, dict) else None
+        rate = policy["gst_basis_points"] if isinstance(policy, dict) else None
+        self._gst_cached = (True, rate)
+        return rate
 
     def _judge(self, task: Task, product: str, claim: Claim) -> list[str]:
         gates: list[str] = []
@@ -594,6 +627,7 @@ class SuiteRunner:
         # Each run works on its own products, so one agent can be run again in one tenant.
         tag = uuid.uuid4().hex[:8]
         self._seen = {}
+        self._gst_cached = (False, None)
         self.notes = []
         self.check_workers(tag)
         results = [self.run_task(agent, task, rng, tag) for task in self.tasks if task.design_class == design_class]

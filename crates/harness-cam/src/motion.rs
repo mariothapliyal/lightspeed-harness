@@ -162,50 +162,62 @@ pub fn compute_move_duration_s(
         let feed_mm_min = programmed_feed_mm_min
             .filter(|f| f.is_finite() && *f > 0.0)
             .ok_or(MotionSolveError::MissingFeedRate)?;
-        // Bound tip path length across rotary/linear interpolation using sampled chord upper bound.
-        let samples = if start.rotary_deg == end.rotary_deg {
-            1usize
-        } else {
-            32usize
-        };
-        let mut tip_path_mm = 0.0_f64;
-        let mut prev_pose = physical_tip(machine.forward(start, tool, work_offset)?, tool);
-        for step in 1..=samples {
-            let t = (step as f64) / (samples as f64);
-            let interp = if step == samples {
-                end.clone()
-            } else {
-                JointPose {
-                    linear_mm: std::array::from_fn(|i| {
-                        start.linear_mm[i] + (end.linear_mm[i] - start.linear_mm[i]) * t
-                    }),
-                    rotary_deg: start
-                        .rotary_deg
-                        .iter()
-                        .zip(&end.rotary_deg)
-                        .map(|(a, b)| a + (b - a) * t)
-                        .collect(),
-                }
-            };
-            let cur_pose = physical_tip(machine.forward(&interp, tool, work_offset)?, tool);
-            tip_path_mm += (cur_pose - prev_pose).norm();
-            prev_pose = cur_pose;
-        }
-        // Account for arc-to-chord magnification when rotary axes move (`sec(dtheta/2)` bound).
-        if start.rotary_deg != end.rotary_deg {
-            let total_rot_rad: f64 = start
+        let rotary_moving = start.rotary_deg != end.rotary_deg;
+        let total_rot_rad: f64 = if rotary_moving {
+            start
                 .rotary_deg
                 .iter()
                 .zip(&end.rotary_deg)
                 .map(|(a, b)| (b - a).abs().to_radians())
-                .sum();
-            let half_step = 0.5 * total_rot_rad / (samples as f64);
-            if half_step < 1.0 {
-                tip_path_mm /= half_step.cos().max(0.5);
-            }
+                .sum()
+        } else {
+            0.0
+        };
+        // Scale subdivisions with rotation angle so half_step <= 0.25 rad even
+        // for multi-turn moves, and bound peak instantaneous tip speed (matching
+        // `limits::cutting_speed`) rather than average path length.
+        let samples = if !rotary_moving {
+            1usize
+        } else {
+            ((total_rot_rad / 0.5).ceil() as usize).clamp(32, 4096)
+        };
+        let mut peak_tip_speed_per_progress = 0.0_f64;
+        let mut prev_pose = physical_tip(machine.forward(start, tool, work_offset)?, tool);
+        let mut interp = JointPose {
+            linear_mm: start.linear_mm,
+            rotary_deg: vec![0.0; start.rotary_deg.len()],
+        };
+        for step in 1..=samples {
+            let cur_pose = if step == samples {
+                physical_tip(machine.forward(end, tool, work_offset)?, tool)
+            } else {
+                let t = (step as f64) / (samples as f64);
+                for i in 0..3 {
+                    interp.linear_mm[i] =
+                        start.linear_mm[i] + (end.linear_mm[i] - start.linear_mm[i]) * t;
+                }
+                for (slot, (&a, &b)) in interp
+                    .rotary_deg
+                    .iter_mut()
+                    .zip(start.rotary_deg.iter().zip(&end.rotary_deg))
+                {
+                    *slot = a + (b - a) * t;
+                }
+                physical_tip(machine.forward(&interp, tool, work_offset)?, tool)
+            };
+            let seg_speed = (cur_pose - prev_pose).norm() * (samples as f64);
+            peak_tip_speed_per_progress = peak_tip_speed_per_progress.max(seg_speed);
+            prev_pose = cur_pose;
         }
-        if tip_path_mm > 0.0 {
-            tighten(&mut min_progress_speed, (feed_mm_min / 60.0) / tip_path_mm);
+        if rotary_moving {
+            let half_step = 0.5 * total_rot_rad / (samples as f64);
+            peak_tip_speed_per_progress /= half_step.cos().max(0.5);
+        }
+        if peak_tip_speed_per_progress > 0.0 {
+            tighten(
+                &mut min_progress_speed,
+                (feed_mm_min / 60.0) / peak_tip_speed_per_progress,
+            );
         }
     }
 

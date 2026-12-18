@@ -151,18 +151,32 @@ pub struct StoredVersion {
     /// The whole job file as JSON.
     pub whole: Value,
     pub manifest: Value,
+    /// Precomputed digest of `whole`'s canonical meaning (spacing/key-order invariant).
+    content_digest: Digest,
 }
 
 impl StoredVersion {
     pub fn read(job: JobId, number: usize, version: Digest, bytes: &[u8]) -> Result<Self> {
-        let file = JobFile::parse(bytes)?;
-        let whole: Value = serde_json::from_slice(bytes)?;
+        if bytes.len() > super::MAX_JOB_FILE_BYTES {
+            return Err(Error::invalid(
+                "job file",
+                format!(
+                    "it is {} bytes, more than the {} byte limit",
+                    bytes.len(),
+                    super::MAX_JOB_FILE_BYTES
+                ),
+            ));
+        }
+        let whole: Value = serde_json::from_slice(bytes)
+            .map_err(|error| Error::invalid("job file", format!("it is not JSON: {error}")))?;
+        let file = JobFile::from_value(whole.clone(), Some(bytes))?;
         // The manifest JobFile::parse read: the wrapper's, or the whole file
         // when it is a bare manifest.
         let manifest = match whole.get("format") {
             Some(_) => whole.get("manifest").cloned().unwrap_or(Value::Null),
             None => whole.clone(),
         };
+        let content_digest = meaning(&whole)?;
         Ok(Self {
             job,
             number,
@@ -170,13 +184,14 @@ impl StoredVersion {
             file,
             whole,
             manifest,
+            content_digest,
         })
     }
 
     /// The digest of the file's meaning, whatever its spacing, key order or
     /// the spelling of its numbers.
-    fn content(&self) -> Result<Digest> {
-        meaning(&self.whole)
+    fn content(&self) -> &Digest {
+        &self.content_digest
     }
 }
 
@@ -189,7 +204,7 @@ pub struct EditorEnv<'a> {
     /// The shop's declared machines, by name.
     pub machines: Vec<MachineProfile>,
     /// Every job version of the tenant, oldest job first.
-    pub versions: &'a [StoredVersion],
+    pub versions: &'a [std::sync::Arc<StoredVersion>],
     pub cam: &'a dyn CamEngine,
     pub check: Option<&'a dyn ManifestCheck>,
 }
@@ -3454,7 +3469,7 @@ fn check_composed(
     };
     let content = meaning(file)?;
     for version in env.versions {
-        if version.content()? == content {
+        if version.content() == &content {
             findings.push(Finding::general(
                 "job",
                 format!(

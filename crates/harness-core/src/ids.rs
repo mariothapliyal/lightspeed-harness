@@ -8,9 +8,19 @@ use crate::error::{Error, Result};
 
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// A SHA-256 hash as 64 lowercase hex characters.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Digest(String);
 
 impl Digest {
@@ -19,9 +29,13 @@ impl Digest {
         self.0.get(..12).unwrap_or(&self.0)
     }
 
+    pub(crate) fn from_hash(hash: &[u8]) -> Self {
+        Self(encode_hex(hash))
+    }
+
     pub fn of(bytes: &[u8]) -> Self {
         let hash = Sha256::digest(bytes);
-        Self(hash.iter().map(|byte| format!("{byte:02x}")).collect())
+        Self::from_hash(&hash)
     }
 
     /// Streams bytes from `reader`, returning their SHA-256 digest and total length.
@@ -49,17 +63,30 @@ impl Digest {
             hasher.update(&buf[..read]);
         }
         let hash = hasher.finalize();
-        let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
-        Ok((Self(hex), total))
+        Ok((Self::from_hash(&hash), total))
+    }
+
+    fn is_valid_hex(text: &str) -> bool {
+        text.len() == 64
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let valid = text.len() == 64
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if valid {
+        if Self::is_valid_hex(text) {
             Ok(Self(text.to_owned()))
+        } else {
+            Err(Error::invalid(
+                "digest",
+                "expected 64 lowercase hex characters",
+            ))
+        }
+    }
+
+    fn from_owned(value: String) -> Result<Self> {
+        if Self::is_valid_hex(&value) {
+            Ok(Self(value))
         } else {
             Err(Error::invalid(
                 "digest",
@@ -78,6 +105,24 @@ impl Digest {
     }
 }
 
+impl Serialize for Digest {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Digest {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::from_owned(value).map_err(serde::de::Error::custom)
+    }
+}
+
 impl fmt::Display for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -87,7 +132,7 @@ impl fmt::Display for Digest {
 impl TryFrom<String> for Digest {
     type Error = Error;
     fn try_from(value: String) -> Result<Self> {
-        Self::parse(&value)
+        Self::from_owned(value)
     }
 }
 
@@ -136,8 +181,7 @@ fn check_name(what: &'static str, text: &str) -> Result<()> {
 macro_rules! name_id {
     ($name:ident, $what:literal, $doc:literal) => {
         #[doc = $doc]
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(try_from = "String", into = "String")]
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
 
         impl $name {
@@ -151,6 +195,25 @@ macro_rules! name_id {
             }
         }
 
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                let value = String::deserialize(deserializer)?;
+                check_name($what, &value).map_err(serde::de::Error::custom)?;
+                Ok(Self(value))
+            }
+        }
+
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(&self.0)
@@ -160,7 +223,8 @@ macro_rules! name_id {
         impl TryFrom<String> for $name {
             type Error = Error;
             fn try_from(value: String) -> Result<Self> {
-                Self::parse(&value)
+                check_name($what, &value)?;
+                Ok(Self(value))
             }
         }
 

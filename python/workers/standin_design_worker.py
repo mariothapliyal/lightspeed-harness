@@ -26,9 +26,16 @@ def main(argv):
     if len(argv) != 2:
         print("usage: standin_design_worker.py <workdir>", file=sys.stderr)
         return 2
-    work = pathlib.Path(argv[1])
+    work = pathlib.Path(argv[1]).resolve()
     request = json.loads((work / "request.json").read_text(encoding="utf-8"))
-    source = json.loads((work / "source" / request["entry"]).read_text(encoding="utf-8"))
+    source_root = (work / "source").resolve()
+    entry_path = (source_root / request["entry"]).resolve()
+    try:
+        entry_path.relative_to(source_root)
+    except ValueError:
+        print(f"entry {request['entry']!r} escapes the source folder", file=sys.stderr)
+        return 1
+    source = json.loads(entry_path.read_text(encoding="utf-8"))
     outputs = source.get("outputs")
     if not isinstance(outputs, dict) or not outputs:
         print("the entry must name outputs", file=sys.stderr)

@@ -265,10 +265,13 @@ fn finish(
             });
         }
     }
-    let source_sha256 = Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut source_sha256 = String::with_capacity(64);
+    for &b in &digest {
+        source_sha256.push(HEX[(b >> 4) as usize] as char);
+        source_sha256.push(HEX[(b & 0x0f) as usize] as char);
+    }
     Ok(Report {
         kind,
         format,
@@ -318,6 +321,14 @@ pub fn read_path(path: &Path, options: ReadOptions) -> Result<Report, ReadError>
         source,
     };
     let file = std::fs::File::open(path).map_err(io)?;
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() && meta.len() > MAX_REPORT_BYTES {
+            return Err(ReadError::TooLarge {
+                bytes: meta.len(),
+                limit: MAX_REPORT_BYTES,
+            });
+        }
+    }
     let mut bytes = Vec::new();
     file.take(MAX_REPORT_BYTES + 1)
         .read_to_end(&mut bytes)

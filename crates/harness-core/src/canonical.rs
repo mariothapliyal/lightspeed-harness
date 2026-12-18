@@ -3,11 +3,27 @@
 //! `serde_json::Value` keeps object keys sorted, so converting any value
 //! through it gives the same bytes for the same content.
 
+use std::io;
+
 use serde::Serialize;
 use serde_json::{Number, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::error::Result;
 use crate::ids::Digest;
+
+struct Sha256Writer(Sha256);
+
+impl io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 fn normalize(value: &mut Value) {
     match value {
@@ -43,7 +59,12 @@ pub fn to_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 
 pub fn digest<T: Serialize>(value: &T) -> Result<Digest> {
-    Ok(Digest::of(&to_bytes(value)?))
+    let mut tree = serde_json::to_value(value)?;
+    normalize(&mut tree);
+    let mut writer = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut writer, &tree)?;
+    let hash = writer.0.finalize();
+    Ok(Digest::from_hash(&hash))
 }
 
 pub(crate) fn serialize_bytes_digest<S: serde::Serializer>(

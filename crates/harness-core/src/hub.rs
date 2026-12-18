@@ -3,7 +3,7 @@
 //! A command is checked against the tenant's current state, written to the
 //! event log, and only then applied. A refused command writes nothing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,12 +18,13 @@ use crate::build::BuildCommand;
 use crate::canonical;
 use crate::design::{DesignCommand, DesignWorker};
 use crate::error::{Error, Result};
-use crate::event::{EventKind, FsEventLog, RunLink, TenantLock};
+use crate::event::{EventKind, FsEventLog, RunLink, TailRead, TenantLock};
 use crate::evidence::EvidenceContent;
 use crate::gate::GateCommand;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
+use crate::job::editor::StoredVersion;
 use crate::job::{CamEngine, JobCommand};
 use crate::ledger::{LedgerCommand, LedgerEvent, RunMeasureEvents};
 use crate::lots::UnitCommand;
@@ -332,7 +333,71 @@ impl Command {
     }
 
     fn records_shop_bindings(&self) -> bool {
-        matches!(self, Self::CheckDfm { .. } | Self::RequestQuote { .. })
+        matches!(
+            self,
+            Self::CheckDfm { .. }
+                | Self::RequestQuote { .. }
+                | Self::Product(
+                    ProductCommand::Gate(GateCommand::Pass { .. })
+                        | ProductCommand::Verify(VerificationCommand::RunChecks { .. })
+                )
+        )
+    }
+
+    fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::SummarizeGeometry { .. }
+                | Self::GetQuote { .. }
+                | Self::CompareQuotes { .. }
+                | Self::GetCapabilities
+                | Self::Tooling(
+                    ToolingCommand::CuttingData { .. }
+                        | ToolingCommand::Show { .. }
+                        | ToolingCommand::Find { .. }
+                        | ToolingCommand::CheckJob { .. }
+                        | ToolingCommand::Overview
+                )
+                | Self::Job(
+                    JobCommand::List
+                        | JobCommand::Show { .. }
+                        | JobCommand::ShowResult { .. }
+                        | JobCommand::SetupSheet { .. }
+                        | JobCommand::Gate { .. }
+                        | JobCommand::ShopRecords
+                        | JobCommand::Draft { .. }
+                        | JobCommand::DraftFrom { .. }
+                        | JobCommand::SetupForm { .. }
+                        | JobCommand::MaterialForm { .. }
+                )
+                | Self::Product(
+                    ProductCommand::Bom { .. }
+                        | ProductCommand::WhereUsed { .. }
+                        | ProductCommand::Impact { .. }
+                        | ProductCommand::Export { .. }
+                        | ProductCommand::Build(
+                            BuildCommand::AsBuilt { .. }
+                                | BuildCommand::DraftProcedure { .. }
+                                | BuildCommand::Units(UnitCommand::WhereLot { .. })
+                        )
+                        | ProductCommand::Verify(
+                            VerificationCommand::Matrix { .. }
+                                | VerificationCommand::ListAssumptions { .. }
+                        )
+                        | ProductCommand::Design(DesignCommand::Show { .. })
+                        | ProductCommand::Assembly(AssemblyCommand::Show { .. })
+                        | ProductCommand::Study(StudyCommand::Show { .. })
+                        | ProductCommand::Gate(
+                            GateCommand::Check { .. } | GateCommand::Show { .. }
+                        )
+                        | ProductCommand::Autonomy(AutonomyCommand::Show)
+                        | ProductCommand::Sourcing(
+                            SourcingCommand::ShowOffer { .. }
+                                | SourcingCommand::ListOffers { .. }
+                                | SourcingCommand::RollUp { .. }
+                        )
+                )
+        )
     }
 
     fn reads_shop(&self) -> bool {
@@ -386,6 +451,89 @@ mod tests {
             assert!(Command::is_known_kind(kind));
             assert!(seen.insert(kind), "duplicate command kind {kind}");
         }
+    }
+
+    #[test]
+    fn apply_kind_advances_seq_and_hub_tails_incrementally_across_instances() {
+        use crate::event::EventKind;
+        use crate::ids::{ActorId, PartId, TenantId};
+        use crate::state::TenantState;
+
+        let mut state = TenantState::default();
+        let actor = ActorId::parse("tester").unwrap();
+        let kind = EventKind::PartCreated {
+            part: PartId::parse("p1").unwrap(),
+            name: "Part 1".to_owned(),
+        };
+        state.apply_kind(&kind, &actor, 100).unwrap();
+        assert_eq!(state.seq, 1);
+        state
+            .apply_kind(
+                &EventKind::PartCreated {
+                    part: PartId::parse("p2").unwrap(),
+                    name: "Part 2".to_owned(),
+                },
+                &actor,
+                200,
+            )
+            .unwrap();
+        assert_eq!(state.seq, 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub_a = super::Hub::open(dir.path());
+        let hub_b = super::Hub::open(dir.path());
+        let tenant = TenantId::parse("acme").unwrap();
+        let ctx = super::Context {
+            tenant: tenant.clone(),
+            actor,
+            role: super::Role::Staff,
+            run: None,
+        };
+        assert!(
+            hub_a
+                .execute(
+                    &ctx,
+                    Command::CreatePart {
+                        part: PartId::parse("p1").unwrap(),
+                        name: "One".to_owned(),
+                    }
+                )
+                .ok
+        );
+        assert_eq!(hub_b.state(&tenant).unwrap().seq, 1);
+
+        let add = hub_a.execute(
+            &ctx,
+            Command::AddArtifact {
+                bytes: b"hello".to_vec(),
+                media_type: "text/plain".to_owned(),
+                name: Some("a.txt".to_owned()),
+            },
+        );
+        assert!(add.ok);
+        let digest = add.artifacts[0].clone();
+        // hub_b catches up incrementally via TailRead::Delta and reads artifact without cloning state.
+        assert_eq!(hub_b.artifact(&tenant, &digest).unwrap(), b"hello");
+        assert_eq!(hub_b.state(&tenant).unwrap().seq, 2);
+    }
+
+    #[test]
+    fn gate_pass_and_verification_check_record_shop_bindings() {
+        use crate::gate::{GateCommand, Level};
+        use crate::ids::Digest;
+        use crate::product::ProductCommand;
+        use crate::verification::VerificationCommand;
+
+        let pass = Command::Product(ProductCommand::Gate(GateCommand::Pass {
+            revision: Digest::zero(),
+            level: Level::Concept,
+        }));
+        assert!(pass.records_shop_bindings());
+
+        let check = Command::Product(ProductCommand::Verify(VerificationCommand::RunChecks {
+            revision: Digest::zero(),
+        }));
+        assert!(check.records_shop_bindings());
     }
 }
 
@@ -482,6 +630,12 @@ impl Clock for SystemClock {
     }
 }
 
+struct CachedTenant {
+    state: TenantState,
+    committed_len: u64,
+    head_digest: Digest,
+}
+
 pub struct Hub {
     artifacts: Box<dyn ArtifactStore>,
     log: FsEventLog,
@@ -493,7 +647,9 @@ pub struct Hub {
     manifest_check: Option<Box<dyn crate::job::editor::ManifestCheck>>,
     shop: Option<TenantId>,
     /// Each tenant's cached state behind its own lock, so a stalled tenant holds up no other.
-    states: Mutex<HashMap<TenantId, Arc<Mutex<Option<TenantState>>>>>,
+    states: Mutex<HashMap<TenantId, Arc<Mutex<Option<CachedTenant>>>>>,
+    /// Parsed job-file cache keyed by immutable `(tenant, version_digest)`.
+    job_versions: Mutex<HashMap<(TenantId, Digest), Arc<StoredVersion>>>,
 }
 
 impl Hub {
@@ -514,6 +670,7 @@ impl Hub {
             manifest_check: None,
             shop: None,
             states: Mutex::new(HashMap::new()),
+            job_versions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -633,7 +790,14 @@ impl Hub {
 
     /// Reads a stored artifact that this tenant has recorded.
     pub fn artifact(&self, tenant: &TenantId, digest: &Digest) -> Result<Vec<u8>> {
-        if !self.state(tenant)?.artifacts.contains_key(digest) {
+        let present = {
+            let slot = self.slot(tenant)?;
+            let mut cached = Self::lock(&slot)?;
+            self.loaded(&mut cached, tenant)?
+                .artifacts
+                .contains_key(digest)
+        };
+        if !present {
             return Err(Error::not_found("artifact", digest));
         }
         self.artifacts.get(tenant, digest)
@@ -642,9 +806,14 @@ impl Hub {
     /// Rebuilds the tenant's state from the log on disk and checks that every
     /// recorded artifact is present and undamaged. Returns the rebuilt state.
     pub fn verify(&self, tenant: &TenantId) -> Result<TenantState> {
+        {
+            let mut versions = Self::lock(&self.job_versions)?;
+            versions.retain(|(t, _), _| t != tenant);
+        }
         let slot = self.slot(tenant)?;
         let mut cached = Self::lock(&slot)?;
-        let rebuilt = TenantState::replay(&self.log.read(tenant)?)?;
+        let (events, committed_len, head_digest) = self.log.read_committed_with_offset(tenant)?;
+        let rebuilt = TenantState::replay(&events)?;
         for (digest, info) in &rebuilt.artifacts {
             let size = self.artifacts.verify(tenant, digest)?;
             if size != info.size {
@@ -662,7 +831,11 @@ impl Hub {
         for release in &rebuilt.jobs.releases {
             self.rederive_job_release(tenant, &rebuilt, release)?;
         }
-        *cached = Some(rebuilt.clone());
+        *cached = Some(CachedTenant {
+            state: rebuilt.clone(),
+            committed_len,
+            head_digest,
+        });
         Ok(rebuilt)
     }
 
@@ -673,23 +846,67 @@ impl Hub {
     }
 
     /// The tenant's cache slot. The hub-wide map is held only to find it.
-    fn slot(&self, tenant: &TenantId) -> Result<Arc<Mutex<Option<TenantState>>>> {
+    fn slot(&self, tenant: &TenantId) -> Result<Arc<Mutex<Option<CachedTenant>>>> {
         let mut states = Self::lock(&self.states)?;
         Ok(Arc::clone(states.entry(tenant.clone()).or_default()))
     }
 
     fn loaded<'a>(
         &self,
-        cached: &'a mut Option<TenantState>,
+        cached: &'a mut Option<CachedTenant>,
         tenant: &TenantId,
     ) -> Result<&'a mut TenantState> {
-        // Another process may have committed since this state was read.
-        let committed = self.log.committed_seq(tenant)?.unwrap_or(0);
-        if cached.as_ref().is_none_or(|state| state.seq != committed) {
-            *cached = Some(TenantState::replay(&self.log.read(tenant)?)?);
+        // Another process may have committed since this state was read; tail only
+        // the newly appended bytes when the hash chain continues cleanly.
+        match cached {
+            Some(entry) => match self.log.read_tail_since(
+                tenant,
+                entry.state.seq,
+                &entry.head_digest,
+                entry.committed_len,
+            )? {
+                TailRead::UpToDate => {}
+                TailRead::Delta {
+                    events,
+                    committed_len,
+                    head_digest,
+                } => {
+                    for event in &events {
+                        if let Err(error) = entry.state.apply(event) {
+                            *cached = None;
+                            return Err(error);
+                        }
+                    }
+                    entry.committed_len = committed_len;
+                    entry.head_digest = head_digest;
+                }
+                TailRead::Full {
+                    events,
+                    committed_len,
+                    head_digest,
+                } => {
+                    let state = TenantState::replay(&events)?;
+                    *entry = CachedTenant {
+                        state,
+                        committed_len,
+                        head_digest,
+                    };
+                }
+            },
+            None => {
+                let (events, committed_len, head_digest) =
+                    self.log.read_committed_with_offset(tenant)?;
+                let state = TenantState::replay(&events)?;
+                *cached = Some(CachedTenant {
+                    state,
+                    committed_len,
+                    head_digest,
+                });
+            }
         }
         cached
             .as_mut()
+            .map(|entry| &mut entry.state)
             .ok_or_else(|| Error::not_found("tenant", tenant))
     }
 
@@ -698,19 +915,23 @@ impl Hub {
         match command {
             Command::Job(JobCommand::Run { job, version }) => {
                 self.run_job_engine(context, via_gateway, |cam, state| {
-                    self.job_run(context, cam, state, job, version)
+                    self.job_run(context, cam, state, job, version, via_gateway)
                 })
             }
             Command::Job(JobCommand::Recheck { result }) => {
                 self.run_job_engine(context, via_gateway, |cam, state| {
-                    self.job_recheck(context, cam, &state, result)
+                    self.job_recheck(context, cam, &state, result, via_gateway)
                 })
             }
             // Export takes the locks before it plans: see job_export.
             Command::Job(JobCommand::Export { result }) => {
-                self.run_job_engine(context, via_gateway, |cam, _| {
-                    self.job_export(context, cam, result, via_gateway)
-                })
+                if context.role != Role::Staff {
+                    return Ok(job_commands::staff_only());
+                }
+                let Some(cam) = self.cam() else {
+                    return Ok(job_commands::no_engine());
+                };
+                self.job_export(context, cam, result, via_gateway)
             }
             command => self.run_planned(context, command, via_gateway),
         }
@@ -732,6 +953,17 @@ impl Hub {
             .filter(|shop| *shop != &context.tenant)
             .map(|shop| self.state(shop))
             .transpose()?;
+        if command.is_read_only() {
+            let slot = self.slot(&context.tenant)?;
+            let mut cached = Self::lock(&slot)?;
+            let state = self.loaded(&mut cached, &context.tenant)?;
+            let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
+            let at_ms = self.clock.now_ms();
+            let plan = self.plan(context, state, shop, command.clone(), at_ms, via_gateway)?;
+            if plan.kinds.is_empty() && plan.store.is_empty() {
+                return Ok(plan.result);
+            }
+        }
         // The tenant's file lock comes first and is held through commit; only this
         // tenant's cache is locked after it, so other tenants never wait on it.
         let writer = self.log.lock_tenant(&context.tenant)?;
@@ -883,18 +1115,18 @@ impl Hub {
 
     fn commit_plan(
         &self,
-        cached: &mut Option<TenantState>,
+        cached: &mut Option<CachedTenant>,
         context: &Context,
         writer: &TenantLock,
         at_ms: u64,
         plan: Plan,
     ) -> Result<ToolResult> {
-        let state = cached
+        let entry = cached
             .as_mut()
             .ok_or_else(|| Error::not_found("tenant", &context.tenant))?;
         // Every event must pass against the state the earlier ones leave
         // behind, before anything is written.
-        let mut trial = state.clone();
+        let mut trial = entry.state.clone();
         for kind in &plan.kinds {
             TenantState::check_limits(kind)?;
             trial.apply_entry(
@@ -905,38 +1137,46 @@ impl Hub {
                 trial.seq + 1,
             )?;
         }
+        let mut just_stored = HashSet::with_capacity(plan.store.len());
         for bytes in &plan.store {
-            self.artifacts.put(&context.tenant, bytes)?;
+            let digest = self.artifacts.put(&context.tenant, bytes)?;
+            just_stored.insert(digest);
         }
+        let verify_existing = |artifact: &Digest| -> Result<()> {
+            if !just_stored.contains(artifact) {
+                self.artifacts.verify(&context.tenant, artifact)?;
+            }
+            Ok(())
+        };
         for kind in &plan.kinds {
             if let EventKind::RevisionCreated { content, .. } = kind {
                 // A revision may only name files that can still be read intact.
                 for artifact in content.artifacts.values() {
-                    self.artifacts.verify(&context.tenant, artifact)?;
+                    verify_existing(artifact)?;
                 }
             }
             if let EventKind::Research { record } = kind {
                 // Evidence must still be readable intact when a trial relies on it.
                 for artifact in record.evidence() {
-                    self.artifacts.verify(&context.tenant, artifact)?;
+                    verify_existing(artifact)?;
                 }
             }
             if let EventKind::Tooling { record } = kind {
                 // A measurement's evidence must still be readable intact.
                 if let Some(artifact) = record.evidence() {
-                    self.artifacts.verify(&context.tenant, artifact)?;
+                    verify_existing(artifact)?;
                 }
             }
             if let EventKind::Job { record } = kind {
                 // A job record may only name files that can still be read intact.
                 for artifact in record.artifacts() {
-                    self.artifacts.verify(&context.tenant, artifact)?;
+                    verify_existing(artifact)?;
                 }
             }
             if let EventKind::Product { record } = kind {
                 // A line may only name a file that can still be read intact.
                 for artifact in record.artifacts() {
-                    self.artifacts.verify(&context.tenant, artifact)?;
+                    verify_existing(artifact)?;
                 }
             }
             if let EventKind::Ledger {
@@ -944,7 +1184,7 @@ impl Hub {
             } = kind
             {
                 for input in environment.inputs.values() {
-                    self.artifacts.verify(&context.tenant, input)?;
+                    verify_existing(input)?;
                 }
             }
         }
@@ -953,20 +1193,25 @@ impl Hub {
             writer,
             &context.actor,
             at_ms,
-            Some(state.seq),
+            Some(entry.state.seq),
             context.run.as_ref(),
             plan.kinds,
         );
-        let events = match appended {
-            Ok(events) => events,
+        let (events, committed_len) = match appended {
+            Ok(outcome) => outcome,
             Err(error) => {
                 // The entries may or may not be on disk, so reload before the next command.
                 *cached = None;
                 return Err(error);
             }
         };
+        // `trial` already validated and applied the exact sequence of events that were appended.
+        if let Some(last) = events.last() {
+            entry.head_digest = last.digest.clone();
+            entry.committed_len = committed_len;
+        }
+        entry.state = trial;
         for event in events {
-            state.apply(&event)?;
             result = result
                 .meta("event_seq", event.body.seq)
                 .meta("event_digest", event.digest.as_str());
@@ -1314,10 +1559,12 @@ impl Hub {
                 self.plan_options(context, state, shop, revision)?
             }
             Command::RequestQuote { revision, quantity } => {
-                self.plan_quote(context, state, shop, revision, quantity)?
+                self.plan_quote(context, state, shop, revision, quantity, now_ms)?
             }
-            Command::GetQuote { quote } => self.plan_get_quote(state, shop, &quote)?,
-            Command::CompareQuotes { a, b } => self.plan_compare_quotes(state, shop, &a, &b)?,
+            Command::GetQuote { quote } => self.plan_get_quote(state, shop, &quote, now_ms)?,
+            Command::CompareQuotes { a, b } => {
+                self.plan_compare_quotes(state, shop, &a, &b, now_ms)?
+            }
             Command::GetCapabilities => self.plan_capabilities(shop)?,
             Command::Job(command) => {
                 if context.role != Role::Staff {

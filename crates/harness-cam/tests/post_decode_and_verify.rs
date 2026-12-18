@@ -302,6 +302,27 @@ fn independent_decoder_rejects_unsafe_modal_states_and_catches_coordinate_tamper
         decode_program(&compiled, &nested_comment),
         Err(DecodeError::Syntax { .. })
     ));
+    // CRLF line ends decode as LF ones do, but a bare CR is refused, also
+    // when it is the last byte of the file.
+    let crlf = posted.text.replace('\n', "\r\n");
+    assert_eq!(
+        decode_program(&compiled, &crlf).unwrap().segments,
+        decode_program(&compiled, &posted.text).unwrap().segments
+    );
+    for bare in [
+        format!("{}\r", posted.text),
+        format!("{}\r", posted.text.trim_end_matches('\n')),
+        format!("{}\r", crlf.trim_end_matches("\r\n")),
+    ] {
+        assert!(
+            matches!(
+                decode_program(&compiled, &bare),
+                Err(DecodeError::Syntax { .. })
+            ),
+            "{:?}",
+            bare.get(bare.len().saturating_sub(8)..)
+        );
+    }
     let no_end = posted.text.replace("M30", "(removed end)");
     assert!(matches!(
         decode_program(&compiled, &no_end),
@@ -399,5 +420,47 @@ N130 M30\n\
     assert_eq!(
         decoded.segments[0].moves[2].end_part_tip_mm,
         Vec3(0.0, 0.0, 35.0)
+    );
+}
+
+#[test]
+fn round_bar_tolerance_floor_uses_oriented_axis_envelope() {
+    use harness_cam::{
+        compute_tolerance_floor, StockBlankShape, StockDeclaration, TargetDeclaration,
+    };
+    use harness_kinematics::stock::CylinderExtent;
+
+    let mut manifest = sample_facing_manifest();
+    manifest.stock = StockDeclaration {
+        record_id: "bar-x".into(),
+        shape: StockBlankShape::RoundBar {
+            origin_mm: Vec3(0.0, 0.0, 0.0),
+            axis: Vec3(1.0, 0.0, 0.0),
+            inner: CylinderExtent {
+                min_axial_mm: 0.0,
+                max_axial_mm: 200.0,
+                radius_mm: 9.5,
+            },
+            outer: CylinderExtent {
+                min_axial_mm: 0.0,
+                max_axial_mm: 200.0,
+                radius_mm: 10.0,
+            },
+        },
+        divisions: [10, 10, 100],
+        refinement: None,
+    };
+    manifest.target = TargetDeclaration {
+        inner: [Vec3(5.0, -5.0, -5.0), Vec3(195.0, 5.0, 5.0)],
+        outer: [Vec3(1.0, -9.0, -9.0), Vec3(199.0, 9.0, 9.0)],
+        check_leftover: false,
+    };
+    let compiled = manifest.compile().unwrap();
+    let floor = compute_tolerance_floor(&compiled);
+    // True X-axis cell edge is 200 / 10 = 20.0 mm (not 2.0 mm from hardcoded Z-axis).
+    assert!(
+        (floor.max_stock_cell_edge_mm - 20.0).abs() < 1e-6,
+        "expected ~20.0 mm max cell edge for X-aligned bar, got {}",
+        floor.max_stock_cell_edge_mm
     );
 }

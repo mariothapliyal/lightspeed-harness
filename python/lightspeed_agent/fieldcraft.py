@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from ._common import file_digest, read_bounded as _read_bounded
 from .hub import Hub, HubError, Refused
 from .research import Evidence, ExperimentRunner, RunnerError, TrialOutput
 
@@ -30,6 +31,7 @@ FIELDCRAFT_VERSION = "0.9.0"
 FIELDCRAFT_SHA256 = "28abc112ab2ac3085c19a60e9dfe16f9a5a3f360f093787e06eda5a595e00b30"
 PROTOCOL_VERSION = "2025-06-18"
 MAX_REPLY_BYTES = 16 * 1024 * 1024
+MAX_STEP_BYTES = 64 * 1024 * 1024
 MAX_STDERR_BYTES = 8 * 1024
 MAX_DOFS = 500_000
 DEFAULT_TIMEOUT_S = 120.0
@@ -55,14 +57,6 @@ class TimedOut(FieldCraftError):
     """FieldCraft did not answer within the timeout, and was stopped."""
 
 
-def file_digest(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        for block in iter(lambda: file.read(128 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 class Worker:
     """One `fieldcraft-cli mcp` session confined to `work`, with no network and a timeout per call."""
 
@@ -86,8 +80,10 @@ class Worker:
                            "XDG_DATA_HOME": str(work / "data"), "PATH": os.defpath},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        threading.Thread(target=self._read, daemon=True).start()
-        threading.Thread(target=self._read_stderr, daemon=True).start()
+        self._stdout_thread = threading.Thread(target=self._read, daemon=True)
+        self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
         try:
             self._request("initialize", {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
                                          "clientInfo": {"name": "lightspeed-harness", "version": "0"}})
@@ -108,14 +104,23 @@ class Worker:
         self._process.wait()
         for pipe in (self._process.stdin, self._process.stdout, self._process.stderr):
             if pipe:
-                pipe.close()
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        for thread in (self._stdout_thread, self._stderr_thread):
+            if thread.is_alive():
+                thread.join(timeout=1.0)
 
     def _read(self) -> None:
         stdout = self._process.stdout
         if stdout is None:
             return
         while True:
-            line = stdout.readline(MAX_REPLY_BYTES + 1)
+            try:
+                line = stdout.readline(MAX_REPLY_BYTES + 1)
+            except ValueError:
+                line = b""
             self._lines.put(line)
             if not line:
                 return
@@ -125,13 +130,16 @@ class Worker:
         if stderr is None:
             return
         while True:
-            chunk = stderr.read(4096)
+            try:
+                chunk = stderr.read(4096)
+            except ValueError:
+                return
             if not chunk:
                 return
             with self._stderr_lock:
-                remaining = MAX_STDERR_BYTES - len(self._stderr_buf)
-                if remaining > 0:
-                    self._stderr_buf.extend(chunk[:remaining])
+                self._stderr_buf.extend(chunk)
+                if len(self._stderr_buf) > MAX_STDERR_BYTES:
+                    del self._stderr_buf[:-MAX_STDERR_BYTES]
 
     def _stderr_snippet(self) -> str:
         with self._stderr_lock:
@@ -742,7 +750,7 @@ def record_structure(hub: Hub, binary: Path, product_revision: str, spec: BlockS
     The hub decides from the stored report; an unconverged mesh is recorded and decides nothing.
     """
     scratch = hub.scratch()
-    checked = (known_answers or (lambda: oracle(binary, sha256=sha256, scratch=scratch)))()
+    checked = (known_answers or (lambda: oracle(binary, sha256=sha256, timeout_s=timeout_s, scratch=scratch)))()
     if checked.get("passed") is not True:
         failing = [case["case"] for case in checked.get("cases", ()) if not case.get("passed")]
         raise FieldCraftError(f"the known-answer checks failed ({', '.join(failing)}); nothing was recorded")
@@ -806,10 +814,13 @@ def thin_sections(report: Any) -> list[dict]:
         centre, normal = section.get("centre_mm"), section.get("normal")
         if not (isinstance(centre, list) and len(centre) == 3 and isinstance(normal, list) and len(normal) == 3):
             raise FieldCraftError("a thin section has a centre_mm and a normal, each [x, y, z]")
+        norm_vec = [_finite("normal", c) for c in normal]
+        if math.hypot(*norm_vec) == 0.0:
+            raise FieldCraftError("a thin section normal must be non-zero")
         parsed.append({"id": _text("section id", section.get("id")), "kind": _text("section kind", section.get("kind")),
                        "thickness_mm": _finite("thickness_mm", section.get("thickness_mm"), positive=True),
                        "centre_mm": [_finite("centre_mm", c) for c in centre],
-                       "normal": [_finite("normal", c) for c in normal], **extent(section)})
+                       "normal": norm_vec, **extent(section)})
     return sorted(parsed, key=lambda section: (section["thickness_mm"], section["id"]))
 
 
@@ -944,9 +955,31 @@ def unplaced_faces(body: Any, faces: list[dict], centre: Any) -> dict[str, tuple
     edge's length and the points on it, from which `round_faces` finds the circle the face is bounded by."""
     placed = {face["face"] for face in faces}
     corners: dict[str, list[list[float]]] = {}
-    for vertex in body.get("vertices", []):
-        for face in vertex["name"].split("~")[0].split("|"):
-            corners.setdefault(face, []).append([number(c) for c in vertex["point"]])
+    # Pre-index vertices by face and edges by adjacent face pair in O(V + E).
+    vertex_points: list[list[float]] = []
+    face_vertex_ids: dict[str, list[int]] = {}
+    for vid, vertex in enumerate(body.get("vertices", [])):
+        pt = [number(c) for c in vertex["point"]]
+        vertex_points.append(pt)
+        v_faces = vertex["name"].split("~")[0].split("|")
+        seen_in_v: set[str] = set()
+        for face in v_faces:
+            corners.setdefault(face, []).append(pt)
+            if face not in seen_in_v:
+                seen_in_v.add(face)
+                face_vertex_ids.setdefault(face, []).append(vid)
+    face_vertex_sets: dict[str, set[int]] = {f: set(ids) for f, ids in face_vertex_ids.items()}
+    # An edge's length is read only when it is used, as a rim of an unplaced
+    # face, so a bad length on an unrelated edge does not stop the search.
+    edges_by_face: dict[str, list[tuple[str, Any]]] = {}
+    for edge in body.get("edges", []):
+        pair = str(edge.get("name", "")).split("~")[0].split("|")
+        if len(pair) != 2:
+            continue
+        a, b = pair
+        edges_by_face.setdefault(a, []).append((b, edge))
+        if a != b:
+            edges_by_face.setdefault(b, []).append((a, edge))
     replies: dict[str, Any] = {}
 
     def centre_of(face: str) -> Any:
@@ -962,15 +995,15 @@ def unplaced_faces(body: Any, faces: list[dict], centre: Any) -> dict[str, tuple
         if not (isinstance(reply, dict) and reply.get("from") == "centroid"):
             continue
         rims = []
-        for edge in body.get("edges", []):
-            pair = str(edge.get("name", "")).split("~")[0].split("|")
-            if len(pair) != 2 or face not in pair:
-                continue
-            wall = pair[1 - pair.index(face)]
+        f_vids = face_vertex_ids.get(face, ())
+        for wall, edge in edges_by_face.get(face, ()):
             axis = centre_of(wall)
             if isinstance(axis, dict) and axis.get("from") == "circle":
-                on = [[number(c) for c in vertex["point"]] for vertex in body.get("vertices", [])
-                      if set(pair) <= set(vertex["name"].split("~")[0].split("|"))]
+                wall_vset = face_vertex_sets.get(wall)
+                if wall_vset:
+                    on = [vertex_points[vid] for vid in f_vids if vid in wall_vset]
+                else:
+                    on = []
                 rims.append(([number(c) for c in axis.get("point", [])], number(edge["length"]), on))
         unplaced[face] = (points, [number(c) for c in reply.get("point", [])], rims)
     return unplaced
@@ -1110,11 +1143,12 @@ def _dfm_session_once(binary: Path, step: Path, section: dict, material: Materia
                       contact_mm: float, *, sha256: str, timeout_s: float, scratch: str | None,
                       use_patch: bool) -> dict:
     """One section on one mesh: the part held on its base, a patch (or whole face) of the section pushed."""
+    step_bytes = _read_bounded(step, MAX_STEP_BYTES, "the STEP file", error_cls=FieldCraftError)
     with tempfile.TemporaryDirectory(prefix=".lsh-fea-", dir=scratch) as directory, \
             Worker(binary, Path(directory), sha256=sha256, timeout_s=timeout_s) as worker:
         worker.require(*DFM_COMMANDS)
         part = Path(directory) / "part.step"
-        part.write_bytes(step.read_bytes())
+        part.write_bytes(step_bytes)
         worker.execute("geometry.open", {"path": str(part), "model": "new"})
         bodies = worker.execute("geometry.bodies", {})
         if not isinstance(bodies, list) or len(bodies) != 1 or not isinstance(bodies[0], dict):

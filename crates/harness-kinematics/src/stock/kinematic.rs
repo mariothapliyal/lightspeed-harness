@@ -30,6 +30,42 @@ pub(super) struct JointMotion<'a> {
 }
 
 impl JointMotion<'_> {
+    pub(super) fn is_stationary(&self) -> bool {
+        self.start.linear_mm == self.end.linear_mm && self.start.rotary_deg == self.end.rotary_deg
+    }
+
+    pub(super) fn has_rotary_motion(&self) -> bool {
+        self.start.rotary_deg != self.end.rotary_deg
+    }
+
+    /// Whether frames `a` and `b` move relative to each other during this move.
+    pub(super) fn relative_motion_between(&self, a: BodyFrame, b: BodyFrame) -> bool {
+        if a == b {
+            return false;
+        }
+        let profile = self.machine.profile();
+        let side_a = linear_side(a);
+        let side_b = linear_side(b);
+        if side_a != side_b {
+            for (i, joint) in profile.linear.iter().enumerate() {
+                let side = Some(joint.side);
+                if (side_a == side || side_b == side)
+                    && self.start.linear_mm[i] != self.end.linear_mm[i]
+                {
+                    return true;
+                }
+            }
+        }
+        for (i, joint) in profile.rotary.iter().enumerate() {
+            if includes(a, i, joint.side) != includes(b, i, joint.side)
+                && self.start.rotary_deg[i] != self.end.rotary_deg[i]
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn at(&self, t: I) -> Placement {
         self.tool_at(BodyFrame::Part, t)
     }
@@ -79,7 +115,7 @@ impl JointMotion<'_> {
             );
             let pivot = vector(joint.pivot_mm);
             let offset = sub(tip, pivot);
-            let rotation = Rotation::new(vector(joint.direction), interpolate(a, b, t));
+            let rotation = RotationWithDeriv::new(vector(joint.direction), interpolate(a, b, t));
             let omega = I::sum_points(b, -a) * radians_per_degree();
             let velocity = add(
                 rotation.apply(velocity),
@@ -118,12 +154,24 @@ impl JointMotion<'_> {
             return Placement::from_control_point(point, axis, self.tool);
         }
         let (point, axis) = self.control_on_head(t, None);
-        let point = self.translate_between(point, Some(Side::Head), linear_side(frame), t);
-        Placement::from_control_point(
-            self.undo_rotaries(point, frame, BodyFrame::Machine, t, false),
-            self.undo_rotaries(axis, frame, BodyFrame::Machine, t, true),
-            self.tool,
-        )
+        let mut point = self.translate_between(point, Some(Side::Head), linear_side(frame), t);
+        let mut axis = axis;
+        for (i, joint) in self.machine.profile().rotary.iter().enumerate() {
+            if includes(frame, i, joint.side) && !includes(BodyFrame::Machine, i, joint.side) {
+                let angle = interpolate(-self.start.rotary_deg[i], -self.end.rotary_deg[i], t);
+                let rotation = Rotation::new(vector(joint.direction), angle);
+                let pivot = vector(joint.pivot_mm);
+                point = add(pivot, rotation.apply(sub(point, pivot)));
+                axis = rotation.apply(axis);
+            }
+        }
+        if frame == BodyFrame::Part {
+            let basis = self.part_basis();
+            point = sub(point, vector(self.frame.origin_mm));
+            point = basis.map(|[x, y, z]| point[0] * x + point[1] * y + point[2] * z);
+            axis = basis.map(|[x, y, z]| axis[0] * x + axis[1] * y + axis[2] * z);
+        }
+        Placement::from_control_point(point, axis, self.tool)
     }
 
     fn control_on_head(&self, t: I, skip_through_head: Option<usize>) -> (Vector, Vector) {
@@ -159,6 +207,74 @@ impl JointMotion<'_> {
         let p = self.apply_rotaries(p, from, to, t);
         let p = self.translate_between(p, linear_side(from), linear_side(to), t);
         self.undo_rotaries(p, to, from, t, false)
+    }
+
+    /// Precomputes every rotation matrix, translation, and basis needed to map
+    /// points from `from` to `to` at `t`, avoiding repeated trig evaluations
+    /// across voxel loops while preserving identical interval enclosures.
+    pub(super) fn prepare_transform(
+        &self,
+        from: BodyFrame,
+        to: BodyFrame,
+        t: I,
+    ) -> PreparedTransform {
+        if from == to {
+            return PreparedTransform::identity();
+        }
+        let profile = self.machine.profile();
+        let from_part =
+            (from == BodyFrame::Part).then(|| (vector(self.frame.origin_mm), self.part_basis()));
+        let mut apply_rots = Vec::new();
+        for (i, joint) in profile.rotary.iter().enumerate().rev() {
+            if includes(from, i, joint.side) && !includes(to, i, joint.side) {
+                let angle = interpolate(self.start.rotary_deg[i], self.end.rotary_deg[i], t);
+                apply_rots.push((
+                    vector(joint.pivot_mm),
+                    Rotation::new(vector(joint.direction), angle),
+                ));
+            }
+        }
+        let mut translation = [I::point(0.0); 3];
+        let from_side = linear_side(from);
+        let to_side = linear_side(to);
+        if from_side != to_side {
+            for (i, joint) in profile.linear.iter().enumerate() {
+                let side = Some(joint.side);
+                let sign = if from_side == side {
+                    1.0
+                } else if to_side == side {
+                    -1.0
+                } else {
+                    continue;
+                };
+                let start = self.start.linear_mm[i] * sign;
+                let end = self.end.linear_mm[i] * sign;
+                translation = add(
+                    translation,
+                    scale(vector(joint.direction), interpolate(start, end, t)),
+                );
+            }
+        }
+        let mut undo_rots = Vec::new();
+        for (i, joint) in profile.rotary.iter().enumerate() {
+            if includes(to, i, joint.side) && !includes(from, i, joint.side) {
+                let angle = interpolate(-self.start.rotary_deg[i], -self.end.rotary_deg[i], t);
+                undo_rots.push((
+                    vector(joint.pivot_mm),
+                    Rotation::new(vector(joint.direction), angle),
+                ));
+            }
+        }
+        let to_part =
+            (to == BodyFrame::Part).then(|| (vector(self.frame.origin_mm), self.part_basis()));
+        PreparedTransform {
+            is_identity: false,
+            from_part,
+            apply_rots,
+            translation,
+            undo_rots,
+            to_part,
+        }
     }
 
     fn apply_rotaries(&self, mut p: Vector, frame: BodyFrame, other: BodyFrame, t: I) -> Vector {
@@ -257,6 +373,57 @@ impl JointMotion<'_> {
     }
 }
 
+pub(super) struct PreparedTransform {
+    is_identity: bool,
+    from_part: Option<(Vector, [Vector; 3])>,
+    apply_rots: Vec<(Vector, Rotation)>,
+    translation: Vector,
+    undo_rots: Vec<(Vector, Rotation)>,
+    to_part: Option<(Vector, [Vector; 3])>,
+}
+
+impl PreparedTransform {
+    fn identity() -> Self {
+        Self {
+            is_identity: true,
+            from_part: None,
+            apply_rots: Vec::new(),
+            translation: [I::point(0.0); 3],
+            undo_rots: Vec::new(),
+            to_part: None,
+        }
+    }
+
+    pub(super) fn apply(&self, mut p: Vector) -> Vector {
+        if self.is_identity {
+            return p;
+        }
+        if let Some((origin, basis)) = self.from_part {
+            p = add(
+                origin,
+                basis
+                    .into_iter()
+                    .zip(p)
+                    .fold([I::point(0.0); 3], |sum, (axis, value)| {
+                        add(sum, scale(axis, value))
+                    }),
+            );
+        }
+        for (pivot, rot) in &self.apply_rots {
+            p = add(*pivot, rot.apply(sub(p, *pivot)));
+        }
+        p = add(p, self.translation);
+        for (pivot, rot) in &self.undo_rots {
+            p = add(*pivot, rot.apply(sub(p, *pivot)));
+        }
+        if let Some((origin, basis)) = self.to_part {
+            p = sub(p, origin);
+            p = basis.map(|[x, y, z]| p[0] * x + p[1] * y + p[2] * z);
+        }
+        p
+    }
+}
+
 fn includes(frame: BodyFrame, index: usize, side: Side) -> bool {
     match (frame, side) {
         (BodyFrame::Part, Side::Table) => true,
@@ -285,14 +452,51 @@ fn interpolate(a: f64, b: f64, t: I) -> I {
     }
 }
 
-/// Interval rotation matrix and its angular derivative, avoiding Rodrigues
-/// vector-dependency bloat by referencing each component of `v` once.
+/// Interval rotation matrix avoiding Rodrigues vector-dependency bloat by
+/// referencing each component of `v` once.
 struct Rotation {
+    matrix: [[I; 3]; 3],
+}
+
+impl Rotation {
+    fn new(direction: Vector, angle_deg: I) -> Self {
+        let (sin, cos) = sin_cos(angle_deg);
+        let k = if cos == I::point(1.0) {
+            I::point(0.0)
+        } else {
+            I::point(1.0) - cos
+        };
+        let [a, b, c] = direction;
+        let aa = a.square();
+        let bb = b.square();
+        let cc = c.square();
+        let one_minus_aa = (I::point(1.0) - aa).clamp(0.0, 1.0);
+        let one_minus_bb = (I::point(1.0) - bb).clamp(0.0, 1.0);
+        let one_minus_cc = (I::point(1.0) - cc).clamp(0.0, 1.0);
+        let ab = a * b;
+        let ac = a * c;
+        let bc = b * c;
+        let matrix = [
+            [aa + one_minus_aa * cos, ab * k - c * sin, ac * k + b * sin],
+            [ab * k + c * sin, bb + one_minus_bb * cos, bc * k - a * sin],
+            [ac * k - b * sin, bc * k + a * sin, cc + one_minus_cc * cos],
+        ];
+        Self { matrix }
+    }
+
+    fn apply(&self, v: Vector) -> Vector {
+        self.matrix.map(|row| dot(row, v))
+    }
+}
+
+/// Interval rotation matrix together with its angular derivative, used only for
+/// cutting velocity bounds.
+struct RotationWithDeriv {
     matrix: [[I; 3]; 3],
     deriv: [[I; 3]; 3],
 }
 
-impl Rotation {
+impl RotationWithDeriv {
     fn new(direction: Vector, angle_deg: I) -> Self {
         let (sin, cos) = sin_cos(angle_deg);
         let k = if cos == I::point(1.0) {

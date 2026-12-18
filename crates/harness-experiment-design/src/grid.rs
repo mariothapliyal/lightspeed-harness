@@ -106,6 +106,97 @@ fn subtract(a: &Wide, b: &Wide) -> Wide {
     out
 }
 
+/// Exact IEEE-754 decoding of a finite double: `(negative, mantissa, exponent)`
+/// where `value = (-1)^negative * mantissa * 2^exponent` and `exponent >= -1074`.
+fn decode_f64(x: f64) -> (bool, u64, i32) {
+    let bits = x.to_bits();
+    let neg = (bits >> 63) == 1;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    if exp == 0 {
+        (neg, frac, -1074)
+    } else {
+        (neg, frac | (1u64 << 52), exp - 1075)
+    }
+}
+
+/// Fast exact `u128` path for `(first * far + last * near) / steps` when both
+/// endpoints fit in a shared 128-bit exponent frame and the result is a normal
+/// finite `f64`. Returns `None` to delegate edge cases to [`interpolate_wide`].
+fn try_interpolate_compact(first: f64, last: f64, far: u64, near: u64, steps: u64) -> Option<f64> {
+    if far == 0 {
+        return Some(last + 0.0);
+    }
+    if near == 0 {
+        return Some(first + 0.0);
+    }
+    let (s1, m1, e1) = decode_f64(first);
+    let (s2, m2, e2) = decode_f64(last);
+    let e_base = match (m1, m2) {
+        (0, 0) => return Some(0.0),
+        (0, _) => e2,
+        (_, 0) => e1,
+        _ => e1.min(e2),
+    };
+    let sh1 = if m1 == 0 {
+        0
+    } else {
+        u32::try_from(e1 - e_base).ok()?
+    };
+    let sh2 = if m2 == 0 {
+        0
+    } else {
+        u32::try_from(e2 - e_base).ok()?
+    };
+    if sh1 > 60 || sh2 > 60 {
+        return None;
+    }
+    let t1 = (u128::from(m1) << sh1).checked_mul(u128::from(far))?;
+    let t2 = (u128::from(m2) << sh2).checked_mul(u128::from(near))?;
+    let (neg, num) = if s1 == s2 {
+        (s1, t1.checked_add(t2)?)
+    } else if t1 >= t2 {
+        (s1, t1 - t2)
+    } else {
+        (s2, t2 - t1)
+    };
+    if num == 0 {
+        return Some(0.0);
+    }
+    // Shift left as far as u128 allows while keeping exponent >= -1074.
+    let lz = num.leading_zeros() as i32;
+    let shift = lz.min(e_base + 1074).max(0) as u32;
+    let num_shifted = num << shift;
+    let e = e_base - shift as i32;
+    let steps_u128 = u128::from(steps);
+    let q = num_shifted / steps_u128;
+    let r = num_shifted % steps_u128;
+    let q_bits = 128 - q.leading_zeros() as i32;
+    if q_bits < 53 {
+        return None;
+    }
+    let dropped = (q_bits - 53) as u32;
+    let kept = (q >> dropped) as u64;
+    let biased_exp = e + dropped as i32 + 1075;
+    if !(1..=2046).contains(&biased_exp) {
+        return None;
+    }
+    let round_up = if dropped == 0 {
+        let twice = r * 2;
+        twice > steps_u128 || (twice == steps_u128 && (kept & 1) == 1)
+    } else {
+        let half = 1u128 << (dropped - 1);
+        let mask = (1u128 << dropped) - 1;
+        let low = q & mask;
+        low > half || (low == half && (r != 0 || (kept & 1) == 1))
+    };
+    let magnitude = (((biased_exp as u64) - 1) << 52) + kept + u64::from(round_up);
+    if (magnitude >> 52) >= 2047 {
+        return None;
+    }
+    Some(f64::from_bits(magnitude | (u64::from(neg) << 63)))
+}
+
 /// `(first * far + last * near) / (far + near)`, correctly rounded: the double
 /// nearest the exact answer, ties to even.
 ///
@@ -118,6 +209,13 @@ fn interpolate(first: f64, last: f64, far: u64, near: u64) -> f64 {
     if steps == 0 {
         return first + 0.0;
     }
+    if let Some(exact) = try_interpolate_compact(first, last, far, near, steps) {
+        return exact;
+    }
+    interpolate_wide(first, last, far, near, steps)
+}
+
+fn interpolate_wide(first: f64, last: f64, far: u64, near: u64, steps: u64) -> f64 {
     let (first_negative, a) = weighted(first, far);
     let (last_negative, b) = weighted(last, near);
     // Most significant limb first.
@@ -291,5 +389,38 @@ impl Grid {
         self.factors.iter().try_fold(1u64, |total, factor| {
             total.checked_mul(u64::try_from(factor.levels.len()).ok()?)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_interpolate_matches_wide_reference_bit_for_bit() {
+        let pairs: &[(f64, f64)] = &[
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (-10.0, 10.0),
+            (0.1, 0.3),
+            (-std::f64::consts::PI, std::f64::consts::E),
+            (1e-6, 1e6),
+            (1.0, 1.0 + 1e-12),
+            (-1e100, 1e100),
+        ];
+        for &(first, last) in pairs {
+            for steps in [1u64, 2, 3, 7, 10, 97, 999] {
+                for near in [0u64, 1, steps / 2, steps - 1, steps] {
+                    let far = steps - near;
+                    let fast = interpolate(first, last, far, near);
+                    let wide = interpolate_wide(first, last, far, near, steps);
+                    assert_eq!(
+                        fast.to_bits(),
+                        wide.to_bits(),
+                        "mismatch for ({first}, {last}, {far}, {near}): fast={fast} wide={wide}"
+                    );
+                }
+            }
+        }
     }
 }

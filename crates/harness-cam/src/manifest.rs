@@ -548,8 +548,8 @@ impl JobManifest {
             ));
         }
 
-        // Stock and target validation (builds grids to prove representability and containment)
-        let _ = build_verification_grids(&self.stock, &self.target)?;
+        // Stock and target validation (proves representability and containment without allocating cells)
+        validate_verification_grids(&self.stock, &self.target)?;
 
         // Fixtures & allowed contacts
         let rotary_len = self.machine_profile.rotary.len();
@@ -1088,13 +1088,13 @@ pub struct VerificationGrids {
     pub outer_envelope_target: Stock,
 }
 
-pub(crate) fn build_verification_grids(
+pub(crate) fn validate_verification_grids(
     stock_decl: &StockDeclaration,
     target_decl: &TargetDeclaration,
-) -> Result<VerificationGrids, CompileError> {
-    let blank = match (&stock_decl.shape, stock_decl.refinement) {
+) -> Result<(), CompileError> {
+    match (&stock_decl.shape, stock_decl.refinement) {
         (StockBlankShape::Box { inner, outer }, Some(refinement)) => {
-            let (stock, _) = Stock::box_with_refined_target(
+            Stock::validate_box_with_refined_target(
                 *inner,
                 *outer,
                 stock_decl.divisions,
@@ -1105,12 +1105,63 @@ pub(crate) fn build_verification_grids(
                     max_cell_mm: refinement.max_cell_mm,
                 },
             )?;
-            stock
         }
         (StockBlankShape::Box { inner, outer }, None) => {
-            // Validate target.inner fits inside target.outer first via box_on_grid(inner, outer).
+            Stock::validate_box_with_bounds(
+                *inner,
+                *outer,
+                stock_decl.divisions,
+                target_decl.inner,
+                target_decl.outer,
+            )?;
+        }
+        (
+            StockBlankShape::RoundBar {
+                origin_mm,
+                axis,
+                inner,
+                outer,
+            },
+            None,
+        ) => {
+            Stock::validate_round_bar(
+                *origin_mm,
+                *axis,
+                *inner,
+                *outer,
+                stock_decl.divisions,
+                target_decl.inner,
+                target_decl.outer,
+            )?;
+        }
+        (StockBlankShape::RoundBar { .. }, Some(_)) => {
+            return Err(CompileError::RoundBarRefinementUnsupported);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_verification_grids(
+    stock_decl: &StockDeclaration,
+    target_decl: &TargetDeclaration,
+) -> Result<VerificationGrids, CompileError> {
+    let blank = match (&stock_decl.shape, stock_decl.refinement) {
+        (StockBlankShape::Box { inner, outer }, Some(refinement)) => {
+            Stock::refined_blank_for_target(
+                *inner,
+                *outer,
+                stock_decl.divisions,
+                target_decl.inner,
+                target_decl.outer,
+                TargetRefinement {
+                    band_mm: refinement.band_mm,
+                    max_cell_mm: refinement.max_cell_mm,
+                },
+            )?
+        }
+        (StockBlankShape::Box { inner, outer }, None) => {
             let stock = Stock::box_with_bounds(*inner, *outer, stock_decl.divisions)?;
-            let _ = stock.box_on_grid(target_decl.inner, target_decl.outer)?;
+            stock.validate_box_on_grid(target_decl.inner, target_decl.outer)?;
             stock
         }
         (
@@ -1123,7 +1174,7 @@ pub(crate) fn build_verification_grids(
             None,
         ) => {
             let stock = Stock::round_bar(*origin_mm, *axis, *inner, *outer, stock_decl.divisions)?;
-            let _ = stock.box_on_grid(target_decl.inner, target_decl.outer)?;
+            stock.validate_box_on_grid(target_decl.inner, target_decl.outer)?;
             stock
         }
         (StockBlankShape::RoundBar { .. }, Some(_)) => {

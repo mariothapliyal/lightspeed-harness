@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from ._common import file_digest as _file_digest
 from .hub import Hub, ToolResult, number_text
 
 TRUTH_KINDS = ("measured", "simulated")
@@ -105,11 +106,7 @@ def _with_defaults(spec: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def file_digest(path: str | os.PathLike[str]) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as file:
-        for block in iter(lambda: file.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return _file_digest(Path(path))
 
 
 class ExperimentRunner:
@@ -176,7 +173,7 @@ class ExperimentRunner:
             raise RunnerError(f"experiment {self.experiment} is concluded; this trial was not recorded")
         if arm not in self.spec["arms"]:
             raise RunnerError(f"experiment {self.experiment} has no arm {arm}")
-        seen = self.progress().get(arm)
+        seen = self._progress_from(found).get(arm)
         if seen is not None and seen.attempts + 1 != attempt:
             raise RunnerError(
                 f"attempt {attempt} on arm {arm} is not the next one: the hub holds "
@@ -230,16 +227,19 @@ class ExperimentRunner:
 
     # The loop.
 
-    def progress(self) -> dict[str, ArmProgress]:
-        """Each arm's trials so far, read from the hub."""
+    def _progress_from(self, found: Mapping[str, Any]) -> dict[str, ArmProgress]:
         counts = {arm: [0, 0, 0] for arm in self.spec["arms"]}
         kind = self.spec["criterion"]["evidence"]
-        for trial in self._found()["trials"]:
+        for trial in found["trials"]:
             tally = counts[trial["arm"]]
             tally[2] += 1
             if trial["truth"] == kind:
                 tally[0 if trial["outcome"]["status"] == "completed" else 1] += 1
         return {arm: ArmProgress(*tally) for arm, tally in counts.items()}
+
+    def progress(self) -> dict[str, ArmProgress]:
+        """Each arm's trials so far, read from the hub."""
+        return self._progress_from(self._found())
 
     def run(self, source: TrialSource, *, max_attempts_per_arm: int | None = None) -> RunReport:
         """Opens or picks up the experiment, runs trials until every arm has what the
@@ -266,8 +266,8 @@ class ExperimentRunner:
         def rejected(arm: str, seen: ArmProgress) -> bool:
             return arm != baseline and seen.failed > tolerated
 
+        progress = self._progress_from(found)
         while True:
-            progress = self.progress()
             due = [
                 arm
                 for arm in order
@@ -291,6 +291,7 @@ class ExperimentRunner:
                     attempt=progress[arm].attempts + 1,
                 )
                 recorded.append(self._run_trial(source, request))
+            progress = self.progress()
 
         short = [
             arm

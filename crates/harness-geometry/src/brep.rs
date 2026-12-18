@@ -422,10 +422,21 @@ impl Reader<'_> {
     }
 
     fn curve(&self, id: u64) -> Result<Curve> {
+        self.curve_at(id, 0)
+    }
+
+    fn curve_at(&self, id: u64, depth: usize) -> Result<Curve> {
+        const MAX_CURVE_DEPTH: usize = 64;
+        if depth >= MAX_CURVE_DEPTH {
+            return Err(Error::invalid(
+                "STEP file",
+                format!("curve #{id} exceeds maximum reference depth of {MAX_CURVE_DEPTH}"),
+            ));
+        }
         let entity = self.entity(id)?;
         match entity.name() {
             "SURFACE_CURVE" | "SEAM_CURVE" => {
-                self.curve(self.reference(self.args(id, entity.name())?, 1)?)
+                self.curve_at(self.reference(self.args(id, entity.name())?, 1)?, depth + 1)
             }
             "LINE" => {
                 let vector = self.reference(self.args(id, "LINE")?, 2)?;
@@ -556,8 +567,10 @@ fn sweep(frame: &Frame, from: Vec3, to: Vec3, with_curve: bool) -> f64 {
     }
 }
 
-/// Area and flux of the position vector through one face, outward.
-fn face_integrals(face: &Face) -> std::result::Result<(f64, f64), String> {
+/// Area and flux of the position vector `(p - shift)` through one face, outward.
+/// Shifting each closed solid by a local anchor cancels large coordinate offsets
+/// without changing enclosed volume (`∮ (p - shift) · n dA = ∮ p · n dA`).
+fn face_integrals(face: &Face, shift: Vec3) -> std::result::Result<(f64, f64), String> {
     let sense = if face.same_sense { 1.0 } else { -1.0 };
     match &face.surface {
         Surface::Plane { frame } => {
@@ -615,10 +628,11 @@ fn face_integrals(face: &Face) -> std::result::Result<(f64, f64), String> {
                     (signed_areas[outer].abs() - rest).max(0.0)
                 }
             };
-            Ok((area, area * dot(normal, frame.origin)))
+            Ok((area, area * dot(normal, sub(frame.origin, shift))))
         }
         Surface::Cylinder { frame, radius } => {
             let o = frame.origin;
+            let o_shifted = sub(o, shift);
             let (mut g_area, mut g_flux) = (0.0, 0.0);
             for steps in &face.loops {
                 for step in steps {
@@ -636,8 +650,8 @@ fn face_integrals(face: &Face) -> std::result::Result<(f64, f64), String> {
                             let a1 = a0 + swept;
                             g_area += h * swept;
                             g_flux += h
-                                * (dot(o, frame.x) * (a1.sin() - a0.sin())
-                                    - dot(o, frame.y) * (a1.cos() - a0.cos())
+                                * (dot(o_shifted, frame.x) * (a1.sin() - a0.sin())
+                                    - dot(o_shifted, frame.y) * (a1.cos() - a0.cos())
                                     + radius * swept);
                         }
                         Curve::Other(name) => return Err(format!("a {name} edge")),
@@ -691,10 +705,15 @@ pub fn inspect(model: &Model) -> Inspection {
     let mut unsupported = BTreeMap::new();
     let mut solid_volumes = Vec::with_capacity(model.solids.len());
     for faces in &model.solids {
+        let shift = faces
+            .iter()
+            .flat_map(|f| f.loops.iter().flatten())
+            .next()
+            .map_or([0.0; 3], |s| s.from);
         let mut solid_volume = 0.0;
         let mut solid_ok = true;
         for face in faces {
-            match face_integrals(face) {
+            match face_integrals(face, shift) {
                 Ok((face_area, face_flux)) => {
                     area += face_area;
                     let dv = face_flux / 3.0;
@@ -882,25 +901,35 @@ fn bridged(
         .enumerate()
         .flat_map(|(i, c)| c.faces.iter().map(move |&at| ((c.solid, at), i)))
         .collect();
-    let crossing = |i: usize| -> HashSet<usize> {
-        let Some(c) = found.get(i) else {
-            return HashSet::new();
-        };
-        let Some(map) = edges.get(c.solid) else {
-            return HashSet::new();
-        };
-        map.values()
-            .filter(|users| users.iter().any(|at| c.faces.contains(at)))
-            .flatten()
-            .filter_map(|&at| owner.get(&(c.solid, at)).copied())
-            .filter(|&j| {
-                found.get(j).is_some_and(|other| {
-                    other.kind == FeatureKind::Hole
-                        && dot(other.direction, c.direction).abs() < 1.0 - 1e-9
-                })
-            })
-            .collect()
-    };
+    // Precompute crossing hole sets once by walking only each cylinder's own
+    // incident edges instead of scanning every edge in the solid per pair.
+    let crossings: Vec<HashSet<usize>> = found
+        .iter()
+        .map(|c| {
+            let mut set = HashSet::new();
+            let (Some(faces), Some(map)) = (model.solids.get(c.solid), edges.get(c.solid)) else {
+                return set;
+            };
+            for &face_idx in &c.faces {
+                let Some(face) = faces.get(face_idx) else {
+                    continue;
+                };
+                for step in face.loops.iter().flatten() {
+                    for &at in map.get(&step.edge).into_iter().flatten() {
+                        if let Some(&j) = owner.get(&(c.solid, at)) {
+                            if found.get(j).is_some_and(|other| {
+                                other.kind == FeatureKind::Hole
+                                    && dot(other.direction, c.direction).abs() < 1.0 - 1e-9
+                            }) {
+                                set.insert(j);
+                            }
+                        }
+                    }
+                }
+            }
+            set
+        })
+        .collect();
     // Every edge of piece `i` clear of its far end joins only its own faces or crossing holes.
     let open_toward = |i: usize, up: bool| -> bool {
         let (Some(c), Some(faces)) = (
@@ -914,7 +943,7 @@ fn bridged(
         };
         let tol = 1e-7 * c.radius.max(1.0);
         let far = if up { c.low } else { c.high };
-        let into = crossing(i);
+        let into = &crossings[i];
         c.faces
             .iter()
             .filter_map(|&at| faces.get(at))
@@ -931,13 +960,16 @@ fn bridged(
     };
     (0..found.len()).find_map(|a| {
         let hole = found.get(a).filter(|c| c.kind == FeatureKind::Hole)?;
-        let into = crossing(a);
+        let into = &crossings[a];
+        if into.is_empty() {
+            return None;
+        }
         (a + 1..found.len()).find_map(|b| {
             let piece = found.get(b)?;
             let up = hole.high < piece.low;
             (hole.lines_up(piece)
                 && !hole.joins(piece)
-                && !into.is_disjoint(&crossing(b))
+                && !into.is_disjoint(&crossings[b])
                 && open_toward(a, up)
                 && open_toward(b, !up))
             .then_some((a, b))
@@ -1214,23 +1246,36 @@ fn round_all_the_way(
             lips.push((angle.rem_euclid(TAU), side.signum(), a.min(b), a.max(b)));
         }
     }
-    // A lip exported as several edges end to end along one line is one lip.
+    // A lip exported as several edges end to end along one line is one lip,
+    // including across the 0 / 2pi angle seam.
     lips.sort_by(|p, q| p.0.total_cmp(&q.0));
     let turn = tol / radius.max(tol);
     let mut open: Vec<(f64, f64)> = Vec::new();
+    let mut end = lips.len();
     let mut first = 0;
-    while let Some(&(angle, ..)) = lips.get(first) {
-        let line = lips
+    while first < end {
+        let Some(&(angle, ..)) = lips.get(first) else {
+            break;
+        };
+        let line = lips[first..end]
             .iter()
-            .skip(first)
             .take_while(|lip| lip.0 - angle <= turn)
             .count();
-        let mut along: Vec<(f64, f64, f64)> = lips
+        let mut along: Vec<(f64, f64, f64)> = lips[first..first + line]
             .iter()
-            .skip(first)
-            .take(line)
             .map(|&(_, side, lo, hi)| (side, lo, hi))
             .collect();
+        if first == 0 {
+            while end > first + line {
+                let tail = lips[end - 1];
+                if (TAU + angle) - tail.0 <= turn {
+                    along.push((tail.1, tail.2, tail.3));
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
         along.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
         let mut last: Option<(f64, f64)> = None;
         for (side, lo, hi) in along {
@@ -1311,6 +1356,7 @@ fn round_all_the_way(
             return true;
         };
         let deep = cross(ray, wide);
+        let mut cached_planes: Option<Vec<PlanarPoly<'_>>> = None;
         (0..=16).any(|k| {
             let (turned, reach) = if k == 0 {
                 (0.0, 0.0)
@@ -1325,21 +1371,91 @@ fn round_all_the_way(
                 scale(deep, reach * turned.sin()),
             );
             leave(add(point, offset), k == 0).is_some_and(|(angle, from)| {
-                gaps.iter()
+                if !gaps
+                    .iter()
                     .any(|&(at, turn)| (angle - at).rem_euclid(TAU) < turn)
-                    && blocked(faces, from, ray, tol)
+                {
+                    return false;
+                }
+                let polys = cached_planes.get_or_insert_with(|| build_planar_polys(faces));
+                blocked_cached(polys, from, ray, tol)
             })
         })
     });
     !(out && !beyond && (cove_open || covered <= 1.25 * std::f64::consts::PI))
 }
 
-/// Whether the ray from `from` along `ray` meets a flat face of the solid `faces`.
-fn blocked(faces: &[Face], from: Vec3, ray: Vec3, tol: f64) -> bool {
-    faces.iter().any(|face| {
+struct PlanarPoly<'a> {
+    frame: &'a Frame,
+    min_u: f64,
+    max_u: f64,
+    min_v: f64,
+    max_v: f64,
+    rings: Vec<Vec<(f64, f64)>>,
+}
+
+fn build_planar_polys(faces: &[Face]) -> Vec<PlanarPoly<'_>> {
+    let mut polys = Vec::new();
+    for face in faces {
         let Surface::Plane { frame } = &face.surface else {
-            return false;
+            continue;
         };
+        let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut rings = Vec::with_capacity(face.loops.len());
+        for steps in &face.loops {
+            let mut ring = Vec::with_capacity(steps.len());
+            for step in steps {
+                match &step.curve {
+                    Curve::Circle {
+                        frame: circle,
+                        radius,
+                    } => {
+                        let start = circle.angle(step.from);
+                        let swept = sweep(circle, step.from, step.to, step.with_curve);
+                        let sense = if step.with_curve { 1.0 } else { -1.0 };
+                        for k in 0..16 {
+                            let p = sub(
+                                circle.at(start + sense * swept * k as f64 / 16.0, *radius),
+                                frame.origin,
+                            );
+                            let (pu, pv) = (dot(p, frame.x), dot(p, frame.y));
+                            min_u = min_u.min(pu);
+                            max_u = max_u.max(pu);
+                            min_v = min_v.min(pv);
+                            max_v = max_v.max(pv);
+                            ring.push((pu, pv));
+                        }
+                    }
+                    _ => {
+                        let p = sub(step.from, frame.origin);
+                        let (pu, pv) = (dot(p, frame.x), dot(p, frame.y));
+                        min_u = min_u.min(pu);
+                        max_u = max_u.max(pu);
+                        min_v = min_v.min(pv);
+                        max_v = max_v.max(pv);
+                        ring.push((pu, pv));
+                    }
+                }
+            }
+            rings.push(ring);
+        }
+        polys.push(PlanarPoly {
+            frame,
+            min_u,
+            max_u,
+            min_v,
+            max_v,
+            rings,
+        });
+    }
+    polys
+}
+
+/// Whether the ray from `from` along `ray` meets a pre-tessellated flat face.
+fn blocked_cached(polys: &[PlanarPoly<'_>], from: Vec3, ray: Vec3, tol: f64) -> bool {
+    polys.iter().any(|poly| {
+        let frame = poly.frame;
         let facing = dot(ray, frame.axis);
         if facing.abs() <= 1e-12 {
             return false;
@@ -1350,33 +1466,11 @@ fn blocked(faces: &[Face], from: Vec3, ray: Vec3, tol: f64) -> bool {
         }
         let hit = sub(add(from, scale(ray, s)), frame.origin);
         let (u, v) = (dot(hit, frame.x), dot(hit, frame.y));
+        if u < poly.min_u || u > poly.max_u || v < poly.min_v || v > poly.max_v {
+            return false;
+        }
         let mut inside = false;
-        for steps in &face.loops {
-            let ring: Vec<(f64, f64)> = steps
-                .iter()
-                .flat_map(|step| {
-                    let along: Vec<Vec3> = match &step.curve {
-                        Curve::Circle {
-                            frame: circle,
-                            radius,
-                        } => {
-                            let start = circle.angle(step.from);
-                            let swept = sweep(circle, step.from, step.to, step.with_curve);
-                            let sense = if step.with_curve { 1.0 } else { -1.0 };
-                            (0..16)
-                                .map(|k| {
-                                    circle.at(start + sense * swept * k as f64 / 16.0, *radius)
-                                })
-                                .collect()
-                        }
-                        _ => vec![step.from],
-                    };
-                    along.into_iter().map(|p| {
-                        let p = sub(p, frame.origin);
-                        (dot(p, frame.x), dot(p, frame.y))
-                    })
-                })
-                .collect();
+        for ring in &poly.rings {
             for (i, &(au, av)) in ring.iter().enumerate() {
                 let Some(&(bu, bv)) = ring.get((i + 1) % ring.len()) else {
                     continue;
@@ -1415,7 +1509,7 @@ fn features(model: &Model) -> Vec<Feature> {
         let high = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         // Where another feature crosses, the window's edges are curves the exact integrals
         // don't cover; such a face counts no area, and is whole only if its rims close.
-        let area = face_integrals(face).map_or(0.0, |(area, _)| area);
+        let area = face_integrals(face, frame.origin).map_or(0.0, |(area, _)| area);
         if high - low <= 0.0 {
             continue;
         }
@@ -1540,13 +1634,38 @@ fn has_floor(model: &Model, edges: &[HashMap<u64, Vec<usize>>], cylinder: &Cylin
                         on_axis(p) <= cylinder.radius + tol && (height(p) - end) * beyond >= -tol
                     })
         };
-        let mut caps: Vec<usize> = (0..faces.len())
-            .filter(|&at| {
-                faces.get(at).is_some_and(|face| {
+        let mut caps: Vec<usize> = Vec::new();
+        for &cyl_face_idx in &cylinder.faces {
+            let Some(cyl_face) = faces.get(cyl_face_idx) else {
+                continue;
+            };
+            for step in cyl_face.loops.iter().flatten() {
+                if !rim(&step.curve) {
+                    continue;
+                }
+                for &at in map.get(&step.edge).into_iter().flatten() {
+                    if !caps.contains(&at)
+                        && faces.get(at).is_some_and(|face| {
+                            cap(face) && face.loops.iter().flatten().any(|s| rim(&s.curve))
+                        })
+                    {
+                        caps.push(at);
+                    }
+                }
+            }
+        }
+        if caps.is_empty() {
+            // An unsewn export gives the floor its own copy of the rim edge, so
+            // no face shares an edge id with the bore: look at every face.
+            caps = faces
+                .iter()
+                .enumerate()
+                .filter(|(_, face)| {
                     cap(face) && face.loops.iter().flatten().any(|step| rim(&step.curve))
                 })
-            })
-            .collect();
+                .map(|(at, _)| at)
+                .collect();
+        }
         if caps.is_empty() {
             return false;
         }
@@ -1606,24 +1725,6 @@ fn polygon(steps: &[Step]) -> Vec<Vec3> {
         }
     }
     points
-}
-
-/// Even-odd test of a point against every loop of a face, in the plane (u, v).
-fn contains(loops: &[Vec<Vec3>], u: Vec3, v: Vec3, point: [f64; 2]) -> bool {
-    let mut inside = false;
-    for ring in loops {
-        for (index, a) in ring.iter().enumerate() {
-            let b = ring[(index + 1) % ring.len()];
-            let (ax, ay) = (dot(*a, u), dot(*a, v));
-            let (bx, by) = (dot(b, u), dot(b, v));
-            if (ay > point[1]) != (by > point[1])
-                && point[0] < ax + (point[1] - ay) * (bx - ax) / (by - ay)
-            {
-                inside = !inside;
-            }
-        }
-    }
-    inside
 }
 
 /// Two in-plane axes for a normal, the same for a normal and its opposite.
@@ -2184,7 +2285,7 @@ mod tests {
         let island = rect(6.0, 14.0, 6.0, 14.0, 5.0, true); // CCW: +64
         face.loops.push(hole.loops[0].clone());
         face.loops.push(island.loops[0].clone());
-        let (area, flux) = face_integrals(&face).unwrap();
+        let (area, flux) = face_integrals(&face, [0.0, 0.0, 0.0]).unwrap();
         assert!((area - 208.0).abs() < 1e-9, "got {area}");
         assert!((flux - 208.0 * 5.0).abs() < 1e-9, "got {flux}");
     }
@@ -2463,6 +2564,121 @@ mod tests {
                 .any(|f| f.contains("Solid 2") && f.contains("inwards")),
             "{:?}",
             report.findings
+        );
+    }
+
+    #[test]
+    fn far_from_origin_solid_volume_stays_accurate_without_cancellation() {
+        let offset = 1.0e6;
+        let size = 10.0;
+        let (x0, x1) = (offset, offset + size);
+        let (y0, y1) = (offset, offset + size);
+        let (z0, z1) = (offset, offset + size);
+        // Assign proper shared edge IDs (1..=12) with opposite orientation on each pair of faces.
+        let corners = [
+            [x0, y0, z0], // 0
+            [x1, y0, z0], // 1
+            [x1, y1, z0], // 2
+            [x0, y1, z0], // 3
+            [x0, y0, z1], // 4
+            [x1, y0, z1], // 5
+            [x1, y1, z1], // 6
+            [x0, y1, z1], // 7
+        ];
+        let mut edge_ids: HashMap<(usize, usize), u64> = HashMap::new();
+        let mut next_edge = 1u64;
+        let mut make_face = |verts: [usize; 4], normal: Vec3| -> Face {
+            let mut steps = Vec::with_capacity(4);
+            for i in 0..4 {
+                let a = verts[i];
+                let b = verts[(i + 1) % 4];
+                let (key, forward) = if a < b {
+                    ((a, b), true)
+                } else {
+                    ((b, a), false)
+                };
+                let edge = *edge_ids.entry(key).or_insert_with(|| {
+                    let id = next_edge;
+                    next_edge += 1;
+                    id
+                });
+                let pa = corners[a];
+                let pb = corners[b];
+                steps.push(Step {
+                    edge,
+                    from: pa,
+                    to: pb,
+                    curve: Curve::Line {
+                        direction: unit(sub(pb, pa)).unwrap(),
+                    },
+                    with_curve: true,
+                    forward,
+                });
+            }
+            Face {
+                surface: Surface::Plane {
+                    frame: frame(corners[verts[0]], normal),
+                },
+                same_sense: true,
+                loops: vec![steps],
+            }
+        };
+        let cube = vec![
+            make_face([0, 3, 2, 1], [0.0, 0.0, -1.0]),
+            make_face([4, 5, 6, 7], [0.0, 0.0, 1.0]),
+            make_face([0, 4, 7, 3], [-1.0, 0.0, 0.0]),
+            make_face([1, 2, 6, 5], [1.0, 0.0, 0.0]),
+            make_face([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+            make_face([3, 7, 6, 2], [0.0, 1.0, 0.0]),
+        ];
+        let model = Model {
+            unit: LengthUnit::Millimetre,
+            solids: vec![cube],
+        };
+        let report = inspect(&model);
+        assert!(report.valid, "{:?}", report.findings);
+        let vol = report.measurements.expect("measurements").volume_mm3;
+        assert!(
+            (vol - 1000.0).abs() < 1e-6,
+            "expected 1000.0 mm^3 at 1e6 mm offset, got {vol}"
+        );
+    }
+
+    #[test]
+    fn cyclic_surface_curve_is_rejected_without_stack_overflow() {
+        let step_text = "\
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('cyclic.step','2026-01-01T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1 = (LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#2 = CARTESIAN_POINT('',(0.,0.,0.));
+#3 = CARTESIAN_POINT('',(10.,0.,0.));
+#4 = DIRECTION('',(0.,0.,1.));
+#5 = DIRECTION('',(1.,0.,0.));
+#6 = AXIS2_PLACEMENT_3D('',#2,#4,#5);
+#7 = PLANE('',#6);
+#8 = VERTEX_POINT('',#2);
+#9 = VERTEX_POINT('',#3);
+#10 = SURFACE_CURVE('',#10,(),.PCURVE_S1.);
+#11 = EDGE_CURVE('',#8,#9,#10,.T.);
+#12 = ORIENTED_EDGE('',*,*,#11,.T.);
+#13 = EDGE_LOOP('',(#12));
+#14 = FACE_OUTER_BOUND('',#13,.T.);
+#15 = ADVANCED_FACE('',(#14),#7,.T.);
+#16 = CLOSED_SHELL('',(#15));
+#17 = MANIFOLD_SOLID_BREP('',#16);
+ENDSEC;
+END-ISO-10303-21;
+";
+        let err = read(step_text.as_bytes(), None).expect_err("cyclic curve must fail cleanly");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("depth") || msg.contains("cycle"),
+            "unexpected error: {msg}"
         );
     }
 }
