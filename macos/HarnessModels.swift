@@ -4545,6 +4545,8 @@ struct JobToolpath: Sendable, Equatable {
         let heights: [Height]
         /// The positions of its moves in `moves`.
         let moves: Range<Int>
+        /// The box around its tool tip path, worked out once so a redraw need not walk every move.
+        let tips: Box
     }
 
     struct Fixture: Identifiable, Sendable, Equatable {
@@ -4589,6 +4591,8 @@ struct JobToolpath: Sendable, Equatable {
     let cycleTimeText: String
     /// The sum of every move's duration: the length of the height strip.
     let totalTime: Double
+    /// The lowest and highest tool tip Z of the whole program, for the height strip; nil with no moves.
+    let tipHeights: ClosedRange<Double>?
 
     init(metadata: JSON) {
         result = metadata["result"]?.string ?? ""
@@ -4615,8 +4619,11 @@ struct JobToolpath: Sendable, Equatable {
         var clock = 0.0
         for (position, json) in (metadata["operations"]?.array ?? []).enumerated() {
             let first = moves.count
+            var tips = Box(points: [])
             for move in json["moves"]?.array ?? [] {
                 guard let start = Point(move["start"]), let end = Point(move["end"]) else { continue }
+                tips.add(start)
+                tips.add(end)
                 let duration = max(0, move["duration_s"]?.double ?? 0)
                 moves.append(Move(id: moves.count, operation: position, index: move["index"]?.int ?? moves.count - first,
                                   kind: Kind(rawValue: move["kind"]?.string ?? "") ?? .feed, start: start, end: end,
@@ -4630,11 +4637,14 @@ struct JobToolpath: Sendable, Equatable {
                 cutterDiameter: json["cutter_diameter"]?["value"]?.double,
                 cutterText: json["cutter_diameter"]?["text"]?.string ?? "not declared",
                 spindleText: json["spindle_speed"]?["text"]?.string ?? "—", feedText: json["max_feed"]?["text"]?.string ?? "—",
-                timeText: json["time"]?["text"]?.string ?? "—", heights: heights, moves: first..<moves.count))
+                timeText: json["time"]?["text"]?.string ?? "—", heights: heights, moves: first..<moves.count, tips: tips))
         }
         self.moves = moves
         self.operations = operations
         totalTime = clock
+        var allTips = Box(points: [])
+        for operation in operations { allTips.add(operation.tips) }
+        tipHeights = allTips.isEmpty ? nil : allTips.min.z...allTips.max.z
         let byOperation = Dictionary(operations.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
         findings = (metadata["findings"]?.array ?? []).map { json in
             let placed = json["placed"]
@@ -4670,11 +4680,12 @@ struct JobToolpath: Sendable, Equatable {
         box.add(stockOuter)
         box.add(envelopeOuter)
         for fixture in fixtures { box.add(fixture.box) }
+        // As `shown`: the named operation, or every one when none or an unknown one is named.
+        let selected = operation.flatMap { name in operations.first { $0.id == name } }.map { [$0] } ?? operations
         var radius = 0.0
-        for index in shown(operation) {
-            box.add(moves[index].start)
-            box.add(moves[index].end)
-            radius = max(radius, (operations[moves[index].operation].cutterDiameter ?? 0) / 2)
+        for shown in selected where !shown.moves.isEmpty {
+            box.add(shown.tips)
+            radius = max(radius, (shown.cutterDiameter ?? 0) / 2)
         }
         guard !box.isEmpty else { return Box(min: Point(x: 0, y: 0, z: 0), max: Point(x: 1, y: 1, z: 1)) }
         box.min = Point(x: box.min.x - radius, y: box.min.y - radius, z: box.min.z)

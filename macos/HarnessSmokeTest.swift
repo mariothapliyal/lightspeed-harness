@@ -1276,6 +1276,9 @@ struct HarnessSmokeTest {
                      "A filter keeps the boxes and that operation's moves and cutter: \(onlyB)")
         precondition(path.shown("b") == 4..<5 && path.shown(nil) == 0..<5 && path.shown("missing") == 0..<5,
                      "The filter shows one operation or all")
+        precondition(path.bounds("missing") == all && path.tipHeights == 11...35
+                     && path.operations[1].tips == JobToolpath.Box(min: .init(x: 46, y: -6, z: 11), max: .init(x: 50, y: 40, z: 20)),
+                     "Tip boxes and heights are worked out once from the moves")
 
         // The strip: time to width and back, clamped to the program.
         let strip = ToolpathStrip(total: path.totalTime, left: 40, width: 500)
@@ -1321,7 +1324,7 @@ struct HarnessSmokeTest {
 
         let stopped = JobToolpath(metadata: .object(["planned": .bool(false), "text": .string("No plan."),
                                                      "stopped_stage_title": .string("Compile the manifest")]))
-        precondition(!stopped.planned && stopped.moves.isEmpty && stopped.move(at: 1) == nil && stopped.text == "No plan."
+        precondition(!stopped.planned && stopped.moves.isEmpty && stopped.move(at: 1) == nil && stopped.tipHeights == nil && stopped.text == "No plan."
                      && stopped.stoppedStageTitle == "Compile the manifest",
                      "A result with no plan has no moves and says why")
         precondition(JobToolpath.number(-0.0001) == "0" && JobToolpath.number(9.92) == "9.92" && JobToolpath.number(12) == "12",

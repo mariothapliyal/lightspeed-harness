@@ -15,7 +15,7 @@ struct JobToolpathTab: View {
     var body: some View {
         if let resultID {
             HubAnswer(answer: store.jobToolpathAnswer(resultID)) { metadata in
-                let path = JobToolpath(metadata: metadata)
+                let path = ToolpathCache.path(metadata)
                 if path.planned {
                     // A new result starts with nothing marked and every operation shown.
                     ToolpathPanels(path: path, mark: $mark).id(path.result)
@@ -35,6 +35,22 @@ struct JobToolpathTab: View {
                            message: "The hub draws the toolpath from a result's stored plan. Run the job first.")
             }
         }
+    }
+}
+
+/// The last toolpath read parsed, by result digest. A result's stored plan never changes, so a
+/// marked move or a store update redraws the tab without parsing every move of a large plan again.
+@MainActor private enum ToolpathCache {
+    private static var last: JobToolpath?
+
+    static func path(_ metadata: JSON) -> JobToolpath {
+        if let last, !last.result.isEmpty, last.result == metadata["result"]?.string,
+           last.planned == (metadata["planned"]?.bool ?? false) {
+            return last
+        }
+        let path = JobToolpath(metadata: metadata)
+        last = path
+        return path
     }
 }
 
@@ -104,10 +120,14 @@ private struct ToolpathPanels: View {
             let scale = ToolpathScale.fit([box.rect(right: 0, up: 1).size, box.rect(right: 0, up: 2).size],
                                           in: [top.plot.size, side.plot.size], inset: 0)
             HStack(spacing: gap) {
-                ToolpathDrawing(path: path, spec: top, box: box, scale: scale, shown: shown, marked: marked, filter: filter)
-                    .frame(width: width)
-                ToolpathDrawing(path: path, spec: side, box: box, scale: scale, shown: shown, marked: marked, filter: filter)
-                    .frame(width: width)
+                ForEach([top, side], id: \.view) { spec in
+                    // The plan is drawn once per view; only the marked move redraws as it changes.
+                    ToolpathDrawing(path: path, spec: spec, box: box, scale: scale, shown: shown, marked: nil, filter: filter, live: false)
+                        .equatable()
+                        .overlay(ToolpathDrawing(path: path, spec: spec, box: box, scale: scale, shown: shown, marked: marked,
+                                                 filter: filter, live: true))
+                        .frame(width: width)
+                }
             }
         }
         .frame(height: 380)
@@ -204,7 +224,7 @@ private extension String {
 // MARK: - Views
 
 /// Where one view draws: its axes, and the plot area inside its margins.
-struct ToolpathViewSpec {
+struct ToolpathViewSpec: Equatable {
     enum Kind { case top, side }
 
     let view: Kind
@@ -222,7 +242,8 @@ struct ToolpathViewSpec {
     }
 }
 
-private struct ToolpathDrawing: View {
+/// One view, as two layers: the plan (`live` false), or the marked move over it (`live` true).
+private struct ToolpathDrawing: View, Equatable {
     let path: JobToolpath
     let spec: ToolpathViewSpec
     let box: JobToolpath.Box
@@ -230,20 +251,27 @@ private struct ToolpathDrawing: View {
     let shown: Range<Int>
     let marked: Int?
     let filter: String?
+    let live: Bool
     @Environment(\.accent) private var accent
 
-    var body: some View {
+    /// A result's plan never changes, so its digest and move count stand for the whole path.
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.path.result == b.path.result && a.path.moves.count == b.path.moves.count && a.spec == b.spec && a.box == b.box
+            && a.scale == b.scale && a.shown == b.shown && a.marked == b.marked && a.filter == b.filter && a.live == b.live
+    }
+
+    @ViewBuilder var body: some View {
+        if live {
+            Canvas { context, _ in drawMarked(context: context, at: projection()) }
+            .allowsHitTesting(false)
+        } else {
+            plan
+        }
+    }
+
+    private var plan: some View {
         Canvas { context, size in
-            let (right, up) = spec.axes
-            let extent = box.rect(right: right, up: up)
-            let plot = spec.plot
-            // Centred in the plot area at the shared scale.
-            let originX = Double(plot.minX) + (Double(plot.width) - Double(extent.width) * scale) / 2
-            let originY = Double(plot.minY) + (Double(plot.height) - Double(extent.height) * scale) / 2
-            func at(_ point: JobToolpath.Point) -> CGPoint {
-                CGPoint(x: originX + (point[right] - Double(extent.minX)) * scale,
-                        y: originY + (Double(extent.maxY) - point[up]) * scale)
-            }
+            let at = projection()
             func rect(_ b: JobToolpath.Box) -> CGRect {
                 let low = at(b.min), high = at(b.max)
                 return CGRect(x: min(low.x, high.x), y: min(low.y, high.y), width: abs(high.x - low.x), height: abs(high.y - low.y))
@@ -253,19 +281,7 @@ private struct ToolpathDrawing: View {
             // Fixtures: hatched, as sections are on a drawing.
             for fixture in path.fixtures {
                 guard let b = fixture.box else { continue }
-                let r = rect(b)
-                var hatch = Path()
-                var x = r.minX - r.height
-                while x < r.maxX {
-                    hatch.move(to: CGPoint(x: x, y: r.maxY))
-                    hatch.addLine(to: CGPoint(x: x + r.height, y: r.minY))
-                    x += 6
-                }
-                context.drawLayer { layer in
-                    layer.clip(to: Path(r))
-                    layer.stroke(hatch, with: .color(quiet.opacity(0.45)), lineWidth: 0.5)
-                }
-                context.stroke(Path(r), with: .color(quiet), lineWidth: 0.9)
+                drawFixture(context: context, rect: rect(b), spacing: 6)
             }
             // Stock: the outer box solid, the inner one dotted where it differs.
             if let outer = path.stockOuter {
@@ -322,35 +338,6 @@ private struct ToolpathDrawing: View {
                 context.stroke(mark, with: .color(tone), lineWidth: 1.2)
             }
 
-            // The marked move, with the cutter at its end.
-            if let marked, shown.contains(marked) {
-                let move = path.moves[marked]
-                let a = at(move.start), b = at(move.end)
-                var line = Path()
-                line.move(to: a); line.addLine(to: b)
-                context.stroke(line, with: .color(ink), lineWidth: 2.2)
-                context.stroke(Path(ellipseIn: CGRect(x: a.x - 3, y: a.y - 3, width: 6, height: 6)), with: .color(ink), lineWidth: 1)
-                context.fill(Path(ellipseIn: CGRect(x: b.x - 3, y: b.y - 3, width: 6, height: 6)), with: .color(ink))
-                if let diameter = path.operations[move.operation].cutterDiameter {
-                    let d = diameter * scale
-                    if spec.view == .top {
-                        context.stroke(Path(ellipseIn: CGRect(x: b.x - d / 2, y: b.y - d / 2, width: d, height: d)), with: .color(ink), lineWidth: 1)
-                    } else {
-                        // The cutter's outline above the tip, one diameter wide and one and a half tall.
-                        let r = CGRect(x: b.x - d / 2, y: b.y - d * 1.5, width: d, height: d * 1.5)
-                        context.stroke(Path(r), with: .color(ink), lineWidth: 1)
-                    }
-                    var centre = Path()
-                    if spec.view == .top {
-                        centre.move(to: CGPoint(x: b.x - d / 2 - 4, y: b.y)); centre.addLine(to: CGPoint(x: b.x + d / 2 + 4, y: b.y))
-                        centre.move(to: CGPoint(x: b.x, y: b.y - d / 2 - 4)); centre.addLine(to: CGPoint(x: b.x, y: b.y + d / 2 + 4))
-                    } else {
-                        centre.move(to: CGPoint(x: b.x, y: b.y + 4)); centre.addLine(to: CGPoint(x: b.x, y: b.y - d * 1.5 - 4))
-                    }
-                    context.stroke(centre, with: .color(ink.opacity(0.7)), style: StrokeStyle(lineWidth: 0.6, dash: [8, 2, 2, 2]))
-                }
-            }
-
             // Title, axis key and scale bar.
             context.draw(Text(spec.title).font(Typeface.mono(10, .medium)).foregroundColor(Palette.tertiary),
                          at: CGPoint(x: 12, y: 12), anchor: .topLeading)
@@ -361,6 +348,49 @@ private struct ToolpathDrawing: View {
         .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius).strokeBorder(Palette.hairline))
         .accessibilityElement()
         .accessibilityLabel(spec.view == .top ? "Toolpath, top view" : "Toolpath, side view")
+    }
+
+    /// From part coordinates to the view, centred in the plot area at the shared scale.
+    private func projection() -> (JobToolpath.Point) -> CGPoint {
+        let (right, up) = spec.axes
+        let extent = box.rect(right: right, up: up)
+        let plot = spec.plot
+        let originX = Double(plot.minX) + (Double(plot.width) - Double(extent.width) * scale) / 2
+        let originY = Double(plot.minY) + (Double(plot.height) - Double(extent.height) * scale) / 2
+        let (minX, maxY) = (Double(extent.minX), Double(extent.maxY))
+        return { point in CGPoint(x: originX + (point[right] - minX) * scale, y: originY + (maxY - point[up]) * scale) }
+    }
+
+    /// The marked move, with the cutter at its end.
+    private func drawMarked(context: GraphicsContext, at: (JobToolpath.Point) -> CGPoint) {
+        let ink = Palette.text
+        if let marked, shown.contains(marked) {
+            let move = path.moves[marked]
+            let a = at(move.start), b = at(move.end)
+            var line = Path()
+            line.move(to: a); line.addLine(to: b)
+            context.stroke(line, with: .color(ink), lineWidth: 2.2)
+            context.stroke(Path(ellipseIn: CGRect(x: a.x - 3, y: a.y - 3, width: 6, height: 6)), with: .color(ink), lineWidth: 1)
+            context.fill(Path(ellipseIn: CGRect(x: b.x - 3, y: b.y - 3, width: 6, height: 6)), with: .color(ink))
+            if let diameter = path.operations[move.operation].cutterDiameter {
+                let d = diameter * scale
+                if spec.view == .top {
+                    context.stroke(Path(ellipseIn: CGRect(x: b.x - d / 2, y: b.y - d / 2, width: d, height: d)), with: .color(ink), lineWidth: 1)
+                } else {
+                    // The cutter's outline above the tip, one diameter wide and one and a half tall.
+                    let r = CGRect(x: b.x - d / 2, y: b.y - d * 1.5, width: d, height: d * 1.5)
+                    context.stroke(Path(r), with: .color(ink), lineWidth: 1)
+                }
+                var centre = Path()
+                if spec.view == .top {
+                    centre.move(to: CGPoint(x: b.x - d / 2 - 4, y: b.y)); centre.addLine(to: CGPoint(x: b.x + d / 2 + 4, y: b.y))
+                    centre.move(to: CGPoint(x: b.x, y: b.y - d / 2 - 4)); centre.addLine(to: CGPoint(x: b.x, y: b.y + d / 2 + 4))
+                } else {
+                    centre.move(to: CGPoint(x: b.x, y: b.y + 4)); centre.addLine(to: CGPoint(x: b.x, y: b.y - d * 1.5 - 4))
+                }
+                context.stroke(centre, with: .color(ink.opacity(0.7)), style: StrokeStyle(lineWidth: 0.6, dash: [8, 2, 2, 2]))
+            }
+        }
     }
 
     /// Clearance, retract, top and floor of the operation shown (the first one when all are shown),
@@ -446,12 +476,7 @@ private struct ToolpathLegend: View {
                 context.stroke(Path(r), with: .color(Palette.text.opacity(0.45)), style: StrokeStyle(lineWidth: 0.75, dash: [6, 3]))
             }
             item("Fixture") { context, size in
-                let r = CGRect(x: 1, y: 2, width: size.width - 2, height: size.height - 4)
-                var hatch = Path()
-                var x = r.minX - r.height
-                while x < r.maxX { hatch.move(to: CGPoint(x: x, y: r.maxY)); hatch.addLine(to: CGPoint(x: x + r.height, y: r.minY)); x += 5 }
-                context.drawLayer { layer in layer.clip(to: Path(r)); layer.stroke(hatch, with: .color(Palette.secondary.opacity(0.45)), lineWidth: 0.5) }
-                context.stroke(Path(r), with: .color(Palette.secondary), lineWidth: 0.9)
+                drawFixture(context: context, rect: CGRect(x: 1, y: 2, width: size.width - 2, height: size.height - 4), spacing: 5)
             }
             item("Finding") { context, size in
                 var mark = Path()
@@ -477,6 +502,22 @@ private struct ToolpathLegend: View {
     }
 }
 
+/// A fixture as a section is drawn: its outline, hatched at 45 degrees. Shared by the views and the legend.
+private func drawFixture(context: GraphicsContext, rect r: CGRect, spacing: CGFloat) {
+    var hatch = Path()
+    var x = r.minX - r.height
+    while x < r.maxX {
+        hatch.move(to: CGPoint(x: x, y: r.maxY))
+        hatch.addLine(to: CGPoint(x: x + r.height, y: r.minY))
+        x += spacing
+    }
+    context.drawLayer { layer in
+        layer.clip(to: Path(r))
+        layer.stroke(hatch, with: .color(Palette.secondary.opacity(0.45)), lineWidth: 0.5)
+    }
+    context.stroke(Path(r), with: .color(Palette.secondary), lineWidth: 0.9)
+}
+
 // MARK: - Height strip
 
 /// Tool tip Z against program time for the whole program, with a band under it that shows rapid or
@@ -490,13 +531,13 @@ private struct ToolpathHeightStrip: View {
     @State private var hover: Double?
     @Environment(\.accent) private var accent
 
-    private static let left: CGFloat = 62, right: CGFloat = 16
-    private static let plotTop: CGFloat = 40, plotBottom: CGFloat = 118, bandTop: CGFloat = 126, bandHeight: CGFloat = 12
-
     var body: some View {
         GeometryReader { proxy in
-            let strip = ToolpathStrip(total: path.totalTime, left: Double(Self.left), width: Double(proxy.size.width - Self.left - Self.right))
-            Canvas { context, size in draw(context: context, size: size, strip: strip) }
+            let strip = ToolpathStrip(total: path.totalTime, left: Double(StripLayer.left),
+                                      width: Double(proxy.size.width - StripLayer.left - StripLayer.right))
+            // The whole program is drawn once; only the hover and the marked move redraw as the pointer moves.
+            StripLayer(path: path, shown: shown, strip: strip, accent: accent, live: false, hover: nil, marked: nil).equatable()
+                .overlay(StripLayer(path: path, shown: shown, strip: strip, accent: accent, live: true, hover: hover, marked: marked))
                 .overlay(StripPointer(press: { x in choose(strip.time(Double(x))) },
                                       hover: { x in hover = x.map { strip.time(Double($0)) } }))
         }
@@ -505,15 +546,73 @@ private struct ToolpathHeightStrip: View {
         .accessibilityElement()
         .accessibilityLabel("Height strip: tool tip Z against program time")
     }
+}
+
+/// One layer of the height strip: the whole program (`live` false), or the hover and the marked
+/// move over it (`live` true), so a pointer move does not redraw every move of a large plan.
+private struct StripLayer: View, Equatable {
+    let path: JobToolpath
+    let shown: Range<Int>
+    let strip: ToolpathStrip
+    let accent: Color
+    let live: Bool
+    let hover: Double?
+    let marked: Int?
+
+    static let left: CGFloat = 62, right: CGFloat = 16
+    private static let plotTop: CGFloat = 40, plotBottom: CGFloat = 118, bandTop: CGFloat = 126, bandHeight: CGFloat = 12
+
+    /// A result's plan never changes, so its digest and move count stand for the whole path.
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.path.result == b.path.result && a.path.moves.count == b.path.moves.count && a.shown == b.shown
+            && a.strip == b.strip && a.accent == b.accent && a.live == b.live && a.hover == b.hover && a.marked == b.marked
+    }
+
+    var body: some View {
+        Canvas { context, size in draw(context: context, size: size, strip: strip) }
+    }
 
     private func draw(context: GraphicsContext, size: CGSize, strip: ToolpathStrip) {
-        let zs = path.moves.flatMap { [$0.start.z, $0.end.z] }
-        guard let low = zs.min(), let high = zs.max() else { return }
+        guard let heights = path.tipHeights else { return }
+        let (low, high) = (heights.lowerBound, heights.upperBound)
         let span = max(high - low, 1e-6)
         func y(_ z: Double) -> CGFloat { Self.plotBottom - CGFloat((z - low) / span) * (Self.plotBottom - Self.plotTop) }
         func x(_ t: Double) -> CGFloat { CGFloat(strip.x(t)) }
         let plotLeft = Self.left, plotRight = size.width - Self.right
         let quiet = Palette.secondary
+
+        if live {
+            // Hover: the feed under the pointer, written above the band.
+            if let hover, let index = path.move(at: hover) {
+                let move = path.moves[index]
+                let at = x(hover)
+                var line = Path()
+                line.move(to: CGPoint(x: at, y: Self.plotTop)); line.addLine(to: CGPoint(x: at, y: Self.bandTop + Self.bandHeight))
+                context.stroke(line, with: .color(quiet.opacity(0.6)), style: StrokeStyle(lineWidth: 0.6, dash: [2, 2]))
+                let text = move.kind == .rapid ? "Rapid" : "Feed \(move.feed.map { JobToolpath.number($0) } ?? "—") mm/min"
+                let label = Text(text).font(Typeface.mono(9.5)).foregroundColor(Palette.text)
+                let width = context.resolve(label).measure(in: CGSize(width: 300, height: 20)).width
+                let lx = min(max(at + 6, plotLeft), plotRight - width)
+                context.draw(label, at: CGPoint(x: lx, y: Self.bandTop - 2), anchor: .bottomLeading)
+            }
+
+            // The marked move.
+            if let marked, path.moves.indices.contains(marked) {
+                let move = path.moves[marked]
+                let a = x(move.startTime), b = x(move.endTime)
+                context.fill(Path(CGRect(x: a, y: Self.plotTop, width: max(b - a, 1), height: Self.bandTop + Self.bandHeight - Self.plotTop)),
+                             with: .color(Palette.text.opacity(0.08)))
+                var span = Path()
+                span.move(to: CGPoint(x: a, y: y(move.start.z))); span.addLine(to: CGPoint(x: b, y: y(move.end.z)))
+                context.stroke(span, with: .color(Palette.text), lineWidth: 2.2)
+                for edge in [a, b] {
+                    var line = Path()
+                    line.move(to: CGPoint(x: edge, y: Self.plotTop)); line.addLine(to: CGPoint(x: edge, y: Self.bandTop + Self.bandHeight))
+                    context.stroke(line, with: .color(Palette.text.opacity(0.7)), lineWidth: 0.7)
+                }
+            }
+            return
+        }
 
         context.draw(Text("TOOL TIP Z AGAINST PROGRAM TIME").font(Typeface.mono(10, .medium)).foregroundColor(Palette.tertiary),
                      at: CGPoint(x: 12, y: 6), anchor: .topLeading)
@@ -584,36 +683,6 @@ private struct ToolpathHeightStrip: View {
             mark.addLine(to: CGPoint(x: at - 4.5, y: Self.plotTop - 1)); mark.closeSubpath()
             context.fill(mark, with: .color(Palette.card))
             context.stroke(mark, with: .color(Tone.forSeverity(finding.severity).color), lineWidth: 1.1)
-        }
-
-        // Hover: the feed under the pointer, written above the band.
-        if let hover, let index = path.move(at: hover) {
-            let move = path.moves[index]
-            let at = x(hover)
-            var line = Path()
-            line.move(to: CGPoint(x: at, y: Self.plotTop)); line.addLine(to: CGPoint(x: at, y: Self.bandTop + Self.bandHeight))
-            context.stroke(line, with: .color(quiet.opacity(0.6)), style: StrokeStyle(lineWidth: 0.6, dash: [2, 2]))
-            let text = move.kind == .rapid ? "Rapid" : "Feed \(move.feed.map { JobToolpath.number($0) } ?? "—") mm/min"
-            let label = Text(text).font(Typeface.mono(9.5)).foregroundColor(Palette.text)
-            let width = context.resolve(label).measure(in: CGSize(width: 300, height: 20)).width
-            let lx = min(max(at + 6, plotLeft), plotRight - width)
-            context.draw(label, at: CGPoint(x: lx, y: Self.bandTop - 2), anchor: .bottomLeading)
-        }
-
-        // The marked move.
-        if let marked, path.moves.indices.contains(marked) {
-            let move = path.moves[marked]
-            let a = x(move.startTime), b = x(move.endTime)
-            context.fill(Path(CGRect(x: a, y: Self.plotTop, width: max(b - a, 1), height: Self.bandTop + Self.bandHeight - Self.plotTop)),
-                         with: .color(Palette.text.opacity(0.08)))
-            var span = Path()
-            span.move(to: CGPoint(x: a, y: y(move.start.z))); span.addLine(to: CGPoint(x: b, y: y(move.end.z)))
-            context.stroke(span, with: .color(Palette.text), lineWidth: 2.2)
-            for edge in [a, b] {
-                var line = Path()
-                line.move(to: CGPoint(x: edge, y: Self.plotTop)); line.addLine(to: CGPoint(x: edge, y: Self.bandTop + Self.bandHeight))
-                context.stroke(line, with: .color(Palette.text.opacity(0.7)), lineWidth: 0.7)
-            }
         }
     }
 }
