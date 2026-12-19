@@ -3506,8 +3506,6 @@ struct JobRelease: Identifiable, Sendable, Equatable {
     }
 }
 
-/// The release gate for one result, as `lsh job gate` gives it. Every word is the hub's; the app
-/// shows each check and condition in order and offers only the actions in `allowed`.
 /// What the Gate tab offers a reader the sourcing policy does not name, while a named person's act is still
 /// to do. Anyone on staff may declare the first policy; after that only a person it names may change it.
 enum ApproverRoute: Sendable, Equatable {
@@ -3517,6 +3515,8 @@ enum ApproverRoute: Sendable, Equatable {
     case ask([String])
 }
 
+/// The release gate for one result, as `lsh job gate` gives it. Every word is the hub's; the app
+/// shows each check and condition in order and offers only the actions in `allowed`.
 struct JobGate: Sendable, Equatable {
     let result: String
     let job: String
