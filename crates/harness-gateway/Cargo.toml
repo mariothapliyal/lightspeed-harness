@@ -7,7 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-base64 = "0.23"
+# Without simd-unsafe the crate is forbid(unsafe_code), as 0.22 was; STANDARD never used the SIMD engines.
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 harness-core = { path = "../harness-core" }
 serde = "1"
 serde_json = "1"
