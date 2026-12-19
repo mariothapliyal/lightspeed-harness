@@ -31,8 +31,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      SOLIDCRAFT_TARBALL: solidcraft-cli-0.57.0-linux-x86_64.tar.gz
-      SOLIDCRAFT_TARBALL_SHA256: 4550745e78cf9b00a900ab34af0cf15d080a86d4bec911172d19a7765cb6887d
+      SOLIDCRAFT_TARBALL: solidcraft-cli-0.68.0-linux-x86_64.tar.gz
+      SOLIDCRAFT_TARBALL_SHA256: 84ed8fd2a6be37b5229dd54c8ce30a36759a6752ed6f496594a99c52fe27056c
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,10 +45,10 @@ jobs:
       - name: Fetch the pinned SolidCraft CLI
         run: |
           curl -fsSL -o "$RUNNER_TEMP/$SOLIDCRAFT_TARBALL" \
-            "https://github.com/tangency-labs/solidcraft/releases/download/v0.57.0/$SOLIDCRAFT_TARBALL"
+            "https://github.com/tangency-labs/solidcraft/releases/download/v0.68.0/$SOLIDCRAFT_TARBALL"
           echo "$SOLIDCRAFT_TARBALL_SHA256  $RUNNER_TEMP/$SOLIDCRAFT_TARBALL" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$SOLIDCRAFT_TARBALL" -C "$RUNNER_TEMP"
-          echo "LSH_SOLIDCRAFT_TEST_BIN=$RUNNER_TEMP/solidcraft-cli-0.57.0-linux-x86_64/solidcraft-cli" >> "$GITHUB_ENV"
+          echo "LSH_SOLIDCRAFT_TEST_BIN=$RUNNER_TEMP/solidcraft-cli-0.68.0-linux-x86_64/solidcraft-cli" >> "$GITHUB_ENV"
       # A skipped real-engine test would pass unseen, so any skip fails the job.
       - run: |
           set -o pipefail

@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from lightspeed_agent import solidcraft
+
 from .support import lsh_path
 from .worker_loader import load_worker
 
@@ -50,6 +52,11 @@ class ParameterTest(unittest.TestCase):
 
 
 class RefusalTest(unittest.TestCase):
+    def test_the_design_worker_and_the_edit_worker_pin_the_same_solidcraft(self):
+        # The worker file is pinned by its own hash and stands alone, so it repeats the constants.
+        self.assertEqual((worker.SOLIDCRAFT_VERSION, worker.SOLIDCRAFT_SHA256),
+                         (solidcraft.SOLIDCRAFT_VERSION, solidcraft.SOLIDCRAFT_SHA256))
+
     def test_a_wrong_argument_count_is_a_usage_error(self):
         self.assertEqual(worker.main(["solidcraft_worker.py", "/engine"]), 2)
 

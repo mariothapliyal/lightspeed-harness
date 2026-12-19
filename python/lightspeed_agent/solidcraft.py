@@ -25,9 +25,9 @@ from typing import Sequence
 
 from .hub import Hub, HubError, Refused
 
-SOLIDCRAFT_VERSION = "0.57.0"
+SOLIDCRAFT_VERSION = "0.68.0"
 # solidcraft-cli inside the official Linux x86_64 release tarball.
-SOLIDCRAFT_SHA256 = "d18c850d6e06f2190735f7f1794bb668ef92bad6757cc1481e376221bf9f5f52"
+SOLIDCRAFT_SHA256 = "4e6b63f4ec880ee9896059ed051deed485ab277163081c1d0fa879b4c3b647d7"
 # build123d and the OCCT 7.9.3 binding it runs on (the package keeps its CadQuery project name).
 CHECKER = {"build123d": "0.11.1", "cadquery-ocp-novtk": "7.9.3.1.1"}
 MAX_FILE_BYTES = 4 * 1024 * 1024
