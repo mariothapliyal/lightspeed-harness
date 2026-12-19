@@ -15,14 +15,14 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: bash scripts/build_mac_app.sh
       - run: bash scripts/test_mac_app.sh
       - name: Generate SHA-256 checksum
         run: (cd dist && shasum -a 256 Lightspeed-Harness.zip > Lightspeed-Harness.zip.sha256)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Lightspeed Harness for Mac
           path: |
@@ -37,7 +37,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: Lightspeed Harness for Mac
           path: dist
