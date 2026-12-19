@@ -99,7 +99,7 @@ The JSON also reports `tier` for the tenant's `ledger-value` experiment. A hub-s
 
 SolidCraft is the default CAD engine; this is its phase 3 edit worker. It takes trusted, self-contained native `.sc` files only. It is not a sandbox or a customer MCP tool. It enlarges one isolated Z-axis clearance hole through the full stock height or deepens one isolated, radiused rectangular pocket from the +Z face of a single simple solid. It does not edit imported STEP, preserve tolerances or PMI, or plan machining.
 
-Use the standalone `solidcraft-cli` from the `solidcraft-cli-0.57.0-linux-x86_64.tar.gz` asset of [SolidCraft v0.57.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.57.0), not the launcher in the desktop bundle; the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker, build123d 0.11.1 on OCCT 7.9.3 (`cadquery-ocp-novtk` is the name of the OCCT package build123d runs on):
+Use the standalone `solidcraft-cli` from the `solidcraft-cli-0.68.0-linux-x86_64.tar.gz` asset of [SolidCraft v0.68.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.68.0), not the launcher in the desktop bundle; the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker, build123d 0.11.1 on OCCT 7.9.3 (`cadquery-ocp-novtk` is the name of the OCCT package build123d runs on):
 
 ```sh
 python3.12 -m venv .cad-venv
@@ -171,7 +171,7 @@ The default tests run against the built `lsh` and fail if it is missing. They ne
 
 ## FieldCraft worker (opt-in)
 
-Steps 1 to 3 of the [FieldCraft plan](../docs/18-fieldcraft.md). `lightspeed_agent.fieldcraft` runs the official Linux x86_64 `fieldcraft-cli` from [FieldCraft v0.9.0](https://github.com/tangency-labs/fieldcraft/releases/tag/v0.9.0) as an MCP server over stdio. It checks the executable's SHA-256 first, limits reads and writes to a temporary work folder, clears the environment, caps the solver size and kills the engine if a call takes longer than its timeout. Before running anything it checks that the pinned release has every command it needs.
+Steps 1 to 3 of the [FieldCraft plan](../docs/18-fieldcraft.md). `lightspeed_agent.fieldcraft` runs the official Linux x86_64 `fieldcraft-cli` from [FieldCraft v0.11.0](https://github.com/tangency-labs/fieldcraft/releases/tag/v0.11.0) as an MCP server over stdio. It checks the executable's SHA-256 first, limits reads and writes to a temporary work folder, clears the environment, caps the solver size and kills the engine if a call takes longer than its timeout. Before running anything it checks that the pinned release has every command it needs.
 
 The known-answer check solves six closed-form cases, each on hex20 and tet10 meshes: a cantilever's tip deflection and its bending stress at mid-span, the peak von Mises stress of a bar in tension, the top of a long thin wall, the centre of a thin floor clamped on all four edges under pressure, and a cantilever's first frequency. Results are signed, so a deflection the wrong way fails. A case passes only if the result changes by at most 1% between two mesh densities and is within 2% of the closed form:
 
@@ -205,7 +205,7 @@ PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/f
 
 On the L-bracket test part, 100 N on the 6 mm contact patch at the top of the 8 mm wall moves it 0.03–0.042 mm (near the 0.034 mm cantilever end-load estimate plus base compliance); the 8 mm base floor rests on the held face and is skipped.
 
-CI's `fieldcraft` job runs the real-engine tests on every PR against the pinned v0.9.0 release, after checking the release tarball's SHA-256. To run them locally:
+CI's `fieldcraft` job runs the real-engine tests on every PR against the pinned v0.11.0 release, after checking the release tarball's SHA-256. To run them locally:
 
 ```sh
 cd python
