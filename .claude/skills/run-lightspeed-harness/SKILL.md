@@ -72,7 +72,7 @@ python3 .claude/skills/run-lightspeed-harness/driver.py quit
 | `pick <n> <title>` | Chooses the item starting with `<title>` in pop-up `<n>`, as a person choosing it in the menu does. |
 | `focus <n>` | Puts the keyboard in text field `<n>`, scrolled into view. Then `type`, or `key a cmd` and `key delete` to clear it. |
 | `scroll <fraction>` | Scrolls the front window's largest scroll view, 0 the top and 1 the bottom. |
-| `click <x> <y>` | Clicks at that point of the front window, in points from its top left: half the pixels of its last screenshot. Used for buttons, which `controls` does not list. |
+| `click <x> <y>` | Clicks at that point of the front window, in points from its top left: half the pixels of its last screenshot. Used for buttons, which `controls` does not list. With a sheet open the front window is the sheet, so the point is from the sheet's top left, not the window's. |
 | `quit` | Stops the test copy. |
 
 Keys and screenshots work while the app is in the background, so the person's own windows and pointer are left alone.
@@ -99,12 +99,12 @@ The app reads three launch arguments once at start, the way it reads `-dataRoot`
 
 - `--open`: any page by its route: `overview`, `parts`, `part/<id>`, `products`, `product/<id>`, `quotes`, `shop`, `tools`, `tool/<id>`, `jobs`, `job/<id>`, `research`, `activity`.
 - `--tab`: on `job/<id>`: `declaration`, `run`, `toolpath`, `tools`, `gate`, `sheet`, `history`. On `tools`: `tools`, `machines`, `library`, `check`. On `product/<id>`: `bom`, `cost`, `sourcing`, `build`, `requirements`.
-- `--sheet`: `new-job` (on `jobs` or `job/<id>`), `new-version` (on `job/<id>`), `declare-setup/<machine>` (on `tools`, Machines tab), `declare-material-forces` (on `tools`, Library tab).
+- `--sheet`: `new-job` (on `jobs` or `job/<id>`), `new-version` (on `job/<id>`), `declare-approvers` (on `job/<id>`, Gate tab: the sourcing policy form; a fresh `seed` declares no policy), `declare-setup/<machine>` (on `tools`, Machines tab), `declare-material-forces` (on `tools`, Library tab).
 
 A value the app does not take is left out, and the app writes a line starting "Lightspeed Harness launch option:" to its standard error, which the driver prints after `launch`. For example `launch light studio --open tools --tab gate --sheet print` opens the Tools page on its first tab and prints:
 
 ```text
-Lightspeed Harness launch option: -openSheet print is not a sheet the app opens at start; it is left out. The sheets are new-job, new-version, declare-setup/<machine>, declare-material-forces.
+Lightspeed Harness launch option: -openSheet print is not a sheet the app opens at start; it is left out. The sheets are new-job, new-version, declare-setup/<machine>, declare-material-forces, declare-approvers.
 Lightspeed Harness launch option: -openTab gate is not a tab of tools; it is left out, as its tabs are tools, machines, library, check.
 ```
 

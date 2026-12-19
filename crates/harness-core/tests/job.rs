@@ -4037,6 +4037,12 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
         )]
     );
     assert!(!engine.last_gate().geometry_check.passed);
+    // The gate offers to inspect, on the part's page, only while no
+    // inspection is recorded.
+    let entry = allowed(&read, "inspect_geometry");
+    assert_eq!(entry["allowed"], true);
+    assert_eq!(entry["part"], "broken");
+    assert_eq!(entry["revision"], revision.as_str());
     export_refused(
         &hub,
         &id,
@@ -4044,6 +4050,11 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
     );
     inspect(&hub, &revision);
     let read = gate(&hub, &id);
+    assert!(read.metadata["allowed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["action"] != "inspect_geometry"));
     let text = &failure_texts(&read, 2)[0];
     assert!(
         text.starts_with(&format!(
@@ -4051,6 +4062,43 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
         )) && text.ends_with(") did not pass."),
         "{text}"
     );
+
+    // A newer revision of the part: condition 2 still fails for the job's
+    // revision, but the part's page shows the newer one, so no inspect entry.
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StandIn::default();
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    shop_floor(&hub);
+    policy(&hub, &["mario"]);
+    shop_records(&hub, stock_spec());
+    let revision = workspace(&hub, "broken");
+    let id = released_ready(&hub, &wrap(manifest(&revision), one_tool()));
+    let added = ok(hub.execute(
+        &staff("acme"),
+        Command::AddArtifact {
+            bytes: b"solid broken, revised".to_vec(),
+            media_type: "model/step".into(),
+            name: Some("broken-b.step".into()),
+        },
+    ));
+    ok(hub.execute(
+        &staff("acme"),
+        Command::CreateRevision {
+            part: PartId::parse("broken").unwrap(),
+            parent: Some(revision.clone()),
+            artifacts: BTreeMap::from([("geometry".to_owned(), added.artifacts[0].clone())]),
+            material: Some("6061-T6".into()),
+            quantity: Some(1),
+            units: BTreeMap::new(),
+        },
+    ));
+    let read = gate(&hub, &id);
+    assert_eq!(failed_conditions(&read), [2]);
+    assert!(read.metadata["allowed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["action"] != "inspect_geometry"));
 }
 
 #[test]
@@ -4740,6 +4788,83 @@ fn the_gate_says_its_state_now_and_an_earlier_release_never_makes_a_failing_gate
         "{failed}"
     );
     assert_eq!(allowed(&read, "export")["allowed"], false);
+}
+
+#[test]
+fn the_gate_says_whether_the_reader_is_an_approver_and_marks_actions_already_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StandIn::default();
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    shop_floor(&hub);
+    let revision = workspace(&hub, "bracket");
+    inspect(&hub, &revision);
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let person = ["accept_finding", "approve", "qualify"];
+    let flags = |read: &ToolResult, action: &str| {
+        let entry = allowed(read, action);
+        (entry["allowed"].clone(), entry["done"].clone())
+    };
+
+    // No sourcing policy: the reader is not an approver, and each named
+    // person's act is refused and not done.
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["reader_is_approver"], false);
+    assert_eq!(read.metadata["approvers"], Value::Null);
+    for action in person {
+        assert_eq!(
+            flags(&read, action),
+            (json!(false), json!(false)),
+            "{action}"
+        );
+    }
+    // A policy that names someone else: still not an approver.
+    policy(&hub, &["bob"]);
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["reader_is_approver"], false);
+    assert_eq!(read.metadata["approvers"], json!(["bob"]));
+    // Named, by bob: only a named person may change the policy.
+    ok(hub.execute(
+        &as_actor("bob", "acme"),
+        Command::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({
+                "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["bob", "mario"],
+            }))
+            .unwrap(),
+        })),
+    ));
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["reader_is_approver"], true);
+    assert_eq!(read.metadata["approvers"], json!(["bob", "mario"]));
+    assert_eq!(flags(&read, "approve"), (json!(true), json!(false)));
+    assert_eq!(flags(&read, "qualify"), (json!(true), json!(false)));
+    // Stock and fixture not declared: to do.
+    assert_eq!(flags(&read, "declare_stock").1, json!(false));
+    assert_eq!(flags(&read, "declare_fixture").1, json!(false));
+
+    // Declared, qualified and approved: each is done, and not allowed.
+    shop_records(&hub, stock_spec());
+    qualify_all(&hub, &id);
+    ok(approve(&hub, &staff("acme"), &id));
+    let read = gate(&hub, &id);
+    for action in ["declare_stock", "declare_fixture", "approve", "qualify"] {
+        assert_eq!(
+            flags(&read, action),
+            (json!(false), json!(true)),
+            "{action}"
+        );
+    }
+    // Finding acceptance is never marked done: its refusal mixes reasons.
+    assert_eq!(allowed(&read, "accept_finding")["done"], false);
+    // Qualification is done for every reader; an approval only for the
+    // person who gave it: sam is not named and has approved nothing.
+    let other = ok(hub.execute(
+        &as_actor("sam", "acme"),
+        Command::Job(JobCommand::Gate { result: id.clone() }),
+    ));
+    assert_eq!(other.metadata["reader_is_approver"], false);
+    assert_eq!(flags(&other, "qualify"), (json!(false), json!(true)));
+    assert_eq!(flags(&other, "approve"), (json!(false), json!(false)));
 }
 
 #[test]

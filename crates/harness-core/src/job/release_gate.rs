@@ -124,6 +124,9 @@ pub struct Evaluation {
     summary: ManifestSummary,
     /// The shop machine the job version names, if any.
     machine: Option<String>,
+    /// The latest geometry inspection of the revision, by id, and whether
+    /// it passed; none when the revision was never inspected.
+    inspection: Option<(Digest, bool)>,
 }
 
 impl Evaluation {
@@ -144,6 +147,8 @@ struct Facts<'a> {
     machine: Option<&'a str>,
     profile: Option<MachineProfile>,
     stock: Option<&'a StockRecord>,
+    /// Looked up once: condition 2's evidence, its words and the answer use it.
+    inspection: Option<(Digest, bool)>,
 }
 
 fn stock_record<'a>(env: &GateEnv<'a>, id: &str) -> Option<&'a StockRecord> {
@@ -296,6 +301,10 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         summary: &summary,
         machine,
         profile,
+        inspection: read
+            .state
+            .latest_check_with_id(&content.revision, INSPECT_CHECK)
+            .map(|(id, found)| (id.clone(), found.passed)),
     };
     checks.push(library_check(env, cam, &facts, &version.library_tools));
     checks.push(engine_check(cam, &facts));
@@ -375,6 +384,7 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         outcome,
         not_run,
         program: posted.map(|(made, _)| made),
+        inspection: facts.inspection.clone(),
         summary,
         machine: machine.map(str::to_owned),
     })
@@ -668,12 +678,12 @@ fn build_evidence(
             state.open_questions(part).count(),
         )
     });
-    let geometry = match state.latest_check_with_id(&content.revision, INSPECT_CHECK) {
-        Some((id, found)) => GeometryCheckEvidence {
+    let geometry = match &facts.inspection {
+        Some((id, passed)) => GeometryCheckEvidence {
             tenant: tenant.clone(),
             revision: content.revision.clone(),
             evidence_digest: id.clone(),
-            passed: found.passed,
+            passed: *passed,
         },
         // No inspection recorded: the gate fails condition 2, and the hub
         // words it. This digest names no record and is never stored.
@@ -793,7 +803,6 @@ fn failure_text(
     evidence: &GateEvidence,
 ) -> String {
     let content = facts.content;
-    let state = env.read.state;
     match failure {
         GateFailure::RevisionNotClear { .. } => {
             let clearance = &evidence.revision_clearance;
@@ -803,7 +812,7 @@ fn failure_text(
             )
         }
         GateFailure::GeometryNotPassed { .. } => {
-            match state.latest_check_with_id(&content.revision, INSPECT_CHECK) {
+            match &facts.inspection {
                 None => format!(
                     "No geometry inspection is recorded for revision {}. Inspect its geometry.",
                     content.revision
@@ -894,16 +903,10 @@ fn condition_inputs(
                 "text": "A requirement no named person has confirmed counts as open. The hub records no conflicts between requirements, so they count as 0.",
             })
         }
-        2 => {
-            let found = env
-                .read
-                .state
-                .latest_check_with_id(&content.revision, INSPECT_CHECK);
-            json!({
-                "evidence": found.map(|(id, _)| id),
-                "passed": found.map(|(_, e)| e.passed),
-            })
-        }
+        2 => json!({
+            "evidence": facts.inspection.as_ref().map(|(id, _)| id),
+            "passed": facts.inspection.as_ref().map(|(_, passed)| passed),
+        }),
         3 => json!({"manifest": content.manifest}),
         4 => json!({
             "blocking": content.finding_counts.blocking,
@@ -969,6 +972,7 @@ pub fn answer(
         summary: &evaluation.summary,
         machine: evaluation.machine.as_deref(),
         profile: None,
+        inspection: evaluation.inspection.clone(),
     };
     let qualification = reads::qualification_value(read, content)?;
     let passed = evaluation.passed();
@@ -1053,7 +1057,15 @@ pub fn answer(
             content.job
         ),
     };
-    let allowed = allowed(env, id, &facts, &qualification, passed, refusal.as_deref());
+    let allowed = allowed(
+        env,
+        id,
+        &facts,
+        &qualification,
+        failures,
+        passed,
+        refusal.as_deref(),
+    );
     let releases = releases_value(read, id);
     let (state, state_text) = headline(read, id, evaluation);
     let acceptances: Vec<Value> = read
@@ -1083,6 +1095,22 @@ pub fn answer(
         .meta("acceptances", acceptances)
         .meta("qualification", qualification)
         .meta("allowed", allowed)
+        // A fact about the reader: whether the sourcing policy names them.
+        .meta(
+            "reader_is_approver",
+            read.state.products.sourcing.is_approver(read.actor),
+        )
+        // Who the policy names; null when no policy is declared, so anyone
+        // on staff may declare the first one.
+        .meta(
+            "approvers",
+            read.state
+                .products
+                .sourcing
+                .policy
+                .as_ref()
+                .map(|policy| json!(policy.approvers)),
+        )
         .meta("released", !releases.is_empty())
         .meta("releases", releases);
     if let Some(GateOutcome::Passed(released)) = &evaluation.outcome {
@@ -1226,12 +1254,14 @@ pub fn failure_lines(answer: &ToolResult) -> Vec<String> {
 
 /// The actions the hub would accept now from this reader, each with the
 /// reason when not: the named person's acts, the shop records the gate wants,
-/// and export.
+/// inspecting the part's geometry when no inspection is recorded, and export.
+/// An entry with `done` has nothing left to do.
 fn allowed(
     env: &GateEnv,
     id: &Digest,
     facts: &Facts,
     qualification: &Value,
+    failures: &[GateFailure],
     passed: bool,
     refusal: Option<&str>,
 ) -> Value {
@@ -1250,7 +1280,8 @@ fn allowed(
         _ => Vec::new(),
     };
     let declare = |action: &str, what: &str, id: &str, declared: bool| {
-        let reason = match (env.shop_tenant.filter(|_| read.shop.is_some()), declared) {
+        let shop = env.shop_tenant.filter(|_| read.shop.is_some());
+        let reason = match (shop, declared) {
             (None, _) => Some(NO_SHOP.to_owned()),
             (Some(shop), true) => Some(format!(
                 "{what} {id} is already declared in the shop, {shop}."
@@ -1261,6 +1292,7 @@ fn allowed(
         let mut extra = Map::new();
         extra.insert("record_id".into(), json!(id));
         extra.insert("tenant".into(), json!(env.shop_tenant));
+        extra.insert("done".into(), json!(declared && shop.is_some()));
         if let Value::Object(map) = &mut entry {
             map.extend(extra);
         }
@@ -1278,6 +1310,24 @@ fn allowed(
             .shop
             .is_some_and(|shop| shop.jobs.fixture_named(fixture).is_some());
         actions.push(declare("declare_fixture", "Fixture", fixture, declared));
+    }
+    // Condition 2 fails because the revision was never inspected: the
+    // inspection is made on the part's page, which shows the part's newest
+    // revision, so the entry is offered only when that is the job's (the
+    // gate runs even when the Latest revision check fails).
+    let geometry_failed = failures
+        .iter()
+        .any(|failure| matches!(failure, GateFailure::GeometryNotPassed { .. }));
+    let part = read.state.jobs.job(&content.job).ok().map(|job| &job.part);
+    if let Some(part) = part.filter(|_| {
+        geometry_failed
+            && facts.inspection.is_none()
+            && !read.state.is_superseded(&content.revision)
+    }) {
+        let mut entry = reads::action("inspect_geometry", None);
+        entry["revision"] = json!(content.revision);
+        entry["part"] = json!(part);
+        actions.push(entry);
     }
     actions.push(reads::action(
         "export",
