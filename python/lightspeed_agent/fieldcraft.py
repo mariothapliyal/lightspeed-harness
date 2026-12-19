@@ -26,9 +26,9 @@ from ._common import file_digest, read_bounded as _read_bounded
 from .hub import Hub, HubError, Refused
 from .research import Evidence, ExperimentRunner, RunnerError, TrialOutput
 
-FIELDCRAFT_VERSION = "0.9.0"
-# fieldcraft-cli inside the official fieldcraft-0.9.0-linux-x86_64.tar.gz.
-FIELDCRAFT_SHA256 = "28abc112ab2ac3085c19a60e9dfe16f9a5a3f360f093787e06eda5a595e00b30"
+FIELDCRAFT_VERSION = "0.11.0"
+# fieldcraft-cli inside the official fieldcraft-0.11.0-linux-x86_64.tar.gz.
+FIELDCRAFT_SHA256 = "afb9038b5b081173bc16c9b29999858caa9be2031fe6b0ea02018567cbb4ab72"
 PROTOCOL_VERSION = "2025-06-18"
 MAX_REPLY_BYTES = 16 * 1024 * 1024
 MAX_STEP_BYTES = 64 * 1024 * 1024

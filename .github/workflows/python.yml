@@ -61,8 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      FIELDCRAFT_TARBALL: fieldcraft-0.9.0-linux-x86_64.tar.gz
-      FIELDCRAFT_TARBALL_SHA256: f8b3b43436100e7c153410b88fbf70abb5e91f4b1881bb86f5755c64e0693dd7
+      FIELDCRAFT_TARBALL: fieldcraft-0.11.0-linux-x86_64.tar.gz
+      FIELDCRAFT_TARBALL_SHA256: 1bb1dfed520cdeea4b0bc69121ba64ccb369cd9f63c56d6610a5814104ed50dc
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -74,10 +74,10 @@ jobs:
       - name: Fetch the pinned FieldCraft CLI
         run: |
           curl -fsSL -o "$RUNNER_TEMP/$FIELDCRAFT_TARBALL" \
-            "https://github.com/tangency-labs/fieldcraft/releases/download/v0.9.0/$FIELDCRAFT_TARBALL"
+            "https://github.com/tangency-labs/fieldcraft/releases/download/v0.11.0/$FIELDCRAFT_TARBALL"
           echo "$FIELDCRAFT_TARBALL_SHA256  $RUNNER_TEMP/$FIELDCRAFT_TARBALL" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$FIELDCRAFT_TARBALL" -C "$RUNNER_TEMP"
-          echo "LSH_FIELDCRAFT_TEST_BIN=$RUNNER_TEMP/fieldcraft-0.9.0-linux-x86_64/bin/fieldcraft-cli" >> "$GITHUB_ENV"
+          echo "LSH_FIELDCRAFT_TEST_BIN=$RUNNER_TEMP/fieldcraft-0.11.0-linux-x86_64/bin/fieldcraft-cli" >> "$GITHUB_ENV"
       # A skipped real-engine test would pass unseen, so any skip fails the job.
       - run: |
           set -o pipefail
