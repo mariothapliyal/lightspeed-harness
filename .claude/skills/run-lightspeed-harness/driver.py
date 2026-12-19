@@ -54,7 +54,7 @@ ZIP = REPO / "dist" / "Lightspeed-Harness.zip"
 LSH = APP / "Contents" / "MacOS" / "lsh"
 BUNDLE_ID = "com.lightspeedmetal.harness.test"
 FIXTURES = REPO / "crates" / "harness-cli" / "tests" / "fixtures"
-STEP = REPO / "crates" / "harness-geometry" / "tests" / "fixtures" / "block.step"
+STEP = FIXTURES / "job-plate.step"
 TENANT, SHOP, ACTOR = "acme", "shop", "mario"
 
 SETUP_DRAFT = {"format": "lightspeed-setup-draft-1", "values": {

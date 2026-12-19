@@ -1,7 +1,7 @@
 ---
 title: "Harness: job editor"
 status: "Steps M1 and M2 built and merged, with a fix pass after review: a job editor in the hub, lsh and the Mac app. Steps S (machine setups), C (cutting numbers from the tool library, material force data) and O (opening the app at a page) built on branch feat/job-machine-setups, with a fix pass after review, and the screens of S and C looked at in Studio light and dark. Design pending Mario's approval"
-last_updated_utc: "2026-12-18"
+last_updated_utc: "2026-12-19"
 ---
 
 # Job editor: spec and plan
@@ -55,7 +55,7 @@ The hub also sends its words for the editor's own parts: the sheet's title ("New
 ### What the hub checks, and in what order
 
 1. Each field: present when required, a number or whole number where one is asked for, inside its limits, one of the choices offered.
-2. Each section's own rules: a job id the hub accepts, an existing job for the same part, a stock grid under the run's cap of 2,000,000 cells, each fixture record and each tool assembly named once, each station used once.
+2. Each section's own rules: a job id the hub accepts, an existing job for the same part, a stock grid under the run's cap of 2,000,000 cells, each fixture record and each tool assembly named once, each station used once. When the chosen revision's latest geometry inspection passed, the gate's Part size check is made on the envelope: a part that does not fit gets the gate's own sentence on the Finished part envelope section ([page 21, decisions 28 and 29](21-jobs-and-setup-sheets.md#decisions-for-mario)). With no passed inspection nothing is said about the size.
 3. The composed job file, through the same function `job.import` runs (`check_import` in `crates/harness-core/src/job.rs`): the file is parsed, read by the engine, checked against the tenant, the revision and the shop's records, and resolved against the tool library. `check_import` stops at its first problem, and that one problem is placed against the section it names (machine, tools, stock, fixtures, or else job), not against a field. Steps 1 and 2 catch what the person can type wrong first, so this step is a backstop.
 4. A job file with the same meaning as a stored version is a problem: "This is the same job file as version N of job X: nothing has changed." The two are compared with every number read as a float, so spacing, key order and the spelling of a number (35 or 35.0) do not count as a change.
 5. Compile, as a run's first stage does, when the hub has a manifest checker (`lsh` gives it one), and then, when the job is small enough, plan its toolpaths as the second stage does, which finds a move outside the machine's travel ([decision 26](#decisions-for-mario-1)). The first problem is placed against the section, operation or field it names; a planning problem is in the plain words the Run tab uses. The ready line says whether the toolpaths were planned, and that collisions with the stock and fixtures are checked when the job runs.

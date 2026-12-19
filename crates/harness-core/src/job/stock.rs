@@ -70,9 +70,7 @@ impl StockShape {
     pub fn text(&self) -> String {
         let number = |value: Number| mm_number(value.get());
         match self {
-            Self::Box { size_mm: [x, y, z] } => {
-                format!("{} by {} by {} mm", number(*x), number(*y), number(*z))
-            }
+            Self::Box { size_mm } => sizes_words(size_mm.map(Number::get)),
             Self::RoundBar {
                 diameter_mm,
                 length_mm,
@@ -91,14 +89,7 @@ pub const STOCK_SIZE_TOLERANCE_MM: f64 = 0.01;
 
 fn size_words(size: &StockSize) -> String {
     match size {
-        StockSize::Box { size_mm: [x, y, z] } => {
-            format!(
-                "{} by {} by {} mm",
-                mm_number(*x),
-                mm_number(*y),
-                mm_number(*z)
-            )
-        }
+        StockSize::Box { size_mm } => sizes_words(*size_mm),
         StockSize::RoundBar {
             diameter_mm,
             length_mm,
@@ -169,6 +160,87 @@ pub fn size_agreement(
             record.text(),
             off.join(", "),
             quantity_text(STOCK_SIZE_TOLERANCE_MM, "mm")
+        ))
+    }
+}
+
+/// How far each size of the inspected part may be outside the job's
+/// finished part envelope and still fit (page 21, decision 28).
+pub const PART_SIZE_TOLERANCE_MM: f64 = 0.01;
+
+/// A box's three sizes in words, in its own axis order: "40 by 30 by 10 mm".
+fn sizes_words(size: [f64; 3]) -> String {
+    let [x, y, z] = size.map(mm_number);
+    format!("{x} by {y} by {z} mm")
+}
+
+/// A box as a manifest declares it: its lower and upper corners.
+pub type CornerBox = [[f64; 3]; 2];
+
+/// A box's three sizes from its corners.
+fn box_sizes([min, max]: CornerBox) -> [f64; 3] {
+    std::array::from_fn(|axis| max[axis] - min[axis])
+}
+
+/// Sizes largest first.
+fn largest_first(mut size: [f64; 3]) -> [f64; 3] {
+    size.sort_by(|a, b| b.total_cmp(a));
+    size
+}
+
+/// Whether an inspected part of sizes `part` fits a finished part envelope
+/// whose inner and outer boxes have corners `inner` and `outer`: each size,
+/// sorted largest to smallest, must lie between the inner box's size and
+/// the outer box's size at the same place in that order, within
+/// [`PART_SIZE_TOLERANCE_MM`]. Sorting compares sizes, not positions, so it
+/// is blind to which way the part is turned: any swap of axes of a true fit
+/// still fits. That is the point, because the CAD file's frame is not the
+/// job's part frame. `Ok` and `Err` both hold the hub's words; the caller adds
+/// what to do about an `Err`, which differs between the gate and the job
+/// editor.
+pub fn part_size_agreement(
+    part: [f64; 3],
+    inner: CornerBox,
+    outer: CornerBox,
+) -> std::result::Result<String, String> {
+    let (inner, outer) = (box_sizes(inner), box_sizes(outer));
+    let envelope = format!(
+        "the job's finished part envelope, {} to {}",
+        sizes_words(inner),
+        sizes_words(outer)
+    );
+    let (p, i, o) = (
+        largest_first(part),
+        largest_first(inner),
+        largest_first(outer),
+    );
+    let tolerance = PART_SIZE_TOLERANCE_MM;
+    // A size that is not a number does not fit either.
+    let off: Vec<String> = ["largest", "middle", "smallest"]
+        .into_iter()
+        .enumerate()
+        .filter(|&(k, _)| !(i[k] - tolerance <= p[k] && p[k] <= o[k] + tolerance))
+        .map(|(k, which)| {
+            format!(
+                "its {which} size, {}, is more than {} outside {} to {}",
+                quantity_text(p[k], "mm"),
+                quantity_text(tolerance, "mm"),
+                mm_number(i[k]),
+                quantity_text(o[k], "mm")
+            )
+        })
+        .collect();
+    if off.is_empty() {
+        Ok(format!(
+            "The inspected part, {}, fits {envelope}, within {}.",
+            sizes_words(part),
+            quantity_text(tolerance, "mm")
+        ))
+    } else {
+        Err(format!(
+            "The inspected part, {}, does not fit {envelope}: {}. Sizes are compared largest to smallest, so it does not matter which way the part is turned.",
+            sizes_words(part),
+            off.join("; ")
         ))
     }
 }

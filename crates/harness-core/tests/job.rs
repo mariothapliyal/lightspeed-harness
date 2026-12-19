@@ -166,8 +166,10 @@ impl CamEngine for StandIn {
                        "sections": tool.structural_sections.len()})
             })
             .collect();
+        // The finished part envelope sits where the real engine's resolved
+        // manifest holds it, for the gate's part size check.
         Ok(serde_json::to_vec(
-            &json!({"manifest": manifest, "library": tools}),
+            &json!({"manifest": manifest, "library": tools, "target": manifest["target"]}),
         )?)
     }
 
@@ -694,7 +696,11 @@ fn workspace(hub: &Hub, part: &str) -> Digest {
 fn manifest(revision: &Digest) -> Value {
     json!({"tenant": "acme", "job_id": "bracket-op1", "revision": revision,
            "stock": "bar-6061", "fixtures": ["vise-1"], "divisions": [10, 10, 10],
-           "typed_tools": [], "outcome": "clean", "moves": 10})
+           "typed_tools": [], "outcome": "clean", "moves": 10,
+           // The finished part envelope, which the Shapes worker's 10 mm cube fits.
+           "target": {"inner": [[0.0, 0.0, 0.0], [10.0, 10.0, 9.92]],
+                      "outer": [[0.0, 0.0, 0.0], [10.0, 10.0, 10.08]],
+                      "check_leftover": true}})
 }
 
 fn wrap(manifest: Value, tools: Value) -> Value {
@@ -3106,8 +3112,12 @@ fn a_manifest_whose_profile_cannot_be_read_leaves_the_result_read_standing() {
 
 // The release gate read, `job.gate` (page 21, step A2).
 
-/// A geometry worker that passes every file except one that says "broken".
-struct Shapes;
+/// A geometry worker that passes every file except one that says "broken",
+/// and measures each as a box of its size from the origin.
+struct Shapes([f64; 3]);
+
+/// The size most tests use: a 10 mm cube.
+const CUBE: Shapes = Shapes([10.0; 3]);
 
 impl harness_core::geometry::GeometryWorker for Shapes {
     fn name(&self) -> &str {
@@ -3132,7 +3142,7 @@ impl harness_core::geometry::GeometryWorker for Shapes {
                 volume_mm3: 1000.0,
                 area_mm2: 600.0,
                 bbox_min_mm: [0.0; 3],
-                bbox_max_mm: [10.0; 3],
+                bbox_max_mm: self.0,
             }),
             features: Vec::new(),
             thin_sections: Vec::new(),
@@ -3257,12 +3267,31 @@ fn inspect(hub: &Hub, revision: &Digest) {
 /// A hub with a geometry worker, the shop floor, part bracket, mario named
 /// in the sourcing policy and the bracket's geometry inspected.
 fn gate_ready(dir: &Path) -> (Hub, StandIn, Digest) {
-    let engine = StandIn::default();
-    let hub = hub_with(dir, &engine).with_geometry(Box::new(Shapes));
-    shop_floor(&hub);
-    let revision = workspace(&hub, "bracket");
-    policy(&hub, &["mario"]);
+    gate_ready_with(dir, Box::new(CUBE))
+}
+
+/// [`gate_ready`] with another geometry worker.
+fn gate_ready_with(
+    dir: &Path,
+    worker: Box<dyn harness_core::geometry::GeometryWorker>,
+) -> (Hub, StandIn, Digest) {
+    let (hub, engine, revision) = gate_floor(dir, worker, "bracket");
     inspect(&hub, &revision);
+    (hub, engine, revision)
+}
+
+/// [`gate_ready_with`] for part `part`, up to its inspection: nothing is
+/// inspected.
+fn gate_floor(
+    dir: &Path,
+    worker: Box<dyn harness_core::geometry::GeometryWorker>,
+    part: &str,
+) -> (Hub, StandIn, Digest) {
+    let engine = StandIn::default();
+    let hub = hub_with(dir, &engine).with_geometry(worker);
+    shop_floor(&hub);
+    let revision = workspace(&hub, part);
+    policy(&hub, &["mario"]);
     (hub, engine, revision)
 }
 
@@ -3548,8 +3577,21 @@ struct Case {
 
 impl Case {
     fn new(change: impl Fn(Value) -> Value, stock: Value) -> Self {
+        Self::with_worker(Box::new(CUBE), change, stock)
+    }
+
+    /// The sample job for a part the worker measures as a box of `size`.
+    fn with_part(size: [f64; 3], change: impl Fn(Value) -> Value) -> Self {
+        Self::with_worker(Box::new(Shapes(size)), change, stock_spec())
+    }
+
+    fn with_worker(
+        worker: Box<dyn harness_core::geometry::GeometryWorker>,
+        change: impl Fn(Value) -> Value,
+        stock: Value,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let (hub, engine, revision) = gate_ready(dir.path());
+        let (hub, engine, revision) = gate_ready_with(dir.path(), worker);
         shop_records(&hub, stock);
         ok(import(&hub, &change(wrap(manifest(&revision), one_tool()))));
         let id = result_id(&ok(run(&hub)));
@@ -3940,6 +3982,182 @@ fn the_stock_material_must_be_one_the_machine_takes_and_the_one_cut() {
     );
 }
 
+/// Sets the manifest's finished part envelope to boxes from the origin of
+/// sizes `inner` and `outer`.
+fn with_envelope(inner: [f64; 3], outer: [f64; 3]) -> impl Fn(Value) -> Value {
+    with_key(
+        "target",
+        json!({"inner": [[0.0, 0.0, 0.0], inner], "outer": [[0.0, 0.0, 0.0], outer],
+               "check_leftover": true}),
+    )
+}
+
+#[test]
+fn the_inspected_part_fits_the_finished_part_envelope_whichever_way_it_is_turned() {
+    let read = Case::sample().gate();
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    assert_eq!(check(&read, "part_size")["state"], "passed");
+    assert_eq!(
+        check(&read, "part_size")["text"],
+        "The inspected part, 10 by 10 by 10 mm, fits the job's finished part envelope, 10 by 10 by 9.92 mm to 10 by 10 by 10.08 mm, within 0.01 mm."
+    );
+    // It is listed right after the stock size.
+    let order: Vec<&str> = read.metadata["before_gate"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|found| found["check"].as_str().unwrap())
+        .collect();
+    assert_eq!(order[order.len() - 2..], ["stock_size", "part_size"]);
+
+    // A 40 by 30 by 10 mm part, with its envelope declared turned a quarter
+    // turn about Z, and stood on its side.
+    for (inner, outer) in [
+        ([30.0, 40.0, 9.92], [30.0, 40.0, 10.08]),
+        ([9.92, 40.0, 30.0], [10.08, 40.0, 30.0]),
+    ] {
+        let read = Case::with_part([40.0, 30.0, 10.0], with_envelope(inner, outer)).gate();
+        assert_eq!(read.metadata["passed"], true, "{inner:?}: {read:#?}");
+        assert_eq!(check(&read, "part_size")["state"], "passed", "{inner:?}");
+    }
+    let read = Case::with_part(
+        [40.0, 30.0, 10.0],
+        with_envelope([30.0, 40.0, 9.92], [30.0, 40.0, 10.08]),
+    )
+    .gate();
+    assert_eq!(
+        check(&read, "part_size")["text"],
+        "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 30 by 40 by 9.92 mm to 30 by 40 by 10.08 mm, within 0.01 mm."
+    );
+}
+
+#[test]
+fn a_part_of_the_wrong_height_fails_the_part_size_check_and_export_is_refused() {
+    // The sample workspace's mistake: a 20 mm high part for a 10 mm plate.
+    let case = Case::with_part(
+        [40.0, 30.0, 20.0],
+        with_envelope([40.0, 30.0, 9.92], [40.0, 30.0, 10.08]),
+    );
+    let read = case.gate();
+    assert_eq!(read.metadata["passed"], false);
+    let text = "The inspected part, 40 by 30 by 20 mm, does not fit the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm: its smallest size, 20 mm, is more than 0.01 mm outside 9.92 to 10.08 mm. Sizes are compared largest to smallest, so it does not matter which way the part is turned. Make a new job version with the right envelope, or import the right revision of the part.";
+    assert_eq!(
+        the_failed_check(&read),
+        ("part_size".to_owned(), text.to_owned())
+    );
+    // Both boxes apply even when leftover stock is not checked.
+    let read = Case::with_part([40.0, 30.0, 20.0], |file| {
+        let mut file = with_envelope([40.0, 30.0, 9.92], [40.0, 30.0, 10.08])(file);
+        file["manifest"]["target"]["check_leftover"] = json!(false);
+        file
+    })
+    .gate();
+    assert_eq!(
+        the_failed_check(&read),
+        ("part_size".to_owned(), text.to_owned())
+    );
+    case.export_refused(&format!("Part size: {text}"));
+}
+
+#[test]
+fn the_part_size_may_be_a_hundredth_of_a_millimetre_outside_the_envelope_and_no_more() {
+    let part = [40.0, 30.0, 10.0];
+    let state = |inner: [f64; 3], outer: [f64; 3]| {
+        let read = Case::with_part(part, with_envelope(inner, outer)).gate();
+        let found = check(&read, "part_size");
+        (
+            found["state"].as_str().unwrap().to_owned(),
+            found["text"].as_str().unwrap().to_owned(),
+        )
+    };
+    let outer = [40.0, 30.0, 10.08];
+    assert_eq!(state([40.0, 30.0, 10.009], outer).0, "passed");
+    assert_eq!(
+        state([40.0, 30.0, 10.011], outer),
+        (
+            "failed".to_owned(),
+            "The inspected part, 40 by 30 by 10 mm, does not fit the job's finished part envelope, 40 by 30 by 10.011 mm to 40 by 30 by 10.08 mm: its smallest size, 10 mm, is more than 0.01 mm outside 10.011 to 10.08 mm. Sizes are compared largest to smallest, so it does not matter which way the part is turned. Make a new job version with the right envelope, or import the right revision of the part.".to_owned()
+        )
+    );
+    let inner = [39.9, 29.9, 9.92];
+    assert_eq!(state(inner, [39.991, 30.0, 10.08]).0, "passed");
+    assert_eq!(
+        state(inner, [39.989, 30.0, 10.08]),
+        (
+            "failed".to_owned(),
+            "The inspected part, 40 by 30 by 10 mm, does not fit the job's finished part envelope, 39.9 by 29.9 by 9.92 mm to 39.989 by 30 by 10.08 mm: its largest size, 40 mm, is more than 0.01 mm outside 39.9 to 39.989 mm. Sizes are compared largest to smallest, so it does not matter which way the part is turned. Make a new job version with the right envelope, or import the right revision of the part.".to_owned()
+        )
+    );
+}
+
+#[test]
+fn before_the_part_is_inspected_its_size_is_not_checked_and_the_check_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = gate_floor(dir.path(), Box::new(CUBE), "bracket");
+    shop_records(&hub, stock_spec());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    qualify_all(&hub, &id);
+    ok(approve(&hub, &staff("acme"), &id));
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["passed"], false);
+    assert_eq!(
+        checks_not_passed(&read),
+        [("part_size".to_owned(), "not_checked".to_owned())]
+    );
+    assert_eq!(
+        check(&read, "part_size")["text"],
+        "Not checked: the part's geometry has not been inspected, so its size is not known. Inspect it on the part's page; condition 2 needs that too."
+    );
+    assert_eq!(failed_conditions(&read), [2]);
+    // As for the other checks, a check not made is not listed in the
+    // refusal: the condition that names the missing inspection is.
+    export_refused(&hub, &id, "Condition 2 (Geometry checks passed)");
+    // Inspected, the same result passes.
+    inspect(&hub, &revision);
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    assert_eq!(check(&read, "part_size")["state"], "passed");
+}
+
+#[test]
+fn after_a_failed_inspection_the_part_size_is_not_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    // Shapes finds a file that says "broken" not valid.
+    let (hub, _engine, revision) = gate_floor(dir.path(), Box::new(CUBE), "broken-bracket");
+    shop_records(&hub, stock_spec());
+    hub.execute(
+        &staff("acme"),
+        Command::InspectGeometry {
+            revision: revision.clone(),
+            role: "geometry".into(),
+            cross_check: None,
+        },
+    );
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let read = gate(&hub, &id);
+    assert_eq!(check(&read, "part_size")["state"], "not_checked");
+    assert_eq!(
+        check(&read, "part_size")["text"],
+        "Not checked: the latest geometry inspection of the part did not pass, so its size is not used. Condition 2 says why."
+    );
+}
+
+#[test]
+fn a_passed_inspection_with_no_usable_size_fails_the_part_size_check() {
+    // A flat bounding box: no size above zero across Z. Nothing else fails,
+    // so the check itself names the cause.
+    let case = Case::with_part([40.0, 30.0, 0.0], |file| file);
+    let read = case.gate();
+    let text = "The latest geometry inspection of the part gives no usable size: no bounding box with three sizes above zero. Inspect the part again.";
+    assert_eq!(
+        the_failed_check(&read),
+        ("part_size".to_owned(), text.to_owned())
+    );
+    case.export_refused(&format!("Part size: {text}"));
+}
+
 #[test]
 fn the_stock_size_agrees_within_a_hundredth_of_a_millimetre_on_the_gate_and_the_sheet() {
     let size = |value: Value| with_key("stock_size", value);
@@ -4022,7 +4240,7 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
     // No inspection recorded, then one that did not pass.
     let dir = tempfile::tempdir().unwrap();
     let engine = StandIn::default();
-    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(CUBE));
     shop_floor(&hub);
     policy(&hub, &["mario"]);
     shop_records(&hub, stock_spec());
@@ -4067,7 +4285,7 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
     // revision, but the part's page shows the newer one, so no inspect entry.
     let dir = tempfile::tempdir().unwrap();
     let engine = StandIn::default();
-    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(CUBE));
     shop_floor(&hub);
     policy(&hub, &["mario"]);
     shop_records(&hub, stock_spec());
@@ -4196,7 +4414,7 @@ fn a_qualification_on_another_shop_machine_does_not_count_and_a_typed_tool_has_n
 fn with_no_shop_set_the_gate_says_so_and_checks_nothing_it_needs_the_shop_for() {
     let dir = tempfile::tempdir().unwrap();
     let (_hub, engine, revision) = gate_ready(dir.path());
-    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(CUBE));
     shop_records(&hub, stock_spec());
     let id = released_ready(&hub, &wrap(manifest(&revision), one_tool()));
     let no_shop =
@@ -4722,7 +4940,7 @@ fn an_export_is_refused_when_the_clock_reads_earlier_than_an_approval() {
     let hub = Hub::with_clock(dir.path(), Box::new(SteppingClock(now.clone())))
         .with_shop(tenant("shop"))
         .with_cam(Box::new(engine.clone()))
-        .with_geometry(Box::new(Shapes));
+        .with_geometry(Box::new(CUBE));
     shop_floor(&hub);
     let revision = workspace(&hub, "bracket");
     policy(&hub, &["mario"]);
@@ -4794,7 +5012,7 @@ fn the_gate_says_its_state_now_and_an_earlier_release_never_makes_a_failing_gate
 fn the_gate_says_whether_the_reader_is_an_approver_and_marks_actions_already_done() {
     let dir = tempfile::tempdir().unwrap();
     let engine = StandIn::default();
-    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(CUBE));
     shop_floor(&hub);
     let revision = workspace(&hub, "bracket");
     inspect(&hub, &revision);

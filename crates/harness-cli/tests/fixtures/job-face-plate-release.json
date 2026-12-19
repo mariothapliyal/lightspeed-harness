@@ -175,7 +175,7 @@
         "tool_record_id": "em10-a"
       }
     ],
-    "revision": "f9681debbda3de2c8edeaddfa59176283b2dafcbff64cdef6304a52255f925e5",
+    "revision": "e378b3cf20f6ef1ed5b5be61e34025c6fc429788c84885580850a0ebcd1353c3",
     "spindle_limits": {
       "max_power_kw": 3.5,
       "max_rpm": 18000.0,

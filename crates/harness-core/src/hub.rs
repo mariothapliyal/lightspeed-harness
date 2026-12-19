@@ -629,6 +629,41 @@ pub struct InspectionReport {
     pub absolute_tolerance_mm: f64,
 }
 
+/// What a revision's latest geometry inspection says about the part's size.
+pub(crate) enum InspectedSize {
+    NotInspected,
+    NotPassed,
+    Unreadable(Error),
+    /// It passed, but its report gives no positive, finite bounding box.
+    NoUsableSize,
+    /// The three sizes of its bounding box, in the CAD file's axis order.
+    Size([f64; 3]),
+}
+
+/// The part's size from `inspection`, the latest geometry inspection the
+/// caller found for the revision (none when it was never inspected). The
+/// release gate's part size check and the job editor both read it here.
+pub(crate) fn inspected_size(
+    inspection: Option<&EvidenceContent>,
+    artifact: &dyn Fn(&Digest) -> Result<Vec<u8>>,
+) -> InspectedSize {
+    let Some(inspection) = inspection else {
+        return InspectedSize::NotInspected;
+    };
+    if !inspection.passed {
+        return InspectedSize::NotPassed;
+    }
+    match artifact(&inspection.report)
+        .and_then(|bytes| Ok(serde_json::from_slice::<InspectionReport>(&bytes)?))
+    {
+        Err(error) => InspectedSize::Unreadable(error),
+        Ok(report) => match report.primary.bbox_size_mm() {
+            None => InspectedSize::NoUsableSize,
+            Some(size) => InspectedSize::Size(size),
+        },
+    }
+}
+
 /// Volume and area from two methods must agree to this fraction.
 pub const CROSS_CHECK_RELATIVE: f64 = 0.005;
 /// Bounding boxes from two methods must agree to this many millimetres.

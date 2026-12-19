@@ -94,7 +94,7 @@ fn fixtures_dir() -> PathBuf {
 
 /// The geometry the fixture revision holds: a stand-in file.
 const GEOMETRY: &[u8] =
-    b"Face plate, 40 x 30 x 12 mm, 6061-T6. Stand-in geometry for the job fixtures.\n";
+    b"Face plate, 40 x 30 x 10 mm, 6061-T6. Stand-in geometry for the job fixtures.\n";
 
 /// The revision `lsh` records for part "plate" with that geometry.
 fn fixture_revision() -> Digest {
@@ -170,9 +170,12 @@ fn failing_fixture() -> Value {
     job_file(&manifest)
 }
 
-/// The STEP file of the release fixtures: the geometry tests' block, so the
-/// geometry inspection of the revision passes.
-const STEP: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/block.step");
+/// The STEP file of the release fixtures, `job-plate.step` itself: the
+/// finished face plate, a box 40 x 30 x 10 mm centred on the origin
+/// (written by Open CASCADE's STEP writer), so the geometry inspection of
+/// the revision passes and the inspected part fits the sample job's
+/// finished part envelope.
+const STEP: &[u8] = include_bytes!("../../harness-cli/tests/fixtures/job-plate.step");
 
 /// The revision `lsh` records for part "plate" with that STEP file.
 fn step_revision() -> Digest {
@@ -468,19 +471,16 @@ fn the_job_fixtures_are_current() {
         ("job-release-records.json", release_records()),
     ];
     let write = std::env::var_os("LSH_WRITE_FIXTURES").is_some();
-    for (name, bytes) in [
-        ("job-plate-geometry.txt", GEOMETRY),
-        ("job-plate.step", STEP),
-    ] {
-        if write {
-            std::fs::write(dir.join(name), bytes).unwrap();
-        }
-        assert_eq!(
-            std::fs::read(dir.join(name)).unwrap(),
-            bytes,
-            "{name} is out of date: run this test with LSH_WRITE_FIXTURES=1"
-        );
+    // job-plate.step is the STEP source itself, so only the text is written.
+    let geometry = dir.join("job-plate-geometry.txt");
+    if write {
+        std::fs::write(&geometry, GEOMETRY).unwrap();
     }
+    assert_eq!(
+        std::fs::read(&geometry).unwrap(),
+        GEOMETRY,
+        "job-plate-geometry.txt is out of date: run this test with LSH_WRITE_FIXTURES=1"
+    );
     for (name, value) in files {
         let path = dir.join(name);
         if write {

@@ -61,6 +61,7 @@ impl Hub {
         };
         let versions = self.stored_versions(context, state)?;
         let machines = self.shop_machines(shop)?;
+        let artifact = |digest: &Digest| self.stored_report(context, state, digest);
         let env = EditorEnv {
             tenant: &context.tenant,
             state,
@@ -69,6 +70,7 @@ impl Hub {
             versions: &versions,
             cam,
             check: self.manifest_check.as_deref(),
+            artifact: &artifact,
         };
         answer(&env)
     }

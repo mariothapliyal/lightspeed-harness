@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use super::engine::Stage;
 use super::reads::{duration, mm, quantity, ReadEnv};
 use super::records::PipelineResult;
+use super::stock::CornerBox;
 use crate::error::{Error, Result};
 use crate::ids::Digest;
 use crate::result::ToolResult;
@@ -159,10 +160,19 @@ fn stock_value(manifest: &Value) -> Value {
     }
 }
 
-fn envelope_value(manifest: &Value) -> Value {
+/// The finished part envelope a resolved manifest declares: its inner and
+/// outer boxes as `[min, max]` corners in part coordinates, as the
+/// manifest declares them. The gate's part size check reads it from the
+/// same place as this read.
+pub(crate) fn envelope_corners(manifest: &Value) -> Option<(CornerBox, CornerBox)> {
     let target = &manifest["target"];
-    match (corners(&target["inner"]), corners(&target["outer"])) {
-        (Some((imin, imax)), Some((omin, omax))) => json!({
+    let read = |value: &Value| serde_json::from_value(value.clone()).ok();
+    Some((read(&target["inner"])?, read(&target["outer"])?))
+}
+
+fn envelope_value(manifest: &Value) -> Value {
+    match envelope_corners(manifest) {
+        Some(([imin, imax], [omin, omax])) => json!({
             "inner": bounds(imin, imax),
             "outer": bounds(omin, omax),
             "text": "Finished part envelope: the part must hold the inner box and stay inside the outer box.",

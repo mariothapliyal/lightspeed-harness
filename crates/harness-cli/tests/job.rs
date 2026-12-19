@@ -664,8 +664,7 @@ fn lsh_job_gate_answers_condition_by_condition_and_passes_once_every_record_is_i
     shop_with_travel(&lsh, [400, 300, 300]);
     // A STEP revision, so the geometry inspection can pass.
     lsh.ok("acme", &["create-part", "plate", "Plate"]);
-    let step =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness-geometry/tests/fixtures/block.step");
+    let step = fixture("job-plate.step");
     let added = lsh.ok(
         "acme",
         &[
@@ -713,6 +712,16 @@ fn lsh_job_gate_answers_condition_by_condition_and_passes_once_every_record_is_i
         );
     }
     assert_eq!(allowed(&gate, "export", None)["allowed"], false);
+    let part_size = |gate: &Value| {
+        gate["metadata"]["before_gate"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["check"] == "part_size")
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(part_size(&gate)["state"], "not_checked");
 
     // The records, then the gate again.
     lsh.ok("acme", &["inspect-geometry", &revision]);
@@ -798,6 +807,13 @@ fn lsh_job_gate_answers_condition_by_condition_and_passes_once_every_record_is_i
     assert_eq!(gate["metadata"]["acceptances"], json!([]));
     assert_eq!(gate["metadata"]["state"], "passed");
     assert!(failed_conditions(&gate).is_empty());
+    // The envelope is read from the resolved manifest the real engine made,
+    // and the STEP file is centred on the origin while the job's box starts
+    // at 0, 0, 0: only the sizes are compared.
+    assert_eq!(
+        part_size(&gate)["text"],
+        "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm, within 0.01 mm."
+    );
     for check in gate["metadata"]["before_gate"].as_array().unwrap() {
         assert_eq!(check["state"], "passed", "{check:#}");
     }

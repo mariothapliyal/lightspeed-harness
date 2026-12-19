@@ -2517,6 +2517,12 @@ struct HarnessSmokeTest {
                      && gate.needed.count == gate.conditions.reduce(0) { $0 + $1.failures.count }
                      && gate.needed.contains { $0.hasPrefix("Condition 7 (") && $0.contains("There is no stock record stock-al6061-40x30x12 in the shop") },
                      "The gate names what is missing, in the hub's words: \(first.metadata.prettyText)")
+        // Part size comes right after stock size, and waits for the inspection.
+        let checkIDs = gate.beforeGate.map(\.id)
+        precondition(checkIDs.suffix(2) == ["stock_size", "part_size"]
+                     && gate.beforeGate.last?.title == "Part size" && gate.beforeGate.last?.state == "not_checked"
+                     && gate.beforeGate.last?.text.hasPrefix("Not checked: the part's geometry has not been inspected") == true,
+                     "The packaged hub lists Part size, not checked before inspection: \(first.metadata.prettyText)")
 
         // A refused export writes nothing: a new file is not left, an existing one is unchanged.
         let out = scratch.appendingPathComponent("plate.nc")
@@ -2625,6 +2631,9 @@ struct HarnessSmokeTest {
                      && gate.state == "passed" && gate.stateText == "The gate passes now. Nothing has been exported yet."
                      && gate.approvals.first?["by"]?.string == "mario",
                      "With every record the gate passes and export is allowed: \(passing.metadata.prettyText)")
+        precondition(gate.beforeGate.first { $0.id == "part_size" }?.text
+                     == "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm, within 0.01 mm.",
+                     "After inspection the sample part fits its envelope: \(passing.metadata.prettyText)")
         let readsBefore = [passing.metadata, try workspace.jobResult(result).metadata, try workspace.jobSetupSheet(result).metadata,
                            try workspace.jobList().metadata, try workspace.jobShow("job-face-plate-release").metadata, try workspace.state()]
         precondition(JobSetupSheet(metadata: readsBefore[2]).released == false, "Before export the sheet is not released")
