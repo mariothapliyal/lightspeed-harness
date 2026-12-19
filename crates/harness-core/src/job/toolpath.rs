@@ -81,8 +81,11 @@ fn bounds(min: [f64; 3], max: [f64; 3]) -> Value {
     json!({"min": min, "max": max})
 }
 
+/// A box's lower and upper corners.
+pub(crate) type Corners = ([f64; 3], [f64; 3]);
+
 /// A `[min, max]` corner pair as the manifest declares it.
-fn corners(value: &Value) -> Option<([f64; 3], [f64; 3])> {
+fn corners(value: &Value) -> Option<Corners> {
     let pair: [[f64; 3]; 2] = serde_json::from_value(value.clone()).ok()?;
     Some((pair[0], pair[1]))
 }
@@ -159,10 +162,17 @@ fn stock_value(manifest: &Value) -> Value {
     }
 }
 
-fn envelope_value(manifest: &Value) -> Value {
+/// The finished part envelope a resolved manifest declares: its inner and
+/// outer boxes as `(min, max)` corners in part coordinates. The gate's part
+/// size check reads it from the same place as this read.
+pub(crate) fn envelope_corners(manifest: &Value) -> Option<(Corners, Corners)> {
     let target = &manifest["target"];
-    match (corners(&target["inner"]), corners(&target["outer"])) {
-        (Some((imin, imax)), Some((omin, omax))) => json!({
+    Some((corners(&target["inner"])?, corners(&target["outer"])?))
+}
+
+fn envelope_value(manifest: &Value) -> Value {
+    match envelope_corners(manifest) {
+        Some(((imin, imax), (omin, omax))) => json!({
             "inner": bounds(imin, imax),
             "outer": bounds(omin, omax),
             "text": "Finished part envelope: the part must hold the inner box and stay inside the outer box.",

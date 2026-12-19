@@ -94,7 +94,7 @@ fn fixtures_dir() -> PathBuf {
 
 /// The geometry the fixture revision holds: a stand-in file.
 const GEOMETRY: &[u8] =
-    b"Face plate, 40 x 30 x 12 mm, 6061-T6. Stand-in geometry for the job fixtures.\n";
+    b"Face plate, 40 x 30 x 10 mm, 6061-T6. Stand-in geometry for the job fixtures.\n";
 
 /// The revision `lsh` records for part "plate" with that geometry.
 fn fixture_revision() -> Digest {
@@ -170,9 +170,11 @@ fn failing_fixture() -> Value {
     job_file(&manifest)
 }
 
-/// The STEP file of the release fixtures: the geometry tests' block, so the
-/// geometry inspection of the revision passes.
-const STEP: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/block.step");
+/// The STEP file of the release fixtures: the finished face plate, a box
+/// 40 x 30 x 10 mm centred on the origin (written by Open CASCADE's STEP
+/// writer), so the geometry inspection of the revision passes and the
+/// inspected part fits the sample job's finished part envelope.
+const STEP: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/plate.step");
 
 /// The revision `lsh` records for part "plate" with that STEP file.
 fn step_revision() -> Digest {
