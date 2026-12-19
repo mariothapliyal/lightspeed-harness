@@ -2108,7 +2108,10 @@ fn part_size_finding(env: &EditorEnv, job: &JobPart, target: &Target, findings: 
         return;
     };
     if let Err(text) = super::stock::part_size_agreement(part, target.inner, target.outer) {
-        findings.push(Finding::general("target", text));
+        findings.push(Finding::general(
+            "target",
+            format!("{text} Correct the envelope here, or choose the right revision of the part."),
+        ));
     }
 }
 

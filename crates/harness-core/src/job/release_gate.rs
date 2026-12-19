@@ -151,7 +151,8 @@ struct Facts<'a> {
     stock: Option<&'a StockRecord>,
     /// Looked up once: condition 2's evidence, its words and the answer use it.
     inspection: Option<(Digest, bool)>,
-    /// The same inspection's record, for the part size check.
+    /// The same inspection's record, for the part size check. Set only in
+    /// `evaluate`, which runs the checks; `answer` leaves it empty.
     inspected: Option<&'a EvidenceContent>,
 }
 
@@ -711,7 +712,11 @@ fn part_size_check(read: &ReadEnv, facts: &Facts, manifest: &[u8]) -> Check {
     };
     match part_size_agreement(part, inner, outer) {
         Ok(text) => Check::passed(CHECK, TITLE, text),
-        Err(text) => Check::failed(CHECK, TITLE, text),
+        Err(text) => Check::failed(
+            CHECK,
+            TITLE,
+            format!("{text} Make a new job version with the right envelope, or import the right revision of the part."),
+        ),
     }
 }
 

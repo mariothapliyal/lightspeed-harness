@@ -1112,7 +1112,7 @@ fn a_draft_whose_envelope_the_inspected_part_does_not_fit_says_so_on_the_envelop
         "target",
         None,
         None,
-        "The inspected part, 40 by 30 by 20 mm, does not fit the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm: its smallest size, 20 mm, is more than 0.01 mm outside 9.92 to 10.08 mm. Sizes are compared largest to smallest, so it does not matter which way the part is turned.",
+        "The inspected part, 40 by 30 by 20 mm, does not fit the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm: its smallest size, 20 mm, is more than 0.01 mm outside 9.92 to 10.08 mm. Sizes are compared largest to smallest, so it does not matter which way the part is turned. Correct the envelope here, or choose the right revision of the part.",
     );
     // The plate itself fits, and the draft is ready.
     let plate = step_revision(&fixture("job-plate.step"), &block);

@@ -195,8 +195,9 @@ fn largest_first(mut size: [f64; 3]) -> [f64; 3] {
 /// [`PART_SIZE_TOLERANCE_MM`]. Sorting compares sizes, not positions, so it
 /// is blind to which way the part is turned: any swap of axes of a true fit
 /// still fits. That is the point, because the CAD file's frame is not the
-/// job's part frame. `Ok` and `Err` both hold the hub's words. Used by the
-/// gate and the job editor alike.
+/// job's part frame. `Ok` and `Err` both hold the hub's words; the caller adds
+/// what to do about an `Err`, which differs between the gate and the job
+/// editor.
 pub fn part_size_agreement(
     part: [f64; 3],
     inner: CornerBox,
@@ -237,7 +238,7 @@ pub fn part_size_agreement(
         ))
     } else {
         Err(format!(
-            "The inspected part, {}, does not fit {envelope}: {}. Sizes are compared largest to smallest, so it does not matter which way the part is turned. Make a new job version with the right envelope, or import the right revision of the part.",
+            "The inspected part, {}, does not fit {envelope}: {}. Sizes are compared largest to smallest, so it does not matter which way the part is turned.",
             sizes_words(part),
             off.join("; ")
         ))
