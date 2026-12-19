@@ -614,7 +614,7 @@ pub(crate) fn allowed_actions(
             Some("No finding of this result is open to acceptance: there are none, or each is accepted already or uncertain".to_owned())
         }
     });
-    // Done already, whoever reads: the app hides an action with nothing left to do.
+    // Done already, so the app hides it: this reader approved, or every step is recorded.
     let approved = content.digests.program.as_ref().is_some_and(|program| {
         env.state
             .jobs
@@ -629,28 +629,25 @@ pub(crate) fn allowed_actions(
                 stopped.stage.as_str()
             )),
             (None, None) => Some("The result has no program to approve".to_owned()),
-            (None, Some(program)) => env
-                .state
-                .jobs
-                .approvals_of(&content.manifest, program)
-                .any(|found| &found.by == env.actor)
-                .then(|| {
-                    format!(
-                        "{} has already approved this manifest and program",
-                        env.actor
-                    )
-                }),
+            (None, Some(_)) => approved.then(|| {
+                format!(
+                    "{} has already approved this manifest and program",
+                    env.actor
+                )
+            }),
         });
-    let qualify = person(RECORD_QUALIFICATION).or_else(|| match qualification["status"].as_str() {
-        Some("incomplete") => None,
-        Some("qualified") => Some("All four steps are recorded".to_owned()),
-        _ => qualification["status_text"].as_str().map(str::to_owned),
+    let qualify = person(RECORD_QUALIFICATION).or_else(|| {
+        if qualified {
+            Some("All four steps are recorded".to_owned())
+        } else if qualification["status"].as_str() == Some("incomplete") {
+            None
+        } else {
+            qualification["status_text"].as_str().map(str::to_owned)
+        }
     });
-    // A named person's act: the entry says when the reader is not one, so the
-    // app can offer to declare approvers without reading the reason's words.
+    // A named person's act, with whether it has nothing left to do.
     let by_person = |name: &str, refusal: Option<String>, done: bool| {
         let mut entry = action(name, refusal);
-        entry["needs_approver"] = json!(!named);
         entry["done"] = json!(done);
         entry
     };

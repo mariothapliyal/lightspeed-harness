@@ -1461,24 +1461,30 @@ struct HarnessSmokeTest {
                      && exportedTwice.releases.map(\.id) == [0, 1] && Set(exportedTwice.releases.map(\.id)).count == 2
                      && exportedTwice.releases.map(\.release) == ["r", "r"] && exportedTwice.releases.map(\.sheet) == ["s1", "s2"],
                      "A failing gate reads as failing after a release, and every export is its own row: \(exportedTwice)")
-        // The hub's flags on its entries: done, needs a declared approver, and the part to inspect.
+        // The hub's flags: done on its entries, the part to inspect, and whether the reader is an approver.
         let flagged = JobGate(metadata: .object([
-            "allowed": .array([.object(["action": .string("approve"), "allowed": .bool(false), "needs_approver": .bool(true), "done": .bool(false)]),
-                               .object(["action": .string("qualify"), "allowed": .bool(false), "needs_approver": .bool(false), "done": .bool(true)]),
+            "allowed": .array([.object(["action": .string("approve"), "allowed": .bool(false), "done": .bool(false)]),
+                               .object(["action": .string("qualify"), "allowed": .bool(false), "done": .bool(true)]),
                                .object(["action": .string("inspect_geometry"), "allowed": .bool(true), "part": .string("plate"),
                                         "revision": .string("rev1")])]),
-            "state_text": .string("The gate passes now. Last exported 2026-12-11T14:40:00.000Z by mario."),
-            "last_export": .object(["at": .string("2026-12-11T14:40:00.000Z"), "at_ms": .number(1), "by": .string("mario")]),
+            "reader_is_approver": .bool(false),
         ]))
-        precondition(flagged.allows("approve")?.needsApprover == true && flagged.allows("approve")?.done == false
-                     && flagged.allows("qualify")?.done == true && flagged.allows("qualify")?.needsApprover == false
-                     && flagged.allows("inspect_geometry")?.part == "plate" && flagged.allows("inspect_geometry")?.revision == "rev1"
-                     && flagged.allows("inspect_geometry")?.done == false && flagged.lastExport?.at == "2026-12-11T14:40:00.000Z"
-                     && flagged.lastExport.map({ $0.shown(in: flagged.stateText, as: "11 Dec 2026") })
-                         == "The gate passes now. Last exported 11 Dec 2026 by mario."
-                     && exportedTwice.lastExport == nil
-                     && HubTime(json: .object(["at": .string("x")]))?.shown(in: "No time here.", as: "y") == "No time here.",
-                     "The entries' flags and the last export's time read as the hub sent them: \(flagged)")
+        precondition(flagged.allows("approve")?.done == false && flagged.allows("qualify")?.done == true
+                     && flagged.allows("inspect_geometry")?.part == "plate" && flagged.allows("inspect_geometry")?.done == false
+                     && !flagged.readerIsApprover && !exportedTwice.readerIsApprover,
+                     "The entries' flags and the reader's standing read as the hub sent them: \(flagged)")
+        // Hub sentences with UTC times show them in local time, in the one format the app uses for times.
+        let utc = ISO8601DateFormatter()
+        utc.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let at = JobText.localTime(utc.date(from: "2026-12-11T14:40:00.000Z")!)
+        precondition(JobText.localTimes(in: "The gate passes now. Last exported 2026-12-11T14:40:00.000Z by mario.")
+                         == "The gate passes now. Last exported \(at) by mario."
+                     && JobText.localTimes(in: "Released 2026-12-11T14:40:00Z by mario") == "Released \(at) by mario"
+                     && JobText.localTimes(in: "Released 2026-12-11T14:40:00.123456Z by mario, approved by mario")
+                         == "Released \(JobText.localTime(utc.date(from: "2026-12-11T14:40:00.123Z")!)) by mario, approved by mario"
+                     && JobText.localTimes(in: "Nothing has been exported yet.") == "Nothing has been exported yet."
+                     && JobText.localTimes(in: "At 2026-13-45T99:99:99Z, not a time.") == "At 2026-13-45T99:99:99Z, not a time.",
+                     "Hub times show in local time, and other text is unchanged")
 
         // An export whose file lsh cleared: the reply is shown as lsh worded it, with no text of the app's.
         let cleared = JobExported(reply: try! Reply(json: .object([
@@ -2492,7 +2498,7 @@ struct HarnessSmokeTest {
                      && gate.allows("export")?.reason == "The gate did not pass: conditions failed: 2, 6, 7, 8."
                      && gate.allows("approve")?.allowed == false
                      && gate.allows("approve")?.reason?.hasPrefix("mario is not a declared approver") == true
-                     && ["accept_finding", "approve", "qualify"].allSatisfy { gate.allows($0)?.needsApprover == true }
+                     && !gate.readerIsApprover
                      && gate.allowed.allSatisfy { !$0.done }
                      && gate.allows("inspect_geometry")?.part == "plate"
                      && gate.needed.count == gate.conditions.reduce(0) { $0 + $1.failures.count }
@@ -2572,7 +2578,7 @@ struct HarnessSmokeTest {
         gate = JobGate(metadata: recorded.metadata, summary: recorded.summary)
         precondition(gate.conditions.filter { $0.state == "failed" }.map(\.id) == [6, 8]
                      && gate.declarations.allSatisfy { !$0.allowed && $0.done && $0.reason?.contains("already declared in the shop") == true }
-                     && ["accept_finding", "approve", "qualify"].allSatisfy { gate.allows($0)?.needsApprover == false }
+                     && gate.readerIsApprover
                      && gate.allows("qualify")?.step == 1 && gate.allows("approve")?.allowed == true,
                      "With the records and the policy, qualification and approval remain: \(recorded.metadata.prettyText)")
 
@@ -2635,8 +2641,8 @@ struct HarnessSmokeTest {
                      && sheet.releaseDigest == release.releaseDigest && sheet.sheetDigest == release.sheetDigest
                      && after.released && after.releases.first?.sheet == sheet.sheetDigest && after.releases.first?.release == release.releaseDigest
                      && after.releases.first?.shop == "shop" && after.state == "passed" && after.stateText.hasPrefix("The gate passes now. Last exported ")
-                     && after.lastExport.map { after.stateText.contains($0.at) } == true && after.lastExport?.atMs == after.releases.last?.atMs
-                     && sheet.releaseTime.map { sheet.releaseText.contains($0.at) } == true
+                     && JobText.localTimes(in: after.stateText) != after.stateText
+                     && JobText.localTimes(in: sheet.releaseText) != sheet.releaseText
                      && sheet.header.contains { $0.label == "Shop records from" && $0.value == "shop" }
                      && after.releases.first?.program == release.program
                      && sheet.header.contains { $0.label == "Released by" && $0.value == "mario" }

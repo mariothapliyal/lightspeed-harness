@@ -152,8 +152,11 @@ struct JobsPage: View {
                 .foregroundStyle(Palette.secondary).frame(width: 100, alignment: .trailing)
                 VStack(alignment: .trailing, spacing: 3) {
                     JobStatePill(state: job.state)
-                    Text(job.stateText).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                    // A release time in local time; the hub's UTC text on hover.
+                    let shown = JobText.localTimes(in: job.stateText)
+                    Text(shown).font(Typeface.caption).foregroundStyle(Palette.secondary)
                         .lineLimit(2).multilineTextAlignment(.trailing)
+                        .help(shown == job.stateText ? "" : job.stateText)
                 }
                 .frame(width: 160, alignment: .trailing)
             }
@@ -164,6 +167,6 @@ struct JobsPage: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Open job \(job.id), \(job.stateText)")
+        .accessibilityLabel("Open job \(job.id), \(JobText.localTimes(in: job.stateText))")
     }
 }

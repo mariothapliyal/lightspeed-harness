@@ -124,6 +124,9 @@ pub struct Evaluation {
     summary: ManifestSummary,
     /// The shop machine the job version names, if any.
     machine: Option<String>,
+    /// The latest geometry inspection of the revision, by id, and whether
+    /// it passed; none when the revision was never inspected.
+    inspection: Option<(Digest, bool)>,
 }
 
 impl Evaluation {
@@ -144,6 +147,8 @@ struct Facts<'a> {
     machine: Option<&'a str>,
     profile: Option<MachineProfile>,
     stock: Option<&'a StockRecord>,
+    /// Looked up once: condition 2's evidence, its words and the answer use it.
+    inspection: Option<(Digest, bool)>,
 }
 
 fn stock_record<'a>(env: &GateEnv<'a>, id: &str) -> Option<&'a StockRecord> {
@@ -296,6 +301,10 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         summary: &summary,
         machine,
         profile,
+        inspection: read
+            .state
+            .latest_check_with_id(&content.revision, INSPECT_CHECK)
+            .map(|(id, found)| (id.clone(), found.passed)),
     };
     checks.push(library_check(env, cam, &facts, &version.library_tools));
     checks.push(engine_check(cam, &facts));
@@ -375,6 +384,7 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         outcome,
         not_run,
         program: posted.map(|(made, _)| made),
+        inspection: facts.inspection.clone(),
         summary,
         machine: machine.map(str::to_owned),
     })
@@ -668,12 +678,12 @@ fn build_evidence(
             state.open_questions(part).count(),
         )
     });
-    let geometry = match state.latest_check_with_id(&content.revision, INSPECT_CHECK) {
-        Some((id, found)) => GeometryCheckEvidence {
+    let geometry = match &facts.inspection {
+        Some((id, passed)) => GeometryCheckEvidence {
             tenant: tenant.clone(),
             revision: content.revision.clone(),
             evidence_digest: id.clone(),
-            passed: found.passed,
+            passed: *passed,
         },
         // No inspection recorded: the gate fails condition 2, and the hub
         // words it. This digest names no record and is never stored.
@@ -793,7 +803,6 @@ fn failure_text(
     evidence: &GateEvidence,
 ) -> String {
     let content = facts.content;
-    let state = env.read.state;
     match failure {
         GateFailure::RevisionNotClear { .. } => {
             let clearance = &evidence.revision_clearance;
@@ -803,7 +812,7 @@ fn failure_text(
             )
         }
         GateFailure::GeometryNotPassed { .. } => {
-            match state.latest_check_with_id(&content.revision, INSPECT_CHECK) {
+            match &facts.inspection {
                 None => format!(
                     "No geometry inspection is recorded for revision {}. Inspect its geometry.",
                     content.revision
@@ -894,16 +903,10 @@ fn condition_inputs(
                 "text": "A requirement no named person has confirmed counts as open. The hub records no conflicts between requirements, so they count as 0.",
             })
         }
-        2 => {
-            let found = env
-                .read
-                .state
-                .latest_check_with_id(&content.revision, INSPECT_CHECK);
-            json!({
-                "evidence": found.map(|(id, _)| id),
-                "passed": found.map(|(_, e)| e.passed),
-            })
-        }
+        2 => json!({
+            "evidence": facts.inspection.as_ref().map(|(id, _)| id),
+            "passed": facts.inspection.as_ref().map(|(_, passed)| passed),
+        }),
         3 => json!({"manifest": content.manifest}),
         4 => json!({
             "blocking": content.finding_counts.blocking,
@@ -969,6 +972,7 @@ pub fn answer(
         summary: &evaluation.summary,
         machine: evaluation.machine.as_deref(),
         profile: None,
+        inspection: evaluation.inspection.clone(),
     };
     let qualification = reads::qualification_value(read, content)?;
     let passed = evaluation.passed();
@@ -1082,14 +1086,6 @@ pub fn answer(
         .meta("passed", passed)
         .meta("state", state)
         .meta("state_text", state_text)
-        // The export `state_text` names, as its own fields, so a reader can
-        // show the time in its own way.
-        .meta(
-            "last_export",
-            read.state.jobs.latest_release(id).map(
-                |found| json!({"at_ms": found.at_ms, "at": rfc3339(found.at_ms), "by": found.by}),
-            ),
-        )
         .meta("failed_text", failed_text)
         .meta("shop", env.shop_tenant.map(TenantId::as_str))
         .meta("before_gate", checks)
@@ -1099,6 +1095,11 @@ pub fn answer(
         .meta("acceptances", acceptances)
         .meta("qualification", qualification)
         .meta("allowed", allowed)
+        // A fact about the reader: whether the sourcing policy names them.
+        .meta(
+            "reader_is_approver",
+            read.state.products.sourcing.is_approver(read.actor),
+        )
         .meta("released", !releases.is_empty())
         .meta("releases", releases);
     if let Some(GateOutcome::Passed(released)) = &evaluation.outcome {
@@ -1304,11 +1305,7 @@ fn allowed(
     let geometry_failed = failures
         .iter()
         .any(|failure| matches!(failure, GateFailure::GeometryNotPassed { .. }));
-    let never_inspected = read
-        .state
-        .latest_check_with_id(&content.revision, INSPECT_CHECK)
-        .is_none();
-    if geometry_failed && never_inspected {
+    if geometry_failed && facts.inspection.is_none() {
         let mut entry = reads::action("inspect_geometry", None);
         entry["revision"] = json!(content.revision);
         entry["part"] = json!(read

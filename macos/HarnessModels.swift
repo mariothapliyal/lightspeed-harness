@@ -2864,24 +2864,28 @@ struct PracticeChoice: Identifiable, Sendable, Equatable {
 
 /// Text the hub gave for one value: a quantity's own `text`, a string as it is, a plain number exactly as
 /// sent, with no rounding or grouping. Nothing is worked out here; any other value shows as "—".
-/// A time the hub gave as its own fields, beside a sentence of the hub's that names it in UTC.
-struct HubTime: Sendable, Equatable {
-    /// RFC 3339 in UTC, exactly as the hub's sentence has it.
-    let at: String
-    let atMs: JSON
+enum JobText {
+    /// A time as the app shows it, in local time: the one format `ToolText.date` and the hub's sentences share.
+    static func localTime(_ date: Date) -> String { date.formatted(date: .abbreviated, time: .shortened) }
 
-    init?(json: JSON?) {
-        guard let at = json?["at"]?.string, !at.isEmpty else { return nil }
-        self.at = at
-        atMs = json?["at_ms"] ?? .null
+    /// The hub's sentence with every RFC 3339 UTC time in it shown in local time. A sentence with no such
+    /// time, or a time that does not parse, comes back unchanged.
+    static func localTimes(in text: String) -> String {
+        guard let pattern = try? NSRegularExpression(pattern: #"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z"#) else { return text }
+        let whole = ISO8601DateFormatter()
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var shown = text
+        for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let range = Range(match.range, in: text) else { continue }
+            let stamp = String(text[range])
+            guard let date = fractional.date(from: stamp) ?? whole.date(from: stamp),
+                  let target = Range(match.range, in: shown) else { continue }
+            shown.replaceSubrange(target, with: localTime(date))
+        }
+        return shown
     }
 
-    /// The hub's sentence with this time, as the hub wrote it, put as `local`. Only the hub's own
-    /// value is replaced; a sentence that does not name it is returned unchanged.
-    func shown(in text: String, as local: String) -> String { text.replacingOccurrences(of: at, with: local) }
-}
-
-enum JobText {
     static func of(_ value: JSON?) -> String {
         guard let value else { return "—" }
         if let text = value["text"]?.string { return text }
@@ -2924,11 +2928,8 @@ struct JobAllowed: Sendable, Equatable {
     let step: Int?
     /// The hub says there is nothing left to do for this action, so the app does not offer it.
     let done: Bool
-    /// The hub says the reader is not a declared approver in the sourcing policy, which this act needs.
-    let needsApprover: Bool
-    /// For `inspect_geometry`: the part and the revision to inspect.
+    /// For `inspect_geometry`: the part whose page inspects the revision.
     let part: String?
-    let revision: String?
 
     init(json: JSON) {
         action = json["action"]?.string ?? ""
@@ -2938,9 +2939,7 @@ struct JobAllowed: Sendable, Equatable {
         tenant = json["tenant"]?.string
         step = json["step"]?.int
         done = json["done"]?.bool ?? false
-        needsApprover = json["needs_approver"]?.bool ?? false
         part = json["part"]?.string
-        revision = json["revision"]?.string
     }
 
     /// The entry for one action, or nil when the hub did not list it (so the app does not offer it).
@@ -3326,8 +3325,6 @@ struct JobSetupSheet: Sendable, Equatable {
     let job: String
     let released: Bool
     let releaseText: String
-    /// The release's time, which `releaseText` names in UTC. Nil before release.
-    let releaseTime: HubTime?
     let resultStateText: String
     let header: [SheetRow]
     let stockRows: [SheetRow]
@@ -3353,7 +3350,6 @@ struct JobSetupSheet: Sendable, Equatable {
         job = sheet["job"]?.string ?? ""
         released = sheet["released"]?.bool ?? false
         releaseText = JobText.of(sheet["release_text"])
-        releaseTime = HubTime(json: sheet["release"])
         resultStateText = JobText.of(sheet["result_state_text"])
         header = SheetRow.rows(sheet["header"])
         let stock = sheet["stock"] ?? .null
@@ -3538,8 +3534,8 @@ struct JobGate: Sendable, Equatable {
     let qualification: JobQualification
     let allowed: [JobAllowed]
     let releases: [JobRelease]
-    /// The last export, which `stateText` names in UTC, as the hub's own fields.
-    let lastExport: HubTime?
+    /// Whether the sourcing policy names the person reading; false when no policy is declared.
+    let readerIsApprover: Bool
 
     init(metadata: JSON, summary: String = "") {
         result = metadata["result"]?.string ?? ""
@@ -3562,7 +3558,7 @@ struct JobGate: Sendable, Equatable {
         qualification = JobQualification(json: metadata["qualification"] ?? .null)
         allowed = (metadata["allowed"]?.array ?? []).map(JobAllowed.init(json:))
         releases = (metadata["releases"]?.array ?? []).enumerated().map { JobRelease(json: $1, position: $0) }
-        lastExport = HubTime(json: metadata["last_export"])
+        readerIsApprover = metadata["reader_is_approver"]?.bool ?? false
     }
 
     func allows(_ action: String) -> JobAllowed? { JobAllowed.find(action, in: allowed) }

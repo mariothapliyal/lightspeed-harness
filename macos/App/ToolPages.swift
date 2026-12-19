@@ -32,7 +32,7 @@ enum ToolText {
 
     static func date(_ ms: JSON?) -> String {
         guard let ms = ms?.double else { return "—" }
-        return Date(timeIntervalSince1970: ms / 1000).formatted(date: .abbreviated, time: .shortened)
+        return JobText.localTime(Date(timeIntervalSince1970: ms / 1000))
     }
 
     static func number(_ value: JSON?, unit: String = "") -> String {

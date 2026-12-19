@@ -4722,7 +4722,6 @@ fn the_gate_says_its_state_now_and_an_earlier_release_never_makes_a_failing_gate
     );
     assert_eq!(read.metadata["released"], false);
     assert_eq!(read.metadata["failed_text"], Value::Null);
-    assert_eq!(read.metadata["last_export"], Value::Null);
     ok(export(&hub, &id));
     let read = gate(&hub, &id);
     assert_eq!(read.metadata["state"], "passed");
@@ -4730,12 +4729,6 @@ fn the_gate_says_its_state_now_and_an_earlier_release_never_makes_a_failing_gate
         read.metadata["state_text"],
         "The gate passes now. Last exported 2026-12-11T14:40:00.000Z by mario."
     );
-    // The time the sentence names, as its own fields, for the app to show
-    // in local time.
-    let last = &read.metadata["last_export"];
-    assert_eq!(last["at"], "2026-12-11T14:40:00.000Z");
-    assert_eq!(last["by"], "mario");
-    assert_eq!(last["at_ms"], read.metadata["releases"][0]["at_ms"]);
     // The tool is taken out of the machine after the release: the gate fails
     // now, and says so first, though the result was released.
     ok(tooling(
@@ -4761,7 +4754,7 @@ fn the_gate_says_its_state_now_and_an_earlier_release_never_makes_a_failing_gate
 }
 
 #[test]
-fn the_gate_marks_acts_that_need_a_declared_approver_and_actions_already_done() {
+fn the_gate_says_whether_the_reader_is_an_approver_and_marks_actions_already_done() {
     let dir = tempfile::tempdir().unwrap();
     let engine = StandIn::default();
     let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
@@ -4773,33 +4766,24 @@ fn the_gate_marks_acts_that_need_a_declared_approver_and_actions_already_done() 
     let person = ["accept_finding", "approve", "qualify"];
     let flags = |read: &ToolResult, action: &str| {
         let entry = allowed(read, action);
-        (
-            entry["allowed"].clone(),
-            entry["needs_approver"].clone(),
-            entry["done"].clone(),
-        )
+        (entry["allowed"].clone(), entry["done"].clone())
     };
 
-    // No sourcing policy: each named person's act needs mario declared.
+    // No sourcing policy: the reader is not an approver, and each named
+    // person's act is refused and not done.
     let read = gate(&hub, &id);
+    assert_eq!(read.metadata["reader_is_approver"], false);
     for action in person {
         assert_eq!(
             flags(&read, action),
-            (json!(false), json!(true), json!(false)),
+            (json!(false), json!(false)),
             "{action}"
         );
     }
-    // The result read carries the same flag.
-    let result = read_result(&hub, &id);
-    assert_eq!(allowed(&result, "approve")["needs_approver"], true);
-    // A policy that names someone else: still needed.
+    // A policy that names someone else: still not an approver.
     policy(&hub, &["bob"]);
-    let read = gate(&hub, &id);
-    for action in person {
-        assert_eq!(allowed(&read, action)["needs_approver"], true, "{action}");
-    }
-    // Named, by bob: only a named person may change the policy. The flag
-    // clears and the acts are allowed.
+    assert_eq!(gate(&hub, &id).metadata["reader_is_approver"], false);
+    // Named, by bob: only a named person may change the policy.
     ok(hub.execute(
         &as_actor("bob", "acme"),
         Command::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
@@ -4810,18 +4794,12 @@ fn the_gate_marks_acts_that_need_a_declared_approver_and_actions_already_done() 
         })),
     ));
     let read = gate(&hub, &id);
-    assert_eq!(
-        flags(&read, "approve"),
-        (json!(true), json!(false), json!(false))
-    );
-    assert_eq!(
-        flags(&read, "qualify"),
-        (json!(true), json!(false), json!(false))
-    );
-    assert_eq!(allowed(&read, "accept_finding")["needs_approver"], false);
+    assert_eq!(read.metadata["reader_is_approver"], true);
+    assert_eq!(flags(&read, "approve"), (json!(true), json!(false)));
+    assert_eq!(flags(&read, "qualify"), (json!(true), json!(false)));
     // Stock and fixture not declared: to do.
-    assert_eq!(flags(&read, "declare_stock").2, json!(false));
-    assert_eq!(flags(&read, "declare_fixture").2, json!(false));
+    assert_eq!(flags(&read, "declare_stock").1, json!(false));
+    assert_eq!(flags(&read, "declare_fixture").1, json!(false));
 
     // Declared, qualified and approved: each is done, and not allowed.
     shop_records(&hub, stock_spec());
@@ -4830,30 +4808,22 @@ fn the_gate_marks_acts_that_need_a_declared_approver_and_actions_already_done() 
     let read = gate(&hub, &id);
     for action in ["declare_stock", "declare_fixture", "approve", "qualify"] {
         assert_eq!(
-            (
-                allowed(&read, action)["allowed"].clone(),
-                allowed(&read, action)["done"].clone()
-            ),
+            flags(&read, action),
             (json!(false), json!(true)),
             "{action}"
         );
     }
     // Finding acceptance is never marked done: its refusal mixes reasons.
     assert_eq!(allowed(&read, "accept_finding")["done"], false);
-    // Done does not depend on who reads: all four steps are recorded for
-    // sam too, who is not named and has approved nothing.
+    // Qualification is done for every reader; an approval only for the
+    // person who gave it: sam is not named and has approved nothing.
     let other = ok(hub.execute(
         &as_actor("sam", "acme"),
         Command::Job(JobCommand::Gate { result: id.clone() }),
     ));
-    assert_eq!(
-        flags(&other, "qualify"),
-        (json!(false), json!(true), json!(true))
-    );
-    assert_eq!(
-        flags(&other, "approve"),
-        (json!(false), json!(true), json!(false))
-    );
+    assert_eq!(other.metadata["reader_is_approver"], false);
+    assert_eq!(flags(&other, "qualify"), (json!(false), json!(true)));
+    assert_eq!(flags(&other, "approve"), (json!(false), json!(false)));
 }
 
 #[test]

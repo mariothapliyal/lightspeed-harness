@@ -88,11 +88,12 @@ struct JobGateTab: View {
                     .help(export.reason ?? "Write the released program to a file. The hub runs the gate again first and stores the release; nothing is written unless it passes.")
                 }
             }
-            // The last export's time in local time, as the Run tab shows times; the hub's UTC text on hover.
-            Text(gate.lastExport.map { $0.shown(in: gate.stateText, as: ToolText.date($0.atMs)) } ?? gate.stateText)
+            // Times in local time, as the Run tab shows them; the hub's UTC text on hover.
+            let headline = JobText.localTimes(in: gate.stateText)
+            Text(headline)
                 .font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                .help(gate.lastExport == nil ? "" : gate.stateText)
+                .help(headline == gate.stateText ? "" : gate.stateText)
             // Once: what did not pass, by name. Export's own refusal, which names the conditions by
             // number only, stays on the disabled button's help.
             Text(gate.failedText ?? gate.summary).font(Typeface.caption).foregroundStyle(Palette.secondary)
@@ -111,8 +112,10 @@ struct JobGateTab: View {
     @ViewBuilder private func needed(_ gate: JobGate) -> some View {
         // An action the hub marks done has nothing left to do, so it is not offered.
         let actions = gate.allowed.filter { $0.action != "export" && !$0.done }
-        // The hub says the reader is not a declared approver: offer the sourcing policy's form here.
-        let needsApprover = actions.contains { $0.needsApprover }
+        // The hub says the reader is not a declared approver and a named person's act is still to do:
+        // offer the sourcing policy's form here.
+        let needsApprover = !gate.readerIsApprover
+            && actions.contains { ["accept_finding", "approve", "qualify"].contains($0.action) }
         if !gate.needed.isEmpty {
             Panel("Still needed", subtitle: "Each failure, in the hub's words, then what the hub would accept now") {
                 VStack(alignment: .leading, spacing: 12) {

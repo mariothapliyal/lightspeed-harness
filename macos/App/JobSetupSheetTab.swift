@@ -56,10 +56,11 @@ struct JobSetupSheetTab: View {
                     StatusPill(text: sheet.released ? "RELEASED" : "NOT RELEASED", tone: sheet.released ? .positive : .critical)
                     // On screen the release time is local, as the Run tab shows times; the stored and printed
                     // sheet keep the hub's UTC text, which is the help.
-                    Text(sheet.releaseTime.map { $0.shown(in: sheet.releaseText, as: ToolText.date($0.atMs)) } ?? sheet.releaseText)
+                    let release = JobText.localTimes(in: sheet.releaseText)
+                    Text(release)
                         .font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                        .help(sheet.releaseTime == nil ? "" : sheet.releaseText)
+                        .help(release == sheet.releaseText ? "" : sheet.releaseText)
                     Spacer()
                     VStack(alignment: .trailing, spacing: 3) {
                         MonoLabel("Sheet \(Format.short(sheet.sheetDigest, 16))")
