@@ -16,12 +16,12 @@ jobs:
       matrix:
         python-version: ["3.10", "3.12"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The agent-side tests run against the real hub, through the built lsh.
       - run: cargo build -p harness-cli --locked
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m unittest discover -t . -s tests -v
@@ -34,11 +34,11 @@ jobs:
       SOLIDCRAFT_TARBALL: solidcraft-cli-0.68.0-linux-x86_64.tar.gz
       SOLIDCRAFT_TARBALL_SHA256: 84ed8fd2a6be37b5229dd54c8ce30a36759a6752ed6f496594a99c52fe27056c
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p harness-cli --locked
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: python -m pip install build123d==0.15.0 nanocct==8.0.2.2
@@ -66,11 +66,11 @@ jobs:
       FIELDCRAFT_TARBALL: fieldcraft-0.11.0-linux-x86_64.tar.gz
       FIELDCRAFT_TARBALL_SHA256: 1bb1dfed520cdeea4b0bc69121ba64ccb369cd9f63c56d6610a5814104ed50dc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p harness-cli --locked
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Fetch the pinned FieldCraft CLI
@@ -95,11 +95,11 @@ jobs:
       SPECIFY_PMI_TARBALL: specify-pmi-v0.5.1-x86_64-unknown-linux-gnu.tar.gz
       SPECIFY_PMI_TARBALL_SHA256: 5551c247835ab1513cf01a6e127f70ef6f40bb7c481c51bf138a7e9785bf2e62
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p harness-cli --locked
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Fetch the pinned Specify PMI release
