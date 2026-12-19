@@ -614,6 +614,14 @@ pub(crate) fn allowed_actions(
             Some("No finding of this result is open to acceptance: there are none, or each is accepted already or uncertain".to_owned())
         }
     });
+    // Done already, whoever reads: the app hides an action with nothing left to do.
+    let approved = content.digests.program.as_ref().is_some_and(|program| {
+        env.state
+            .jobs
+            .approvals_of(&content.manifest, program)
+            .any(|found| &found.by == env.actor)
+    });
+    let qualified = qualification["status"].as_str() == Some("qualified");
     let approve =
         person(APPROVE_RELEASE).or_else(|| match (&content.stopped, &content.digests.program) {
             (Some(stopped), _) => Some(format!(
@@ -638,13 +646,21 @@ pub(crate) fn allowed_actions(
         Some("qualified") => Some("All four steps are recorded".to_owned()),
         _ => qualification["status_text"].as_str().map(str::to_owned),
     });
-    let mut qualify = action("qualify", qualify);
+    // A named person's act: the entry says when the reader is not one, so the
+    // app can offer to declare approvers without reading the reason's words.
+    let by_person = |name: &str, refusal: Option<String>, done: bool| {
+        let mut entry = action(name, refusal);
+        entry["needs_approver"] = json!(!named);
+        entry["done"] = json!(done);
+        entry
+    };
+    let mut qualify = by_person("qualify", qualify, qualified);
     qualify["step"] = qualification["next_step"].clone();
     json!([
         action("run", None),
         action("recheck", None),
-        action("accept_finding", accept),
-        action("approve", approve),
+        by_person("accept_finding", accept, false),
+        by_person("approve", approve, approved),
         qualify,
     ])
 }

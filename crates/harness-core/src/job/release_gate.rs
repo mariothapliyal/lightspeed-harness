@@ -1053,7 +1053,15 @@ pub fn answer(
             content.job
         ),
     };
-    let allowed = allowed(env, id, &facts, &qualification, passed, refusal.as_deref());
+    let allowed = allowed(
+        env,
+        id,
+        &facts,
+        &qualification,
+        failures,
+        passed,
+        refusal.as_deref(),
+    );
     let releases = releases_value(read, id);
     let (state, state_text) = headline(read, id, evaluation);
     let acceptances: Vec<Value> = read
@@ -1074,6 +1082,14 @@ pub fn answer(
         .meta("passed", passed)
         .meta("state", state)
         .meta("state_text", state_text)
+        // The export `state_text` names, as its own fields, so a reader can
+        // show the time in its own way.
+        .meta(
+            "last_export",
+            read.state.jobs.latest_release(id).map(
+                |found| json!({"at_ms": found.at_ms, "at": rfc3339(found.at_ms), "by": found.by}),
+            ),
+        )
         .meta("failed_text", failed_text)
         .meta("shop", env.shop_tenant.map(TenantId::as_str))
         .meta("before_gate", checks)
@@ -1226,12 +1242,14 @@ pub fn failure_lines(answer: &ToolResult) -> Vec<String> {
 
 /// The actions the hub would accept now from this reader, each with the
 /// reason when not: the named person's acts, the shop records the gate wants,
-/// and export.
+/// inspecting the part's geometry when no inspection is recorded, and export.
+/// An entry with `done` has nothing left to do.
 fn allowed(
     env: &GateEnv,
     id: &Digest,
     facts: &Facts,
     qualification: &Value,
+    failures: &[GateFailure],
     passed: bool,
     refusal: Option<&str>,
 ) -> Value {
@@ -1250,7 +1268,8 @@ fn allowed(
         _ => Vec::new(),
     };
     let declare = |action: &str, what: &str, id: &str, declared: bool| {
-        let reason = match (env.shop_tenant.filter(|_| read.shop.is_some()), declared) {
+        let shop = env.shop_tenant.filter(|_| read.shop.is_some());
+        let reason = match (shop, declared) {
             (None, _) => Some(NO_SHOP.to_owned()),
             (Some(shop), true) => Some(format!(
                 "{what} {id} is already declared in the shop, {shop}."
@@ -1261,6 +1280,7 @@ fn allowed(
         let mut extra = Map::new();
         extra.insert("record_id".into(), json!(id));
         extra.insert("tenant".into(), json!(env.shop_tenant));
+        extra.insert("done".into(), json!(declared && shop.is_some()));
         if let Value::Object(map) = &mut entry {
             map.extend(extra);
         }
@@ -1278,6 +1298,26 @@ fn allowed(
             .shop
             .is_some_and(|shop| shop.jobs.fixture_named(fixture).is_some());
         actions.push(declare("declare_fixture", "Fixture", fixture, declared));
+    }
+    // Condition 2 fails because the revision was never inspected: the
+    // inspection is made on the part's page.
+    let geometry_failed = failures
+        .iter()
+        .any(|failure| matches!(failure, GateFailure::GeometryNotPassed { .. }));
+    let never_inspected = read
+        .state
+        .latest_check_with_id(&content.revision, INSPECT_CHECK)
+        .is_none();
+    if geometry_failed && never_inspected {
+        let mut entry = reads::action("inspect_geometry", None);
+        entry["revision"] = json!(content.revision);
+        entry["part"] = json!(read
+            .state
+            .jobs
+            .job(&content.job)
+            .ok()
+            .map(|job| job.part.clone()));
+        actions.push(entry);
     }
     actions.push(reads::action(
         "export",
