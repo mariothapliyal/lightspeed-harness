@@ -89,7 +89,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 10a | How well current models design a whole product: single parts, assemblies, mechanisms | The [product task suite](19-product-development.md#evaluation), run with a real model. So far it has run with two stand-in agents only ([limits of proof](19-product-development.md#limits-of-proof)) |
 | 11 | The fifth article shown in the archive screenshots (@ByteMohit) | Not confirmed. AgentForge's README links a write-up that may be it; that page was not opened. |
 | 12 | Full contents of the Rownd5X data sheet in the archive | The PDF text extraction tool was not available here |
-| 12a | Whether to return to CadQuery or port its features (assembly and sketch constraint solvers, script parameter discovery) into the harness. In force: build123d, pinned at 0.11.1, is the OCCT library the checks use (Mario, 2026-12-08). | Tracked in [issue 87](https://github.com/mariothapliyal/lightspeed-harness/issues/87); decide when a task needs one of those features |
+| 12a | Whether to return to CadQuery or port its features (assembly and sketch constraint solvers, script parameter discovery) into the harness. In force: build123d, pinned at 0.15.0, is the OCCT library the checks use (Mario, 2026-12-08). | Tracked in [issue 87](https://github.com/mariothapliyal/lightspeed-harness/issues/87); decide when a task needs one of those features |
 
 ## Needs review or specialist check
 

@@ -24,7 +24,7 @@ _TOUCH_MM = 1e-4
 
 
 def _trsf(matrix):
-    from OCP.gp import gp_Trsf
+    from nanocct.gp import gp_Trsf
 
     trsf = gp_Trsf()
     (a, b, c, d), (e, f, g, h), (i, j, k, l) = matrix
@@ -65,10 +65,10 @@ def _holes(shape):
     between them (a clevis) are two holes. A group of faces that does not go
     all the way round (an inside fillet, a slot end) is not a hole.
     """
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.BRepGProp import BRepGProp_Face
-    from OCP.GeomAbs import GeomAbs_Cylinder
-    from OCP.gp import gp_Pnt, gp_Vec
+    from nanocct.BRepAdaptor import BRepAdaptor_Surface
+    from nanocct.BRepGProp import BRepGProp_Face
+    from nanocct.GeomAbs import GeomAbs_Cylinder
+    from nanocct.gp import gp_Pnt, gp_Vec
 
     entries = []
     for face in shape.faces():
@@ -167,7 +167,7 @@ def facts(work, request):
             if apart:
                 continue
             common = shapes[a] & shapes[b]
-            # build123d gives None when nothing is shared. Every solid of the shared
+            # build123d gives an empty shape (older releases: None) when nothing is shared. Every solid of the shared
             # volume counts; any other result is an error, not "no overlap".
             volume = 0.0 if common is None else float(sum(solid.volume for solid in common.solids()))
             if volume > OVERLAP_FLOOR_MM3 and math.isfinite(volume):
@@ -188,7 +188,7 @@ def read(work, request):
     """
     import hashlib
 
-    from OCP.TopLoc import TopLoc_Location
+    from nanocct.TopLoc import TopLoc_Location
     from build123d import Solid, export_step, import_step
 
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
