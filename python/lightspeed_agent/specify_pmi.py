@@ -28,8 +28,8 @@ from typing import Any
 from ._common import file_digest, read_bounded as _read_bounded
 from .hub import HubError, Refused
 
-SPECIFY_PMI_VERSION = "0.4.0"
-SPECIFY_PMI_SHA256 = "ed668bb05a3f900b61ceb61edb950b55566e12bd3dc359347009337c724a37d2"
+SPECIFY_PMI_VERSION = "0.5.1"
+SPECIFY_PMI_SHA256 = "90e9b7900b90c2e0bab8df7ddd4c554c3e2032f3c4ec2a2177b2a1f5bd7e2c3b"
 DEFAULT_TIMEOUT_S = 120.0
 MAX_STEP_BYTES = 64 * 1024 * 1024
 MAX_REPORT_BYTES = 32 * 1024 * 1024

@@ -90,8 +90,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      SPECIFY_PMI_TARBALL: specify-pmi-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
-      SPECIFY_PMI_TARBALL_SHA256: feee4ea0cd264b662eb273912b1eafd3d995b672c3095152b729c753624ba1e7
+      SPECIFY_PMI_TARBALL: specify-pmi-v0.5.1-x86_64-unknown-linux-gnu.tar.gz
+      SPECIFY_PMI_TARBALL_SHA256: 5551c247835ab1513cf01a6e127f70ef6f40bb7c481c51bf138a7e9785bf2e62
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -103,10 +103,10 @@ jobs:
       - name: Fetch the pinned Specify PMI release
         run: |
           curl -fsSL -o "$RUNNER_TEMP/$SPECIFY_PMI_TARBALL" \
-            "https://github.com/pzfreo/specify-pmi/releases/download/v0.4.0/$SPECIFY_PMI_TARBALL"
+            "https://github.com/pzfreo/specify-pmi/releases/download/v0.5.1/$SPECIFY_PMI_TARBALL"
           echo "$SPECIFY_PMI_TARBALL_SHA256  $RUNNER_TEMP/$SPECIFY_PMI_TARBALL" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$SPECIFY_PMI_TARBALL" -C "$RUNNER_TEMP"
-          echo "LSH_SPECIFY_PMI_TEST_BIN=$RUNNER_TEMP/specify-pmi-v0.4.0-x86_64-unknown-linux-gnu/specify-pmi" >> "$GITHUB_ENV"
+          echo "LSH_SPECIFY_PMI_TEST_BIN=$RUNNER_TEMP/specify-pmi-v0.5.1-x86_64-unknown-linux-gnu/specify-pmi" >> "$GITHUB_ENV"
       # A skipped real-engine test would pass unseen, so any skip fails the job.
       - run: |
           set -o pipefail
