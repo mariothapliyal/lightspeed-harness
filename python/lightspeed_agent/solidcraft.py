@@ -28,8 +28,8 @@ from .hub import Hub, HubError, Refused
 SOLIDCRAFT_VERSION = "0.68.0"
 # solidcraft-cli inside the official Linux x86_64 release tarball.
 SOLIDCRAFT_SHA256 = "4e6b63f4ec880ee9896059ed051deed485ab277163081c1d0fa879b4c3b647d7"
-# build123d and the OCCT 7.9.3 binding it runs on (the package keeps its CadQuery project name).
-CHECKER = {"build123d": "0.11.1", "cadquery-ocp-novtk": "7.9.3.1.1"}
+# build123d and the OCCT 8.0.2 binding it runs on.
+CHECKER = {"build123d": "0.15.0", "nanocct": "8.0.2.2"}
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_SIZE_MM = 1000
 MIN_GAP_MM = 0.01
@@ -187,7 +187,8 @@ def close(actual: float, expected: float, tolerance: float) -> bool:
 def solids(shape) -> list:
     """The solids in a shape or in the result of a cut or intersection.
 
-    build123d gives such a result as one shape, as a list of shapes, or as None when nothing is shared."""
+    build123d gives such a result as one shape or as a list of shapes; when nothing is shared that shape
+    or list is empty (older releases gave None, still accepted)."""
     if shape is None:
         return []
     if isinstance(shape, (list, tuple)):
@@ -223,7 +224,7 @@ def read_solid(cad, step: Path):
     except Exception as error:  # the reader's own failures are not one type; none may pass as a crash
         raise ValueError(f"{step.name} could not be read as STEP") from error
     # Text that is not STEP, or STEP that holds no shape, comes back as an empty shape.
-    if shape.is_null:
+    if shape.is_empty or shape.wrapped.IsNull():
         raise EditRefused(f"{step.name} is not one valid OCCT solid")
     # A solid wrapped alone in a compound, at any depth, is that solid.
     while isinstance(shape, cad.Compound):
