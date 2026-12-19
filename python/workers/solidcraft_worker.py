@@ -28,9 +28,9 @@ import shutil
 import subprocess
 import sys
 
-SOLIDCRAFT_VERSION = "0.57.0"
+SOLIDCRAFT_VERSION = "0.68.0"
 # The standalone Linux x86_64 solidcraft-cli of the release.
-SOLIDCRAFT_SHA256 = "d18c850d6e06f2190735f7f1794bb668ef92bad6757cc1481e376221bf9f5f52"
+SOLIDCRAFT_SHA256 = "4e6b63f4ec880ee9896059ed051deed485ab277163081c1d0fa879b4c3b647d7"
 TIMEOUT_SECONDS = 120
 
 _UNITS = {"mm", "cm", "m", "in", "deg"}

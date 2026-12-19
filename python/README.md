@@ -99,7 +99,7 @@ The JSON also reports `tier` for the tenant's `ledger-value` experiment. A hub-s
 
 SolidCraft is the default CAD engine; this is its phase 3 edit worker. It takes trusted, self-contained native `.sc` files only. It is not a sandbox or a customer MCP tool. It enlarges one isolated Z-axis clearance hole through the full stock height or deepens one isolated, radiused rectangular pocket from the +Z face of a single simple solid. It does not edit imported STEP, preserve tolerances or PMI, or plan machining.
 
-Use the standalone `solidcraft-cli` from the `solidcraft-cli-0.57.0-linux-x86_64.tar.gz` asset of [SolidCraft v0.57.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.57.0), not the launcher in the desktop bundle; the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker, build123d 0.11.1 on OCCT 7.9.3 (`cadquery-ocp-novtk` is the name of the OCCT package build123d runs on):
+Use the standalone `solidcraft-cli` from the `solidcraft-cli-0.68.0-linux-x86_64.tar.gz` asset of [SolidCraft v0.68.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.68.0), not the launcher in the desktop bundle; the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker, build123d 0.11.1 on OCCT 7.9.3 (`cadquery-ocp-novtk` is the name of the OCCT package build123d runs on):
 
 ```sh
 python3.12 -m venv .cad-venv

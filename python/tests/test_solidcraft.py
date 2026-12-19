@@ -160,7 +160,7 @@ class DefaultBinary(unittest.TestCase):
                 code, refused = invoke(None, root / "part.sc", root / "part.step", root / "edit.json",
                                        root / "out", root / "limits.json")
             self.assertEqual(code, 1)
-            self.assertIn("SolidCraft 0.57.0", refused["reason"])
+            self.assertIn("SolidCraft 0.68.0", refused["reason"])
             run.assert_not_called()
 
 
