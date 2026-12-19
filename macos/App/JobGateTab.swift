@@ -88,8 +88,11 @@ struct JobGateTab: View {
                     .help(export.reason ?? "Write the released program to a file. The hub runs the gate again first and stores the release; nothing is written unless it passes.")
                 }
             }
-            Text(gate.stateText).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+            // The last export's time in local time, as the Run tab shows times; the hub's UTC text on hover.
+            Text(gate.lastExport.map { $0.shown(in: gate.stateText, as: ToolText.date($0.atMs)) } ?? gate.stateText)
+                .font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                .help(gate.lastExport == nil ? "" : gate.stateText)
             // Once: what did not pass, by name. Export's own refusal, which names the conditions by
             // number only, stays on the disabled button's help.
             Text(gate.failedText ?? gate.summary).font(Typeface.caption).foregroundStyle(Palette.secondary)
@@ -106,7 +109,10 @@ struct JobGateTab: View {
     // MARK: Still needed, and the actions the hub accepts
 
     @ViewBuilder private func needed(_ gate: JobGate) -> some View {
-        let actions = gate.allowed.filter { $0.action != "export" }
+        // An action the hub marks done has nothing left to do, so it is not offered.
+        let actions = gate.allowed.filter { $0.action != "export" && !$0.done }
+        // The hub says the reader is not a declared approver: offer the sourcing policy's form here.
+        let needsApprover = actions.contains { $0.needsApprover }
         if !gate.needed.isEmpty {
             Panel("Still needed", subtitle: "Each failure, in the hub's words, then what the hub would accept now") {
                 VStack(alignment: .leading, spacing: 12) {
@@ -116,6 +122,12 @@ struct JobGateTab: View {
                     if !actions.isEmpty {
                         Divided()
                         FlowRow(spacing: 8) {
+                            if needsApprover {
+                                Button { sheet = .declareApprovers } label: { Label("Declare approvers…", systemImage: "person.badge.key").lineLimit(1) }
+                                    .buttonStyle(GhostButtonStyle())
+                                    .fixedSize()
+                                    .help("Name the people who may accept findings, approve and record qualification steps, in this workspace's sourcing policy")
+                            }
                             ForEach(Array(actions.enumerated()), id: \.offset) { _, entry in button(entry, gate) }
                         }
                         // Why the hub would refuse each action it does not allow now, in its words.
@@ -138,6 +150,7 @@ struct JobGateTab: View {
         case "qualify": "list.number"
         case "declare_stock": "shippingbox"
         case "declare_fixture": "square.stack.3d.up"
+        case "inspect_geometry": "viewfinder"
         default: nil
         }
         if let icon {
@@ -156,6 +169,7 @@ struct JobGateTab: View {
         case "qualify": "Record qualification step\(entry.step.map { " \($0)" } ?? "")"
         case "declare_stock": "Declare stock \(entry.recordID ?? "")"
         case "declare_fixture": "Declare fixture \(entry.recordID ?? "")"
+        case "inspect_geometry": "Inspect on the part's page"
         default: readable(entry.action)
         }
     }
@@ -167,6 +181,7 @@ struct JobGateTab: View {
         case "qualify": "Record the next qualification step for this shop machine, profile and post, with its evidence file"
         case "declare_stock": "Declare this blank in the shop, \(entry.tenant ?? store.shopTenant)"
         case "declare_fixture": "Declare this workholding in the shop, \(entry.tenant ?? store.shopTenant)"
+        case "inspect_geometry": "Opens the part's page, where Inspect reads the revision's geometry"
         default: ""
         }
     }
@@ -179,6 +194,7 @@ struct JobGateTab: View {
             if let step = entry.step { sheet = .qualify(result: gate.result, step: step, qualification: gate.qualification) }
         case "declare_stock": if let id = entry.recordID { sheet = .declareStock(id: id) }
         case "declare_fixture": if let id = entry.recordID { sheet = .declareFixture(id: id) }
+        case "inspect_geometry": if let part = entry.part { store.route = .part(part) }
         default: break
         }
     }

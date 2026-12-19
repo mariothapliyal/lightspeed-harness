@@ -69,7 +69,7 @@ FORCES_DRAFT = {"format": "lightspeed-material-forces-draft-1", "values": {
     "kc1_1_n_mm2": "750", "kienzle_mc": "0.23", "radial_to_tangential_ratio": "0.35", "edge_force_n_per_mm": "5"}}
 
 KEYCODES = {"a": 0, "delete": 51, "1": 18, "2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26, "8": 28, "9": 25,
-            "k": 40, "o": 31, "r": 15, "v": 9, "w": 13, "comma": 43, "return": 36, "escape": 53, "tab": 48,
+            "g": 5, "k": 40, "o": 31, "r": 15, "v": 9, "w": 13, "comma": 43, "return": 36, "escape": 53, "tab": 48,
             "space": 49, "down": 125, "up": 126, "left": 123, "right": 124}
 # View menu order in macos/App/LightspeedHarness.swift, not sidebar order.
 SECTION_KEYS = {"overview": "1", "parts": "2", "products": "3", "quotes": "4", "shop": "5",

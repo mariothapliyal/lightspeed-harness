@@ -16,6 +16,9 @@ enum JobSheet: Identifiable {
     /// Stock or a fixture declared from the job editor, under an id the person types.
     case newStock
     case newFixture
+    /// The sourcing policy's form, opened from the Gate tab when the hub says the reader is not a
+    /// declared approver.
+    case declareApprovers
 
     var id: String {
         switch self {
@@ -26,6 +29,7 @@ enum JobSheet: Identifiable {
         case .declareFixture(let id): "fixture:\(id)"
         case .newStock: "new-stock"
         case .newFixture: "new-fixture"
+        case .declareApprovers: "declare-approvers"
         }
     }
 }
@@ -43,6 +47,7 @@ struct JobSheetView: View {
         case .declareFixture(let id): DeclareFixtureSheet(draft: FixtureDraft(id: id, facts: store.jobRecordFormFacts))
         case .newStock: DeclareStockSheet(draft: StockDraft(id: "", facts: store.jobRecordFormFacts), typesID: true)
         case .newFixture: DeclareFixtureSheet(draft: FixtureDraft(id: "", facts: store.jobRecordFormFacts), typesID: true)
+        case .declareApprovers: DeclareApproversSheet()
         }
     }
 }
@@ -173,6 +178,16 @@ private struct QualifySheet: View {
     @State private var evidence: URL?
     @State private var note = ""
 
+    /// An example note that fits the step, in the hub's order of the four steps.
+    private var noteExample: String {
+        switch step {
+        case 1: "Both decoders agreed on every program in the suite"
+        case 2: "Air cut 50 mm above the vise at 10% rapid, hand on feed hold"
+        case 3: "Test part cut in machining wax; no gouges or missed features"
+        default: "Measured with calipers; every size within its tolerance"
+        }
+    }
+
     var body: some View {
         let title = qualification.steps.first { $0.id == step }?.title
         ToolSheetFrame(title: "Record qualification step \(step) of 4",
@@ -191,13 +206,30 @@ private struct QualifySheet: View {
             .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
             EvidenceChooser(file: $evidence, label: "Evidence file",
                             message: "Choose the file that shows this qualification step was done, such as a decoder report or a test cut record.")
-            FormField(label: "Note · optional", example: "Air cut at 10% rapid, watched by hand", text: $note, mono: false)
+            FormField(label: "Note · optional", example: noteExample, text: $note, mono: false)
             Text("The evidence file is stored in this workspace first, then the step names its digest. If the hub refuses the step, the stored file stays and nothing else changes.")
                 .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
             SheetActions(title: "Record step \(step)", systemImage: "checkmark", enabled: evidence != nil, showsFindings: true) {
                 guard let evidence else { return false }
                 return await store.qualifyJob(result: result, step: step, evidence: evidence, note: note)
             }
+        }
+    }
+}
+
+// MARK: - Declare approvers
+
+/// The Sourcing tab's policy form in a sheet, so a person who only machines parts can name approvers.
+private struct DeclareApproversSheet: View {
+    @EnvironmentObject private var store: WorkspaceStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let policy = store.state.products.policy
+        ToolSheetFrame(title: policy == nil ? "Declare approvers" : "Change the approvers",
+                       message: "Accepting a finding, approving a release and recording a qualification step need a person named in this workspace's sourcing policy, the same list that approves purchases. \(policy == nil ? "No policy is declared yet, so this also sets how long offers stay valid and the GST rate." : "The new policy replaces the old one from now on; only a person it names now can change it.")",
+                       width: 880) {
+            PolicyForm(policy: policy, cancel: { dismiss() }, declared: { dismiss() }, showsRefusal: true)
         }
     }
 }

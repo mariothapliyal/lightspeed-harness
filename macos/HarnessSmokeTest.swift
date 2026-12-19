@@ -1461,6 +1461,25 @@ struct HarnessSmokeTest {
                      && exportedTwice.releases.map(\.id) == [0, 1] && Set(exportedTwice.releases.map(\.id)).count == 2
                      && exportedTwice.releases.map(\.release) == ["r", "r"] && exportedTwice.releases.map(\.sheet) == ["s1", "s2"],
                      "A failing gate reads as failing after a release, and every export is its own row: \(exportedTwice)")
+        // The hub's flags on its entries: done, needs a declared approver, and the part to inspect.
+        let flagged = JobGate(metadata: .object([
+            "allowed": .array([.object(["action": .string("approve"), "allowed": .bool(false), "needs_approver": .bool(true), "done": .bool(false)]),
+                               .object(["action": .string("qualify"), "allowed": .bool(false), "needs_approver": .bool(false), "done": .bool(true)]),
+                               .object(["action": .string("inspect_geometry"), "allowed": .bool(true), "part": .string("plate"),
+                                        "revision": .string("rev1")])]),
+            "state_text": .string("The gate passes now. Last exported 2026-12-11T14:40:00.000Z by mario."),
+            "last_export": .object(["at": .string("2026-12-11T14:40:00.000Z"), "at_ms": .number(1), "by": .string("mario")]),
+        ]))
+        precondition(flagged.allows("approve")?.needsApprover == true && flagged.allows("approve")?.done == false
+                     && flagged.allows("qualify")?.done == true && flagged.allows("qualify")?.needsApprover == false
+                     && flagged.allows("inspect_geometry")?.part == "plate" && flagged.allows("inspect_geometry")?.revision == "rev1"
+                     && flagged.allows("inspect_geometry")?.done == false && flagged.lastExport?.at == "2026-12-11T14:40:00.000Z"
+                     && flagged.lastExport.map({ $0.shown(in: flagged.stateText, as: "11 Dec 2026") })
+                         == "The gate passes now. Last exported 11 Dec 2026 by mario."
+                     && exportedTwice.lastExport == nil
+                     && HubTime(json: .object(["at": .string("x")]))?.shown(in: "No time here.", as: "y") == "No time here.",
+                     "The entries' flags and the last export's time read as the hub sent them: \(flagged)")
+
         // An export whose file lsh cleared: the reply is shown as lsh worded it, with no text of the app's.
         let cleared = JobExported(reply: try! Reply(json: .object([
             "ok": .bool(true), "summary": .string("Released job j1."),
@@ -2226,13 +2245,14 @@ struct HarnessSmokeTest {
             ("jobs", "new-job", .newJob, nil), ("job/j1", "new-job", .newJob, nil), ("job/j1", "new-version", .newVersion, nil),
             ("tools", "declare-setup/mill-1", .declareSetup(machine: "mill-1"), "machines"),
             ("tools", "declare-material-forces", .declareMaterialForces, "library"),
+            ("job/j1", "declare-approvers", .declareApprovers, "gate"),
         ]
         for (route, text, sheet, tab) in sheets {
             let parsed = LaunchTarget.parse(route: route, tab: nil, sheet: text)
             precondition(parsed.problems.isEmpty && parsed.target?.sheet == sheet && parsed.target?.tab == tab,
                          "\(text) opens on \(route), on its tab")
         }
-        for (route, text) in [("jobs", "new-version"), ("tools", "new-job"), ("job/j1", "declare-material-forces"),
+        for (route, text) in [("jobs", "new-version"), ("tools", "new-job"), ("job/j1", "declare-material-forces"), ("jobs", "declare-approvers"),
                               ("overview", "declare-setup/mill-1"), ("tools", "declare-setup/"), ("tools", "declare-setup/a b"),
                               ("jobs", "print")] {
             let parsed = LaunchTarget.parse(route: route, tab: nil, sheet: text)
@@ -2472,6 +2492,9 @@ struct HarnessSmokeTest {
                      && gate.allows("export")?.reason == "The gate did not pass: conditions failed: 2, 6, 7, 8."
                      && gate.allows("approve")?.allowed == false
                      && gate.allows("approve")?.reason?.hasPrefix("mario is not a declared approver") == true
+                     && ["accept_finding", "approve", "qualify"].allSatisfy { gate.allows($0)?.needsApprover == true }
+                     && gate.allowed.allSatisfy { !$0.done }
+                     && gate.allows("inspect_geometry")?.part == "plate"
                      && gate.needed.count == gate.conditions.reduce(0) { $0 + $1.failures.count }
                      && gate.needed.contains { $0.hasPrefix("Condition 7 (") && $0.contains("There is no stock record stock-al6061-40x30x12 in the shop") },
                      "The gate names what is missing, in the hub's words: \(first.metadata.prettyText)")
@@ -2548,7 +2571,8 @@ struct HarnessSmokeTest {
         let recorded = try workspace.jobGate(result)
         gate = JobGate(metadata: recorded.metadata, summary: recorded.summary)
         precondition(gate.conditions.filter { $0.state == "failed" }.map(\.id) == [6, 8]
-                     && gate.declarations.allSatisfy { !$0.allowed && $0.reason?.contains("already declared in the shop") == true }
+                     && gate.declarations.allSatisfy { !$0.allowed && $0.done && $0.reason?.contains("already declared in the shop") == true }
+                     && ["accept_finding", "approve", "qualify"].allSatisfy { gate.allows($0)?.needsApprover == false }
                      && gate.allows("qualify")?.step == 1 && gate.allows("approve")?.allowed == true,
                      "With the records and the policy, qualification and approval remain: \(recorded.metadata.prettyText)")
 
@@ -2566,7 +2590,7 @@ struct HarnessSmokeTest {
         let qualified = JobGate(metadata: try workspace.jobGate(result).metadata)
         precondition(qualified.qualification.status == "qualified" && qualified.qualification.steps.allSatisfy { $0.recorded && $0.by == "mario" }
                      && qualified.qualification.steps.first?.note == "Decoder agreement checked by hand"
-                     && qualified.allows("qualify")?.allowed == false
+                     && qualified.allows("qualify")?.allowed == false && qualified.allows("qualify")?.done == true
                      && qualified.conditions.filter { $0.state == "failed" }.map(\.id) == [8],
                      "Four steps recorded, only the approval remains: \(qualified)")
         _ = try workspace.jobApprove(result)
@@ -2611,6 +2635,8 @@ struct HarnessSmokeTest {
                      && sheet.releaseDigest == release.releaseDigest && sheet.sheetDigest == release.sheetDigest
                      && after.released && after.releases.first?.sheet == sheet.sheetDigest && after.releases.first?.release == release.releaseDigest
                      && after.releases.first?.shop == "shop" && after.state == "passed" && after.stateText.hasPrefix("The gate passes now. Last exported ")
+                     && after.lastExport.map { after.stateText.contains($0.at) } == true && after.lastExport?.atMs == after.releases.last?.atMs
+                     && sheet.releaseTime.map { sheet.releaseText.contains($0.at) } == true
                      && sheet.header.contains { $0.label == "Shop records from" && $0.value == "shop" }
                      && after.releases.first?.program == release.program
                      && sheet.header.contains { $0.label == "Released by" && $0.value == "mario" }

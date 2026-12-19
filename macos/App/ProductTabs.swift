@@ -388,11 +388,74 @@ struct IdentifiedText: Identifiable {
 /// Shows the declared sourcing policy, or the form to declare one.
 private struct PolicyPanel: View {
     @EnvironmentObject private var store: WorkspaceStore
-    @State private var days = ""
-    @State private var gst = ""
-    @State private var approvers = ""
     @State private var changing = false
+
+    var body: some View {
+        if let policy = store.state.products.policy, !changing {
+            let named = policy["approvers"]?.strings ?? []
+            Panel("Sourcing policy", subtitle: "Nothing here has a default.") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 28) {
+                        fact("Offers stay valid", policy["offer_validity_days"]?.int.map { "\($0) days" } ?? "—")
+                        fact("GST", policy["gst_basis_points"]?.int.map { "\(Format.percentText(basisPoints: $0))%" } ?? "—")
+                        fact("May approve", named.joined(separator: ", "))
+                        Spacer()
+                        Button("Change…") { changing = true }
+                            .buttonStyle(GhostButtonStyle())
+                            .disabled(store.isBusy("sourcing"))
+                    }
+                    if !named.contains(store.actor) {
+                        AlertRow(text: PolicyForm.notApproverText(store.actor), tone: .warning, detail: "Change the policy, or your actor name in Settings")
+                    }
+                }
+            }
+        } else {
+            Panel(
+                changing ? "Change the sourcing policy" : "Declare a sourcing policy",
+                subtitle: changing ? "The new policy replaces the old one from now on." : "Offers and costs are refused until this is declared."
+            ) {
+                PolicyForm(policy: changing ? store.state.products.policy : nil,
+                           cancel: changing ? { changing = false } : nil,
+                           declared: { changing = false })
+            }
+        }
+    }
+
+    private func fact(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            MonoLabel(label)
+            Text(value).font(Typeface.mono(12.5, .medium)).foregroundStyle(Palette.text)
+        }
+    }
+}
+
+/// The form that declares the sourcing policy, or changes it starting from `policy`. Used by the
+/// Sourcing tab and by the job page's Declare approvers sheet; it sends one hub command.
+struct PolicyForm: View {
+    let cancel: (() -> Void)?
+    let declared: () -> Void
+    /// In a sheet, which covers the banner: the hub's refusal is shown in the form.
+    let showsRefusal: Bool
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var failure: Banner?
+    @State private var days: String
+    @State private var gst: String
+    @State private var approvers: String
     @State private var sending = false
+
+    /// Starts from the declared `policy` when changing it; empty when declaring the first one.
+    init(policy: JSON?, cancel: (() -> Void)?, declared: @escaping () -> Void, showsRefusal: Bool = false) {
+        self.cancel = cancel
+        self.declared = declared
+        self.showsRefusal = showsRefusal
+        _days = State(initialValue: policy?["offer_validity_days"]?.int.map(String.init) ?? "")
+        _gst = State(initialValue: policy?["gst_basis_points"]?.int.map { Format.percentText(basisPoints: $0) } ?? "")
+        _approvers = State(initialValue: (policy?["approvers"]?.strings ?? []).joined(separator: ", "))
+    }
+
+    static func notApproverText(_ actor: String) -> String {
+        "You act as \(actor), who is not named here. The hub will refuse your approvals, receipts, confirmations and finished builds."
+    }
 
     /// The approvers as typed, or nil when one is not a valid actor name. Names are checked, never rewritten.
     private var people: [String]? {
@@ -407,74 +470,34 @@ private struct PolicyPanel: View {
 
     private var gstPoints: Int? { Format.basisPoints(fromPercent: gst) }
 
-    private var notApproverText: String {
-        "You act as \(store.actor), who is not named here. The hub will refuse your approvals, receipts, confirmations and finished builds."
-    }
-
     var body: some View {
-        if let policy = store.state.products.policy, !changing {
-            let named = policy["approvers"]?.strings ?? []
-            Panel("Sourcing policy", subtitle: "Nothing here has a default.") {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 28) {
-                        fact("Offers stay valid", policy["offer_validity_days"]?.int.map { "\($0) days" } ?? "—")
-                        fact("GST", policy["gst_basis_points"]?.int.map { "\(Format.percentText(basisPoints: $0))%" } ?? "—")
-                        fact("May approve", named.joined(separator: ", "))
-                        Spacer()
-                        Button("Change…") {
-                            days = policy["offer_validity_days"]?.int.map(String.init) ?? ""
-                            gst = policy["gst_basis_points"]?.int.map { Format.percentText(basisPoints: $0) } ?? ""
-                            approvers = named.joined(separator: ", ")
-                            changing = true
-                        }
-                        .buttonStyle(GhostButtonStyle())
-                        .disabled(store.isBusy("sourcing"))
-                    }
-                    if !named.contains(store.actor) {
-                        AlertRow(text: notApproverText, tone: .warning, detail: "Change the policy, or your actor name in Settings")
-                    }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .bottom, spacing: 12) {
+                LabeledField(label: "Offers valid · days") { TextField("30", text: $days).textFieldStyle(.plain).fieldStyle().frame(width: 190) }
+                LabeledField(label: "GST · percent") { TextField("15", text: $gst).textFieldStyle(.plain).fieldStyle().frame(width: 110) }
+                LabeledField(label: "People who may approve · comma separated") {
+                    TextField(store.actor, text: $approvers).textFieldStyle(.plain).fieldStyle()
                 }
+                if let cancel { Button("Cancel", action: cancel).buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction) }
+                Button { declare() } label: { BusyLabel(title: "Declare", systemImage: "checkmark.seal", busy: sending) }
+                    .buttonStyle(AccentButtonStyle())
+                    .disabled(validity == nil || gstPoints == nil || people == nil || sending || store.isBusy("sourcing"))
             }
-        } else {
-            Panel(
-                changing ? "Change the sourcing policy" : "Declare a sourcing policy",
-                subtitle: changing ? "The new policy replaces the old one from now on." : "Offers and costs are refused until this is declared."
-            ) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .bottom, spacing: 12) {
-                        LabeledField(label: "Offers stay valid · days") { TextField("30", text: $days).textFieldStyle(.plain).fieldStyle().frame(width: 150) }
-                        LabeledField(label: "GST · percent") { TextField("15", text: $gst).textFieldStyle(.plain).fieldStyle().frame(width: 110) }
-                        LabeledField(label: "People who may approve · comma separated") {
-                            TextField(store.actor, text: $approvers).textFieldStyle(.plain).fieldStyle()
-                        }
-                        if changing { Button("Cancel") { changing = false }.buttonStyle(GhostButtonStyle()) }
-                        Button { declare() } label: { BusyLabel(title: "Declare", systemImage: "checkmark.seal", busy: sending) }
-                            .buttonStyle(AccentButtonStyle())
-                            .disabled(validity == nil || gstPoints == nil || people == nil || sending || store.isBusy("sourcing"))
-                    }
-                    if people == nil {
-                        Text("A name may use only a to z, 0 to 9, - and _, up to 64 characters. It must be exactly the name the person acts under.")
-                            .font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
-                    } else if let people, !people.contains(store.actor) {
-                        Text(notApproverText).font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
-                    }
-                    if !days.isEmpty && validity == nil {
-                        Text("Offers stay valid for a whole number of days above zero.").font(Typeface.caption).foregroundStyle(Palette.warning)
-                    }
-                    if !gst.isEmpty && gstPoints == nil {
-                        Text("GST is a percentage from 0 to 100 with up to two decimals, such as 15 or 12.5.").font(Typeface.caption).foregroundStyle(Palette.warning)
-                    }
-                    Text("The people named here are the only ones who can approve a substitute, mark items received, confirm requirements or finish a build. The 30 and 15 shown are examples; type your own.")
-                        .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
-                }
+            if people == nil {
+                Text("A name may use only a to z, 0 to 9, - and _, up to 64 characters. It must be exactly the name the person acts under.")
+                    .font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
+            } else if let people, !people.contains(store.actor) {
+                Text(Self.notApproverText(store.actor)).font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
             }
-        }
-    }
-
-    private func fact(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            MonoLabel(label)
-            Text(value).font(Typeface.mono(12.5, .medium)).foregroundStyle(Palette.text)
+            if !days.isEmpty && validity == nil {
+                Text("Offers stay valid for a whole number of days above zero.").font(Typeface.caption).foregroundStyle(Palette.warning)
+            }
+            if !gst.isEmpty && gstPoints == nil {
+                Text("GST is a percentage from 0 to 100 with up to two decimals, such as 15 or 12.5.").font(Typeface.caption).foregroundStyle(Palette.warning)
+            }
+            if showsRefusal, let failure { JobRefusal(banner: failure) }
+            Text("The people named here are the only ones who can approve a substitute, mark items received, confirm requirements, finish a build, accept a machining finding, approve a job for release or record a qualification step. The 30 and 15 shown are examples; type your own.")
+                .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -482,9 +505,10 @@ private struct PolicyPanel: View {
         guard let validity, let gstPoints, let people else { return }
         Task {
             sending = true
-            let declared = await store.declareSourcingPolicy(validityDays: validity, gstBasisPoints: gstPoints, approvers: people)
+            failure = nil
+            let done = await store.declareSourcingPolicy(validityDays: validity, gstBasisPoints: gstPoints, approvers: people)
             sending = false
-            if declared { changing = false }
+            if done { declared() } else { failure = store.failureBanner }
         }
     }
 }

@@ -207,7 +207,9 @@ private struct PartHeader: View {
             }
             Spacer()
             revisionMenu
-            CommandButton("Re-inspect", systemImage: "viewfinder", key: "inspect:\(revision.id)") { Task { await store.inspect(revision.id) } }
+            // "Re-inspect" once an inspection is recorded, passed or not.
+            let inspected = store.state.latestEvidence("geometry.inspect", for: revision.id) != nil
+            CommandButton(inspected ? "Re-inspect" : "Inspect", systemImage: "viewfinder", key: "inspect:\(revision.id)") { Task { await store.inspect(revision.id) } }
                 .buttonStyle(GhostButtonStyle())
             Menu {
                 Button("Add a revision from a new file…") { store.importRequest = ImportRequest(existingPart: part.id) }

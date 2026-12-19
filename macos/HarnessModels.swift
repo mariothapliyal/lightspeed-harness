@@ -2864,6 +2864,23 @@ struct PracticeChoice: Identifiable, Sendable, Equatable {
 
 /// Text the hub gave for one value: a quantity's own `text`, a string as it is, a plain number exactly as
 /// sent, with no rounding or grouping. Nothing is worked out here; any other value shows as "—".
+/// A time the hub gave as its own fields, beside a sentence of the hub's that names it in UTC.
+struct HubTime: Sendable, Equatable {
+    /// RFC 3339 in UTC, exactly as the hub's sentence has it.
+    let at: String
+    let atMs: JSON
+
+    init?(json: JSON?) {
+        guard let at = json?["at"]?.string, !at.isEmpty else { return nil }
+        self.at = at
+        atMs = json?["at_ms"] ?? .null
+    }
+
+    /// The hub's sentence with this time, as the hub wrote it, put as `local`. Only the hub's own
+    /// value is replaced; a sentence that does not name it is returned unchanged.
+    func shown(in text: String, as local: String) -> String { text.replacingOccurrences(of: at, with: local) }
+}
+
 enum JobText {
     static func of(_ value: JSON?) -> String {
         guard let value else { return "—" }
@@ -2905,6 +2922,13 @@ struct JobAllowed: Sendable, Equatable {
     let tenant: String?
     /// For `qualify`: the step the hub records next.
     let step: Int?
+    /// The hub says there is nothing left to do for this action, so the app does not offer it.
+    let done: Bool
+    /// The hub says the reader is not a declared approver in the sourcing policy, which this act needs.
+    let needsApprover: Bool
+    /// For `inspect_geometry`: the part and the revision to inspect.
+    let part: String?
+    let revision: String?
 
     init(json: JSON) {
         action = json["action"]?.string ?? ""
@@ -2913,6 +2937,10 @@ struct JobAllowed: Sendable, Equatable {
         recordID = json["record_id"]?.string
         tenant = json["tenant"]?.string
         step = json["step"]?.int
+        done = json["done"]?.bool ?? false
+        needsApprover = json["needs_approver"]?.bool ?? false
+        part = json["part"]?.string
+        revision = json["revision"]?.string
     }
 
     /// The entry for one action, or nil when the hub did not list it (so the app does not offer it).
@@ -3298,6 +3326,8 @@ struct JobSetupSheet: Sendable, Equatable {
     let job: String
     let released: Bool
     let releaseText: String
+    /// The release's time, which `releaseText` names in UTC. Nil before release.
+    let releaseTime: HubTime?
     let resultStateText: String
     let header: [SheetRow]
     let stockRows: [SheetRow]
@@ -3323,6 +3353,7 @@ struct JobSetupSheet: Sendable, Equatable {
         job = sheet["job"]?.string ?? ""
         released = sheet["released"]?.bool ?? false
         releaseText = JobText.of(sheet["release_text"])
+        releaseTime = HubTime(json: sheet["release"])
         resultStateText = JobText.of(sheet["result_state_text"])
         header = SheetRow.rows(sheet["header"])
         let stock = sheet["stock"] ?? .null
@@ -3507,6 +3538,8 @@ struct JobGate: Sendable, Equatable {
     let qualification: JobQualification
     let allowed: [JobAllowed]
     let releases: [JobRelease]
+    /// The last export, which `stateText` names in UTC, as the hub's own fields.
+    let lastExport: HubTime?
 
     init(metadata: JSON, summary: String = "") {
         result = metadata["result"]?.string ?? ""
@@ -3529,6 +3562,7 @@ struct JobGate: Sendable, Equatable {
         qualification = JobQualification(json: metadata["qualification"] ?? .null)
         allowed = (metadata["allowed"]?.array ?? []).map(JobAllowed.init(json:))
         releases = (metadata["releases"]?.array ?? []).enumerated().map { JobRelease(json: $1, position: $0) }
+        lastExport = HubTime(json: metadata["last_export"])
     }
 
     func allows(_ action: String) -> JobAllowed? { JobAllowed.find(action, in: allowed) }
@@ -4350,12 +4384,15 @@ struct LaunchTarget: Sendable, Equatable {
         case declareSetup(machine: String)
         /// The declare force data sheet, on `tools`, which opens on its Library tab.
         case declareMaterialForces
+        /// The sourcing policy's form to declare approvers, on `job/<id>`, which opens on its Gate tab.
+        case declareApprovers
 
         init?(_ text: String) {
             switch text {
             case "new-job": self = .newJob
             case "new-version": self = .newVersion
             case "declare-material-forces": self = .declareMaterialForces
+            case "declare-approvers": self = .declareApprovers
             default:
                 let prefix = "declare-setup/"
                 guard text.hasPrefix(prefix), LaunchTarget.isID(String(text.dropFirst(prefix.count))) else { return nil }
@@ -4367,7 +4404,7 @@ struct LaunchTarget: Sendable, Equatable {
         var pages: [Page] {
             switch self {
             case .newJob: [.jobs, .job]
-            case .newVersion: [.job]
+            case .newVersion, .declareApprovers: [.job]
             case .declareSetup, .declareMaterialForces: [.tools]
             }
         }
@@ -4377,6 +4414,7 @@ struct LaunchTarget: Sendable, Equatable {
             switch self {
             case .declareSetup: "machines"
             case .declareMaterialForces: "library"
+            case .declareApprovers: "gate"
             case .newJob, .newVersion: nil
             }
         }
@@ -4384,7 +4422,7 @@ struct LaunchTarget: Sendable, Equatable {
 
     /// The start of every problem line, written to standard error.
     static let problemPrefix = "Lightspeed Harness launch option:"
-    static let sheets = "new-job, new-version, declare-setup/<machine>, declare-material-forces"
+    static let sheets = "new-job, new-version, declare-setup/<machine>, declare-material-forces, declare-approvers"
 
     let page: Page
     let id: String?

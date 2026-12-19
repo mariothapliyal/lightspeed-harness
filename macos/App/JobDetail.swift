@@ -67,6 +67,7 @@ struct JobPage: View {
             switch store.takeLaunchSheet(for: .job(jobID)) {
             case .newJob: editor = .new
             case .newVersion: editor = .version(job: jobID, version: nil)
+            case .declareApprovers: sheet = .declareApprovers
             default: break
             }
         }
