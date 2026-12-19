@@ -1047,3 +1047,75 @@ fn a_draft_whose_cut_leaves_the_machine_travel_is_not_ready_and_says_why_plainly
     assert_eq!(answer["metadata"]["compiled"], false);
     assert_eq!(answer["metadata"]["planned"], false);
 }
+
+/// The gate's part size check, in the editor: once the part's geometry
+/// passed inspection, a draft whose finished part envelope the part does
+/// not fit says so on the Finished part envelope section, in the gate's own
+/// words, and is not ready to record.
+#[test]
+fn a_draft_whose_envelope_the_inspected_part_does_not_fit_says_so_on_the_envelope() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let (setup_id, material) = offered(&lsh, &revision);
+    let draft =
+        |revision: &str| draft_from_nothing("job-face-plate-02", revision, &setup_id, &material);
+    // The stand-in text geometry is never inspected: nothing to compare.
+    let answer = lsh.draft(&draft(&revision));
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+
+    let step_revision = |path: &std::path::Path, parent: &str| {
+        let added = lsh.ok(
+            "acme",
+            &[
+                "add-artifact",
+                path.to_str().unwrap(),
+                "--media-type",
+                "model/step",
+            ],
+        );
+        let created = lsh.ok(
+            "acme",
+            &[
+                "create-revision",
+                "plate",
+                "--artifact",
+                &format!("geometry={}", added["artifacts"][0].as_str().unwrap()),
+                "--material",
+                "6061-T6",
+                "--quantity",
+                "1",
+                "--parent",
+                parent,
+            ],
+        );
+        let revision = created["metadata"]["revision"].as_str().unwrap().to_owned();
+        lsh.ok("acme", &["inspect-geometry", &revision]);
+        revision
+    };
+    // The geometry tests' block is 40 by 30 by 20 mm: too high for the plate.
+    let block = step_revision(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../harness-geometry/tests/fixtures/block.step"),
+        &revision,
+    );
+    let answer = lsh.draft(&draft(&block));
+    has_finding(
+        &answer,
+        "target",
+        None,
+        None,
+        "The inspected part, 40 by 30 by 20 mm, does not fit the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm: its smallest size, 20 mm, is more than 0.01 mm outside 9.92 to 10.08 mm. Sizes are compared largest to smallest, so it does not matter which way the part is turned.",
+    );
+    // The plate itself fits, and the draft is ready.
+    let plate = step_revision(&fixture("job-plate.step"), &block);
+    let answer = lsh.draft(&draft(&plate));
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+}

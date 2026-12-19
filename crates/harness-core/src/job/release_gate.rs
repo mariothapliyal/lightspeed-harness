@@ -659,6 +659,43 @@ fn stock_size_check(env: &GateEnv, facts: &Facts) -> Check {
     }
 }
 
+/// What the latest geometry inspection of a revision says about the
+/// part's size.
+pub(crate) enum InspectedSize {
+    NotInspected,
+    NotPassed,
+    Unreadable(Error),
+    NoMeasurements,
+    /// The three sizes of its bounding box, in the CAD file's axis order.
+    Size([f64; 3]),
+}
+
+/// The part's size from the latest geometry inspection of `revision`. The
+/// gate's part size check and the job editor both read it here.
+pub(crate) fn inspected_size(
+    state: &crate::state::TenantState,
+    artifact: &dyn Fn(&Digest) -> Result<Vec<u8>>,
+    revision: &Digest,
+) -> InspectedSize {
+    let Some(inspection) = state.latest_check(revision, INSPECT_CHECK) else {
+        return InspectedSize::NotInspected;
+    };
+    if !inspection.passed {
+        return InspectedSize::NotPassed;
+    }
+    let report = artifact(&inspection.report)
+        .and_then(|bytes| Ok(serde_json::from_slice::<InspectionReport>(&bytes)?));
+    match report {
+        Err(error) => InspectedSize::Unreadable(error),
+        Ok(report) => match report.primary.measurements {
+            None => InspectedSize::NoMeasurements,
+            Some(measured) => InspectedSize::Size(std::array::from_fn(|axis| {
+                measured.bbox_max_mm[axis] - measured.bbox_min_mm[axis]
+            })),
+        },
+    }
+}
+
 /// Whether the inspected part fits the job's finished part envelope
 /// (page 21, decision 28). The size is the latest geometry inspection's
 /// bounding box; the envelope is the stored resolved manifest's `target`,
@@ -671,37 +708,28 @@ fn stock_size_check(env: &GateEnv, facts: &Facts) -> Check {
 fn part_size_check(read: &ReadEnv, facts: &Facts, manifest: &[u8]) -> Check {
     const CHECK: &str = "part_size";
     const TITLE: &str = "Part size";
-    let revision = &facts.content.revision;
-    let Some((_, inspection)) = read.state.latest_check_with_id(revision, INSPECT_CHECK) else {
-        return Check::not_checked(
+    let part = match inspected_size(read.state, read.artifact, &facts.content.revision) {
+        InspectedSize::NotInspected => return Check::not_checked(
             CHECK,
             TITLE,
             "Not checked: the part's geometry has not been inspected, so its size is not known. Inspect it on the part's page; condition 2 needs that too.",
-        );
-    };
-    if !inspection.passed {
-        return Check::not_checked(
+        ),
+        InspectedSize::NotPassed => return Check::not_checked(
             CHECK,
             TITLE,
             "Not checked: the latest geometry inspection of the part did not pass, so its size is not used. Condition 2 says why.",
-        );
-    }
-    let report: InspectionReport = match read.read(&inspection.report) {
-        Ok(report) => report,
-        Err(error) => {
-            return Check::failed(
-                CHECK,
-                TITLE,
-                format!("The report of the latest geometry inspection cannot be read: {error}."),
-            )
-        }
-    };
-    let Some(measured) = report.primary.measurements else {
-        return Check::not_checked(
+        ),
+        InspectedSize::NoMeasurements => return Check::not_checked(
             CHECK,
             TITLE,
             "Not checked: the latest geometry inspection of the part has no measurements.",
-        );
+        ),
+        InspectedSize::Unreadable(error) => return Check::failed(
+            CHECK,
+            TITLE,
+            format!("The report of the latest geometry inspection cannot be read: {error}."),
+        ),
+        InspectedSize::Size(size) => size,
     };
     let envelope = serde_json::from_slice::<Value>(manifest)
         .ok()
@@ -713,7 +741,6 @@ fn part_size_check(read: &ReadEnv, facts: &Facts, manifest: &[u8]) -> Check {
             "The job's manifest gives no finished part envelope the hub can read, so the part's size cannot be compared with it.",
         );
     };
-    let part = std::array::from_fn(|axis| measured.bbox_max_mm[axis] - measured.bbox_min_mm[axis]);
     match part_size_agreement(part, inner, outer) {
         Ok(text) => Check::passed(CHECK, TITLE, text),
         Err(text) => Check::failed(CHECK, TITLE, text),

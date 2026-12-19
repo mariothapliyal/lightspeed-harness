@@ -246,6 +246,9 @@ pub struct EditorEnv<'a> {
     pub versions: &'a [std::sync::Arc<StoredVersion>],
     pub cam: &'a dyn CamEngine,
     pub check: Option<&'a dyn ManifestCheck>,
+    /// Reads a stored artifact of this tenant: the geometry inspection's
+    /// report, for the part size the gate checks.
+    pub artifact: &'a dyn Fn(&Digest) -> Result<Vec<u8>>,
 }
 
 /// One problem, placed against a section, an item of a list section and a field.
@@ -2093,6 +2096,24 @@ fn target_section(draft: &Draft, findings: &mut Vec<Finding>) -> (Section, Optio
     (section, result)
 }
 
+/// The gate's part size check on the draft's envelope (page 21, decision
+/// 29): when the part's latest geometry inspection passed and the part does
+/// not fit, the gate's own sentence is placed on the Finished part envelope
+/// section, so the person learns it before the job runs. Nothing is said
+/// when there is no size to compare; the gate says why.
+fn part_size_finding(env: &EditorEnv, job: &JobPart, target: &Target, findings: &mut Vec<Finding>) {
+    use super::release_gate::{inspected_size, InspectedSize};
+    let InspectedSize::Size(part) = inspected_size(env.state, env.artifact, &job.revision) else {
+        return;
+    };
+    let corners = |[min, max]: [[f64; 3]; 2]| (min, max);
+    if let Err(text) =
+        super::stock::part_size_agreement(part, corners(target.inner), corners(target.outer))
+    {
+        findings.push(Finding::general("target", text));
+    }
+}
+
 struct Fixture {
     record: String,
     frame: String,
@@ -3591,6 +3612,9 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
     let (offset_form, offset) = work_offset_section(draft, &mut findings);
     let (stock_form, stock) = stock_section(env, draft, &materials, &mut findings);
     let (target_form, target) = target_section(draft, &mut findings);
+    if let (Some(job), Some(target)) = (&job, &target) {
+        part_size_finding(env, job, target, &mut findings);
+    }
     let (fixtures_form, fixtures) = fixtures_section(env, draft, setup, &mut findings);
     let (tools_form, tools, tool_names) = tools_section(env, draft, setup, &mut findings);
     let lookup = lookup(env, draft);
