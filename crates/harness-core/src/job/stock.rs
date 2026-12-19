@@ -70,9 +70,7 @@ impl StockShape {
     pub fn text(&self) -> String {
         let number = |value: Number| mm_number(value.get());
         match self {
-            Self::Box { size_mm: [x, y, z] } => {
-                format!("{} by {} by {} mm", number(*x), number(*y), number(*z))
-            }
+            Self::Box { size_mm } => sizes_words(size_mm.map(Number::get)),
             Self::RoundBar {
                 diameter_mm,
                 length_mm,
@@ -91,14 +89,7 @@ pub const STOCK_SIZE_TOLERANCE_MM: f64 = 0.01;
 
 fn size_words(size: &StockSize) -> String {
     match size {
-        StockSize::Box { size_mm: [x, y, z] } => {
-            format!(
-                "{} by {} by {} mm",
-                mm_number(*x),
-                mm_number(*y),
-                mm_number(*z)
-            )
-        }
+        StockSize::Box { size_mm } => sizes_words(*size_mm),
         StockSize::RoundBar {
             diameter_mm,
             length_mm,
@@ -183,8 +174,11 @@ fn sizes_words(size: [f64; 3]) -> String {
     format!("{x} by {y} by {z} mm")
 }
 
+/// A box as a manifest declares it: its lower and upper corners.
+pub type CornerBox = [[f64; 3]; 2];
+
 /// A box's three sizes from its corners.
-fn box_sizes((min, max): ([f64; 3], [f64; 3])) -> [f64; 3] {
+fn box_sizes([min, max]: CornerBox) -> [f64; 3] {
     std::array::from_fn(|axis| max[axis] - min[axis])
 }
 
@@ -205,8 +199,8 @@ fn largest_first(mut size: [f64; 3]) -> [f64; 3] {
 /// gate and the job editor alike.
 pub fn part_size_agreement(
     part: [f64; 3],
-    inner: ([f64; 3], [f64; 3]),
-    outer: ([f64; 3], [f64; 3]),
+    inner: CornerBox,
+    outer: CornerBox,
 ) -> std::result::Result<String, String> {
     let (inner, outer) = (box_sizes(inner), box_sizes(outer));
     let envelope = format!(

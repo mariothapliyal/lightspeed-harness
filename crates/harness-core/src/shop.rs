@@ -176,24 +176,22 @@ impl PartShape {
             .measurements
             .as_ref()
             .ok_or_else(|| Error::invalid("geometry inspection", "it has no measurements"))?;
-        let bbox_mm = std::array::from_fn(|i| m.bbox_max_mm[i] - m.bbox_min_mm[i]);
         let holes: Vec<_> = report
             .features
             .iter()
             .filter(|f| f.kind == FeatureKind::Hole)
             .cloned()
             .collect();
-        if !bbox_mm.into_iter().all(positive)
-            || !positive(m.volume_mm3)
-            || holes
+        let sizes_ok = positive(m.volume_mm3)
+            && holes
                 .iter()
-                .any(|f| !positive(f.diameter_mm) || !positive(f.length_mm))
-        {
+                .all(|f| positive(f.diameter_mm) && positive(f.length_mm));
+        let Some(bbox_mm) = report.bbox_size_mm().filter(|_| sizes_ok) else {
             return Err(Error::invalid(
                 "geometry inspection",
                 "part size, volume and hole sizes must be positive and finite",
             ));
-        }
+        };
         Ok(Self {
             bbox_mm,
             volume_mm3: m.volume_mm3,

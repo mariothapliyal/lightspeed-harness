@@ -23,7 +23,8 @@ use super::stock::{part_size_agreement, size_agreement, StockRecord};
 use super::toolpath::envelope_corners;
 use super::{library_change_text, tool_check, JobFile, NO_SHOP};
 use crate::error::{Error, Result};
-use crate::hub::{InspectionReport, INSPECT_CHECK};
+use crate::evidence::EvidenceContent;
+use crate::hub::{inspected_size, InspectedSize, INSPECT_CHECK};
 use crate::ids::{Digest, TenantId};
 use crate::result::ToolResult;
 use crate::shop::MachineProfile;
@@ -150,6 +151,8 @@ struct Facts<'a> {
     stock: Option<&'a StockRecord>,
     /// Looked up once: condition 2's evidence, its words and the answer use it.
     inspection: Option<(Digest, bool)>,
+    /// The same inspection's record, for the part size check.
+    inspected: Option<&'a EvidenceContent>,
 }
 
 fn stock_record<'a>(env: &GateEnv<'a>, id: &str) -> Option<&'a StockRecord> {
@@ -295,6 +298,9 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         },
     });
 
+    let latest = read
+        .state
+        .latest_check_with_id(&content.revision, INSPECT_CHECK);
     let facts = Facts {
         content,
         record,
@@ -302,10 +308,8 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         summary: &summary,
         machine,
         profile,
-        inspection: read
-            .state
-            .latest_check_with_id(&content.revision, INSPECT_CHECK)
-            .map(|(id, found)| (id.clone(), found.passed)),
+        inspection: latest.map(|(id, found)| (id.clone(), found.passed)),
+        inspected: latest.map(|(_, found)| found),
     };
     checks.push(library_check(env, cam, &facts, &version.library_tools));
     checks.push(engine_check(cam, &facts));
@@ -659,43 +663,6 @@ fn stock_size_check(env: &GateEnv, facts: &Facts) -> Check {
     }
 }
 
-/// What the latest geometry inspection of a revision says about the
-/// part's size.
-pub(crate) enum InspectedSize {
-    NotInspected,
-    NotPassed,
-    Unreadable(Error),
-    NoMeasurements,
-    /// The three sizes of its bounding box, in the CAD file's axis order.
-    Size([f64; 3]),
-}
-
-/// The part's size from the latest geometry inspection of `revision`. The
-/// gate's part size check and the job editor both read it here.
-pub(crate) fn inspected_size(
-    state: &crate::state::TenantState,
-    artifact: &dyn Fn(&Digest) -> Result<Vec<u8>>,
-    revision: &Digest,
-) -> InspectedSize {
-    let Some(inspection) = state.latest_check(revision, INSPECT_CHECK) else {
-        return InspectedSize::NotInspected;
-    };
-    if !inspection.passed {
-        return InspectedSize::NotPassed;
-    }
-    let report = artifact(&inspection.report)
-        .and_then(|bytes| Ok(serde_json::from_slice::<InspectionReport>(&bytes)?));
-    match report {
-        Err(error) => InspectedSize::Unreadable(error),
-        Ok(report) => match report.primary.measurements {
-            None => InspectedSize::NoMeasurements,
-            Some(measured) => InspectedSize::Size(std::array::from_fn(|axis| {
-                measured.bbox_max_mm[axis] - measured.bbox_min_mm[axis]
-            })),
-        },
-    }
-}
-
 /// Whether the inspected part fits the job's finished part envelope
 /// (page 21, decision 28). The size is the latest geometry inspection's
 /// bounding box; the envelope is the stored resolved manifest's `target`,
@@ -708,7 +675,7 @@ pub(crate) fn inspected_size(
 fn part_size_check(read: &ReadEnv, facts: &Facts, manifest: &[u8]) -> Check {
     const CHECK: &str = "part_size";
     const TITLE: &str = "Part size";
-    let part = match inspected_size(read.state, read.artifact, &facts.content.revision) {
+    let part = match inspected_size(facts.inspected, read.artifact) {
         InspectedSize::NotInspected => return Check::not_checked(
             CHECK,
             TITLE,
@@ -719,10 +686,11 @@ fn part_size_check(read: &ReadEnv, facts: &Facts, manifest: &[u8]) -> Check {
             TITLE,
             "Not checked: the latest geometry inspection of the part did not pass, so its size is not used. Condition 2 says why.",
         ),
-        InspectedSize::NoMeasurements => return Check::not_checked(
+        // Nothing else fails here, so this check must, to name the cause.
+        InspectedSize::NoUsableSize => return Check::failed(
             CHECK,
             TITLE,
-            "Not checked: the latest geometry inspection of the part has no measurements.",
+            "The latest geometry inspection of the part gives no usable size: no bounding box with three sizes above zero. Inspect the part again.",
         ),
         InspectedSize::Unreadable(error) => return Check::failed(
             CHECK,
@@ -1063,6 +1031,7 @@ pub fn answer(
         machine: evaluation.machine.as_deref(),
         profile: None,
         inspection: evaluation.inspection.clone(),
+        inspected: None,
     };
     let qualification = reads::qualification_value(read, content)?;
     let passed = evaluation.passed();

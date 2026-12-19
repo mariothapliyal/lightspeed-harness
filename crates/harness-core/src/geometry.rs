@@ -58,6 +58,20 @@ pub struct GeometryReport {
     pub thin_sections: Vec<ThinSection>,
 }
 
+impl GeometryReport {
+    /// The three sizes of the part's bounding box in millimetres, in the
+    /// file's axis order, when the report measured one and every size is
+    /// positive and finite. The one reader of an inspected part's size: the
+    /// DFM shape, the release gate's part size check and the job editor.
+    pub fn bbox_size_mm(&self) -> Option<[f64; 3]> {
+        let m = self.measurements.as_ref()?;
+        let size: [f64; 3] = std::array::from_fn(|i| m.bbox_max_mm[i] - m.bbox_min_mm[i]);
+        size.into_iter()
+            .all(|s| s.is_finite() && s > 0.0)
+            .then_some(size)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Measurements {
     pub volume_mm3: f64,

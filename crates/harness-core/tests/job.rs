@@ -3112,8 +3112,12 @@ fn a_manifest_whose_profile_cannot_be_read_leaves_the_result_read_standing() {
 
 // The release gate read, `job.gate` (page 21, step A2).
 
-/// A geometry worker that passes every file except one that says "broken".
-struct Shapes;
+/// A geometry worker that passes every file except one that says "broken",
+/// and measures each as a box of its size from the origin.
+struct Shapes([f64; 3]);
+
+/// The size most tests use: a 10 mm cube.
+const CUBE: Shapes = Shapes([10.0; 3]);
 
 impl harness_core::geometry::GeometryWorker for Shapes {
     fn name(&self) -> &str {
@@ -3138,7 +3142,7 @@ impl harness_core::geometry::GeometryWorker for Shapes {
                 volume_mm3: 1000.0,
                 area_mm2: 600.0,
                 bbox_min_mm: [0.0; 3],
-                bbox_max_mm: [10.0; 3],
+                bbox_max_mm: self.0,
             }),
             features: Vec::new(),
             thin_sections: Vec::new(),
@@ -3147,35 +3151,6 @@ impl harness_core::geometry::GeometryWorker for Shapes {
 
     fn render(&self, _: &harness_core::geometry::GeometryInput<'_>) -> Result<Vec<u8>, Error> {
         Ok(Vec::new())
-    }
-}
-
-/// A geometry worker that measures every file as a box of its size from
-/// the origin, as `Shapes` does with a 10 mm cube.
-struct Measured([f64; 3]);
-
-impl harness_core::geometry::GeometryWorker for Measured {
-    fn name(&self) -> &str {
-        Shapes.name()
-    }
-
-    fn version(&self) -> &str {
-        Shapes.version()
-    }
-
-    fn inspect(
-        &self,
-        input: &harness_core::geometry::GeometryInput<'_>,
-    ) -> Result<harness_core::geometry::GeometryReport, Error> {
-        let mut report = Shapes.inspect(input)?;
-        if let Some(measured) = report.measurements.as_mut() {
-            measured.bbox_max_mm = self.0;
-        }
-        Ok(report)
-    }
-
-    fn render(&self, input: &harness_core::geometry::GeometryInput<'_>) -> Result<Vec<u8>, Error> {
-        Shapes.render(input)
     }
 }
 
@@ -3292,7 +3267,7 @@ fn inspect(hub: &Hub, revision: &Digest) {
 /// A hub with a geometry worker, the shop floor, part bracket, mario named
 /// in the sourcing policy and the bracket's geometry inspected.
 fn gate_ready(dir: &Path) -> (Hub, StandIn, Digest) {
-    gate_ready_with(dir, Box::new(Shapes))
+    gate_ready_with(dir, Box::new(CUBE))
 }
 
 /// [`gate_ready`] with another geometry worker.
@@ -3300,12 +3275,23 @@ fn gate_ready_with(
     dir: &Path,
     worker: Box<dyn harness_core::geometry::GeometryWorker>,
 ) -> (Hub, StandIn, Digest) {
+    let (hub, engine, revision) = gate_floor(dir, worker, "bracket");
+    inspect(&hub, &revision);
+    (hub, engine, revision)
+}
+
+/// [`gate_ready_with`] for part `part`, up to its inspection: nothing is
+/// inspected.
+fn gate_floor(
+    dir: &Path,
+    worker: Box<dyn harness_core::geometry::GeometryWorker>,
+    part: &str,
+) -> (Hub, StandIn, Digest) {
     let engine = StandIn::default();
     let hub = hub_with(dir, &engine).with_geometry(worker);
     shop_floor(&hub);
-    let revision = workspace(&hub, "bracket");
+    let revision = workspace(&hub, part);
     policy(&hub, &["mario"]);
-    inspect(&hub, &revision);
     (hub, engine, revision)
 }
 
@@ -3591,12 +3577,12 @@ struct Case {
 
 impl Case {
     fn new(change: impl Fn(Value) -> Value, stock: Value) -> Self {
-        Self::with_worker(Box::new(Shapes), change, stock)
+        Self::with_worker(Box::new(CUBE), change, stock)
     }
 
     /// The sample job for a part the worker measures as a box of `size`.
     fn with_part(size: [f64; 3], change: impl Fn(Value) -> Value) -> Self {
-        Self::with_worker(Box::new(Measured(size)), change, stock_spec())
+        Self::with_worker(Box::new(Shapes(size)), change, stock_spec())
     }
 
     fn with_worker(
@@ -4107,11 +4093,7 @@ fn the_part_size_may_be_a_hundredth_of_a_millimetre_outside_the_envelope_and_no_
 #[test]
 fn before_the_part_is_inspected_its_size_is_not_checked_and_the_check_says_why() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = StandIn::default();
-    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
-    shop_floor(&hub);
-    let revision = workspace(&hub, "bracket");
-    policy(&hub, &["mario"]);
+    let (hub, _engine, revision) = gate_floor(dir.path(), Box::new(CUBE), "bracket");
     shop_records(&hub, stock_spec());
     ok(import(&hub, &wrap(manifest(&revision), one_tool())));
     let id = result_id(&ok(run(&hub)));
@@ -4141,12 +4123,8 @@ fn before_the_part_is_inspected_its_size_is_not_checked_and_the_check_says_why()
 #[test]
 fn after_a_failed_inspection_the_part_size_is_not_checked() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = StandIn::default();
-    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
-    shop_floor(&hub);
     // Shapes finds a file that says "broken" not valid.
-    let revision = workspace(&hub, "broken-bracket");
-    policy(&hub, &["mario"]);
+    let (hub, _engine, revision) = gate_floor(dir.path(), Box::new(CUBE), "broken-bracket");
     shop_records(&hub, stock_spec());
     hub.execute(
         &staff("acme"),
@@ -4164,6 +4142,20 @@ fn after_a_failed_inspection_the_part_size_is_not_checked() {
         check(&read, "part_size")["text"],
         "Not checked: the latest geometry inspection of the part did not pass, so its size is not used. Condition 2 says why."
     );
+}
+
+#[test]
+fn a_passed_inspection_with_no_usable_size_fails_the_part_size_check() {
+    // A flat bounding box: no size above zero across Z. Nothing else fails,
+    // so the check itself names the cause.
+    let case = Case::with_part([40.0, 30.0, 0.0], |file| file);
+    let read = case.gate();
+    let text = "The latest geometry inspection of the part gives no usable size: no bounding box with three sizes above zero. Inspect the part again.";
+    assert_eq!(
+        the_failed_check(&read),
+        ("part_size".to_owned(), text.to_owned())
+    );
+    case.export_refused(&format!("Part size: {text}"));
 }
 
 #[test]
@@ -4248,7 +4240,7 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
     // No inspection recorded, then one that did not pass.
     let dir = tempfile::tempdir().unwrap();
     let engine = StandIn::default();
-    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(CUBE));
     shop_floor(&hub);
     policy(&hub, &["mario"]);
     shop_records(&hub, stock_spec());
@@ -4293,7 +4285,7 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
     // revision, but the part's page shows the newer one, so no inspect entry.
     let dir = tempfile::tempdir().unwrap();
     let engine = StandIn::default();
-    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(CUBE));
     shop_floor(&hub);
     policy(&hub, &["mario"]);
     shop_records(&hub, stock_spec());
@@ -4422,7 +4414,7 @@ fn a_qualification_on_another_shop_machine_does_not_count_and_a_typed_tool_has_n
 fn with_no_shop_set_the_gate_says_so_and_checks_nothing_it_needs_the_shop_for() {
     let dir = tempfile::tempdir().unwrap();
     let (_hub, engine, revision) = gate_ready(dir.path());
-    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(CUBE));
     shop_records(&hub, stock_spec());
     let id = released_ready(&hub, &wrap(manifest(&revision), one_tool()));
     let no_shop =
@@ -4948,7 +4940,7 @@ fn an_export_is_refused_when_the_clock_reads_earlier_than_an_approval() {
     let hub = Hub::with_clock(dir.path(), Box::new(SteppingClock(now.clone())))
         .with_shop(tenant("shop"))
         .with_cam(Box::new(engine.clone()))
-        .with_geometry(Box::new(Shapes));
+        .with_geometry(Box::new(CUBE));
     shop_floor(&hub);
     let revision = workspace(&hub, "bracket");
     policy(&hub, &["mario"]);
@@ -5020,7 +5012,7 @@ fn the_gate_says_its_state_now_and_an_earlier_release_never_makes_a_failing_gate
 fn the_gate_says_whether_the_reader_is_an_approver_and_marks_actions_already_done() {
     let dir = tempfile::tempdir().unwrap();
     let engine = StandIn::default();
-    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(CUBE));
     shop_floor(&hub);
     let revision = workspace(&hub, "bracket");
     inspect(&hub, &revision);
