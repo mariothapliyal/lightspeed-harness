@@ -11,7 +11,7 @@ name = "lsh"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "=0.22.1"
+base64 = "0.23"
 harness-cam = { path = "../harness-cam" }
 harness-core = { path = "../harness-core" }
 harness-gateway = { path = "../harness-gateway" }
