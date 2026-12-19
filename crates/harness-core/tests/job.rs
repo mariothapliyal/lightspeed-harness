@@ -4062,6 +4062,43 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
         )) && text.ends_with(") did not pass."),
         "{text}"
     );
+
+    // A newer revision of the part: condition 2 still fails for the job's
+    // revision, but the part's page shows the newer one, so no inspect entry.
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StandIn::default();
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    shop_floor(&hub);
+    policy(&hub, &["mario"]);
+    shop_records(&hub, stock_spec());
+    let revision = workspace(&hub, "broken");
+    let id = released_ready(&hub, &wrap(manifest(&revision), one_tool()));
+    let added = ok(hub.execute(
+        &staff("acme"),
+        Command::AddArtifact {
+            bytes: b"solid broken, revised".to_vec(),
+            media_type: "model/step".into(),
+            name: Some("broken-b.step".into()),
+        },
+    ));
+    ok(hub.execute(
+        &staff("acme"),
+        Command::CreateRevision {
+            part: PartId::parse("broken").unwrap(),
+            parent: Some(revision.clone()),
+            artifacts: BTreeMap::from([("geometry".to_owned(), added.artifacts[0].clone())]),
+            material: Some("6061-T6".into()),
+            quantity: Some(1),
+            units: BTreeMap::new(),
+        },
+    ));
+    let read = gate(&hub, &id);
+    assert_eq!(failed_conditions(&read), [2]);
+    assert!(read.metadata["allowed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["action"] != "inspect_geometry"));
 }
 
 #[test]
@@ -4773,6 +4810,7 @@ fn the_gate_says_whether_the_reader_is_an_approver_and_marks_actions_already_don
     // person's act is refused and not done.
     let read = gate(&hub, &id);
     assert_eq!(read.metadata["reader_is_approver"], false);
+    assert_eq!(read.metadata["approvers"], Value::Null);
     for action in person {
         assert_eq!(
             flags(&read, action),
@@ -4782,7 +4820,9 @@ fn the_gate_says_whether_the_reader_is_an_approver_and_marks_actions_already_don
     }
     // A policy that names someone else: still not an approver.
     policy(&hub, &["bob"]);
-    assert_eq!(gate(&hub, &id).metadata["reader_is_approver"], false);
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["reader_is_approver"], false);
+    assert_eq!(read.metadata["approvers"], json!(["bob"]));
     // Named, by bob: only a named person may change the policy.
     ok(hub.execute(
         &as_actor("bob", "acme"),
@@ -4795,6 +4835,7 @@ fn the_gate_says_whether_the_reader_is_an_approver_and_marks_actions_already_don
     ));
     let read = gate(&hub, &id);
     assert_eq!(read.metadata["reader_is_approver"], true);
+    assert_eq!(read.metadata["approvers"], json!(["bob", "mario"]));
     assert_eq!(flags(&read, "approve"), (json!(true), json!(false)));
     assert_eq!(flags(&read, "qualify"), (json!(true), json!(false)));
     // Stock and fixture not declared: to do.

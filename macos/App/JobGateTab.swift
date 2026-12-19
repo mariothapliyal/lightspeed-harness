@@ -112,10 +112,9 @@ struct JobGateTab: View {
     @ViewBuilder private func needed(_ gate: JobGate) -> some View {
         // An action the hub marks done has nothing left to do, so it is not offered.
         let actions = gate.allowed.filter { $0.action != "export" && !$0.done }
-        // The hub says the reader is not a declared approver and a named person's act is still to do:
-        // offer the sourcing policy's form here.
-        let needsApprover = !gate.readerIsApprover
-            && actions.contains { ["accept_finding", "approve", "qualify"].contains($0.action) }
+        // The reader is not a declared approver and a named person's act is still to do (from the gate read):
+        // with no policy, offer the sourcing policy's form; with one, say who can add them.
+        let route = gate.approverRoute
         if !gate.needed.isEmpty {
             Panel("Still needed", subtitle: "Each failure, in the hub's words, then what the hub would accept now") {
                 VStack(alignment: .leading, spacing: 12) {
@@ -125,13 +124,18 @@ struct JobGateTab: View {
                     if !actions.isEmpty {
                         Divided()
                         FlowRow(spacing: 8) {
-                            if needsApprover {
+                            if route == .declare {
                                 Button { sheet = .declareApprovers } label: { Label("Declare approvers…", systemImage: "person.badge.key").lineLimit(1) }
                                     .buttonStyle(GhostButtonStyle())
                                     .fixedSize()
                                     .help("Name the people who may accept findings, approve and record qualification steps, in this workspace's sourcing policy")
                             }
                             ForEach(Array(actions.enumerated()), id: \.offset) { _, entry in button(entry, gate) }
+                        }
+                        if case .ask(let names) = route {
+                            Text(askApprovers(names))
+                                .font(Typeface.caption).foregroundStyle(Palette.text)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         }
                         // Why the hub would refuse each action it does not allow now, in its words.
                         ForEach(Array(actions.filter { !$0.allowed && $0.reason != nil }.enumerated()), id: \.offset) { _, entry in
@@ -143,6 +147,14 @@ struct JobGateTab: View {
             }
             .onAppear { _ = store.jobShopRecordsAnswer }
         }
+    }
+
+    /// Who can make the reader an approver, when a policy that does not name them is declared.
+    private func askApprovers(_ names: [String]) -> String {
+        let list = names.count > 1 ? names.dropLast().joined(separator: ", ") + " and " + names.last! : names.joined()
+        return "Only a person named in the sourcing policy can accept findings, approve or record qualification steps. "
+            + "It names \(list), and you are \(store.actor). One of them can add you on a product's Sourcing tab, "
+            + "or, if you are one of them, change your actor name in Settings."
     }
 
     /// One action from the hub's list: enabled when allowed, with the hub's reason as help when not.

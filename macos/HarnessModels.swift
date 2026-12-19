@@ -2863,7 +2863,8 @@ struct PracticeChoice: Identifiable, Sendable, Equatable {
 // MARK: - Jobs
 
 /// Text the hub gave for one value: a quantity's own `text`, a string as it is, a plain number exactly as
-/// sent, with no rounding or grouping. Nothing is worked out here; any other value shows as "—".
+/// sent, with no rounding or grouping; any other value shows as "—". The one change made to the hub's words
+/// is showing its UTC times in local time.
 enum JobText {
     /// A time as the app shows it, in local time: the one format `ToolText.date` and the hub's sentences share.
     static func localTime(_ date: Date) -> String { date.formatted(date: .abbreviated, time: .shortened) }
@@ -2871,20 +2872,22 @@ enum JobText {
     /// The hub's sentence with every RFC 3339 UTC time in it shown in local time. A sentence with no such
     /// time, or a time that does not parse, comes back unchanged.
     static func localTimes(in text: String) -> String {
-        guard let pattern = try? NSRegularExpression(pattern: #"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z"#) else { return text }
-        let whole = ISO8601DateFormatter()
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let pattern = utcPattern else { return text }
         var shown = text
         for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
             guard let range = Range(match.range, in: text) else { continue }
             let stamp = String(text[range])
-            guard let date = fractional.date(from: stamp) ?? whole.date(from: stamp),
+            guard let date = (try? fractionalUTC.parse(stamp)) ?? (try? wholeUTC.parse(stamp)),
                   let target = Range(match.range, in: shown) else { continue }
             shown.replaceSubrange(target, with: localTime(date))
         }
         return shown
     }
+
+    // Made once: the Jobs list reads times on every row each time it is drawn.
+    private static let utcPattern = try? NSRegularExpression(pattern: #"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z"#)
+    private static let wholeUTC = Date.ISO8601FormatStyle()
+    private static let fractionalUTC = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
 
     static func of(_ value: JSON?) -> String {
         guard let value else { return "—" }
@@ -3505,6 +3508,15 @@ struct JobRelease: Identifiable, Sendable, Equatable {
 
 /// The release gate for one result, as `lsh job gate` gives it. Every word is the hub's; the app
 /// shows each check and condition in order and offers only the actions in `allowed`.
+/// What the Gate tab offers a reader the sourcing policy does not name, while a named person's act is still
+/// to do. Anyone on staff may declare the first policy; after that only a person it names may change it.
+enum ApproverRoute: Sendable, Equatable {
+    /// No policy is declared: the reader can declare one.
+    case declare
+    /// A policy names these people: one of them must add the reader.
+    case ask([String])
+}
+
 struct JobGate: Sendable, Equatable {
     let result: String
     let job: String
@@ -3536,6 +3548,8 @@ struct JobGate: Sendable, Equatable {
     let releases: [JobRelease]
     /// Whether the sourcing policy names the person reading; false when no policy is declared.
     let readerIsApprover: Bool
+    /// The people the sourcing policy names; nil when no policy is declared.
+    let approvers: [String]?
 
     init(metadata: JSON, summary: String = "") {
         result = metadata["result"]?.string ?? ""
@@ -3559,9 +3573,18 @@ struct JobGate: Sendable, Equatable {
         allowed = (metadata["allowed"]?.array ?? []).map(JobAllowed.init(json:))
         releases = (metadata["releases"]?.array ?? []).enumerated().map { JobRelease(json: $1, position: $0) }
         readerIsApprover = metadata["reader_is_approver"]?.bool ?? false
+        approvers = metadata["approvers"]?.array?.compactMap(\.string)
     }
 
     func allows(_ action: String) -> JobAllowed? { JobAllowed.find(action, in: allowed) }
+
+    /// Nil when the reader is named in the sourcing policy, or no named person's act is left to do (a
+    /// released, finished gate does not ask); otherwise how the reader can become an approver.
+    var approverRoute: ApproverRoute? {
+        let waiting = allowed.contains { ["accept_finding", "approve", "qualify"].contains($0.action) && !$0.done }
+        guard !readerIsApprover, waiting else { return nil }
+        return approvers.map { .ask($0) } ?? .declare
+    }
 
     /// The stock and fixture records the gate asks for, each with the id the hub gave, in its order.
     var declarations: [JobAllowed] { allowed.filter { $0.action == "declare_stock" || $0.action == "declare_fixture" } }

@@ -1471,8 +1471,21 @@ struct HarnessSmokeTest {
         ]))
         precondition(flagged.allows("approve")?.done == false && flagged.allows("qualify")?.done == true
                      && flagged.allows("inspect_geometry")?.part == "plate" && flagged.allows("inspect_geometry")?.done == false
-                     && !flagged.readerIsApprover && !exportedTwice.readerIsApprover,
+                     && !flagged.readerIsApprover && !exportedTwice.readerIsApprover && flagged.approvers == nil,
                      "The entries' flags and the reader's standing read as the hub sent them: \(flagged)")
+        // How an unnamed reader becomes an approver: declare a first policy, or ask a person the policy names.
+        func route(_ approvers: JSON, named: Bool = false, approveDone: Bool = false) -> ApproverRoute? {
+            JobGate(metadata: .object([
+                "allowed": .array([.object(["action": .string("approve"), "allowed": .bool(false), "done": .bool(approveDone)]),
+                                   .object(["action": .string("qualify"), "allowed": .bool(false), "done": .bool(true)])]),
+                "reader_is_approver": .bool(named), "approvers": approvers,
+            ])).approverRoute
+        }
+        precondition(flagged.approverRoute == .declare && route(.null) == .declare
+                     && route(.array([.string("sam"), .string("bob")])) == .ask(["sam", "bob"])
+                     && route(.array([.string("mario")]), named: true) == nil
+                     && route(.null, approveDone: true) == nil && route(.array([.string("sam")]), approveDone: true) == nil,
+                     "Declare approvers only with no policy, ask a named person with one, and nothing once named or done")
         // Hub sentences with UTC times show them in local time, in the one format the app uses for times.
         let utc = ISO8601DateFormatter()
         utc.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -2498,7 +2511,7 @@ struct HarnessSmokeTest {
                      && gate.allows("export")?.reason == "The gate did not pass: conditions failed: 2, 6, 7, 8."
                      && gate.allows("approve")?.allowed == false
                      && gate.allows("approve")?.reason?.hasPrefix("mario is not a declared approver") == true
-                     && !gate.readerIsApprover
+                     && !gate.readerIsApprover && gate.approvers == nil && gate.approverRoute == .declare
                      && gate.allowed.allSatisfy { !$0.done }
                      && gate.allows("inspect_geometry")?.part == "plate"
                      && gate.needed.count == gate.conditions.reduce(0) { $0 + $1.failures.count }
@@ -2578,7 +2591,7 @@ struct HarnessSmokeTest {
         gate = JobGate(metadata: recorded.metadata, summary: recorded.summary)
         precondition(gate.conditions.filter { $0.state == "failed" }.map(\.id) == [6, 8]
                      && gate.declarations.allSatisfy { !$0.allowed && $0.done && $0.reason?.contains("already declared in the shop") == true }
-                     && gate.readerIsApprover
+                     && gate.readerIsApprover && gate.approvers?.contains("mario") == true && gate.approverRoute == nil
                      && gate.allows("qualify")?.step == 1 && gate.allows("approve")?.allowed == true,
                      "With the records and the policy, qualification and approval remain: \(recorded.metadata.prettyText)")
 

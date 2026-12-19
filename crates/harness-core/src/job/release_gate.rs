@@ -1100,6 +1100,17 @@ pub fn answer(
             "reader_is_approver",
             read.state.products.sourcing.is_approver(read.actor),
         )
+        // Who the policy names; null when no policy is declared, so anyone
+        // on staff may declare the first one.
+        .meta(
+            "approvers",
+            read.state
+                .products
+                .sourcing
+                .policy
+                .as_ref()
+                .map(|policy| json!(policy.approvers)),
+        )
         .meta("released", !releases.is_empty())
         .meta("releases", releases);
     if let Some(GateOutcome::Passed(released)) = &evaluation.outcome {
@@ -1301,19 +1312,21 @@ fn allowed(
         actions.push(declare("declare_fixture", "Fixture", fixture, declared));
     }
     // Condition 2 fails because the revision was never inspected: the
-    // inspection is made on the part's page.
+    // inspection is made on the part's page, which shows the part's newest
+    // revision, so the entry is offered only when that is the job's (the
+    // gate runs even when the Latest revision check fails).
     let geometry_failed = failures
         .iter()
         .any(|failure| matches!(failure, GateFailure::GeometryNotPassed { .. }));
-    if geometry_failed && facts.inspection.is_none() {
+    let part = read.state.jobs.job(&content.job).ok().map(|job| &job.part);
+    if let Some(part) = part.filter(|_| {
+        geometry_failed
+            && facts.inspection.is_none()
+            && !read.state.is_superseded(&content.revision)
+    }) {
         let mut entry = reads::action("inspect_geometry", None);
         entry["revision"] = json!(content.revision);
-        entry["part"] = json!(read
-            .state
-            .jobs
-            .job(&content.job)
-            .ok()
-            .map(|job| job.part.clone()));
+        entry["part"] = json!(part);
         actions.push(entry);
     }
     actions.push(reads::action(
