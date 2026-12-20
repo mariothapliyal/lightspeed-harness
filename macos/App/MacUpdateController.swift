@@ -41,10 +41,7 @@ final class MacUpdateController: ObservableObject {
     }
 
     private func install(_ release: MacReleaseVersion) async {
-        guard !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else {
-            Self.show("Couldn’t install the update", "Close open dialogs before trying again.")
-            return
-        }
+        guard !stopIfDialogsAreOpen() else { return }
         installing = true
         defer { installing = false }
         let app = Bundle.main.bundleURL.resolvingSymlinksInPath()
@@ -53,6 +50,7 @@ final class MacUpdateController: ObservableObject {
         do {
             let candidate = try await preparation.value
             let stage = candidate.deletingLastPathComponent().deletingLastPathComponent()
+            guard !stopIfDialogsAreOpen(discarding: stage) else { return }
             do {
                 let installer = Process()
                 installer.executableURL = app.appendingPathComponent("Contents/MacOS/LightspeedHarness")
@@ -66,6 +64,13 @@ final class MacUpdateController: ObservableObject {
         } catch {
             Self.show("Couldn’t install the update", error.localizedDescription)
         }
+    }
+
+    private func stopIfDialogsAreOpen(discarding stage: URL? = nil) -> Bool {
+        guard NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return false }
+        if let stage { try? FileManager.default.removeItem(at: stage) }
+        Self.show("Update wasn’t installed", "Save or close any open editors or dialogs, then check for updates again.")
+        return true
     }
 
     private func showProgress(until preparation: Task<URL, any Error>) async {
