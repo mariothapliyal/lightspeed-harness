@@ -199,7 +199,7 @@ struct DesignSourceRecord: Sendable, Equatable {
 struct SolidCraftDocuments: Equatable {
     let activeID: String
     let startPage: Bool
-    let ids: [String]
+    fileprivate let ids: [String]
 
     init?(_ json: JSON) {
         guard let activeID = json["active_document_id"]?.string,
@@ -211,12 +211,27 @@ struct SolidCraftDocuments: Equatable {
         self.startPage = startPage
         self.ids = ids
     }
+}
 
-    func identifies(_ id: String) -> Bool {
-        contains(id) && ids.firstIndex(of: id) == ids.lastIndex(of: id)
+struct SolidCraftRecords<Record> {
+    private var duplicatedIDs: Set<String> = []
+    private var openIDs: Set<String> = []
+    private var records: [String: Record] = [:]
+
+    mutating func update(_ documents: SolidCraftDocuments) {
+        openIDs.removeAll()
+        for id in documents.ids where !openIDs.insert(id).inserted {
+            duplicatedIDs.insert(id)
+        }
+        records = records.filter { openIDs.contains($0.key) && !duplicatedIDs.contains($0.key) }
     }
 
-    func contains(_ id: String) -> Bool { ids.contains(id) }
+    subscript(id: String) -> Record? {
+        get { records[id] }
+        set {
+            if openIDs.contains(id), !duplicatedIDs.contains(id) { records[id] = newValue }
+        }
+    }
 }
 
 struct DesignResults: Sendable, Equatable {

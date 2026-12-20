@@ -42,6 +42,8 @@ The packaging script downloads both zip files to a build cache, checks both hash
 3. Runs `lsh design submit <spec> --source <folder>` with the bundled design worker. Two bodies that map to the same output name, ignoring case, are refused before export. The hub rebuilds the design with the pinned `solidcraft-cli`, refuses it if the rebuild fails, and records each body as a new revision of its part. The save result lists the names the hub recorded; a refusal is shown in the hub's words.
 4. Only when the hub has recorded it, tells the editor with `document.saved`, so the design counts as saved from there. If editing continued during the rebuild, a refusal from the editor leaves those newer edits unsaved.
 
+If SolidCraft reports the same document ID for two open copies, Harness drops that ID's part links for the rest of the editor session. Subsequent saves create new parts even after one copy closes.
+
 The geometry that counts is the hub's rebuild, never what the editor drew (principle 5: the checker does not trust what it checks).
 
 ### Results beside the model

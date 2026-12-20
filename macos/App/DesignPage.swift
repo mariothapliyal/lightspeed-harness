@@ -268,30 +268,28 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     @Published private(set) var session = UUID()
     @Published var busy = false
     @Published private(set) var active: SolidCraftDocuments?
-    @Published private var records: [String: Record] = [:]
+    @Published private var records = SolidCraftRecords<Record>()
     private var view: WKWebView?
     private var downloads: [ObjectIdentifier: (file: URL, name: String)] = [:]
 
     var documentVisible: Bool { ready && active?.startPage == false }
     var results: DesignResults? { active.flatMap { record(for: $0.activeID)?.results } }
 
-    func record(for document: String) -> Record? {
-        guard active?.identifies(document) == true else { return nil }
-        return records[document]
-    }
+    func record(for document: String) -> Record? { records[document] }
     func record(_ record: Record, for document: String) {
-        if active?.identifies(document) == true { records[document] = record }
+        records[document] = record
     }
-    func forgetDocument(_ document: String) { records.removeValue(forKey: document) }
+    func forgetDocument(_ document: String) { records[document] = nil }
 
     func refreshDocument() async throws {
         let session = self.session
         let documents = try await request("engine.execute", ["command": "document.list"])
         guard !Task.isCancelled, self.session == session, ready,
               let state = SolidCraftDocuments(documents) else { return }
-        if active != state { active = state }
-        let stale = records.keys.filter { !state.contains($0) }
-        for id in stale { records.removeValue(forKey: id) }
+        if active != state {
+            records.update(state)
+            active = state
+        }
     }
 
     func reset() {
@@ -303,7 +301,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         ready = false
         failure = nil
         active = nil
-        records = [:]
+        records = .init()
         busy = false
         session = UUID()
     }

@@ -21,18 +21,7 @@ struct HarnessSmokeTest {
         precondition(Format.cents(fromMoneyText: "1e300") == nil && Format.cents(fromMoneyText: "12.5") == 1250,
                      "A typed amount that cannot be held is refused")
 
-        let craftDocuments = SolidCraftDocuments(.object([
-            "active_document_id": .string("new-design"),
-            "start_page": .bool(true),
-            "documents": .array(["sample", "sample", "new-design"].map { .object(["document_id": .string($0)]) })
-        ]))
-        precondition(craftDocuments?.startPage == true && craftDocuments?.activeID == "new-design",
-                     "SolidCraft reports Start separately from the active design")
-        precondition(craftDocuments?.identifies("new-design") == true &&
-                     craftDocuments?.identifies("sample") == false && craftDocuments?.identifies("closed-design") == false,
-                     "Harness results must not be attached to a closed or ambiguous design")
-        precondition(craftDocuments?.contains("sample") == true && craftDocuments?.contains("closed-design") == false,
-                     "An ambiguous design is still open and its Harness record must not be discarded")
+        solidCraftRecordRules()
 
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()
@@ -256,6 +245,37 @@ struct HarnessSmokeTest {
         precondition(results.map(\.feature) == ["Hole1", "Hole1"])
         precondition(results.compactMap { state.partName(forRevision: $0.partRevision) } == ["Plate", "Bracket"],
                      "Simulations of identically named features must name the part of each")
+    }
+
+    static func solidCraftRecordRules() {
+        func documents(_ ids: [String], active: String, start: Bool = false) -> SolidCraftDocuments {
+            SolidCraftDocuments(.object([
+                "active_document_id": .string(active),
+                "start_page": .bool(start),
+                "documents": .array(ids.map { .object(["document_id": .string($0)]) })
+            ]))!
+        }
+        let start = documents(["sample", "new-design"], active: "new-design", start: true)
+        precondition(start.startPage && start.activeID == "new-design",
+                     "SolidCraft reports Start separately from the active design")
+        var records = SolidCraftRecords<String>()
+        records.update(start)
+        records["sample"] = "part-one"
+        records["new-design"] = "part-two"
+        precondition(records["sample"] == "part-one", "An unambiguous design keeps its part")
+        records.update(documents(["sample", "sample", "new-design"], active: "sample"))
+        precondition(records["sample"] == nil && records["new-design"] == "part-two",
+                     "Only a duplicated ID loses its links")
+        records.update(documents(["sample", "new-design"], active: "sample"))
+        precondition(records["sample"] == nil, "A survivor must never inherit the former links")
+        records["sample"] = "part-three"
+        precondition(records["sample"] == nil, "Saving a survivor must not reattach links to a duplicated ID")
+        records.update(documents(["sample"], active: "sample"))
+        precondition(records["new-design"] == nil, "A closed design loses its links")
+        records.update(documents(["new-design"], active: "new-design"))
+        records.update(documents(["sample", "new-design"], active: "sample"))
+        records["sample"] = "part-four"
+        precondition(records["sample"] == nil, "Reopening a duplicate does not clear the session rule")
     }
 
     static func designDownloadRules(root: URL) throws {
