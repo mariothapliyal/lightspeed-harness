@@ -7,8 +7,10 @@ The work area holds:
   request.json   {"entry": "part.sc", "parameters": {"wall": {"value": "3", "unit": "mm"}}}
   out/           this worker writes one <body>.step per body of the design here
 
-The entry is a native SolidCraft design (.sc) or a SolidCraft command script
-(.json, {"commands": [...]}). Each parameter must already be one of the
+The entry is a native SolidCraft design (.sc), a SolidCraft design saved as
+JSON (.json starting {"format": "solidcraft/N", ...}, which is what the browser
+editor's document.export gives), or a SolidCraft command script (.json,
+{"commands": [...]}). Each parameter must already be one of the
 design's own parameters; it is set as "<value> <unit>" for mm, cm, m, in and
 deg, and as a bare number for count and ratio. SolidCraft refuses a value of
 the wrong kind, such as an angle for a length. Any other unit is refused
@@ -17,7 +19,8 @@ output's name.
 
 The worker has no authority. It is expected to run with no network and with
 write access to the work area only; the runner applies that, not this file.
-It refuses any SolidCraft binary but the pinned release.
+It refuses any SolidCraft binary but the pinned release: its standalone
+solidcraft-cli for Linux x86_64 or for macOS on Apple silicon.
 """
 
 import hashlib
@@ -31,6 +34,9 @@ import sys
 SOLIDCRAFT_VERSION = "0.68.0"
 # The standalone Linux x86_64 solidcraft-cli of the release.
 SOLIDCRAFT_SHA256 = "4e6b63f4ec880ee9896059ed051deed485ab277163081c1d0fa879b4c3b647d7"
+# The standalone macOS aarch64 solidcraft-cli of the same release, which the Mac app bundles.
+SOLIDCRAFT_MACOS_SHA256 = "32423c586c61f6175922da59cd50da5adc6e9e8264a887c6059d44748143ecdf"
+_PINNED = {SOLIDCRAFT_SHA256, SOLIDCRAFT_MACOS_SHA256}
 TIMEOUT_SECONDS = 120
 
 _UNITS = {"mm", "cm", "m", "in", "deg"}
@@ -43,6 +49,7 @@ _COMMAND = re.compile(r"[a-z0-9_]+(\.[a-z0-9_]+)+")
 # Free text, never read as a file name.
 _TEXT = {"comment", "description", "label", "note", "title"}
 _PARENT = re.compile(r"(^|/)\.\.(/|$)")
+_DESIGN = re.compile(r"solidcraft/[0-9]{1,6}")
 
 
 class Refused(Exception):
@@ -107,7 +114,7 @@ def pinned(binary: pathlib.Path) -> None:
                 digest.update(block)
     except OSError as error:
         raise Refused(f"cannot read the SolidCraft binary {binary}: {error.strerror}") from error
-    if digest.hexdigest() != SOLIDCRAFT_SHA256:
+    if digest.hexdigest() not in _PINNED:
         raise Refused(f"{binary} is not the pinned standalone solidcraft-cli {SOLIDCRAFT_VERSION}")
 
 
@@ -137,12 +144,19 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
     if source not in entry.parents:
         raise Refused("the entry file is outside the source tree")
     if entry.suffix not in (".sc", ".json"):
-        raise Refused("the entry must be a SolidCraft design (.sc) or command script (.json)")
+        raise Refused("the entry must be a SolidCraft design (.sc or .json) or command script (.json)")
+    is_design = entry.suffix == ".sc"
     if entry.suffix == ".json":
-        steps = json.loads(entry.read_text(encoding="utf-8"))
-        if not isinstance(steps, dict) or not isinstance(steps.get("commands"), list):
-            raise Refused('a command script is {"commands": [...]}')
-        contained(steps["commands"])
+        try:
+            steps = json.loads(entry.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise Refused(f"the entry is not JSON: {error}") from error
+        is_design = isinstance(steps, dict) and _DESIGN.fullmatch(str(steps.get("format", ""))) is not None
+        if not is_design:
+            if not isinstance(steps, dict) or not isinstance(steps.get("commands"), list):
+                raise Refused('a JSON entry is a design {"format": "solidcraft/N", ...} '
+                              'or a command script {"commands": [...]}')
+            contained(steps["commands"])
     scratch = work / "solidcraft"
     scratch.mkdir()
     params = scratch / "parameters.json"
@@ -156,7 +170,7 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
         return folder, folder / relative
 
     folder, copy = staged("eval")
-    design = ["--in", str(copy)] if entry.suffix == ".sc" else [str(copy)]
+    design = ["--in", str(copy)] if is_design else [str(copy)]
     engine(binary, work, folder, "eval", *design, "--params-file", str(params), "--json-out", str(measured))
     evaluated = json.loads(measured.read_text(encoding="utf-8"))
     declared = {p.get("name"): p.get("unit") for p in evaluated.get("params") or [] if isinstance(p, dict)}
@@ -180,7 +194,7 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
     exports = [{"command": "file.export", "params": {"path": str(out / f"{name}.step"), "bodies": [name]}}
                for name in sorted(names)]
     folder, copy = staged("run")
-    if entry.suffix == ".sc":
+    if is_design:
         script = scratch / "export.json"
         script.write_text(json.dumps({"commands": exports}), encoding="utf-8")
         engine(binary, work, folder, "run", str(script), "--in", str(copy), "--params-file", str(params),

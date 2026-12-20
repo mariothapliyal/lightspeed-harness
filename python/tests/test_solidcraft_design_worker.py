@@ -1,5 +1,6 @@
 """The SolidCraft design worker; set LSH_SOLIDCRAFT_TEST_BIN to also run the real engine (CI does)."""
 
+import hashlib
 import json
 import os
 import pathlib
@@ -79,6 +80,62 @@ class RefusalTest(unittest.TestCase):
                 run.assert_not_called()
 
 
+class EntryTest(unittest.TestCase):
+    def run_entry(self, entry, data):
+        commands, scripts = [], []
+
+        def run(command, cwd, **_):
+            commands.append(command)
+            if command[command.index("--plugins-dir") + 2] == "run":
+                scripts.append(json.loads(pathlib.Path(command[command.index("--plugins-dir") + 3]).read_text()))
+            if "--json-out" in command:
+                pathlib.Path(command[command.index("--json-out") + 1]).write_text(
+                    json.dumps({"bodies": [{"name": "box", "closed": True}]}))
+            else:
+                (cwd.parents[1] / "out" / "box.step").write_text("step")
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with tempfile.TemporaryDirectory() as folder:
+            work = work_area(folder, entry, {}, {entry: data})
+            with patch.object(worker, "pinned"), patch.object(worker.subprocess, "run", side_effect=run):
+                worker.rebuild(pathlib.Path("/engine"), work)
+        return commands, scripts
+
+    def test_a_design_saved_as_json_is_opened_as_a_design_not_run_as_a_script(self):
+        design = {"format": "solidcraft/96", "name": "bracket", "units": "mm", "params": [], "features": []}
+        (evaluate, export), [script] = self.run_entry("bracket.json", json.dumps(design).encode())
+        self.assertEqual(pathlib.Path(evaluate[evaluate.index("--in") + 1]).name, "bracket.json")
+        self.assertEqual(pathlib.Path(export[export.index("--in") + 1]).name, "bracket.json")
+        self.assertEqual([step["command"] for step in script["commands"]], ["file.export"])
+
+    def test_a_command_script_is_still_run_as_a_script(self):
+        script = {"commands": [{"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}]}
+        (evaluate, export), [ran] = self.run_entry("part.json", json.dumps(script).encode())
+        self.assertNotIn("--in", evaluate)
+        self.assertNotIn("--in", export)
+        self.assertEqual([step["command"] for step in ran["commands"]], ["solid.box", "file.export"])
+
+    def test_json_that_is_neither_a_design_nor_a_script_never_runs(self):
+        for data in (b'{"format": "other/1"}', b'{"format": "solidcraft/x"}', b"[]", b"not json", b"\xff"):
+            with tempfile.TemporaryDirectory() as folder:
+                work = work_area(folder, "part.json", {}, {"part.json": data})
+                with patch.object(worker, "pinned"), patch.object(worker.subprocess, "run") as run:
+                    with self.assertRaises(worker.Refused):
+                        worker.rebuild(pathlib.Path("/engine"), work)
+                run.assert_not_called()
+
+    def test_the_linux_and_the_mac_release_binaries_are_both_pinned_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fake = pathlib.Path(folder) / "solidcraft-cli"
+            fake.write_bytes(b"stand-in")
+            digest = hashlib.sha256(b"stand-in").hexdigest()
+            with self.assertRaises(worker.Refused):
+                worker.pinned(fake)
+            with patch.object(worker, "_PINNED", {digest}):
+                worker.pinned(fake)
+        self.assertEqual(worker._PINNED, {worker.SOLIDCRAFT_SHA256, worker.SOLIDCRAFT_MACOS_SHA256})
+
+
 class ContainedTest(unittest.TestCase):
     def test_a_script_naming_a_file_outside_the_source_never_runs(self):
         for params in ({"path": "/etc/passwd"}, {"path": "../../escape.step"}, {"path": "~/x.step"},
@@ -140,6 +197,10 @@ class RealEngine(unittest.TestCase):
         script.write_text(json.dumps(SCRIPT))
         subprocess.run([ENGINE, "run", str(script), "--save", str(cls.design), "--quiet"],
                        check=True, capture_output=True, timeout=120)
+        # The same design as JSON, as the browser editor's document.export gives it.
+        cls.json_design = pathlib.Path(cls.folder.name) / "plate_design.json"
+        subprocess.run([ENGINE, "run", str(script), "--save", str(cls.json_design), "--quiet"],
+                       check=True, capture_output=True, timeout=120)
 
     @classmethod
     def tearDownClass(cls):
@@ -158,6 +219,15 @@ class RealEngine(unittest.TestCase):
             self.assertEqual(sorted(inch), ["lid.step", "plate.step"])
             self.assertEqual(inch, self.rebuild(second, "plate.sc", native, {"value": "25.4", "unit": "mm"}))
             self.assertNotEqual(inch, self.rebuild(third, "plate.sc", native, {"value": "20", "unit": "mm"}))
+
+    def test_a_design_saved_as_json_rebuilds_to_the_same_bytes_as_the_native_file(self):
+        self.assertTrue(self.json_design.read_text().lstrip().startswith('{\n  "format": "solidcraft/'))
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            native = self.rebuild(first, "plate.sc", {"plate.sc": self.design.read_bytes()},
+                                  {"value": "1", "unit": "in"})
+            saved = self.rebuild(second, "plate.json", {"plate.json": self.json_design.read_bytes()},
+                                 {"value": "1", "unit": "in"})
+        self.assertEqual(native, saved)
 
     def test_a_command_script_rebuilds_too(self):
         with tempfile.TemporaryDirectory() as folder:
