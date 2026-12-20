@@ -33,17 +33,6 @@ struct LightspeedHarnessApp: App {
                 .preferredColorScheme(spec.colorScheme)
                 .onAppear { NSApp.appearance = spec.nsAppearance }
                 .task { await updates.checkOnLaunch() }
-                .sheet(isPresented: Binding(get: { updates.installing }, set: { _ in })) {
-                    HStack(spacing: 14) {
-                        ProgressView()
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Preparing Lightspeed Harness update").font(.headline)
-                            Text("Keep Lightspeed open while it downloads and checks the update.")
-                        }
-                    }
-                    .padding(24)
-                    .interactiveDismissDisabled()
-                }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 900)

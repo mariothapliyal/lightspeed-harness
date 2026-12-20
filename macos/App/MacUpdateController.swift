@@ -41,11 +41,17 @@ final class MacUpdateController: ObservableObject {
     }
 
     private func install(_ release: MacReleaseVersion) async {
+        guard !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else {
+            Self.show("Couldn’t install the update", "Close open dialogs before trying again.")
+            return
+        }
         installing = true
         defer { installing = false }
         let app = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        let preparation = Task { try await MacUpdate.prepare(release, replacing: app) }
+        await showProgress(until: preparation)
         do {
-            let candidate = try await MacUpdate.prepare(release, replacing: app)
+            let candidate = try await preparation.value
             let stage = candidate.deletingLastPathComponent().deletingLastPathComponent()
             do {
                 let installer = Process()
@@ -59,6 +65,32 @@ final class MacUpdateController: ObservableObject {
             NSApp.terminate(nil)
         } catch {
             Self.show("Couldn’t install the update", error.localizedDescription)
+        }
+    }
+
+    private func showProgress(until preparation: Task<URL, any Error>) async {
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        let content = HStack(spacing: 14) {
+            ProgressView()
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Preparing Lightspeed Harness update").font(.headline)
+                Text("Keep Lightspeed open while it downloads and checks the update.")
+            }
+        }
+        .padding(24)
+        .fixedSize()
+        let host = NSHostingController(rootView: content)
+        let progress = NSPanel(contentViewController: host)
+        progress.styleMask.remove(.closable)
+        progress.setContentSize(host.view.fittingSize)
+        await withCheckedContinuation { (dismissed: CheckedContinuation<Void, Never>) in
+            window.beginSheet(progress) { _ in
+                DispatchQueue.main.async { dismissed.resume() }
+            }
+            Task {
+                _ = await preparation.result
+                window.endSheet(progress)
+            }
         }
     }
 
