@@ -75,6 +75,9 @@ struct HarnessCommands: Commands {
             Button("Tools") { store.route = .tools }.keyboardShortcut("8")
             Button("Jobs") { store.route = .jobs }.keyboardShortcut("9")
             Button("Design") { store.route = .design }
+            Button(store.designFullScreenTitle) { store.toggleDesignFullScreen() }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(store.route != .design)
             Divider()
             Menu("Interface") {
                 ForEach(Array(InterfaceTheme.allCases.enumerated()), id: \.element) { index, theme in
@@ -98,7 +101,7 @@ struct RootView: View {
     var body: some View {
         VStack(spacing: 0) {
             shell
-            if spec.statusBar { StatusBar() }
+            if spec.statusBar, !store.designFullScreen { StatusBar() }
         }
         .background(background)
         .ignoresSafeArea()
@@ -113,33 +116,41 @@ struct RootView: View {
         switch spec.nav {
         case .sidebar, .bracket:
             HStack(spacing: 0) {
-                Sidebar().frame(width: Metric.sidebarWidth)
-                Rectangle().fill(Palette.hairline).frame(width: 1)
+                if !store.designFullScreen {
+                    Sidebar().frame(width: Metric.sidebarWidth)
+                    Rectangle().fill(Palette.hairline).frame(width: 1)
+                }
                 content(topBar: true)
             }
         case .glass:
             HStack(spacing: 0) {
-                Sidebar().frame(width: Metric.sidebarWidth)
-                    .padding(.leading, 12).padding(.vertical, 12)
+                if !store.designFullScreen {
+                    Sidebar().frame(width: Metric.sidebarWidth)
+                        .padding(.leading, 12).padding(.vertical, 12)
+                }
                 content(topBar: true)
             }
         case .rail:
             HStack(spacing: 0) {
-                IconRail()
-                Rectangle().fill(Palette.hairline).frame(width: 1)
+                if !store.designFullScreen {
+                    IconRail()
+                    Rectangle().fill(Palette.hairline).frame(width: 1)
+                }
                 content(topBar: true)
             }
         case .topTabs:
             VStack(spacing: 0) {
-                TopTabsBar()
+                if !store.designFullScreen { TopTabsBar() }
                 content(topBar: false)
             }
         case .ribbon:
             VStack(spacing: 0) {
-                RibbonBar()
+                if !store.designFullScreen { RibbonBar() }
                 HStack(spacing: 0) {
-                    ModelTree().frame(width: 264)
-                    Rectangle().fill(Palette.hairline).frame(width: 1)
+                    if !store.designFullScreen {
+                        ModelTree().frame(width: 264)
+                        Rectangle().fill(Palette.hairline).frame(width: 1)
+                    }
                     content(topBar: false)
                 }
             }
@@ -148,11 +159,11 @@ struct RootView: View {
 
     private func content(topBar: Bool) -> some View {
         VStack(spacing: 0) {
-            if topBar {
+            if topBar, !store.designFullScreen {
                 TopBar()
                 Rectangle().fill(spec.nav == .glass ? Color.clear : Palette.hairline).frame(height: 1)
             }
-            ReadErrorStrip()
+            ReadErrorStrip().padding(.leading, store.designFullScreen ? 64 : 0)
             ZStack(alignment: .bottom) {
                 page.frame(maxWidth: .infinity, maxHeight: .infinity)
                 BannerHost()

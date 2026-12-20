@@ -260,6 +260,18 @@ struct DesignWorkspaceScope {
     }
 }
 
+struct DesignRevision: Identifiable, Sendable, Equatable {
+    enum Input: Sendable, Equatable {
+        case design(DesignSourceRecord)
+        case step(String)
+    }
+
+    let id: String
+    let name: String
+    let number: Int
+    let input: Input
+}
+
 struct ArtifactRecord: Identifiable, Sendable, Equatable {
     let id: String
     let name: String
@@ -547,6 +559,27 @@ struct WorkspaceState: Sendable, Equatable {
     }
 
     func part(_ id: String) -> PartRecord? { partsByID[id] }
+
+    func designRevisions(events: [LedgerEvent]) -> [DesignRevision] {
+        var numbers: [String: Int] = [:]
+        for part in parts {
+            for (index, id) in part.revisions.enumerated() { numbers[id] = index + 1 }
+        }
+        return events.reversed().compactMap { event in
+            guard event.type == "revision_created", let id = event.kind["revision"]?.string,
+                  let revision = revisions[id], let number = numbers[id],
+                  let part = part(revision.part) else { return nil }
+            let input: DesignRevision.Input
+            if let source = designSources[id] {
+                input = .design(source)
+            } else if let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
+                input = .step(geometry)
+            } else {
+                return nil
+            }
+            return DesignRevision(id: id, name: part.name, number: number, input: input)
+        }
+    }
 
     func latestRevision(of part: PartRecord) -> RevisionRecord? {
         part.revisions.last.flatMap { revisions[$0] }

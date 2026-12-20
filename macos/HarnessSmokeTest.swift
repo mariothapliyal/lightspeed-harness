@@ -274,6 +274,38 @@ struct HarnessSmokeTest {
         }
         let afterRefusal = try WorkspaceState(json: client.state())
         precondition(refused.contains("Missing") && afterRefusal.seq == beforeRefusal.seq)
+
+        precondition(WorkspaceState.empty.designRevisions(events: []).isEmpty)
+        let log = root.appendingPathComponent("design-smoke/events.jsonl")
+        let recent = afterRefusal.designRevisions(events: LedgerEvent.read(from: log))
+        precondition(recent.map(\.number) == [3, 2, 1] && recent.last?.input == .design(recipe),
+                     "Recent design revisions should be newest first and open their exact source")
+
+        let plate = resources.appendingPathComponent("plate_with_hole.step")
+        let bracket = resources.appendingPathComponent("l_bracket.step")
+        for file in [plate, bracket] {
+            let model = try DesignModelImport.step(file, worker: worker)
+            let parsed = try JSON.parse(Data(model.utf8))
+            let feature = parsed["features"]?.array?.first
+            precondition(feature?["step"]?.string?.hasPrefix("ISO-10303-21") == true,
+                         "A sample or local STEP import should embed the geometry in the design JSON")
+        }
+        let invalid = root.appendingPathComponent("invalid-design.step")
+        try Data("not a STEP model".utf8).write(to: invalid)
+        let importFailure = try refusalInFull("A malformed design import must be refused") {
+            try DesignModelImport.step(invalid, worker: worker)
+        }
+        precondition(importFailure.summary.contains("Could not import invalid-design.step"))
+
+        try client.createPart("step-plate", name: "STEP plate")
+        let geometry = try client.addArtifact(plate, mediaType: "model/step")
+        let stepID = try client.createRevision(part: "step-plate", artifacts: ["geometry": geometry])
+        let withStep = try WorkspaceState(json: client.state())
+        let newest = withStep.designRevisions(events: LedgerEvent.read(from: log)).first
+        precondition(newest == DesignRevision(id: stepID, name: "STEP plate", number: 1, input: .step(geometry)))
+        let imported = try client.designModel(geometry, worker: worker)
+        let openedStep = try JSON.parse(Data(imported.utf8))
+        precondition(openedStep["features"]?.array?.first?["step"]?.string?.isEmpty == false)
     }
 
     /// What the forms accept before anything is sent to the hub.

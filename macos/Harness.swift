@@ -217,6 +217,47 @@ enum GeometryKind: Sendable, Equatable {
     var mediaType: String { self == .step ? "model/step" : "model/stl" }
 }
 
+enum DesignModelImport {
+    static func step(_ file: URL, worker: URL) throws -> String {
+        guard ["step", "stp"].contains(file.pathExtension.lowercased()) else {
+            throw HarnessError.message("Choose a STEP (.step or .stp) file.")
+        }
+        return try convert(file, worker: worker)
+    }
+
+    static func step(_ data: Data, worker: URL) throws -> String {
+        let directory = try scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("Model.step")
+        try data.write(to: file)
+        return try convert(file, worker: worker)
+    }
+
+    private static func convert(_ file: URL, worker: URL) throws -> String {
+        let directory = try scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let output = directory.appendingPathComponent("Imported.json")
+        let params = try JSONEncoder().encode(JSON.object(["path": .string(file.path), "reuse_import": .bool(false)]))
+        let result = try Lsh.run(worker.appendingPathComponent("solidcraft-cli"),
+                                 ["exec", "--save", output.path, "doc.open", String(decoding: params, as: UTF8.self)],
+                                 in: directory, timeoutSeconds: 130)
+        guard result.exited, result.status == 0,
+              let reply = try? JSON.parse(result.stdout), reply["errors"]?.int == 0,
+              reply["bodies"]?.array?.isEmpty == false else {
+            throw HarnessError.refused(summary: "Could not import \(file.lastPathComponent) as a STEP design.",
+                                       hint: result.stderr.isEmpty ? nil : result.stderr, findings: [])
+        }
+        return try String(contentsOf: output, encoding: .utf8)
+    }
+
+    private static func scratch() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-import-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        return directory
+    }
+}
+
 /// The standard reply every hub command prints.
 struct Reply: Sendable {
     let ok: Bool
@@ -424,6 +465,10 @@ struct HarnessClient: Sendable {
                                  in: directory, timeoutSeconds: 130)
         guard result.status == 0 else { throw HarnessError.message(result.stderr) }
         return try String(contentsOf: directory.appendingPathComponent("editable.json"), encoding: .utf8)
+    }
+
+    func designModel(_ digest: String, worker: URL) throws -> String {
+        try DesignModelImport.step(artifactBytes(digest), worker: worker)
     }
 
     private func artifactBytes(_ digest: String) throws -> Data {
