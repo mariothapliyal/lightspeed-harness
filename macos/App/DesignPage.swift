@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 struct DesignPage: View {
@@ -14,33 +15,44 @@ private struct DesignWorkspace: View {
     @EnvironmentObject private var store: WorkspaceStore
     @ObservedObject var editor: DesignEditor
     let dark: Bool
-    @State private var opening = false
-    @State private var starting = false
-
-    private var revisions: [(id: String, label: String)] {
-        store.state.parts.flatMap { part in
-            part.revisions.enumerated().reversed().compactMap { index, id in
-                guard store.state.designSources[id] != nil else { return nil }
-                return (id, "\(part.name) · Revision \(index + 1)")
-            }
-        }
-    }
+    @State private var replacement: DesignStartAction?
 
     var body: some View {
+        let actionsDisabled = !editor.ready || editor.busy
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Button("New design") { starting = true }
-                Button("Open from revision…") { opening = true }
+                if editor.surface == .design {
+                    Button {
+                        editor.surface = .startWithDesign
+                    } label: {
+                        Label("Start", systemImage: "chevron.left")
+                    }
+                    .disabled(editor.busy)
+                } else if editor.surface == .startWithDesign {
+                    Button("Resume design") { editor.surface = .design }
+                        .disabled(actionsDisabled)
+                } else {
+                    Text("Design").font(Typeface.headline).foregroundStyle(Palette.text)
+                }
                 Spacer()
                 if editor.busy { ProgressView().controlSize(.small) }
                 if !editor.ready, editor.failure == nil {
                     Text("Starting editor…").foregroundStyle(Palette.secondary)
                 }
-                Button("Save to harness") { run { try await save() } }
-                    .buttonStyle(.borderedProminent)
+                if editor.surface == .design {
+                    Button("Save to harness") { run { _ in try await save() } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(actionsDisabled)
+                }
+                Button { store.toggleDesignFullScreen() } label: {
+                    Label(store.designFullScreenTitle, systemImage: store.designFullScreen
+                          ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        .labelStyle(.iconOnly)
+                }
+                .help("\(store.designFullScreenTitle) (⇧⌘F)")
             }
-            .disabled(!editor.ready || editor.busy)
             .padding(.horizontal, 16)
+            .padding(.leading, store.designFullScreen ? 64 : 0)
             .padding(.vertical, 9)
             .background(Palette.card)
             if let failure = editor.failure {
@@ -48,59 +60,122 @@ private struct DesignWorkspace: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
             }
             Divider()
-            HStack(spacing: 0) {
-                DesignEditorView(editor: editor)
-                    .id(editor.session)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                Divider()
-                DesignResultsPanel(results: editor.results)
-                    .frame(width: 328)
+            ZStack {
+                editorPane
+                    .opacity(editor.surface == .design && editor.ready ? 1 : 0)
+                    .allowsHitTesting(editor.surface == .design && editor.ready)
+                    .accessibilityHidden(editor.surface != .design || !editor.ready)
+                if editor.surface != .design {
+                    DesignStartScreen(revisions: store.state.designRevisions(events: store.events),
+                                      workspaceLoaded: store.loaded,
+                                      onAction: select,
+                                      onImport: chooseModel)
+                        .disabled(actionsDisabled)
+                }
             }
         }
         .task(id: editor.ready ? dark : nil) {
             if editor.ready { _ = try? await editor.request("ui.set", ["dark": dark]) }
         }
-        .confirmationDialog("Start a new design?", isPresented: $starting) {
-            Button("New design", role: .destructive) {
-                run {
-                    _ = try await editor.request("engine.execute", ["command": "file.new"])
-                    editor.source = nil
-                }
+        .confirmationDialog("Replace the current design?", isPresented: Binding(
+            get: { replacement != nil },
+            set: { if !$0 { replacement = nil } }
+        ), presenting: replacement) { action in
+            Button("Discard changes and continue", role: .destructive) {
+                run { session in try await open(action, session: session) }
             }
         } message: {
-            Text("Unsaved changes to the current design will be lost.")
+            _ in Text("Unsaved changes to the current design will be lost.")
         }
-        .sheet(isPresented: $opening) {
-            DesignOpenSheet(revisions: revisions) { id in
-                guard let source = store.state.designSources[id],
-                      let part = store.state.revisions[id]?.part else { return }
-                opening = false
-                run { try await open(source, name: store.state.part(part)?.name ?? part) }
+        .onChange(of: editor.session) { _ in replacement = nil }
+    }
+
+    private var editorPane: some View {
+        HStack(spacing: 0) {
+            DesignEditorView(editor: editor)
+                .id(editor.session)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !store.designFullScreen, editor.surface == .design {
+                Divider()
+                DesignResultsPanel(results: editor.results)
+                    .frame(width: 328)
             }
         }
     }
 
-    private func run(_ action: @escaping @MainActor () async throws -> Void) {
-        guard !editor.busy else { return }
+    private func chooseModel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = ["step", "stp"].compactMap { UTType(filenameExtension: $0) }
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a STEP file to open in Design"
+        if panel.runModal() == .OK, let file = panel.url { select(.file(file)) }
+    }
+
+    private func select(_ action: DesignStartAction) {
+        run { session in
+            if editor.surface == .startWithDesign {
+                let documents = try await editor.request("engine.execute", ["command": "document.list"])
+                guard editor.session == session else { return }
+                let active = documents["documents"]?.array?.first { $0["active"]?.bool == true }
+                if active?["dirty"]?.bool != false {
+                    replacement = action
+                    return
+                }
+            }
+            try await open(action, session: session)
+        }
+    }
+
+    private func run(_ action: @escaping @MainActor (UUID) async throws -> Void) {
+        guard editor.ready, !editor.busy else { return }
         editor.busy = true
         let session = editor.session
         Task {
             defer { if editor.session == session { editor.busy = false } }
-            do { try await action() }
+            do { try await action(session) }
             catch { if editor.session == session { store.banner = Banner(error: error) } }
         }
     }
 
-    private func open(_ source: DesignSourceRecord, name: String) async throws {
-        let session = editor.session
-        guard let client = store.client else { throw HarnessError.message(Banner.missingHarnessText) }
+    private func open(_ action: DesignStartAction, session: UUID) async throws {
+        var source: DesignSourceRecord?
+        switch action {
+        case .new(let units):
+            _ = try await editor.request("engine.execute", ["command": "file.new"])
+            guard editor.session == session else { return }
+            _ = try await editor.request("engine.execute", ["command": "document.units", "params": ["units": units]])
+        case .revision(let revision):
+            guard let client = store.client else { throw HarnessError.message(Banner.missingHarnessText) }
+            let worker = try bundledWorker()
+            let text = try await Task.detached {
+                switch revision.input {
+                case .design(let source): try client.designSource(source, worker: worker)
+                case .step(let digest): try client.designModel(digest, worker: worker)
+                }
+            }.value
+            guard editor.session == session else { return }
+            _ = try await editor.request("document.import", ["text": text, "name": revision.name])
+            if case .design(let recorded) = revision.input { source = recorded }
+        case .sample(let sample):
+            guard let file = Bundle.main.url(forResource: sample.resource, withExtension: "step") else {
+                throw HarnessError.message("This copy of the app is missing the \(sample.name) sample.")
+            }
+            try await importModel(file, name: sample.name, session: session)
+        case .file(let file):
+            try await importModel(file, name: file.deletingPathExtension().lastPathComponent, session: session)
+        }
+        guard editor.session == session else { return }
+        editor.source = source.map { ($0.outputs, $0.materials) }
+        editor.results = source?.results
+        editor.surface = .design
+    }
+
+    private func importModel(_ file: URL, name: String, session: UUID) async throws {
         let worker = try bundledWorker()
-        let text = try await Task.detached { try client.designSource(source, worker: worker) }.value
+        let text = try await Task.detached { try DesignModelImport.step(file, worker: worker) }.value
         guard editor.session == session else { return }
         _ = try await editor.request("document.import", ["text": text, "name": name])
-        guard editor.session == session else { return }
-        editor.source = (source.outputs, source.materials)
-        editor.results = source.results
     }
 
     private func bundledWorker() throws -> URL {
@@ -154,44 +229,6 @@ private struct DesignWorkspace: View {
     }
 }
 
-private struct DesignOpenSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var selection: String
-    let revisions: [(id: String, label: String)]
-    let open: (String) -> Void
-
-    init(revisions: [(id: String, label: String)], open: @escaping (String) -> Void) {
-        self.revisions = revisions
-        self.open = open
-        _selection = State(initialValue: revisions.first?.id ?? "")
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Open from revision").font(.headline)
-            if revisions.isEmpty {
-                Text("There are no revisions with design source in this workspace.")
-                    .foregroundStyle(Palette.secondary)
-            } else {
-                Picker("Part revision", selection: $selection) {
-                    ForEach(revisions, id: \.id) { row in Text(row.label).tag(row.id) }
-                }
-                Text("Unsaved changes to the current design will be lost.")
-                    .foregroundStyle(Palette.secondary)
-            }
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                Button("Open") { open(selection) }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(selection.isEmpty)
-            }
-        }
-        .padding(20)
-        .frame(minWidth: 380)
-    }
-}
-
 private struct DesignEditorView: NSViewRepresentable {
     let editor: DesignEditor
     func makeNSView(context: Context) -> WKWebView { editor.makeView() }
@@ -200,11 +237,14 @@ private struct DesignEditorView: NSViewRepresentable {
 
 @MainActor
 final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
+    enum Surface { case start, startWithDesign, design }
+
     @Published private(set) var ready = false
     @Published private(set) var failure: String?
     @Published private(set) var session = UUID()
     @Published var busy = false
     @Published var results: DesignResults?
+    @Published var surface = Surface.start
     var source: (outputs: [String: String], materials: [String: String])?
     private var view: WKWebView?
 
@@ -216,6 +256,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         failure = nil
         source = nil
         results = nil
+        surface = .start
         busy = false
         session = UUID()
     }

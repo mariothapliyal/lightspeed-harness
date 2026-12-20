@@ -134,7 +134,22 @@ private struct Declarations: Sendable {
 final class WorkspaceStore: ObservableObject {
     let designEditor = DesignEditor()
     private var designScope = DesignWorkspaceScope()
-    @Published var route: Route = .overview
+    @Published var route: Route = .overview {
+        didSet {
+            if route != .design, designFullScreen { designFullScreen = false }
+        }
+    }
+    @Published private(set) var designFullScreen = false
+
+    func toggleDesignFullScreen() {
+        guard route == .design else { return }
+        designFullScreen.toggle()
+    }
+
+    var designFullScreenTitle: String {
+        designFullScreen ? "Exit Design Full Screen" : "Enter Design Full Screen"
+    }
+
     @Published private(set) var state = WorkspaceState.empty {
         didSet { missingReports.removeAll() }
     }

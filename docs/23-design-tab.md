@@ -28,8 +28,10 @@ The packaging script downloads both zip files to a build cache, checks both hash
 
 ### Open
 
-- **New design:** the tab starts an empty design.
-- **Open from revision:** a part revision made by a design submission opens its stored design JSON in the editor with `document.import`. The app reads both the source manifest and its entry through the hub. If the submission recorded parameter overrides, the bundled CLI applies them to a temporary editable copy before import; the editor shows the rebuilt values and the next save uses the edited source, not the old overrides. A command script is not a design document; D2 does not replay it in the editor or turn an imported STEP into an editable design.
+- **New design:** the Start screen opens a blank design in millimetres or inches.
+- **Recent harness revisions:** a part revision made by a design submission opens its stored design JSON in the editor with `document.import`. The app reads both the source manifest and its entry through the hub. If the submission recorded parameter overrides, the bundled CLI applies them to a temporary editable copy before import; the editor shows the rebuilt values and the next save uses the edited source, not the old overrides. A command script is not a design document and is not replayed in the editor.
+- **Samples and import:** open a bundled sample, a local STEP file, or a recorded STEP revision without design source. The bundled CLI wraps the geometry in a new design; this does not recover the original modelling history or write a revision to the hub. Saving it creates new design outputs.
+- **Start and full screen:** return to Start and resume the active design without discarding it. Use the full-screen button or Shift–Command–F to hide the Harness navigation and Design results without leaving the window.
 
 ### Save
 
@@ -54,7 +56,7 @@ A read-only panel beside the editor shows each body's exact part revision from t
 
 ## Brand
 
-SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interface icon artwork are under a separate brand licence that asks for written permission to distribute them outside SolidCraft. Mario is asking the maintainers. Until permission is recorded here, the Design tab is labelled "Design" and the harness's own text does not use SolidCraft's name or logo to name or promote the harness.
+SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interface icon artwork are under a separate brand licence. Mario confirmed permission for this internal tool. The Design Start screen identifies the embedded SolidCraft editor with its name and mark; the Harness app and tab retain their own names.
 
 ## Steps
 

@@ -235,6 +235,19 @@ struct DesignResults: Sendable, Equatable {
                         envelope: measured?["bbox_mm"]?.strings ?? [])
         }
     }
+
+    func replacingRevision(_ original: String, with revision: String) -> DesignResults {
+        DesignResults(bodies: bodies.map { body in
+            body.revision == original
+                ? Body(name: body.name, revision: revision, volume: body.volume, envelope: body.envelope)
+                : body
+        }, findings: findings)
+    }
+
+    private init(bodies: [Body], findings: [String]) {
+        self.bodies = bodies
+        self.findings = findings
+    }
 }
 
 enum DesignOutput {
@@ -258,6 +271,18 @@ struct DesignWorkspaceScope {
         defer { workspace = next }
         return workspace.map { $0 != next } ?? false
     }
+}
+
+struct DesignRevision: Identifiable, Sendable, Equatable {
+    enum Input: Sendable, Equatable {
+        case design(DesignSourceRecord)
+        case step(String)
+    }
+
+    let id: String
+    let name: String
+    let number: Int
+    let input: Input
 }
 
 struct ArtifactRecord: Identifiable, Sendable, Equatable {
@@ -547,6 +572,55 @@ struct WorkspaceState: Sendable, Equatable {
     }
 
     func part(_ id: String) -> PartRecord? { partsByID[id] }
+
+    func designRevisions(events: [LedgerEvent]) -> [DesignRevision] {
+        var numbers: [String: Int] = [:]
+        for part in parts {
+            for (index, id) in part.revisions.enumerated() { numbers[id] = index + 1 }
+        }
+        return events.reversed().compactMap { event in
+            guard event.type == "revision_created", let id = event.kind["revision"]?.string,
+                  let revision = revisions[id], let number = numbers[id],
+                  let part = part(revision.part) else { return nil }
+            let input: DesignRevision.Input
+            if let source = designSource(for: revision) {
+                input = .design(source)
+            } else if let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
+                input = .step(geometry)
+            } else {
+                return nil
+            }
+            return DesignRevision(id: id, name: part.name, number: number, input: input)
+        }
+    }
+
+    private func designSource(for revision: RevisionRecord) -> DesignSourceRecord? {
+        if let source = designSources[revision.id] { return source }
+        guard let tree = revision.artifacts["design_source"], let geometry = revision.artifacts["geometry"] else {
+            return nil
+        }
+        var ancestor = revision
+        while let parentID = ancestor.parent, let parent = revisions[parentID],
+              parent.part == revision.part, parent.artifacts["design_source"] == tree,
+              parent.artifacts["geometry"] == geometry {
+            if let source = designSources[parentID] {
+                var materials = source.materials
+                for body in source.results.bodies {
+                    if body.revision == parentID {
+                        materials[body.name] = revision.material
+                    } else if let partID = source.outputs[body.name], let sibling = part(partID),
+                              let latest = latestRevision(of: sibling) {
+                        materials[body.name] = latest.material
+                    }
+                }
+                return DesignSourceRecord(tree: source.tree, outputs: source.outputs, materials: materials,
+                                          parameters: source.parameters,
+                                          results: source.results.replacingRevision(parentID, with: revision.id))
+            }
+            ancestor = parent
+        }
+        return nil
+    }
 
     func latestRevision(of part: PartRecord) -> RevisionRecord? {
         part.revisions.last.flatMap { revisions[$0] }

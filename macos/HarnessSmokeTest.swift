@@ -155,7 +155,7 @@ struct HarnessSmokeTest {
         precondition(designScope.changed(to: "workspace-b"), "A different workspace clears the design editor")
         precondition(designScope.changed(to: "workspace-a"), "Returning to a workspace starts a fresh editor")
         try structuralPartNames()
-        try designFlow(app: app, root: root)
+        try designFlow(app: app, root: root, stlFixture: stlFixture)
 
         print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option and design smoke tests.")
     }
@@ -186,7 +186,7 @@ struct HarnessSmokeTest {
                      "Simulations of identically named features must name the part of each")
     }
 
-    static func designFlow(app: URL, root: URL) throws {
+    static func designFlow(app: URL, root: URL, stlFixture: URL) throws {
         let resources = app.appendingPathComponent("Contents/Resources")
         let editor = resources.appendingPathComponent("DesignEditor")
         let build = try JSON.parse(Data(contentsOf: editor.appendingPathComponent("build.json")))
@@ -274,6 +274,113 @@ struct HarnessSmokeTest {
         }
         let afterRefusal = try WorkspaceState(json: client.state())
         precondition(refused.contains("Missing") && afterRefusal.seq == beforeRefusal.seq)
+
+        precondition(WorkspaceState.empty.designRevisions(events: []).isEmpty)
+        let log = root.appendingPathComponent("design-smoke/events.jsonl")
+        let recent = afterRefusal.designRevisions(events: LedgerEvent.read(from: log))
+        precondition(recent.map(\.number) == [3, 2, 1] && recent.last?.input == .design(recipe),
+                     "Recent design revisions should be newest first and open their exact source")
+
+        guard let thirdID = third.metadata["outputs"]?[output]?["revision"]?.string,
+              let original = afterRefusal.revisions[thirdID] else {
+            throw HarnessError.message("The last design submission did not record a revision.")
+        }
+        let materialID = try client.createRevision(part: original.part, artifacts: original.artifacts,
+                                                   parent: thirdID, material: "6061-T6", quantity: original.quantity,
+                                                   units: original.units)
+        var meshArtifacts = original.artifacts
+        meshArtifacts["mesh"] = try client.addArtifact(stlFixture, mediaType: "model/stl")
+        let meshID = try client.createRevision(part: original.part, artifacts: meshArtifacts, parent: materialID,
+                                               material: "6061-T6", units: ["mesh": "mm"])
+        let derived = try WorkspaceState(json: client.state()).designRevisions(events: LedgerEvent.read(from: log))
+        precondition(derived.prefix(2).map(\.id) == [meshID, materialID])
+        for (id, entry) in zip([meshID, materialID], derived.prefix(2)) {
+            guard entry.id == id, case .design(let source) = entry.input else {
+                throw HarnessError.message("A derived design revision did not open its retained source.")
+            }
+            precondition(source.outputs == outputs && source.materials == [output: "6061-T6"])
+            precondition(source.results.bodies.first?.revision == id)
+            let reopened = try client.designSource(source, worker: worker)
+            precondition(reopened == edited, "Derived revisions preserve the original editable design")
+            if id == meshID {
+                let saved = try client.submitDesign(reopened, outputs: source.outputs, materials: source.materials, worker: worker)
+                let savedID = saved.metadata["outputs"]?[output]?["revision"]?.string ?? ""
+                let resaved = try WorkspaceState(json: client.state()).revisions[savedID]
+                precondition(resaved?.part == original.part && resaved?.parent == meshID && resaved?.material == "6061-T6")
+            }
+        }
+
+        let multiBody = try runDesign("""
+            {"commands":[{"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"Base"}},
+            {"command":"solid.box","params":{"length":15,"width":10,"height":10,"body_name":"Cover"}},
+            {"command":"solid.box","params":{"length":20,"width":10,"height":10,"body_name":"Spacer"}}]}
+            """)
+        let multiOutputs = ["Base": "multi-base", "Cover": "multi-cover", "Spacer": "multi-spacer"]
+        let multi = try client.submitDesign(multiBody, outputs: multiOutputs,
+                                            materials: ["Cover": "6061-T6", "Spacer": "6061-T6"], worker: worker)
+        let multiState = try WorkspaceState(json: client.state())
+        func reviseMaterial(_ body: String, to material: String?) throws -> String {
+            guard let id = multi.metadata["outputs"]?[body]?["revision"]?.string,
+                  let revision = multiState.revisions[id] else {
+                throw HarnessError.message("No revision for \(body).")
+            }
+            return try client.createRevision(part: revision.part, artifacts: revision.artifacts,
+                                             parent: id, material: material)
+        }
+        let baseID = try reviseMaterial("Base", to: "6061-T6")
+        _ = try reviseMaterial("Cover", to: "7075-T6")
+        _ = try reviseMaterial("Spacer", to: nil)
+        let multiRevisions = try WorkspaceState(json: client.state()).designRevisions(events: LedgerEvent.read(from: log))
+        guard let base = multiRevisions.first(where: { $0.id == baseID }), case .design(let multiSource) = base.input else {
+            throw HarnessError.message("A derived multi-body revision did not open its retained source.")
+        }
+        precondition(multiSource.materials == ["Base": "6061-T6", "Cover": "7075-T6"],
+                     "Opening a derived revision must keep sibling materials, even when they were cleared")
+        let reopenedMulti = try client.designSource(multiSource, worker: worker)
+        let savedMulti = try client.submitDesign(reopenedMulti, outputs: multiSource.outputs,
+                                                 materials: multiSource.materials, worker: worker)
+        let savedMultiState = try WorkspaceState(json: client.state())
+        let savedMaterials = multiOutputs.keys.reduce(into: [String: String]()) { materials, name in
+            let id = savedMulti.metadata["outputs"]?[name]?["revision"]?.string ?? ""
+            materials[name] = savedMultiState.revisions[id]?.material
+        }
+        precondition(savedMaterials == multiSource.materials, "Saving must not revert a sibling's material change")
+
+        let plate = resources.appendingPathComponent("plate_with_hole.step")
+        let bracket = resources.appendingPathComponent("l_bracket.step")
+        for file in [plate, bracket] {
+            let model = try DesignModelImport.step(file, worker: worker)
+            let parsed = try JSON.parse(Data(model.utf8))
+            let feature = parsed["features"]?.array?.first
+            precondition(feature?["step"]?.string?.hasPrefix("ISO-10303-21") == true,
+                         "A sample or local STEP import should embed the geometry in the design JSON")
+        }
+        let invalid = root.appendingPathComponent("invalid-design.step")
+        try Data("not a STEP model".utf8).write(to: invalid)
+        let importFailure = try refusalInFull("A malformed design import must be refused") {
+            try DesignModelImport.step(invalid, worker: worker)
+        }
+        precondition(importFailure.summary.contains("Could not import invalid-design.step"))
+
+        let oversized = root.appendingPathComponent("oversized-design.step")
+        let raw = try String(contentsOf: plate, encoding: .utf8)
+        let comment = "/* " + String(repeating: "STEP model padding ", count: 50) + "*/\n"
+        let padded = raw.replacingOccurrences(of: "\nHEADER;", with: "\n" + String(repeating: comment, count: 4500) + "HEADER;")
+        try padded.write(to: oversized, atomically: true, encoding: .utf8)
+        let sizeFailure = try refusalInFull("A STEP import exceeding the design source limit must be refused") {
+            try DesignModelImport.step(oversized, worker: worker)
+        }
+        precondition(sizeFailure.summary.contains("4 MiB"))
+
+        try client.createPart("step-plate", name: "STEP plate")
+        let geometry = try client.addArtifact(plate, mediaType: "model/step")
+        let stepID = try client.createRevision(part: "step-plate", artifacts: ["geometry": geometry])
+        let withStep = try WorkspaceState(json: client.state())
+        let newest = withStep.designRevisions(events: LedgerEvent.read(from: log)).first
+        precondition(newest == DesignRevision(id: stepID, name: "STEP plate", number: 1, input: .step(geometry)))
+        let imported = try client.designModel(geometry, worker: worker)
+        let openedStep = try JSON.parse(Data(imported.utf8))
+        precondition(openedStep["features"]?.array?.first?["step"]?.string?.isEmpty == false)
     }
 
     /// What the forms accept before anything is sent to the hub.
