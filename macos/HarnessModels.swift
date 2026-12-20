@@ -603,10 +603,16 @@ struct WorkspaceState: Sendable, Equatable {
         while let parentID = ancestor.parent, let parent = revisions[parentID],
               parent.part == revision.part, parent.artifacts["design_source"] == tree,
               parent.artifacts["geometry"] == geometry {
-            if let source = designSources[parentID],
-               let output = source.results.bodies.first(where: { $0.revision == parentID })?.name {
+            if let source = designSources[parentID] {
                 var materials = source.materials
-                materials[output] = revision.material
+                for body in source.results.bodies {
+                    if body.revision == parentID {
+                        materials[body.name] = revision.material
+                    } else if let partID = source.outputs[body.name], let sibling = part(partID),
+                              let latest = latestRevision(of: sibling) {
+                        materials[body.name] = latest.material
+                    }
+                }
                 return DesignSourceRecord(tree: source.tree, outputs: source.outputs, materials: materials,
                                           parameters: source.parameters,
                                           results: source.results.replacingRevision(parentID, with: revision.id))

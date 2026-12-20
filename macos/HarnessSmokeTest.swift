@@ -310,6 +310,42 @@ struct HarnessSmokeTest {
             }
         }
 
+        let multiBody = try runDesign("""
+            {"commands":[{"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"Base"}},
+            {"command":"solid.box","params":{"length":15,"width":10,"height":10,"body_name":"Cover"}},
+            {"command":"solid.box","params":{"length":20,"width":10,"height":10,"body_name":"Spacer"}}]}
+            """)
+        let multiOutputs = ["Base": "multi-base", "Cover": "multi-cover", "Spacer": "multi-spacer"]
+        let multi = try client.submitDesign(multiBody, outputs: multiOutputs,
+                                            materials: ["Cover": "6061-T6", "Spacer": "6061-T6"], worker: worker)
+        let multiState = try WorkspaceState(json: client.state())
+        func reviseMaterial(_ body: String, to material: String?) throws -> String {
+            guard let id = multi.metadata["outputs"]?[body]?["revision"]?.string,
+                  let revision = multiState.revisions[id] else {
+                throw HarnessError.message("No revision for \(body).")
+            }
+            return try client.createRevision(part: revision.part, artifacts: revision.artifacts,
+                                             parent: id, material: material)
+        }
+        let baseID = try reviseMaterial("Base", to: "6061-T6")
+        _ = try reviseMaterial("Cover", to: "7075-T6")
+        _ = try reviseMaterial("Spacer", to: nil)
+        let multiRevisions = try WorkspaceState(json: client.state()).designRevisions(events: LedgerEvent.read(from: log))
+        guard let base = multiRevisions.first(where: { $0.id == baseID }), case .design(let multiSource) = base.input else {
+            throw HarnessError.message("A derived multi-body revision did not open its retained source.")
+        }
+        precondition(multiSource.materials == ["Base": "6061-T6", "Cover": "7075-T6"],
+                     "Opening a derived revision must keep sibling materials, even when they were cleared")
+        let reopenedMulti = try client.designSource(multiSource, worker: worker)
+        let savedMulti = try client.submitDesign(reopenedMulti, outputs: multiSource.outputs,
+                                                 materials: multiSource.materials, worker: worker)
+        let savedMultiState = try WorkspaceState(json: client.state())
+        let savedMaterials = multiOutputs.keys.reduce(into: [String: String]()) { materials, name in
+            let id = savedMulti.metadata["outputs"]?[name]?["revision"]?.string ?? ""
+            materials[name] = savedMultiState.revisions[id]?.material
+        }
+        precondition(savedMaterials == multiSource.materials, "Saving must not revert a sibling's material change")
+
         let plate = resources.appendingPathComponent("plate_with_hole.step")
         let bracket = resources.appendingPathComponent("l_bracket.step")
         for file in [plate, bracket] {
