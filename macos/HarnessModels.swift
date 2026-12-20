@@ -192,6 +192,7 @@ struct DesignSourceRecord: Sendable, Equatable {
     let tree: String
     let outputs: [String: String]
     let materials: [String: String]
+    let parameters: [String: JSON]
 }
 
 struct DesignWorkspaceScope {
@@ -412,7 +413,8 @@ struct WorkspaceState: Sendable, Equatable {
             let revisions = outputs.compactMapValues { $0["revision"]?.string }
             let parts = outputs.compactMapValues { $0["part"]?.string }
             let materials = revisions.compactMapValues { json["revisions"]?[$0]?["material"]?.string }
-            let source = DesignSourceRecord(tree: tree, outputs: parts, materials: materials)
+            let parameters = record["content"]?["parameters"]?.object ?? [:]
+            let source = DesignSourceRecord(tree: tree, outputs: parts, materials: materials, parameters: parameters)
             for id in revisions.values { sources[id] = source }
         }
         designSources = sources

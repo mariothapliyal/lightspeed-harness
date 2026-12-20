@@ -177,7 +177,8 @@ struct HarnessSmokeTest {
         let design = root.appendingPathComponent("test-design.json")
         func box(_ length: Int) throws -> String {
             try """
-            {"commands":[{"command":"solid.box","params":{"length":\(length),"width":20,"height":10,"body_name":"Box"}}]}
+            {"commands":[{"command":"parameters.add","params":{"name":"wall","expression":"10","unit":"mm"}},
+            {"command":"solid.box","params":{"length":\(length),"width":20,"height":"wall","body_name":"Box"}}]}
             """.write(to: script, atomically: true, encoding: .utf8)
             let result = try Lsh.run(worker.appendingPathComponent("solidcraft-cli"),
                                      ["run", script.path, "--save", design.path, "--quiet"], in: root)
@@ -186,7 +187,10 @@ struct HarnessSmokeTest {
         }
         let text = try box(30)
         let outputs = ["Box": "design-box"]
-        let first = try client.submitDesign(text, outputs: outputs, materials: [:], worker: worker)
+        let parameters: [String: JSON] = [
+            "wall": .object(["value": .string("20"), "unit": .string("mm"), "min": .string("5"), "max": .string("30")])
+        ]
+        let first = try client.submitDesign(text, outputs: outputs, materials: [:], parameters: parameters, worker: worker)
         let firstID = first.metadata["outputs"]?["Box"]?["revision"]?.string ?? ""
         let state = try WorkspaceState(json: client.state())
         guard let recipe = state.designSources[firstID] else {
@@ -194,7 +198,11 @@ struct HarnessSmokeTest {
         }
         let stored = try client.designSource(recipe)
         precondition(recipe.outputs == outputs && stored == text, "Open must read the original design and keep its part")
-        let second = try client.submitDesign(box(35), outputs: recipe.outputs, materials: [:], worker: worker)
+        precondition(recipe.parameters == parameters, "Open must retain the recorded parameter overrides")
+        let second = try client.submitDesign(box(35), outputs: recipe.outputs, materials: [:],
+                                             parameters: recipe.parameters, worker: worker)
+        let volume = second.metadata["outputs"]?["Box"]?["measured"]?["volume_mm3"]?.string.flatMap { Decimal(string: $0) }
+        precondition(volume == 14_000, "Re-saving must use the recorded wall override, not the source's default")
         let secondID = second.metadata["outputs"]?["Box"]?["revision"]?.string ?? ""
         let revised = try WorkspaceState(json: client.state())
         precondition(revised.revisions[secondID]?.parent == firstID && secondID != firstID)

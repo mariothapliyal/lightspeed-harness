@@ -424,7 +424,7 @@ struct HarnessClient: Sendable {
     }
 
     func submitDesign(_ text: String, outputs: [String: String], materials: [String: String],
-                      worker: URL) throws -> Reply {
+                      parameters: [String: JSON] = [:], worker: URL) throws -> Reply {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -434,8 +434,10 @@ struct HarnessClient: Sendable {
         let entry = "design.json"
         try Data(text.utf8).write(to: source.appendingPathComponent(entry))
         let spec = directory.appendingPathComponent("submission.json")
-        try JSONSerialization.data(withJSONObject: ["entry": entry, "outputs": outputs, "materials": materials])
-            .write(to: spec)
+        try JSONEncoder().encode([
+            "entry": JSON.string(entry), "outputs": .object(outputs.mapValues(JSON.string)),
+            "materials": .object(materials.mapValues(JSON.string)), "parameters": .object(parameters)
+        ]).write(to: spec)
         let declaration = directory.appendingPathComponent("worker.json")
         try JSONSerialization.data(withJSONObject: [
             "name": "solidcraft", "version": "0.68.0", "sandbox": "none", "timeout_seconds": 280,

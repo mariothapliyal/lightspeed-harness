@@ -118,11 +118,12 @@ private struct DesignWorkspace: View {
         }
         let mapping = outputs
         let materials = (editor.source?.materials ?? [:]).filter { mapping[$0.key] != nil }
+        let parameters = editor.source?.parameters ?? [:]
         let reply = await store.perform("design-submit", "Rebuilding design") { client in
-            try client.submitDesign(text, outputs: mapping, materials: materials, worker: worker)
+            try client.submitDesign(text, outputs: mapping, materials: materials, parameters: parameters, worker: worker)
         }
         guard let reply, editor.session == session else { return }
-        editor.source = DesignSourceRecord(tree: "", outputs: mapping, materials: materials)
+        editor.source = DesignSourceRecord(tree: "", outputs: mapping, materials: materials, parameters: parameters)
         do {
             let after = try await editor.request("document.revision")
             guard after["document_id"]?.string == document else {
