@@ -137,6 +137,8 @@ def engine(binary: pathlib.Path, work: pathlib.Path, folder: pathlib.Path, *args
 
 
 def output_name(body_name: str) -> str:
+    if 1 <= len(body_name) <= 64 and not _OUTPUT_SEPARATOR.search(body_name):
+        return body_name
     return _OUTPUT_SEPARATOR.sub("_", body_name).strip("_")[:64] or "Body"
 
 

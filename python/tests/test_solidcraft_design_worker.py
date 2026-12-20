@@ -130,7 +130,8 @@ class EntryTest(unittest.TestCase):
 
     def test_export_uses_the_original_body_selector_and_a_normalized_output_file(self):
         design = {"format": "solidcraft/96", "params": [], "features": []}
-        for body, output in (("Body1 (2)", "Body1_2"), (" é / ", "Body"), ("A" * 65 + " (2)", "A" * 64)):
+        for body, output in (("_Plate", "_Plate"), ("Body1 (2)", "Body1_2"), (" é / ", "Body"),
+                             ("A" * 65 + " (2)", "A" * 64)):
             with self.subTest(body=body):
                 _, [script] = self.run_entry("part.json", json.dumps(design).encode(), body, output)
                 params = script["commands"][0]["params"]

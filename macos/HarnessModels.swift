@@ -198,6 +198,7 @@ struct DesignSourceRecord: Sendable, Equatable {
 enum DesignOutput {
     static func name(for body: String) -> String {
         let replaced = body.replacingOccurrences(of: "[^A-Za-z0-9_-]+", with: "_", options: .regularExpression)
+        if replaced == body, (1...64).contains(body.utf8.count) { return body }
         let name = replaced.trimmingCharacters(in: CharacterSet(charactersIn: "_")).prefix(64)
         return name.isEmpty ? "Body" : String(name)
     }

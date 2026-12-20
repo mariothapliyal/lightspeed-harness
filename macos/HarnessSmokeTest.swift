@@ -199,6 +199,7 @@ struct HarnessSmokeTest {
             {"command":"solid.box","params":{"length":30,"width":"base * 2","height":"wall","body_name":"\(body)"}}]}
             """)
         let outputs = [output: "design-box"]
+        precondition(DesignOutput.name(for: "_Plate") == "_Plate")
         precondition(output == "Body1_2")
         precondition(DesignOutput.name(for: " é / ") == "Body")
         precondition(DesignOutput.name(for: String(repeating: "A", count: 65)) == String(repeating: "A", count: 64))
