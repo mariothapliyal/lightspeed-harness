@@ -256,7 +256,7 @@ private struct DesignEditorView: NSViewRepresentable {
 }
 
 @MainActor
-final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
+final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     struct Record {
         let outputs: [String: String]
         let materials: [String: String]
@@ -270,6 +270,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     @Published private(set) var active: SolidCraftDocuments?
     @Published private var records: [String: Record] = [:]
     private var view: WKWebView?
+    private var downloads: [ObjectIdentifier: (file: URL, name: String)] = [:]
 
     var documentVisible: Bool { ready && active?.startPage == false }
     var results: DesignResults? { active.flatMap { record(for: $0.activeID)?.results } }
@@ -296,6 +297,8 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     func reset() {
         view?.stopLoading()
         view?.configuration.userContentController.removeScriptMessageHandler(forName: "designHost")
+        for pending in downloads.values { try? FileManager.default.removeItem(at: pending.file) }
+        downloads.removeAll()
         view = nil
         ready = false
         failure = nil
@@ -350,7 +353,47 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-        action.targetFrame?.isMainFrame == true && action.request.url == DesignAssets.entry ? .allow : .cancel
+        guard webView === view else { return .cancel }
+        if action.sourceFrame.isMainFrame, action.shouldPerformDownload,
+           action.request.url?.scheme == "blob" { return .download }
+        return action.targetFrame?.isMainFrame == true && action.request.url == DesignAssets.entry ? .allow : .cancel
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        guard webView === view else { return }
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String) async -> URL? {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        downloads[ObjectIdentifier(download)] = (file, suggestedFilename)
+        return file
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let pending = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        let files = FileManager.default
+        defer { try? files.removeItem(at: pending.file) }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = pending.name
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do {
+            if files.fileExists(atPath: destination.path) {
+                _ = try files.replaceItemAt(destination, withItemAt: pending.file)
+            } else {
+                try files.moveItem(at: pending.file, to: destination)
+            }
+        } catch {
+            NSAlert(error: error).runModal()
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        if let pending = downloads.removeValue(forKey: ObjectIdentifier(download)) {
+            try? FileManager.default.removeItem(at: pending.file)
+        }
+        NSAlert(error: error).runModal()
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
