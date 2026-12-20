@@ -31,6 +31,8 @@ struct HarnessSmokeTest {
         precondition(craftDocuments?.identifies("new-design") == true &&
                      craftDocuments?.identifies("sample") == false && craftDocuments?.identifies("closed-design") == false,
                      "Harness results must not be attached to a closed or ambiguous design")
+        precondition(craftDocuments?.contains("sample") == true && craftDocuments?.contains("closed-design") == false,
+                     "An ambiguous design is still open and its Harness record must not be discarded")
 
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()

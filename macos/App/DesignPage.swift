@@ -289,7 +289,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         guard !Task.isCancelled, self.session == session, ready,
               let state = SolidCraftDocuments(documents) else { return }
         if active != state { active = state }
-        let stale = records.keys.filter { !state.identifies($0) }
+        let stale = records.keys.filter { !state.contains($0) }
         for id in stale { records.removeValue(forKey: id) }
     }
 

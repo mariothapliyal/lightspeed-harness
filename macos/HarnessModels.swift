@@ -213,8 +213,10 @@ struct SolidCraftDocuments: Equatable {
     }
 
     func identifies(_ id: String) -> Bool {
-        ids.contains(id) && ids.firstIndex(of: id) == ids.lastIndex(of: id)
+        contains(id) && ids.firstIndex(of: id) == ids.lastIndex(of: id)
     }
+
+    func contains(_ id: String) -> Bool { ids.contains(id) }
 }
 
 struct DesignResults: Sendable, Equatable {
