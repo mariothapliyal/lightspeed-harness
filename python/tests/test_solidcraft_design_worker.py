@@ -81,6 +81,19 @@ class RefusalTest(unittest.TestCase):
 
 
 class EntryTest(unittest.TestCase):
+    def test_materialize_uses_engine_parameter_expressions_and_saves_an_editable_copy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = pathlib.Path(folder)
+            (work / "parameters.json").write_text(json.dumps({
+                "wall": {"value": "20", "unit": "mm"}, "d1": {"value": "40", "unit": "mm"},
+            }))
+            with patch.object(worker, "pinned"), patch.object(worker, "engine") as engine:
+                self.assertEqual(worker.main(["solidcraft_worker.py", "/engine", folder, "--materialize"]), 0)
+            work = work.resolve()
+            engine.assert_called_once_with(pathlib.Path("/engine"), work, work, "run", "--in", "design.json",
+                                           "--params-file", str(work / "expressions.json"), "--save", "editable.json")
+            self.assertEqual(json.loads((work / "expressions.json").read_text()), {"wall": "20 mm", "d1": "40 mm"})
+
     def run_entry(self, entry, data, body_name="box", output_name="box"):
         commands, scripts = [], []
 

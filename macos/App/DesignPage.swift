@@ -88,12 +88,19 @@ private struct DesignWorkspace: View {
     private func open(_ source: DesignSourceRecord, name: String) async throws {
         let session = editor.session
         guard let client = store.client else { throw HarnessError.message(Banner.missingHarnessText) }
-        let text = try await Task.detached { try client.designSource(source) }.value
+        let worker = try bundledWorker()
+        let text = try await Task.detached { try client.designSource(source, worker: worker) }.value
         guard editor.session == session else { return }
-        let overrides = try DesignParameterOverrides(source.parameters, source: text)
         _ = try await editor.request("document.import", ["text": text, "name": name])
         guard editor.session == session else { return }
-        editor.source = (source.outputs, source.materials, overrides)
+        editor.source = (source.outputs, source.materials)
+    }
+
+    private func bundledWorker() throws -> URL {
+        guard let worker = Bundle.main.resourceURL?.appendingPathComponent("DesignWorker") else {
+            throw HarnessError.message("This copy of the app is missing its bundled design worker.")
+        }
+        return worker
     }
 
     private func save() async throws {
@@ -110,22 +117,18 @@ private struct DesignWorkspace: View {
         guard current["revision"]?.int == revision, current["document_id"]?.string == document else {
             throw HarnessError.message("The design changed while preparing the save. Save again to record the new version.")
         }
-        guard let worker = Bundle.main.resourceURL?.appendingPathComponent("DesignWorker") else {
-            throw HarnessError.message("This copy of the app is missing its bundled design worker.")
-        }
+        let worker = try bundledWorker()
         var outputs: [String: String] = [:]
         for name in names.map(DesignOutput.name(for:)) where outputs[name] == nil {
             outputs[name] = editor.source?.outputs[name] ?? "design-\(UUID().uuidString.lowercased())"
         }
         let mapping = outputs
         let materials = (editor.source?.materials ?? [:]).filter { mapping[$0.key] != nil }
-        let overrides = try editor.source?.overrides?.retainingUnedited(in: text)
-        let parameters = overrides?.parameters ?? [:]
         let reply = await store.perform("design-submit", "Rebuilding design") { client in
-            try client.submitDesign(text, outputs: mapping, materials: materials, parameters: parameters, worker: worker)
+            try client.submitDesign(text, outputs: mapping, materials: materials, worker: worker)
         }
         guard let reply, editor.session == session else { return }
-        editor.source = (mapping, materials, overrides)
+        editor.source = (mapping, materials)
         let recorded = DesignOutput.summary(reply.metadata["outputs"])
         do {
             let after = try await editor.request("document.revision")
@@ -193,7 +196,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     @Published private(set) var failure: String?
     @Published private(set) var session = UUID()
     @Published var busy = false
-    var source: (outputs: [String: String], materials: [String: String], overrides: DesignParameterOverrides?)?
+    var source: (outputs: [String: String], materials: [String: String])?
     private var view: WKWebView?
 
     func reset() {

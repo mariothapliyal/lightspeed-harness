@@ -29,7 +29,7 @@ The packaging script downloads both zip files to a build cache, checks both hash
 ### Open
 
 - **New design:** the tab starts an empty design.
-- **Open from revision:** a part revision made by a design submission opens its stored design JSON in the editor with `document.import`, timeline and parameters as saved in the file. The app reads both the source manifest and its entry through the hub. A command script is not a design document; D2 does not replay it in the editor or turn an imported STEP into an editable design.
+- **Open from revision:** a part revision made by a design submission opens its stored design JSON in the editor with `document.import`. The app reads both the source manifest and its entry through the hub. If the submission recorded parameter overrides, the bundled CLI applies them to a temporary editable copy before import; the editor shows the rebuilt values and the next save uses the edited source, not the old overrides. A command script is not a design document; D2 does not replay it in the editor or turn an imported STEP into an editable design.
 
 ### Save
 

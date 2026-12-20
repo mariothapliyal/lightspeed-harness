@@ -218,12 +218,22 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
         raise Refused(f"SolidCraft wrote no STEP file for {', '.join(missing)}")
 
 
+def materialize(binary: pathlib.Path, work: pathlib.Path) -> None:
+    pinned(binary)
+    overrides = json.loads((work / "parameters.json").read_text(encoding="utf-8"))
+    expressions = work / "expressions.json"
+    expressions.write_text(json.dumps(parameters(overrides)), encoding="utf-8")
+    engine(binary, work, work, "run", "--in", "design.json", "--params-file", str(expressions),
+           "--save", "editable.json")
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 3:
-        print("usage: solidcraft_worker.py <solidcraft-cli> <workdir>", file=sys.stderr)
+    if len(argv) != 3 and not (len(argv) == 4 and argv[3] == "--materialize"):
+        print("usage: solidcraft_worker.py <solidcraft-cli> <workdir> [--materialize]", file=sys.stderr)
         return 2
     try:
-        rebuild(pathlib.Path(argv[1]), pathlib.Path(argv[2]).resolve())
+        run = materialize if len(argv) == 4 else rebuild
+        run(pathlib.Path(argv[1]), pathlib.Path(argv[2]).resolve())
     except Refused as error:
         print(error, file=sys.stderr)
         return 1

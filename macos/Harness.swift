@@ -401,7 +401,7 @@ struct HarnessClient: Sendable {
         _ = try command(["create-part"], positionals: [part, name])
     }
 
-    func designSource(_ source: DesignSourceRecord) throws -> String {
+    func designSource(_ source: DesignSourceRecord, worker: URL) throws -> String {
         let tree = try JSON.parse(artifactBytes(source.tree))
         guard let entry = tree["entry"]?.string, let digest = tree["files"]?[entry]?.string else {
             throw incomplete
@@ -411,7 +411,19 @@ struct HarnessClient: Sendable {
               let text = String(data: data, encoding: .utf8) else {
             throw HarnessError.message("This revision does not have an editable design saved as JSON.")
         }
-        return text
+        guard !source.parameters.isEmpty else { return text }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try data.write(to: directory.appendingPathComponent("design.json"))
+        try JSONEncoder().encode(source.parameters).write(to: directory.appendingPathComponent("parameters.json"))
+        let result = try Lsh.run(URL(fileURLWithPath: "/usr/bin/python3"),
+                                 [worker.appendingPathComponent("solidcraft_worker.py").path,
+                                  worker.appendingPathComponent("solidcraft-cli").path, directory.path, "--materialize"],
+                                 in: directory, timeoutSeconds: 130)
+        guard result.status == 0 else { throw HarnessError.message(result.stderr) }
+        return try String(contentsOf: directory.appendingPathComponent("editable.json"), encoding: .utf8)
     }
 
     private func artifactBytes(_ digest: String) throws -> Data {
