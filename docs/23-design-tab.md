@@ -1,6 +1,6 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Plan, step D1 built
+status: Steps D1 and D2 built; D3 and D4 planned
 last_updated_utc: "2026-12-20"
 ---
 
@@ -10,7 +10,7 @@ last_updated_utc: "2026-12-20"
 
 ## The gap
 
-SolidCraft is the default CAD engine ([docs/05](05-geometry-and-cad.md)) and the default design worker ([docs/19](19-product-development.md#design-submissions-the-text-to-cad-contract)), but only behind the hub: an agent or a person hands in a design with `lsh design submit --source`, and the hub rebuilds it. The Mac app has no screen where a person designs a part, and the worker accepted only the Linux build of `solidcraft-cli`.
+Before the Design tab, SolidCraft was available only behind the hub: an agent or a person handed in a design with `lsh design submit --source`, and the hub rebuilt it. It remains the default CAD engine ([docs/05](05-geometry-and-cad.md)) and design worker ([docs/19](19-product-development.md#design-submissions-the-text-to-cad-contract)).
 
 ## Shape
 
@@ -24,19 +24,21 @@ The harness and SolidCraft stay two products that meet at a contract. The harnes
 
 `?embed=editor` is SolidCraft's mode for a host page that keeps the designs itself: the ribbon, browser, timeline and properties, without the application bar or start page, and with nothing kept in the browser. The harness is that host: the hub keeps the designs.
 
+The packaging script downloads both zip files to a build cache, checks both hashes even on a cache hit, and keeps the signed CLI bytes unchanged. The editor's resources are served by a bundle-only URL handler inside the web view, with no local server.
+
 ### Open
 
 - **New design:** the tab starts an empty design.
-- **From a revision:** a part revision made by a design submission opens its stored source in the editor with `document.import`, timeline and parameters as saved. A revision with no recipe (an imported STEP file) opens as an imported body.
+- **Open from revision:** a part revision made by a design submission opens its stored design JSON in the editor with `document.import`, timeline and parameters as saved in the file. The app reads both the source manifest and its entry through the hub. A command script is not a design document; D2 does not replay it in the editor or turn an imported STEP into an editable design.
 
 ### Save
 
 **Save to harness** in the tab:
 
 1. Asks the editor for the design with `document.export` (`{name, revision, dirty, format: "json", text}`) and for its body names.
-2. Writes `text` as the one file of a source folder, and a submission spec whose outputs are the bodies, each mapped to the part it revises or to a new part.
+2. Writes `text` as the one file of a source folder, and a submission spec whose outputs are the bodies. Body names already recorded for this design keep their parts; each new name gets a new part.
 3. Runs `lsh design submit <spec> --source <folder>` with the bundled design worker. The hub rebuilds the design with the pinned `solidcraft-cli`, refuses it if the rebuild fails, and records each body as a new revision of its part. A refusal is shown in the hub's words.
-4. Only when the hub has recorded it, tells the editor with `document.saved`, so the design counts as saved from there.
+4. Only when the hub has recorded it, tells the editor with `document.saved`, so the design counts as saved from there. If editing continued during the rebuild, a refusal from the editor leaves those newer edits unsaved.
 
 The geometry that counts is the hub's rebuild, never what the editor drew (principle 5: the checker does not trust what it checks).
 
@@ -59,7 +61,7 @@ SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interf
 | Step | What | Where | State |
 |---|---|---|---|
 | D1 | The design worker takes a design saved as JSON (what `document.export` gives) as a design, and accepts the pinned macOS `solidcraft-cli` beside the Linux one | `python/workers/solidcraft_worker.py` | Built |
-| D2 | Bundle the pinned web build and CLI in the app; the Design tab with New, Open from a revision and Save to harness | `scripts/build_mac_app.sh`, `macos/App/` | Not started |
+| D2 | Bundle the pinned web build and CLI in the app; the Design tab with New, Open from a revision and Save to harness | `scripts/build_mac_app.sh`, `macos/App/DesignPage.swift`, `macos/Harness.swift` | Built |
 | D3 | The results panel beside the editor | `macos/App/` | Not started |
 | D4 | Agents working on the same design: SolidCraft's agent chat or MCP with the hub's design tools | Plan to follow | Not started |
 
@@ -67,7 +69,8 @@ D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and d
 
 ## Limits
 
-- **Not yet seen running.** The release web build has not yet been run inside the app's web view. Its graphics (WebGPU or WebGL 2), its worker script and its 260 MB WebAssembly module are checked in D2.
+- **Web view check.** The pinned editor rendered in the in-app WKWebView on an Apple silicon VM running macOS 26.6.2. Its 260 MB WebAssembly module started, and the bundled dedicated compute worker answered with its ready frame.
+- **Source files.** Save submits one design JSON file. Linked files are not embedded by the browser export API and are not copied by the tab.
 - **App size.** The web build is 260 MB of WebAssembly and the macOS `solidcraft-cli` is about 360 MB, so the app grows by about 620 MB before compression.
 - **The worker needs Python 3.** The design worker is a Python script. On a Mac that means `/usr/bin/python3`, which needs Apple's command line tools.
 - **The worker is not a sandbox.** The declaration says `"sandbox": "none"`, as on Linux. A design saved as JSON is evaluated as it is, like a `.sc` design: only command scripts are screened for file names outside the source tree. The app is one person's, on their own Mac.

@@ -401,6 +401,52 @@ struct HarnessClient: Sendable {
         _ = try command(["create-part"], positionals: [part, name])
     }
 
+    func designSource(_ source: DesignSourceRecord) throws -> String {
+        let tree = try JSON.parse(artifactBytes(source.tree))
+        guard let entry = tree["entry"]?.string, let digest = tree["files"]?[entry]?.string else {
+            throw incomplete
+        }
+        let data = try artifactBytes(digest)
+        guard let format = (try? JSON.parse(data))?["format"]?.string, format.hasPrefix("solidcraft/"),
+              let text = String(data: data, encoding: .utf8) else {
+            throw HarnessError.message("This revision does not have an editable design saved as JSON.")
+        }
+        return text
+    }
+
+    private func artifactBytes(_ digest: String) throws -> Data {
+        let (json, status, _) = try execute(Lsh.arguments(["get-artifact"], positionals: [digest]))
+        guard status == 0 else { throw refusal(from: json, status: status) }
+        guard let text = json["bytes_base64"]?.string, let bytes = Data(base64Encoded: text) else {
+            throw incomplete
+        }
+        return bytes
+    }
+
+    func submitDesign(_ text: String, outputs: [String: String], materials: [String: String],
+                      worker: URL) throws -> Reply {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        let entry = "design.json"
+        try Data(text.utf8).write(to: source.appendingPathComponent(entry))
+        let spec = directory.appendingPathComponent("submission.json")
+        try JSONSerialization.data(withJSONObject: ["entry": entry, "outputs": outputs, "materials": materials])
+            .write(to: spec)
+        let declaration = directory.appendingPathComponent("worker.json")
+        try JSONSerialization.data(withJSONObject: [
+            "name": "solidcraft", "version": "0.68.0", "sandbox": "none", "timeout_seconds": 280,
+            "command": ["/usr/bin/python3", worker.appendingPathComponent("solidcraft_worker.py").path,
+                        worker.appendingPathComponent("solidcraft-cli").path]
+        ]).write(to: declaration)
+        return try command(["design", "submit"], [.value("source", source.path),
+                                                  .value("design-worker", declaration.path)],
+                           positionals: [spec.path])
+    }
+
     func addArtifact(_ file: URL, mediaType: String) throws -> String {
         let reply = try command(["add-artifact"], [.value("media-type", mediaType)], positionals: [file.path])
         guard let digest = reply.artifacts.first else { throw incomplete }

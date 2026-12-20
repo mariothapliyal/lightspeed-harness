@@ -4,7 +4,7 @@ import Foundation
 import SwiftUI
 
 enum Route: Hashable {
-    case overview, parts, part(String), products, product(String), quotes, shop, tools, tool(String), jobs, job(String), research, activity
+    case overview, parts, part(String), products, product(String), quotes, shop, tools, tool(String), jobs, job(String), design, research, activity
 
     var title: String {
         switch self {
@@ -15,6 +15,7 @@ enum Route: Hashable {
         case .shop: "Shop"
         case .tools, .tool: "Tools"
         case .jobs, .job: "Jobs"
+        case .design: "Design"
         case .research: "Research"
         case .activity: "Activity"
         }
@@ -85,6 +86,7 @@ extension LaunchTarget {
         case .tool: .tool(id ?? "")
         case .jobs: .jobs
         case .job: .job(id ?? "")
+        case .design: .design
         case .research: .research
         case .activity: .activity
         }
@@ -130,6 +132,7 @@ private struct Declarations: Sendable {
 
 @MainActor
 final class WorkspaceStore: ObservableObject {
+    let designEditor = DesignEditor()
     @Published var route: Route = .overview
     @Published private(set) var state = WorkspaceState.empty {
         didSet { missingReports.removeAll() }
@@ -319,6 +322,7 @@ final class WorkspaceStore: ObservableObject {
         keptDimensions.removeAll()
         keptAnswers.removeAll()
         keptQuantities.removeAll()
+        designEditor.reset()
         objectWillChange.send()
         hubCache.reset()
         loadRenderIndex()

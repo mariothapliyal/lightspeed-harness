@@ -149,14 +149,55 @@ struct HarnessSmokeTest {
         try cuttingModelRules()
         launchTargetRules()
         try setupFlow(app: app, root: root, fixtures: jobFixtures)
+        try designFlow(app: app, root: root)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data and launch option smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option and design smoke tests.")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
         do { _ = try call() } catch HarnessError.refused(let summary, _, _) { return summary }
         preconditionFailure(expected)
+    }
+
+    static func designFlow(app: URL, root: URL) throws {
+        let resources = app.appendingPathComponent("Contents/Resources")
+        let editor = resources.appendingPathComponent("DesignEditor")
+        let build = try JSON.parse(Data(contentsOf: editor.appendingPathComponent("build.json")))
+        precondition(build["version"]?.string == "0.68.0-15d9c15905ce32c6")
+        let worker = resources.appendingPathComponent("DesignWorker")
+        let client = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                   root: root, tenant: "design-smoke", actor: "mario", shop: nil)
+        let script = root.appendingPathComponent("test-design-commands.json")
+        let design = root.appendingPathComponent("test-design.json")
+        func box(_ length: Int) throws -> String {
+            try """
+            {"commands":[{"command":"solid.box","params":{"length":\(length),"width":20,"height":10,"body_name":"Box"}}]}
+            """.write(to: script, atomically: true, encoding: .utf8)
+            let result = try Lsh.run(worker.appendingPathComponent("solidcraft-cli"),
+                                     ["run", script.path, "--save", design.path, "--quiet"], in: root)
+            guard result.status == 0 else { throw HarnessError.message(result.stderr) }
+            return try String(contentsOf: design, encoding: .utf8)
+        }
+        let text = try box(30)
+        let outputs = ["Box": "design-box"]
+        let first = try client.submitDesign(text, outputs: outputs, materials: [:], worker: worker)
+        let firstID = first.metadata["outputs"]?["Box"]?["revision"]?.string ?? ""
+        let state = try WorkspaceState(json: client.state())
+        guard let recipe = state.designSources[firstID] else {
+            throw HarnessError.message("The recorded revision has no design source.")
+        }
+        let stored = try client.designSource(recipe)
+        precondition(recipe.outputs == outputs && stored == text, "Open must read the original design and keep its part")
+        let second = try client.submitDesign(box(35), outputs: recipe.outputs, materials: [:], worker: worker)
+        let secondID = second.metadata["outputs"]?["Box"]?["revision"]?.string ?? ""
+        let revised = try WorkspaceState(json: client.state())
+        precondition(revised.revisions[secondID]?.parent == firstID && secondID != firstID)
+        let refused = try refusal("A missing body must be refused") {
+            try client.submitDesign(text, outputs: ["Missing": "design-box"], materials: [:], worker: worker)
+        }
+        let afterRefusal = try WorkspaceState(json: client.state())
+        precondition(refused.contains("Missing") && afterRefusal.seq == revised.seq)
     }
 
     /// What the forms accept before anything is sent to the hub.
