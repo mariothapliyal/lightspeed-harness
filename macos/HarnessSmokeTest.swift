@@ -845,6 +845,10 @@ struct HarnessSmokeTest {
 
         state = WorkspaceState(json: try workspace.state())
         precondition(state.quotes.contains { $0.id == id }, "The quote should be in the workspace state")
+        let breakdown = state.quotes.first { $0.id == id && $0.revision == revision }?.price
+        precondition(breakdown?.quantity == 4 && breakdown?.setup != nil && breakdown?.material != nil
+                     && breakdown?.machining != nil && breakdown?.perPart != nil && breakdown?.total != nil,
+                     "The shared quote card must have the recorded quantity and full price breakdown")
         let events = LedgerEvent.read(from: data.appendingPathComponent("workspace/events.jsonl"))
         precondition(events.count == state.seq && events.last?.type == "quote_recorded",
                      "The event log should match the state")

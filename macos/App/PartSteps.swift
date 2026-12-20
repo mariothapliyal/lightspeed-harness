@@ -783,11 +783,16 @@ struct QuoteStep: View {
 struct QuoteCard: View {
     let quote: QuoteRecord
     let status: String?
+    var compact = false
     @Environment(\.accent) private var accent
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .top) {
+        let header = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .top))
+        let footer = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout())
+        return VStack(alignment: .leading, spacing: compact ? 8 : 18) {
+            header {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         MonoLabel("Quote · \(Format.short(quote.id))")
@@ -795,7 +800,7 @@ struct QuoteCard: View {
                     }
                     if let total = quote.price?.total {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(Amount.dollars(total.exGST)).font(.system(size: 40, weight: .medium)).tracking(-1)
+                            Text(Amount.dollars(total.exGST)).font(.system(size: compact ? 24 : 40, weight: .medium)).tracking(-1)
                                 .foregroundStyle(Palette.text).monospacedDigit()
                                 .lineLimit(1).minimumScaleFactor(0.5)
                             Text("ex GST").font(Typeface.ui(13, .medium)).foregroundStyle(Palette.secondary)
@@ -804,7 +809,7 @@ struct QuoteCard: View {
                             .font(Typeface.mono(11.5)).foregroundStyle(Palette.secondary)
                     }
                 }
-                Spacer()
+                if !compact { Spacer() }
                 VStack(alignment: .trailing, spacing: 6) {
                     KeyValueRow(key: "Machine", value: quote.profileName)
                     KeyValueRow(key: "Quantity", value: quote.price.map { "\($0.quantity)" } ?? "—")
@@ -815,7 +820,8 @@ struct QuoteCard: View {
                         KeyValueRow(key: "Valid until", value: expires.formatted(date: .abbreviated, time: .shortened))
                     }
                 }
-                .frame(width: 260)
+                .frame(width: compact ? nil : 260)
+                .frame(maxWidth: compact ? .infinity : nil, alignment: .leading)
             }
             if let price = quote.price { breakdown(price) }
             if !quote.assumptions.isEmpty {
@@ -828,28 +834,30 @@ struct QuoteCard: View {
                     MonoLabel("\(quote.assumptions.count) assumptions", color: Palette.secondary)
                 }
             }
-            HStack {
+            footer {
                 Button { copyToPasteboard(summaryText) } label: { Label("Copy summary", systemImage: "doc.on.doc") }
                     .buttonStyle(GhostButtonStyle())
-                Spacer()
+                if !compact { Spacer() }
                 DigestLabel(digest: quote.id, length: 16)
             }
         }
-        .card(padding: 20)
+        .card(padding: compact ? 0 : 20)
         .overlay(alignment: .topLeading) {
-            Rectangle().fill(accent).frame(width: 64, height: 2).padding(.leading, 20)
+            if !compact { Rectangle().fill(accent).frame(width: 64, height: 2).padding(.leading, 20) }
         }
     }
 
     private func breakdown(_ price: PriceBreakdown) -> some View {
         VStack(spacing: 0) {
-            HStack {
-                MonoLabel("Line").frame(maxWidth: .infinity, alignment: .leading)
-                MonoLabel("Ex GST").frame(width: 110, alignment: .trailing)
-                MonoLabel("GST").frame(width: 90, alignment: .trailing)
-                MonoLabel("Incl GST").frame(width: 110, alignment: .trailing)
+            if !compact {
+                HStack {
+                    MonoLabel("Line").frame(maxWidth: .infinity, alignment: .leading)
+                    MonoLabel("Ex GST").frame(width: 110, alignment: .trailing)
+                    MonoLabel("GST").frame(width: 90, alignment: .trailing)
+                    MonoLabel("Incl GST").frame(width: 110, alignment: .trailing)
+                }
+                .padding(.bottom, 8)
             }
-            .padding(.bottom, 8)
             line("Setup", price.setup)
             line("Material", price.material)
             line("Machining", price.machining)
@@ -862,11 +870,27 @@ struct QuoteCard: View {
     }
 
     private func line(_ name: String, _ amount: Amount?, bold: Bool = false, muted: Bool = false) -> some View {
-        HStack {
-            Text(name).font(Typeface.ui(12.5, bold ? .semibold : .regular)).frame(maxWidth: .infinity, alignment: .leading)
-            Text(amount.map { Amount.dollars($0.exGST) } ?? "—").frame(width: 110, alignment: .trailing)
-            Text(amount.map { Amount.dollars($0.gst) } ?? "—").frame(width: 90, alignment: .trailing)
-            Text(amount.map { Amount.dollars($0.inclGST) } ?? "—").frame(width: 110, alignment: .trailing)
+        Group {
+            if compact {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(name).font(Typeface.ui(12.5, bold ? .semibold : .regular))
+                    if let amount {
+                        KeyValueRow(key: "Ex GST", value: Amount.dollars(amount.exGST))
+                        KeyValueRow(key: "GST", value: Amount.dollars(amount.gst))
+                        KeyValueRow(key: "Incl GST", value: Amount.dollars(amount.inclGST))
+                    } else {
+                        Text("—")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack {
+                    Text(name).font(Typeface.ui(12.5, bold ? .semibold : .regular)).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(amount.map { Amount.dollars($0.exGST) } ?? "—").frame(width: 110, alignment: .trailing)
+                    Text(amount.map { Amount.dollars($0.gst) } ?? "—").frame(width: 90, alignment: .trailing)
+                    Text(amount.map { Amount.dollars($0.inclGST) } ?? "—").frame(width: 110, alignment: .trailing)
+                }
+            }
         }
         .font(Typeface.mono(12, bold ? .semibold : .regular))
         .foregroundStyle(muted ? Palette.secondary : Palette.text)
