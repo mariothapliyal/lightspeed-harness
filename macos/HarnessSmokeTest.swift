@@ -72,6 +72,7 @@ struct HarnessSmokeTest {
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         let stlFixture = URL(fileURLWithPath: CommandLine.arguments[3])
         let jobFixtures = URL(fileURLWithPath: CommandLine.arguments[4], isDirectory: true)
+        try designDownloadRules(root: root)
         try updaterRules(app: app, root: root)
         try optimizationRules(root: root)
         let harness = Harness(
@@ -255,6 +256,21 @@ struct HarnessSmokeTest {
         precondition(results.map(\.feature) == ["Hole1", "Hole1"])
         precondition(results.compactMap { state.partName(forRevision: $0.partRevision) } == ["Plate", "Bracket"],
                      "Simulations of identically named features must name the part of each")
+    }
+
+    static func designDownloadRules(root: URL) throws {
+        let source = root.appendingPathComponent("design-download")
+        let destination = root.appendingPathComponent("downloaded-design.sc")
+        let original = Data("first export".utf8)
+        try original.write(to: source)
+        try DesignDownload.save(source, to: destination)
+        let created = try Data(contentsOf: destination)
+        precondition(created == original, "Download must create a new file")
+        let replacement = Data("second export".utf8)
+        try replacement.write(to: source)
+        try DesignDownload.save(source, to: destination)
+        let replaced = try Data(contentsOf: destination)
+        precondition(replaced == replacement, "Download must replace an existing file with the new bytes")
     }
 
     static func designFlow(app: URL, root: URL, stlFixture: URL) throws {

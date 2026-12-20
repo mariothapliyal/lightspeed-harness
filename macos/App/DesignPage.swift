@@ -379,11 +379,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         panel.nameFieldStringValue = pending.name
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         do {
-            if files.fileExists(atPath: destination.path) {
-                _ = try files.replaceItemAt(destination, withItemAt: pending.file)
-            } else {
-                try files.moveItem(at: pending.file, to: destination)
-            }
+            try DesignDownload.save(pending.file, to: destination)
         } catch {
             NSAlert(error: error).runModal()
         }

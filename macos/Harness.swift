@@ -217,6 +217,22 @@ enum GeometryKind: Sendable, Equatable {
     var mediaType: String { self == .step ? "model/step" : "model/stl" }
 }
 
+enum DesignDownload {
+    static func save(_ source: URL, to destination: URL) throws {
+        let files = FileManager.default
+        guard files.fileExists(atPath: destination.path) else {
+            try files.moveItem(at: source, to: destination)
+            return
+        }
+        let staging = try files.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                    appropriateFor: destination, create: true)
+        defer { try? files.removeItem(at: staging) }
+        let replacement = staging.appendingPathComponent(destination.lastPathComponent)
+        try files.copyItem(at: source, to: replacement)
+        _ = try files.replaceItemAt(destination, withItemAt: replacement)
+    }
+}
+
 enum DesignModelImport {
     private static let maxSourceBytes = 4 * 1024 * 1024
 
