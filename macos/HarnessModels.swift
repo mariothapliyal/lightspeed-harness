@@ -196,6 +196,44 @@ struct DesignSourceRecord: Sendable, Equatable {
     let results: DesignResults
 }
 
+struct SolidCraftDocuments: Equatable {
+    let activeID: String
+    let startPage: Bool
+    fileprivate let ids: [String]
+
+    init?(_ json: JSON) {
+        guard let activeID = json["active_document_id"]?.string,
+              let startPage = json["start_page"]?.bool,
+              let documents = json["documents"]?.array else { return nil }
+        let ids = documents.compactMap { $0["document_id"]?.string }
+        guard ids.count == documents.count, ids.contains(activeID) else { return nil }
+        self.activeID = activeID
+        self.startPage = startPage
+        self.ids = ids
+    }
+}
+
+struct SolidCraftRecords<Record> {
+    private var duplicatedIDs: Set<String> = []
+    private var openIDs: Set<String> = []
+    private var records: [String: Record] = [:]
+
+    mutating func update(_ documents: SolidCraftDocuments) {
+        openIDs.removeAll()
+        for id in documents.ids where !openIDs.insert(id).inserted {
+            duplicatedIDs.insert(id)
+        }
+        records = records.filter { openIDs.contains($0.key) && !duplicatedIDs.contains($0.key) }
+    }
+
+    subscript(id: String) -> Record? {
+        get { records[id] }
+        set {
+            if openIDs.contains(id), !duplicatedIDs.contains(id) { records[id] = newValue }
+        }
+    }
+}
+
 struct DesignResults: Sendable, Equatable {
     private static let unsandboxedFinding = "The design worker ran without a sandbox. Do not run source you have not read."
 

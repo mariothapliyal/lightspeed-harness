@@ -21,6 +21,8 @@ struct HarnessSmokeTest {
         precondition(Format.cents(fromMoneyText: "1e300") == nil && Format.cents(fromMoneyText: "12.5") == 1250,
                      "A typed amount that cannot be held is refused")
 
+        solidCraftRecordRules()
+
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()
         let older = order.next(workspace: "a")
@@ -59,6 +61,7 @@ struct HarnessSmokeTest {
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         let stlFixture = URL(fileURLWithPath: CommandLine.arguments[3])
         let jobFixtures = URL(fileURLWithPath: CommandLine.arguments[4], isDirectory: true)
+        try designDownloadRules(root: root)
         try updaterRules(app: app, root: root)
         try optimizationRules(root: root)
         let harness = Harness(
@@ -242,6 +245,52 @@ struct HarnessSmokeTest {
         precondition(results.map(\.feature) == ["Hole1", "Hole1"])
         precondition(results.compactMap { state.partName(forRevision: $0.partRevision) } == ["Plate", "Bracket"],
                      "Simulations of identically named features must name the part of each")
+    }
+
+    static func solidCraftRecordRules() {
+        func documents(_ ids: [String], active: String, start: Bool = false) -> SolidCraftDocuments {
+            SolidCraftDocuments(.object([
+                "active_document_id": .string(active),
+                "start_page": .bool(start),
+                "documents": .array(ids.map { .object(["document_id": .string($0)]) })
+            ]))!
+        }
+        let start = documents(["sample", "new-design"], active: "new-design", start: true)
+        precondition(start.startPage && start.activeID == "new-design",
+                     "SolidCraft reports Start separately from the active design")
+        var records = SolidCraftRecords<String>()
+        records.update(start)
+        records["sample"] = "part-one"
+        records["new-design"] = "part-two"
+        precondition(records["sample"] == "part-one", "An unambiguous design keeps its part")
+        records.update(documents(["sample", "sample", "new-design"], active: "sample"))
+        precondition(records["sample"] == nil && records["new-design"] == "part-two",
+                     "Only a duplicated ID loses its links")
+        records.update(documents(["sample", "new-design"], active: "sample"))
+        precondition(records["sample"] == nil, "A survivor must never inherit the former links")
+        records["sample"] = "part-three"
+        precondition(records["sample"] == nil, "Saving a survivor must not reattach links to a duplicated ID")
+        records.update(documents(["sample"], active: "sample"))
+        precondition(records["new-design"] == nil, "A closed design loses its links")
+        records.update(documents(["new-design"], active: "new-design"))
+        records.update(documents(["sample", "new-design"], active: "sample"))
+        records["sample"] = "part-four"
+        precondition(records["sample"] == nil, "Reopening a duplicate does not clear the session rule")
+    }
+
+    static func designDownloadRules(root: URL) throws {
+        let source = root.appendingPathComponent("design-download")
+        let destination = root.appendingPathComponent("downloaded-design.sc")
+        let original = Data("first export".utf8)
+        try original.write(to: source)
+        try DesignDownload.save(source, to: destination)
+        let created = try Data(contentsOf: destination)
+        precondition(created == original, "Download must create a new file")
+        let replacement = Data("second export".utf8)
+        try replacement.write(to: source)
+        try DesignDownload.save(source, to: destination)
+        let replaced = try Data(contentsOf: destination)
+        precondition(replaced == replacement, "Download must replace an existing file with the new bytes")
     }
 
     static func designFlow(app: URL, root: URL, stlFixture: URL) throws {
