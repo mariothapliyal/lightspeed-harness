@@ -218,6 +218,8 @@ enum GeometryKind: Sendable, Equatable {
 }
 
 enum DesignModelImport {
+    private static let maxSourceBytes = 4 * 1024 * 1024
+
     static func step(_ file: URL, worker: URL) throws -> String {
         guard ["step", "stp"].contains(file.pathExtension.lowercased()) else {
             throw HarnessError.message("Choose a STEP (.step or .stp) file.")
@@ -247,7 +249,12 @@ enum DesignModelImport {
             throw HarnessError.refused(summary: "Could not import \(file.lastPathComponent) as a STEP design.",
                                        hint: result.stderr.isEmpty ? nil : result.stderr, findings: [])
         }
-        return try String(contentsOf: output, encoding: .utf8)
+        let text = try String(contentsOf: output, encoding: .utf8)
+        guard text.utf8.count <= maxSourceBytes else {
+            throw HarnessError.refused(summary: "The imported design exceeds the harness’s 4 MiB source limit.",
+                                       hint: "Choose a smaller STEP model or simplify it before importing.", findings: [])
+        }
+        return text
     }
 
     private static func scratch() throws -> URL {

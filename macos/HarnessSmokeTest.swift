@@ -326,6 +326,16 @@ struct HarnessSmokeTest {
         }
         precondition(importFailure.summary.contains("Could not import invalid-design.step"))
 
+        let oversized = root.appendingPathComponent("oversized-design.step")
+        let raw = try String(contentsOf: plate, encoding: .utf8)
+        let comment = "/* " + String(repeating: "STEP model padding ", count: 50) + "*/\n"
+        let padded = raw.replacingOccurrences(of: "\nHEADER;", with: "\n" + String(repeating: comment, count: 4500) + "HEADER;")
+        try padded.write(to: oversized, atomically: true, encoding: .utf8)
+        let sizeFailure = try refusalInFull("A STEP import exceeding the design source limit must be refused") {
+            try DesignModelImport.step(oversized, worker: worker)
+        }
+        precondition(sizeFailure.summary.contains("4 MiB"))
+
         try client.createPart("step-plate", name: "STEP plate")
         let geometry = try client.addArtifact(plate, mediaType: "model/step")
         let stepID = try client.createRevision(part: "step-plate", artifacts: ["geometry": geometry])
