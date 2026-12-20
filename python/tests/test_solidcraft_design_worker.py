@@ -81,7 +81,7 @@ class RefusalTest(unittest.TestCase):
 
 
 class EntryTest(unittest.TestCase):
-    def run_entry(self, entry, data):
+    def run_entry(self, entry, data, body_name="box", output_name="box"):
         commands, scripts = [], []
 
         def run(command, cwd, **_):
@@ -90,9 +90,9 @@ class EntryTest(unittest.TestCase):
                 scripts.append(json.loads(pathlib.Path(command[command.index("--plugins-dir") + 3]).read_text()))
             if "--json-out" in command:
                 pathlib.Path(command[command.index("--json-out") + 1]).write_text(
-                    json.dumps({"bodies": [{"name": "box", "closed": True}]}))
+                    json.dumps({"bodies": [{"name": body_name, "closed": True}]}))
             else:
-                (cwd.parents[1] / "out" / "box.step").write_text("step")
+                (cwd.parents[1] / "out" / f"{output_name}.step").write_text("step")
             return subprocess.CompletedProcess(command, 0, b"", b"")
 
         with tempfile.TemporaryDirectory() as folder:
@@ -115,6 +115,15 @@ class EntryTest(unittest.TestCase):
         self.assertNotIn("--in", export)
         self.assertEqual([step["command"] for step in ran["commands"]], ["solid.box", "file.export"])
 
+    def test_export_uses_the_original_body_selector_and_a_normalized_output_file(self):
+        design = {"format": "solidcraft/96", "params": [], "features": []}
+        for body, output in (("Body1 (2)", "Body1_2"), (" é / ", "Body"), ("A" * 65 + " (2)", "A" * 64)):
+            with self.subTest(body=body):
+                _, [script] = self.run_entry("part.json", json.dumps(design).encode(), body, output)
+                params = script["commands"][0]["params"]
+                self.assertEqual(params["bodies"], [body])
+                self.assertEqual(pathlib.Path(params["path"]).name, f"{output}.step")
+
     def test_json_that_is_neither_a_design_nor_a_script_never_runs(self):
         for data in (b'{"format": "other/1"}', b'{"format": "solidcraft/x"}', b"[]", b"not json", b"\xff"):
             with tempfile.TemporaryDirectory() as folder:
@@ -124,13 +133,13 @@ class EntryTest(unittest.TestCase):
                         worker.rebuild(pathlib.Path("/engine"), work)
                 run.assert_not_called()
 
-    def test_two_bodies_whose_names_differ_only_in_case_are_refused_before_any_export(self):
+    def assert_collision_before_export(self, first, second):
         commands = []
 
         def run(command, cwd, **_):
             commands.append(command)
             pathlib.Path(command[command.index("--json-out") + 1]).write_text(json.dumps(
-                {"bodies": [{"name": "Plate", "closed": True}, {"name": "plate", "closed": True}]}))
+                {"bodies": [{"name": first, "closed": True}, {"name": second, "closed": True}]}))
             return subprocess.CompletedProcess(command, 0, b"", b"")
 
         design = {"format": "solidcraft/96", "name": "plates", "units": "mm", "params": [], "features": []}
@@ -141,6 +150,13 @@ class EntryTest(unittest.TestCase):
                     worker.rebuild(pathlib.Path("/engine"), work)
             self.assertFalse((work / "out").exists())
         self.assertEqual(len(commands), 1)
+
+    def test_two_bodies_whose_names_differ_only_in_case_are_refused_before_any_export(self):
+        self.assert_collision_before_export("Plate", "plate")
+
+    def test_two_bodies_with_colliding_normalized_names_are_refused_before_any_export(self):
+        self.assert_collision_before_export("Body1 (2)", "body1_2")
+        self.assert_collision_before_export("A" * 64 + "x", "A" * 64 + "y")
 
     def test_the_linux_and_the_mac_release_binaries_are_both_pinned_and_nothing_else(self):
         with tempfile.TemporaryDirectory() as folder:

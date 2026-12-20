@@ -195,6 +195,19 @@ struct DesignSourceRecord: Sendable, Equatable {
     let parameters: [String: JSON]
 }
 
+enum DesignOutput {
+    static func name(for body: String) -> String {
+        let replaced = body.replacingOccurrences(of: "[^A-Za-z0-9_-]+", with: "_", options: .regularExpression)
+        let name = replaced.trimmingCharacters(in: CharacterSet(charactersIn: "_")).prefix(64)
+        return name.isEmpty ? "Body" : String(name)
+    }
+
+    static func summary(_ outputs: JSON?) -> String {
+        let names = (outputs?.object ?? [:]).keys.sorted().joined(separator: ", ")
+        return "Recorded outputs: \(names)."
+    }
+}
+
 struct DesignParameterOverrides {
     private(set) var parameters: [String: JSON]
     private let original: [String: Expression]

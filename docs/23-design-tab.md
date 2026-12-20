@@ -36,8 +36,8 @@ The packaging script downloads both zip files to a build cache, checks both hash
 **Save to harness** in the tab:
 
 1. Asks the editor for the design with `document.export` (`{name, revision, dirty, format: "json", text}`) and for its body names.
-2. Writes `text` as the one file of a source folder, and a submission spec whose outputs are the bodies. Body names already recorded for this design keep their parts; each new name gets a new part.
-3. Runs `lsh design submit <spec> --source <folder>` with the bundled design worker. The hub rebuilds the design with the pinned `solidcraft-cli`, refuses it if the rebuild fails, and records each body as a new revision of its part. A refusal is shown in the hub's words.
+2. Writes `text` as the one file of a source folder, and a submission spec whose outputs use the worker's naming rule: replace runs outside ASCII letters, digits, `_` and `-` with one underscore, trim leading and trailing underscores, and cap at 64 characters. An empty result becomes `Body`. For example, `Body1 (2)` becomes `Body1_2`. Output names already recorded for this design keep their parts; each new name gets a new part.
+3. Runs `lsh design submit <spec> --source <folder>` with the bundled design worker. Two bodies that map to the same output name, ignoring case, are refused before export. The hub rebuilds the design with the pinned `solidcraft-cli`, refuses it if the rebuild fails, and records each body as a new revision of its part. The save result lists the names the hub recorded; a refusal is shown in the hub's words.
 4. Only when the hub has recorded it, tells the editor with `document.saved`, so the design counts as saved from there. If editing continued during the rebuild, a refusal from the editor leaves those newer edits unsaved.
 
 The geometry that counts is the hub's rebuild, never what the editor drew (principle 5: the checker does not trust what it checks).

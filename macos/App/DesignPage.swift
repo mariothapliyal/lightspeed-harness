@@ -114,7 +114,7 @@ private struct DesignWorkspace: View {
             throw HarnessError.message("This copy of the app is missing its bundled design worker.")
         }
         var outputs: [String: String] = [:]
-        for name in names {
+        for name in names.map(DesignOutput.name(for:)) where outputs[name] == nil {
             outputs[name] = editor.source?.outputs[name] ?? "design-\(UUID().uuidString.lowercased())"
         }
         let mapping = outputs
@@ -126,16 +126,19 @@ private struct DesignWorkspace: View {
         }
         guard let reply, editor.session == session else { return }
         editor.source = (mapping, materials, overrides)
+        let recorded = DesignOutput.summary(reply.metadata["outputs"])
         do {
             let after = try await editor.request("document.revision")
             guard after["document_id"]?.string == document else {
                 throw HarnessError.message("The active design changed.")
             }
             _ = try await editor.request("document.saved", ["revision": revision])
-            store.banner = Banner(reply: reply, passed: true)
+            var banner = Banner(reply: reply, passed: true)
+            banner.detail = ([recorded] + reply.findings).joined(separator: " ")
+            store.banner = banner
         } catch {
             store.banner = Banner(kind: .info, title: reply.summary,
-                                  detail: "The design was recorded, but the editor did not mark it saved: \(error.localizedDescription)")
+                                  detail: "\(recorded) The editor did not mark the design saved: \(error.localizedDescription)")
         }
     }
 }

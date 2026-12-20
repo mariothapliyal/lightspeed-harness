@@ -175,10 +175,12 @@ struct HarnessSmokeTest {
                                    root: root, tenant: "design-smoke", actor: "mario", shop: nil)
         let script = root.appendingPathComponent("test-design-commands.json")
         let design = root.appendingPathComponent("test-design.json")
+        let body = "Body1 (2)"
+        let output = DesignOutput.name(for: body)
         func box(_ length: Int, wall: Int = 10) throws -> String {
             try """
             {"commands":[{"command":"parameters.add","params":{"name":"wall","expression":"\(wall)","unit":"mm"}},
-            {"command":"solid.box","params":{"length":\(length),"width":20,"height":"wall","body_name":"Box"}}]}
+            {"command":"solid.box","params":{"length":\(length),"width":20,"height":"wall","body_name":"\(body)"}}]}
             """.write(to: script, atomically: true, encoding: .utf8)
             let result = try Lsh.run(worker.appendingPathComponent("solidcraft-cli"),
                                      ["run", script.path, "--save", design.path, "--quiet"], in: root)
@@ -186,12 +188,16 @@ struct HarnessSmokeTest {
             return try String(contentsOf: design, encoding: .utf8)
         }
         let text = try box(30)
-        let outputs = ["Box": "design-box"]
+        let outputs = [output: "design-box"]
+        precondition(output == "Body1_2")
+        precondition(DesignOutput.name(for: " é / ") == "Body")
+        precondition(DesignOutput.name(for: String(repeating: "A", count: 65)) == String(repeating: "A", count: 64))
         let parameters: [String: JSON] = [
             "wall": .object(["value": .string("20"), "unit": .string("mm"), "min": .string("5"), "max": .string("30")])
         ]
         let first = try client.submitDesign(text, outputs: outputs, materials: [:], parameters: parameters, worker: worker)
-        let firstID = first.metadata["outputs"]?["Box"]?["revision"]?.string ?? ""
+        precondition(DesignOutput.summary(first.metadata["outputs"]) == "Recorded outputs: Body1_2.")
+        let firstID = first.metadata["outputs"]?[output]?["revision"]?.string ?? ""
         let state = try WorkspaceState(json: client.state())
         guard let recipe = state.designSources[firstID] else {
             throw HarnessError.message("The recorded revision has no design source.")
@@ -204,16 +210,16 @@ struct HarnessSmokeTest {
         let retained = try overrides.retainingUnedited(in: unedited)
         let second = try client.submitDesign(unedited, outputs: recipe.outputs, materials: [:],
                                              parameters: retained.parameters, worker: worker)
-        let volume = second.metadata["outputs"]?["Box"]?["measured"]?["volume_mm3"]?.string.flatMap { Decimal(string: $0) }
+        let volume = second.metadata["outputs"]?[output]?["measured"]?["volume_mm3"]?.string.flatMap { Decimal(string: $0) }
         precondition(volume == 14_000, "Re-saving must use the recorded wall override, not the source's default")
-        let secondID = second.metadata["outputs"]?["Box"]?["revision"]?.string ?? ""
+        let secondID = second.metadata["outputs"]?[output]?["revision"]?.string ?? ""
         let revised = try WorkspaceState(json: client.state())
         precondition(revised.revisions[secondID]?.parent == firstID && secondID != firstID)
         let edited = try box(35, wall: 15)
         let afterEdit = try retained.retainingUnedited(in: edited)
         let third = try client.submitDesign(edited, outputs: recipe.outputs, materials: [:],
                                             parameters: afterEdit.parameters, worker: worker)
-        let editedVolume = third.metadata["outputs"]?["Box"]?["measured"]?["volume_mm3"]?.string.flatMap { Decimal(string: $0) }
+        let editedVolume = third.metadata["outputs"]?[output]?["measured"]?["volume_mm3"]?.string.flatMap { Decimal(string: $0) }
         precondition(editedVolume == 10_500, "A new wall expression must supersede the recorded override")
         let beforeRefusal = try WorkspaceState(json: client.state())
         let refused = try refusal("A missing body must be refused") {
