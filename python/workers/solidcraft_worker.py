@@ -41,7 +41,7 @@ TIMEOUT_SECONDS = 120
 
 _UNITS = {"mm", "cm", "m", "in", "deg"}
 _BARE = {"count", "ratio"}
-_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_OUTPUT_SEPARATOR = re.compile(r"[^A-Za-z0-9_-]+")
 _NUMBER = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 # Commands that reach past the design: the app, its settings, plugins and stored blobs.
 _OUTSIDE = {"config", "diagnostics", "engine", "panel", "plugin", "settings", "storage", "tab", "ui", "window"}
@@ -136,6 +136,12 @@ def engine(binary: pathlib.Path, work: pathlib.Path, folder: pathlib.Path, *args
         raise Refused(f"SolidCraft: {lines[-1] if lines else f'exit {result.returncode}'}")
 
 
+def output_name(body_name: str) -> str:
+    if 1 <= len(body_name) <= 64 and not _OUTPUT_SEPARATOR.search(body_name):
+        return body_name
+    return _OUTPUT_SEPARATOR.sub("_", body_name).strip("_")[:64] or "Body"
+
+
 def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
     pinned(binary)
     request = json.loads((work / "request.json").read_text(encoding="utf-8"))
@@ -181,19 +187,24 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
     bodies = evaluated.get("bodies") or []
     if not bodies:
         raise Refused("the design has no bodies")
-    names = [body.get("name") for body in bodies]
-    for body, name in zip(bodies, names):
-        if not isinstance(name, str) or not _NAME.fullmatch(name):
-            raise Refused(f"body name {name!r} is not letters, digits, '_' and '-'")
+    names = {}
+    used = set()
+    for body in bodies:
+        name = body.get("name")
+        if not isinstance(name, str):
+            raise Refused("a body has no name")
         if body.get("closed") is not True:
             raise Refused(f"body {name} is not a closed solid")
-    # A Mac's file system ignores case, so "Plate" and "plate" would be one STEP file there.
-    if len({name.casefold() for name in names}) != len(names):
-        raise Refused("two bodies have the same name, ignoring case")
+        output = output_name(name)
+        folded = output.casefold()
+        if folded in used:
+            raise Refused(f"two bodies map to the same output name {output!r}, ignoring case")
+        used.add(folded)
+        names[output] = name
     out = work / "out"
     out.mkdir(exist_ok=True)
-    exports = [{"command": "file.export", "params": {"path": str(out / f"{name}.step"), "bodies": [name]}}
-               for name in sorted(names)]
+    exports = [{"command": "file.export", "params": {"path": str(out / f"{output}.step"), "bodies": [name]}}
+               for output, name in sorted(names.items())]
     folder, copy = staged("run")
     if is_design:
         script = scratch / "export.json"
@@ -209,12 +220,22 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
         raise Refused(f"SolidCraft wrote no STEP file for {', '.join(missing)}")
 
 
+def materialize(binary: pathlib.Path, work: pathlib.Path) -> None:
+    pinned(binary)
+    overrides = json.loads((work / "parameters.json").read_text(encoding="utf-8"))
+    expressions = work / "expressions.json"
+    expressions.write_text(json.dumps(parameters(overrides)), encoding="utf-8")
+    engine(binary, work, work, "run", "--in", "design.json", "--params-file", str(expressions),
+           "--save", "editable.json")
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 3:
-        print("usage: solidcraft_worker.py <solidcraft-cli> <workdir>", file=sys.stderr)
+    if len(argv) != 3 and not (len(argv) == 4 and argv[3] == "--materialize"):
+        print("usage: solidcraft_worker.py <solidcraft-cli> <workdir> [--materialize]", file=sys.stderr)
         return 2
     try:
-        rebuild(pathlib.Path(argv[1]), pathlib.Path(argv[2]).resolve())
+        run = materialize if len(argv) == 4 else rebuild
+        run(pathlib.Path(argv[1]), pathlib.Path(argv[2]).resolve())
     except Refused as error:
         print(error, file=sys.stderr)
         return 1

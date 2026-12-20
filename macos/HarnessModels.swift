@@ -188,6 +188,36 @@ struct RevisionRecord: Identifiable, Sendable, Equatable {
     }
 }
 
+struct DesignSourceRecord: Sendable, Equatable {
+    let tree: String
+    let outputs: [String: String]
+    let materials: [String: String]
+    let parameters: [String: JSON]
+}
+
+enum DesignOutput {
+    static func name(for body: String) -> String {
+        let replaced = body.replacingOccurrences(of: "[^A-Za-z0-9_-]+", with: "_", options: .regularExpression)
+        if replaced == body, (1...64).contains(body.utf8.count) { return body }
+        let name = replaced.trimmingCharacters(in: CharacterSet(charactersIn: "_")).prefix(64)
+        return name.isEmpty ? "Body" : String(name)
+    }
+
+    static func summary(_ outputs: JSON?) -> String {
+        let names = (outputs?.object ?? [:]).keys.sorted().joined(separator: ", ")
+        return "Recorded outputs: \(names)."
+    }
+}
+
+struct DesignWorkspaceScope {
+    private var workspace: String?
+
+    mutating func changed(to next: String) -> Bool {
+        defer { workspace = next }
+        return workspace.map { $0 != next } ?? false
+    }
+}
+
 struct ArtifactRecord: Identifiable, Sendable, Equatable {
     let id: String
     let name: String
@@ -361,6 +391,7 @@ struct WorkspaceState: Sendable, Equatable {
     let seq: Int
     let parts: [PartRecord]
     let revisions: [String: RevisionRecord]
+    let designSources: [String: DesignSourceRecord]
     let artifacts: [String: ArtifactRecord]
     let evidence: [String: EvidenceRecord]
     let evidenceOrder: [String]
@@ -385,6 +416,22 @@ struct WorkspaceState: Sendable, Equatable {
     init(json: JSON) {
         seq = json["seq"]?.int ?? 0
         products = ProductsModel(json: json["products"] ?? .null)
+        let submissions = json["products"]?["designs"]?["submissions"]?.object ?? [:]
+        var sources: [String: DesignSourceRecord] = [:]
+        for (_, record) in submissions.sorted(by: {
+            let left = $0.value["at_ms"]?.double ?? 0, right = $1.value["at_ms"]?.double ?? 0
+            return left == right ? $0.key < $1.key : left < right
+        }) {
+            guard let tree = record["content"]?["tree"]?.string,
+                  let outputs = record["content"]?["outputs"]?.object else { continue }
+            let revisions = outputs.compactMapValues { $0["revision"]?.string }
+            let parts = outputs.compactMapValues { $0["part"]?.string }
+            let materials = revisions.compactMapValues { json["revisions"]?[$0]?["material"]?.string }
+            let parameters = record["content"]?["parameters"]?.object ?? [:]
+            let source = DesignSourceRecord(tree: tree, outputs: parts, materials: materials, parameters: parameters)
+            for id in revisions.values { sources[id] = source }
+        }
+        designSources = sources
         let sortedParts = (json["parts"]?.object ?? [:]).map { id, value in
             PartRecord(id: id, name: value["name"]?.string ?? id, revisions: value["revisions"]?.strings ?? [])
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -4377,7 +4424,7 @@ struct MaterialForcesRow: Sendable, Equatable, Identifiable {
 struct LaunchTarget: Sendable, Equatable {
     /// Every page the app has, named as in `-openRoute`. A page with a record takes its id after a slash.
     enum Page: String, Sendable, CaseIterable {
-        case overview, parts, part, products, product, quotes, shop, tools, tool, jobs, job, research, activity
+        case overview, parts, part, products, product, quotes, shop, tools, tool, jobs, job, design, research, activity
 
         /// True for the pages of one record, such as `job/<job id>`.
         var takesID: Bool { [.part, .product, .tool, .job].contains(self) }

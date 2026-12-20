@@ -149,14 +149,95 @@ struct HarnessSmokeTest {
         try cuttingModelRules()
         launchTargetRules()
         try setupFlow(app: app, root: root, fixtures: jobFixtures)
+        var designScope = DesignWorkspaceScope()
+        precondition(!designScope.changed(to: "workspace-a"))
+        precondition(!designScope.changed(to: "workspace-a"), "Reloading the same workspace keeps the design editor")
+        precondition(designScope.changed(to: "workspace-b"), "A different workspace clears the design editor")
+        precondition(designScope.changed(to: "workspace-a"), "Returning to a workspace starts a fresh editor")
+        try designFlow(app: app, root: root)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data and launch option smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option and design smoke tests.")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
         do { _ = try call() } catch HarnessError.refused(let summary, _, _) { return summary }
         preconditionFailure(expected)
+    }
+
+    static func designFlow(app: URL, root: URL) throws {
+        let resources = app.appendingPathComponent("Contents/Resources")
+        let editor = resources.appendingPathComponent("DesignEditor")
+        let build = try JSON.parse(Data(contentsOf: editor.appendingPathComponent("build.json")))
+        precondition(build["version"]?.string == "0.68.0-15d9c15905ce32c6")
+        let worker = resources.appendingPathComponent("DesignWorker")
+        let client = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                   root: root, tenant: "design-smoke", actor: "mario", shop: nil)
+        let script = root.appendingPathComponent("test-design-commands.json")
+        let design = root.appendingPathComponent("test-design.json")
+        let input = root.appendingPathComponent("test-design-input.json")
+        let body = "Body1 (2)"
+        let output = DesignOutput.name(for: body)
+        func runDesign(_ commands: String, startingAt source: String? = nil) throws -> String {
+            try commands.write(to: script, atomically: true, encoding: .utf8)
+            var args = ["run", script.path, "--save", design.path, "--quiet"]
+            if let source {
+                try source.write(to: input, atomically: true, encoding: .utf8)
+                args += ["--in", input.path]
+            }
+            let result = try Lsh.run(worker.appendingPathComponent("solidcraft-cli"),
+                                     args, in: root)
+            guard result.status == 0 else { throw HarnessError.message(result.stderr) }
+            return try String(contentsOf: design, encoding: .utf8)
+        }
+        func volume(_ reply: Reply) -> Decimal? {
+            reply.metadata["outputs"]?[output]?["measured"]?["volume_mm3"]?.string.flatMap { Decimal(string: $0) }
+        }
+        let text = try runDesign("""
+            {"commands":[{"command":"parameters.add","params":{"name":"base","expression":"10","unit":"mm"}},
+            {"command":"parameters.add","params":{"name":"wall","expression":"base","unit":"mm"}},
+            {"command":"solid.box","params":{"length":30,"width":"base * 2","height":"wall","body_name":"\(body)"}}]}
+            """)
+        let outputs = [output: "design-box"]
+        precondition(DesignOutput.name(for: "_Plate") == "_Plate")
+        precondition(output == "Body1_2")
+        precondition(DesignOutput.name(for: " é / ") == "Body")
+        precondition(DesignOutput.name(for: String(repeating: "A", count: 65)) == String(repeating: "A", count: 64))
+        let parameters: [String: JSON] = [
+            "wall": .object(["value": .string("20"), "unit": .string("mm"), "min": .string("5"), "max": .string("30")]),
+            "d1": .object(["value": .string("40"), "unit": .string("mm")])
+        ]
+        let first = try client.submitDesign(text, outputs: outputs, materials: [:], parameters: parameters, worker: worker)
+        precondition(volume(first) == 16_000, "The hub applies both the parameter and the feature dimension overrides")
+        precondition(DesignOutput.summary(first.metadata["outputs"]) == "Recorded outputs: Body1_2.")
+        let firstID = first.metadata["outputs"]?[output]?["revision"]?.string ?? ""
+        let state = try WorkspaceState(json: client.state())
+        guard let recipe = state.designSources[firstID] else {
+            throw HarnessError.message("The recorded revision has no design source.")
+        }
+        let opened = try client.designSource(recipe, worker: worker)
+        precondition(recipe.outputs == outputs, "Open must keep the original part mapping")
+        precondition(recipe.parameters == parameters, "Open must retain the recorded parameter overrides")
+        let renamed = try runDesign("""
+            {"commands":[{"command":"parameters.change","params":{"name":"base","new_name":"stock"}},
+            {"command":"parameters.change","params":{"name":"stock","expression":"12 mm"}}]}
+            """, startingAt: opened)
+        let second = try client.submitDesign(renamed, outputs: recipe.outputs, materials: [:], worker: worker)
+        precondition(volume(second) == 19_200, "Both overrides survive a dependency rename without a submission override")
+        let secondID = second.metadata["outputs"]?[output]?["revision"]?.string ?? ""
+        let revised = try WorkspaceState(json: client.state())
+        precondition(revised.revisions[secondID]?.parent == firstID && secondID != firstID)
+        let edited = try runDesign("""
+            {"commands":[{"command":"parameters.change","params":{"name":"wall","expression":"15 mm"}}]}
+            """, startingAt: renamed)
+        let third = try client.submitDesign(edited, outputs: recipe.outputs, materials: [:], worker: worker)
+        precondition(volume(third) == 14_400, "A new wall expression must supersede the recorded override")
+        let beforeRefusal = try WorkspaceState(json: client.state())
+        let refused = try refusal("A missing body must be refused") {
+            try client.submitDesign(text, outputs: ["Missing": "design-box"], materials: [:], worker: worker)
+        }
+        let afterRefusal = try WorkspaceState(json: client.state())
+        precondition(refused.contains("Missing") && afterRefusal.seq == beforeRefusal.seq)
     }
 
     /// What the forms accept before anything is sent to the hub.

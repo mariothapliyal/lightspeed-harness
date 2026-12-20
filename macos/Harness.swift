@@ -401,6 +401,66 @@ struct HarnessClient: Sendable {
         _ = try command(["create-part"], positionals: [part, name])
     }
 
+    func designSource(_ source: DesignSourceRecord, worker: URL) throws -> String {
+        let tree = try JSON.parse(artifactBytes(source.tree))
+        guard let entry = tree["entry"]?.string, let digest = tree["files"]?[entry]?.string else {
+            throw incomplete
+        }
+        let data = try artifactBytes(digest)
+        guard let format = (try? JSON.parse(data))?["format"]?.string, format.hasPrefix("solidcraft/"),
+              let text = String(data: data, encoding: .utf8) else {
+            throw HarnessError.message("This revision does not have an editable design saved as JSON.")
+        }
+        guard !source.parameters.isEmpty else { return text }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try data.write(to: directory.appendingPathComponent("design.json"))
+        try JSONEncoder().encode(source.parameters).write(to: directory.appendingPathComponent("parameters.json"))
+        let result = try Lsh.run(URL(fileURLWithPath: "/usr/bin/python3"),
+                                 [worker.appendingPathComponent("solidcraft_worker.py").path,
+                                  worker.appendingPathComponent("solidcraft-cli").path, directory.path, "--materialize"],
+                                 in: directory, timeoutSeconds: 130)
+        guard result.status == 0 else { throw HarnessError.message(result.stderr) }
+        return try String(contentsOf: directory.appendingPathComponent("editable.json"), encoding: .utf8)
+    }
+
+    private func artifactBytes(_ digest: String) throws -> Data {
+        let (json, status, _) = try execute(Lsh.arguments(["get-artifact"], positionals: [digest]))
+        guard status == 0 else { throw refusal(from: json, status: status) }
+        guard let text = json["bytes_base64"]?.string, let bytes = Data(base64Encoded: text) else {
+            throw incomplete
+        }
+        return bytes
+    }
+
+    func submitDesign(_ text: String, outputs: [String: String], materials: [String: String],
+                      parameters: [String: JSON] = [:], worker: URL) throws -> Reply {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        let entry = "design.json"
+        try Data(text.utf8).write(to: source.appendingPathComponent(entry))
+        let spec = directory.appendingPathComponent("submission.json")
+        try JSONEncoder().encode([
+            "entry": JSON.string(entry), "outputs": .object(outputs.mapValues(JSON.string)),
+            "materials": .object(materials.mapValues(JSON.string)), "parameters": .object(parameters)
+        ]).write(to: spec)
+        let declaration = directory.appendingPathComponent("worker.json")
+        try JSONSerialization.data(withJSONObject: [
+            "name": "solidcraft", "version": "0.68.0", "sandbox": "none", "timeout_seconds": 280,
+            "command": ["/usr/bin/python3", worker.appendingPathComponent("solidcraft_worker.py").path,
+                        worker.appendingPathComponent("solidcraft-cli").path]
+        ]).write(to: declaration)
+        return try command(["design", "submit"], [.value("source", source.path),
+                                                  .value("design-worker", declaration.path)],
+                           positionals: [spec.path])
+    }
+
     func addArtifact(_ file: URL, mediaType: String) throws -> String {
         let reply = try command(["add-artifact"], [.value("media-type", mediaType)], positionals: [file.path])
         guard let digest = reply.artifacts.first else { throw incomplete }

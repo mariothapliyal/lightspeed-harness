@@ -16,6 +16,7 @@ struct NavItem: Identifiable {
         NavItem(route: .shop, title: "Shop", icon: "gearshape.2"),
         NavItem(route: .tools, title: "Tools", icon: "wrench.and.screwdriver"),
         NavItem(route: .jobs, title: "Jobs", icon: "list.bullet.clipboard"),
+        NavItem(route: .design, title: "Design", icon: "pencil.and.ruler"),
         NavItem(route: .research, title: "Research", icon: "flask"),
         NavItem(route: .activity, title: "Log", icon: "list.bullet.rectangle")
     ]
@@ -36,7 +37,7 @@ struct TopTabsBar: View {
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
-        // Nine tabs do not fit beside the name and the tenant at the narrowest window,
+        // The tabs do not fit beside the name and the tenant at the narrowest window,
         // so the name goes first, then the tenant label, before any tab is cut short.
         ViewThatFits(in: .horizontal) {
             bar(brand: true, identity: true, spacing: 22)

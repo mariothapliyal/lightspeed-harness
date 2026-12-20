@@ -74,6 +74,7 @@ struct HarnessCommands: Commands {
             Button("Activity") { store.route = .activity }.keyboardShortcut("7")
             Button("Tools") { store.route = .tools }.keyboardShortcut("8")
             Button("Jobs") { store.route = .jobs }.keyboardShortcut("9")
+            Button("Design") { store.route = .design }
             Divider()
             Menu("Interface") {
                 ForEach(Array(InterfaceTheme.allCases.enumerated()), id: \.element) { index, theme in
@@ -181,6 +182,7 @@ struct RootView: View {
         case .tool(let id): ToolPage(assemblyID: id).id(id)
         case .jobs: JobsPage()
         case .job(let id): JobPage(jobID: id).id(id)
+        case .design: DesignPage()
         case .research: ResearchPage()
         case .activity: ActivityPage()
         }
@@ -218,6 +220,7 @@ struct Sidebar: View {
                     NavRow(icon: "gearshape.2", title: "Shop", route: .shop, badge: shopBadge)
                     NavRow(icon: "wrench.and.screwdriver", title: "Tools", route: .tools)
                     NavRow(icon: "list.bullet.clipboard", title: "Jobs", route: .jobs)
+                    NavRow(icon: "pencil.and.ruler", title: "Design", route: .design)
                     NavRow(icon: "flask", title: "Research", route: .research)
                     NavRow(icon: "list.bullet.rectangle", title: "Activity", route: .activity)
                 }
