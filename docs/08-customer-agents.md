@@ -1,7 +1,7 @@
 ---
 title: "Harness: customer agents"
 status: Current
-last_updated_utc: "2026-12-09"
+last_updated_utc: "2026-12-20"
 ---
 
 # Customer agents
@@ -37,36 +37,38 @@ The quoting engine has a customer-facing surface in `panacea/portal/`: an MCP se
 
 | Surface | For | Status |
 |---|---|---|
-| MCP server | MCP clients | Built: `lsh serve-mcp`, JSON-RPC over stdio, bound at launch to one tenant and actor |
-| HTTP API | Programs and agents without MCP | Built: `lsh serve-http`, `GET /v1/tools` and `POST /v1/tools/{name}`, with bearer credentials |
+| MCP server (stdio) | Local MCP clients and coding agents | Built: `lsh serve-mcp`, MCP `2025-06-18` JSON-RPC over stdio with `instructions`, `resources`, `prompts`, tool `annotations` and `structuredContent`, bound at launch to one tenant and actor |
+| HTTP API + MCP Streamable HTTP | Remote agents, MCP HTTP clients and programs | Built: `lsh serve-http`, serving REST (`GET /v1/tools`, `POST /v1/tools/{name}`), MCP Streamable HTTP (`POST /mcp`), and public unauthenticated discovery (`/.well-known/mcp.json`, `/.well-known/agent-card.json`, `/v1/discovery`, `/v1/openapi.json`, `/llms.txt`, `/v1/capabilities`, `/healthz`, `/readyz`) |
 | A2A | Agent-to-agent negotiation | Not built |
 | Web UI | People | Not built |
 
-The two built transports share one tool registry. A customer sees only the customer tools below. A Lightspeed staff credential also sees the product development tools ([step 11](19-product-development.md#built-so-far), [roles](12-security-tenancy-observability.md#roles-on-the-gateway)); a customer calling one gets the answer an unknown tool gets. Both were run in the workspace tests ([MCP](../crates/harness-gateway/tests/exit_proof.rs), [HTTP](../crates/harness-gateway/tests/http.rs) and [staff](../crates/harness-gateway/tests/product.rs)). HTTP takes a startup credentials file mapping each token to an identity, for example `{"<token>":{"tenant":"buyer","actor":"agent"}}`. A staff token adds `"role":"staff"`; any other role or key is refused at start-up. `lsh serve-mcp` serves a customer unless given `--staff`. A missing or unknown token returns HTTP 401; the token, not tool arguments, selects the tenant and actor. Tool request bodies larger than the `--max-body-bytes` startup limit (16 MiB by default) return HTTP 413. HTTP closes each connection after one request and returns HTTP 503 when all 16 worker slots are occupied. Reading the headers and body from the socket has a 10-second deadline; it does not limit processing after receipt. HTTP defaults to loopback and has no built-in TLS. Processes sharing a data directory serialize writes per tenant. Waiting for a tenant or shop event-log lock does not hold up unrelated tenants' HTTP requests; stalled disk I/O during a commit can still delay other writes in the same hub.
+The built transports share one `OnceLock`-cached tool registry (`crates/harness-gateway/src/registry.rs`). A customer sees only the 28 customer tools below. A Lightspeed staff credential also sees the product development tools ([step 11](19-product-development.md#built-so-far), [roles](12-security-tenancy-observability.md#roles-on-the-gateway)); a customer calling one gets the answer an unknown tool gets. Both were run in the workspace tests ([MCP](../crates/harness-gateway/tests/exit_proof.rs), [HTTP](../crates/harness-gateway/tests/http.rs), [live ordering](../crates/harness-gateway/tests/live_ordering.rs) and [staff](../crates/harness-gateway/tests/product.rs)). HTTP takes a startup credentials file mapping each token to an identity, for example `{"<token>":{"tenant":"buyer","actor":"agent"}}`. A staff token adds `"role":"staff"`; any other role or key is refused at start-up. `lsh serve-mcp` serves a customer unless given `--staff`. A missing or unknown token on authenticated routes returns HTTP 401; the token, not tool arguments, selects the tenant and actor. Tool request bodies larger than the `--max-body-bytes` startup limit (16 MiB by default) return HTTP 413. HTTP supports HTTP/1.1 keep-alive (up to 64 requests per connection when requested via `Connection: keep-alive`), configurable worker concurrency (`--max-workers`, default 64, returning HTTP 503 when saturated), optional per-token rate limiting (`--rate-limit-per-minute`, returning HTTP 429 with `Retry-After`), `--public-url` for reverse-proxy discovery URLs, `X-Request-Id` / `X-Response-Time-Ms` headers, and optional structured JSON stderr access logs (`--access-log`, never logging tokens). Reading headers and body has a 10-second deadline; HTTP defaults to loopback and terminates TLS at an external reverse proxy ([live ordering and agent conversion](24-live-ordering-and-agent-conversion.md)). Processes sharing a data directory serialize writes per tenant; dual-tenant operations (such as confirming an order into the shop production queue) acquire locks in canonical tenant-ID order to avoid deadlocks.
 
 ## What a customer agent can do
 
 | Capability | Commands | Notes |
 |---|---|---|
-| Discover | `capabilities.get` | Declared machine profiles, tools, travel and materials |
+| Discover | `capabilities.get`, `mandate.get` | Declared machine profiles, tools, travel, materials, lead-time schedule, active shop queue load, and the caller tenant's spending mandate |
 | Submit | `part.create`, `file.attach`, `revision.create`, `requirement.add` | Base64 uploads become artifacts; requirements carry sources and start unconfirmed |
 | Answer | `question.answer` | Answer an existing open question |
-| Understand | `geometry.inspect`, `geometry.summary`, `requirements.check`, `dfm.check` | Record or read inspection evidence and see findings |
+| Understand | `geometry.inspect`, `geometry.summary`, `requirements.check`, `dfm.check` | Record or read inspection evidence; `dfm.check` attaches structured 3D `remediation` coordinates and exact fixes to blocking findings |
 | Optimise | `option.propose`, `quote.compare` | Estimate changes for blockers and compare quotes line by line |
-| Quote | `quote.request`, `quote.get` | Price the checked revision and read the quote's status |
+| Quote | `quote.request`, `quote.get` | Price the checked revision (`standard` or `expedite` tier) with live queue-aware lead times and NZD ex-GST / incl-GST breakdown |
+| Order | `order.intent`, `order.confirm`, `order.cancel`, `order.get`, `order.list` | Idempotent ordering intent (also accepts HTTP `Idempotency-Key` header), mandate-governed confirmation, pre-production cancel, fulfillment milestones, tracking, and `updated_after_ms` change cursor |
+| Handoff | `handoff.request`, `handoff.list` | Structured, append-only escalation to shop staff (e.g. when manual order approval is required or an order is `on_hold`) |
 | Read | `part.list`, `part.get`, `artifact.get`, `requirement.list`, `question.list`, `quote.list` | Read-only views of the caller's tenant; `artifact.get` returns files up to 4 MiB inline |
 
-Requirement confirmation is not exposed by the gateway; a person can confirm a claim using the CLI. Order intent, order confirmation, order tracking and dedicated hand-over tools are not built.
+Requirement confirmation, spending mandate declarations (`lsh order declare-mandate`), production milestone updates (`lsh order advance`), shop queue reads (`lsh order queue`) and handoff resolution (`lsh order resolve-handoff`) are kept off the gateway and run only by authorised staff on the hub.
 
 ## What a customer agent can never do
 
 - See another tenant's data.
-- Reach CAM, release or device commands.
-- Change a machine profile, price rule or policy.
+- Reach CAM, release or device commands (or receive raw G-code on order tracking).
+- Change a machine profile, price rule, spending mandate or policy.
 - Accept a finding on our behalf.
 - Commit to an order without a confirmation step tied to an authorised person or a pre-agreed mandate.
 
-The phase 2 gateway binds the caller's tenant and actor and does not expose shop declaration, CAM, release or device commands. The hub also refuses shop declarations from customers or from outside the configured shop tenant.
+The gateway binds the caller's tenant and actor and does not expose shop declaration, mandate declaration, fulfillment advancement, CAM, release or device commands. The hub also refuses shop declarations from customers or from outside the configured shop tenant.
 
 ## Phase 2 shop data and quotes
 
@@ -75,17 +77,18 @@ Staff in the shop tenant declare JSON with `lsh declare-machine-profile` and `ls
 | Declaration | Fields |
 |---|---|
 | Machine profile | `name`, X/Y/Z `travel_mm`, `materials`, and `tools`, each with `diameter_mm` and `reach_mm` |
-| Price book | `materials` keyed by name (each with `density_kg_m3`, `price_per_kg_cents` and `removal_rate_mm3_min`); `machine_rate_cents_per_hour` keyed by profile name; `setup_cents` per job; `per_hole_minutes`; `stock_allowance_mm_per_side`; `gst_basis_points`; `validity_days` |
+| Price book | `materials` keyed by name (each with `density_kg_m3`, `price_per_kg_cents` and `removal_rate_mm3_min`); `machine_rate_cents_per_hour` keyed by profile name; `setup_cents` per job; `per_hole_minutes`; `stock_allowance_mm_per_side`; `gst_basis_points`; `validity_days`; optional `lead_time` schedule (`handling_business_days`, `available_hours_per_business_day`, `default_material_lead_days`, `material_lead_days`, `queue_buffer_business_days`, optional `expedite` option) |
 
-DFM requires a passing inspection of the feature-bearing model, not just an STL mesh. It checks the inspected X/Y/Z bounding box plus twice the stock allowance on each axis against travel, the revision material against the profile, and each detected hole against tool diameter and reach. Adjacent coaxial faces of the same diameter count as one bore. Blind holes and stepped coaxial bores need full reach; other through holes assume access from both ends and use half their depth. Without a price book, travel is checked against the bare bounding box. The report identifies blocking features and the profiles that pass; it does not verify workholding or toolpaths. The evidence is tied to the inspection and shop declaration hashes. Options can estimate cost and time from hypothetical changes, but do not edit CAD or guarantee feasibility.
+DFM requires a passing inspection of the feature-bearing model, not just an STL mesh. It checks the inspected X/Y/Z bounding box plus twice the stock allowance on each axis against travel, the revision material against the profile, and each detected hole against tool diameter and reach. Adjacent coaxial faces of the same diameter count as one bore. Blind holes and stepped coaxial bores need full reach; other through holes assume access from both ends and use half their depth. Without a price book, travel is checked against the bare bounding box. Each blocking finding carries both plain-text guidance and a structured `remediation` payload (`axis_origin_mm`, `axis_direction`, `through`, `measured_mm`, `limit_mm`, and concrete `fixes` such as `widen_hole`, `shorten_hole`, `convert_to_through_hole`, `shrink_axis`, or `change_material`) so agents can self-heal CAD geometry without human hand-holding. The report identifies blocking features and the profiles that pass; it does not verify workholding or toolpaths. The evidence is tied to the inspection and shop declaration hashes. Options can estimate cost and time from hypothetical changes, but do not edit CAD or guarantee feasibility.
 
-A quote requires the part's latest revision, current passing requirements and DFM checks, no open questions, and a positive quantity consistent with any confirmed quantity requirement. The hub excludes capable profiles without hourly rates and uses the lowest total ex GST among the rest. A machine-switch option estimates the price on the named profile, if it has a rate. Pricing uses integer NZD cents:
+A quote requires the part's latest revision, a current passing DFM check, no open questions, a positive quantity consistent with any confirmed quantity requirement, and—whenever the part has recorded requirements—a current passing requirements check. When a self-serve CAD submission declares zero extra requirements, the quote records an explicit assumption that standard shop tolerances apply. The hub excludes capable profiles without hourly rates and uses the lowest total ex GST among the rest. A machine-switch option estimates the price on the named profile, if it has a rate. Pricing uses integer NZD cents:
 
 - **Stock volume** is the product of the three bounding-box dimensions with twice the declared allowance added to each. **Material per part** is stock volume in m³ × density in kg/m³ × cents/kg.
 - **Machining minutes per part** = (stock volume − measured part volume) in mm³ ÷ removal rate + hole count × per-hole minutes. **Machining per part** is those minutes × cents/hour ÷ 60.
-- **Total ex GST** = setup + quantity × (rounded material per part + rounded machining per part). The breakdown shows ex GST first, then GST and incl GST. GST is rounded on the job total at the declared basis-point rate and allocated across the charged lines.
+- **Total ex GST** = setup + quantity × (rounded material per part + rounded machining per part), multiplied by the expedite multiplier when `service_tier: "expedite"` is requested. The breakdown shows ex GST first, then GST and incl GST. GST is rounded on the job total at the declared basis-point rate and allocated across the charged lines.
+- **Lead time** (when `lead_time` is declared on the price book) combines handling business days, per-material stock lead days, live committed shop backlog for the selected profile plus the quoted job's spindle hours divided by `available_hours_per_business_day`, and queue buffer days (with optional expedite queue bypass), advancing over UTC weekdays in O(1) arithmetic.
 
-The quote stores assumptions, creation and expiry times, and the hashes of the revision, selected machine profile, price book and DFM evidence. The expiry time is the creation time plus the declared validity days. A quote is **void** if a newer revision exists or its shop, selected profile or price-book binding no longer matches. Otherwise, it is **expired** at or after the recorded expiry time and **valid** before that time.
+The quote stores assumptions, creation and expiry times, lead-time estimate, and the hashes of the revision, selected machine profile, price book and DFM evidence. The expiry time is the creation time plus the declared validity days. A quote is **void** if a newer revision exists or its shop, selected profile or price-book binding no longer matches. Otherwise, it is **expired** at or after the recorded expiry time and **valid** before that time.
 
 ## Design rules
 
@@ -101,11 +104,11 @@ The quote stores assumptions, creation and expiry times, and the hashes of the r
 
 ## Identity and consent
 
-Phase 2 uses bound tenant/actor identities for MCP and static bearer-token mappings for HTTP. Delegated identities, expiring credentials and spending mandates are not built. The design for a later phase is:
+The gateway uses bound tenant/actor identities for MCP stdio and static bearer-token mappings for HTTP. Spending mandates are built ([live ordering and agent conversion](24-live-ordering-and-agent-conversion.md#spending-mandates-and-order-lifecycle)):
 
-- Each agent acts for a named customer account, with scoped, expiring credentials.
-- Spending needs a mandate: either a person confirms each order, or the account sets limits in advance (value, quantity, material).
-- Every action records which agent, for which account, under which mandate.
+- Every new tenant defaults to manual confirmation (`$0` autonomous limit). An agent can still quote and record `order.intent`, then escalate via `handoff.request` for a person to run `lsh order confirm`.
+- Staff can declare a tenant's `OrderMandate` (`lsh order declare-mandate`) bounding value ex GST, quantity, allowed materials, allowed actors, minimum evidence level and expiry. Within that mandate, `order.confirm` commits autonomously and records the mandate hash and actor.
+- Expiring / delegated OAuth credentials are not built yet; tokens in the credentials file do not expire.
 
 Delegated customer identity has not been built or tested in the Quoting-engine.
 

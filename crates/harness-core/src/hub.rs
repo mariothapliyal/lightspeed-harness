@@ -28,12 +28,13 @@ use crate::job::editor::StoredVersion;
 use crate::job::{CamEngine, JobCommand};
 use crate::ledger::{LedgerCommand, LedgerEvent, RunMeasureEvents};
 use crate::lots::UnitCommand;
+use crate::order::OrderCommand;
 use crate::product::{ProductCommand, ProductEvent};
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::research::ResearchCommand;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
-use crate::shop::{MachineProfile, PriceBook};
+use crate::shop::{MachineProfile, PriceBook, ServiceTier};
 use crate::sourcing::{Env, SourcingCommand};
 use crate::state::{TenantState, MAX_STATEMENT_LEN};
 use crate::study::StudyCommand;
@@ -48,6 +49,7 @@ mod job_editor;
 mod job_export;
 mod job_record_commands;
 mod job_setup;
+mod order_commands;
 mod shop_commands;
 
 /// The media type the hub stores STEP geometry under.
@@ -185,6 +187,8 @@ pub enum Command {
     RequestQuote {
         revision: Digest,
         quantity: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier: Option<ServiceTier>,
     },
     GetQuote {
         quote: Digest,
@@ -198,6 +202,8 @@ pub enum Command {
     Tooling(ToolingCommand),
     /// A command of machining jobs.
     Job(JobCommand),
+    /// A command of customer ordering, mandates, fulfillment, shop queue or handoffs.
+    Order(OrderCommand),
 }
 
 macro_rules! command_kinds {
@@ -207,6 +213,7 @@ macro_rules! command_kinds {
             match self {
                 Self::Tooling(command) => command.kind(),
                 Self::Job(command) => command.kind(),
+                Self::Order(command) => command.kind(),
                 $($variant => $name,)+
             }
         }
@@ -218,6 +225,7 @@ macro_rules! command_kinds {
                 $($name)|+
             ) || crate::tooling::COMMAND_KINDS.contains(&name)
                 || crate::job::COMMAND_KINDS.contains(&name)
+                || crate::order::COMMAND_KINDS.contains(&name)
         }
 
         #[cfg(test)]
@@ -398,7 +406,7 @@ impl Command {
                                 | SourcingCommand::RollUp { .. }
                         )
                 )
-        )
+        ) || matches!(self, Self::Order(command) if command.is_read_only())
     }
 
     fn reads_shop(&self) -> bool {
@@ -414,6 +422,7 @@ impl Command {
             )
             || matches!(self, Self::Product(command) if command.reads_quotes())
             || matches!(self, Self::Job(command) if command.reads_shop())
+            || matches!(self, Self::Order(command) if command.reads_shop())
     }
 }
 
@@ -448,6 +457,7 @@ mod tests {
             .iter()
             .chain(crate::tooling::COMMAND_KINDS)
             .chain(crate::job::COMMAND_KINDS)
+            .chain(crate::order::COMMAND_KINDS)
         {
             assert!(Command::is_known_kind(kind));
             assert!(seen.insert(kind), "duplicate command kind {kind}");
@@ -992,6 +1002,7 @@ impl Hub {
                 };
                 self.job_export(context, cam, result, via_gateway)
             }
+            Command::Order(command) => self.run_order_command(context, command, via_gateway),
             command => self.run_planned(context, command, via_gateway),
         }
     }
@@ -1079,6 +1090,7 @@ impl Hub {
                 let current = self.loaded(&mut cached, shop)?;
                 current.price_book != shop_snapshot.price_book
                     || current.machine_profiles != shop_snapshot.machine_profiles
+                    || current.orders.shop_queue != shop_snapshot.orders.shop_queue
             };
             if shop_changed {
                 continue;
@@ -1617,14 +1629,27 @@ impl Hub {
             Command::ProposeOptions { revision } => {
                 self.plan_options(context, state, shop, revision)?
             }
-            Command::RequestQuote { revision, quantity } => {
-                self.plan_quote(context, state, shop, revision, quantity, now_ms)?
-            }
+            Command::RequestQuote {
+                revision,
+                quantity,
+                service_tier,
+            } => self.plan_quote(
+                context,
+                state,
+                shop,
+                revision,
+                quantity,
+                service_tier,
+                now_ms,
+            )?,
             Command::GetQuote { quote } => self.plan_get_quote(state, shop, &quote, now_ms)?,
             Command::CompareQuotes { a, b } => {
                 self.plan_compare_quotes(state, shop, &a, &b, now_ms)?
             }
             Command::GetCapabilities => self.plan_capabilities(shop)?,
+            Command::Order(command) => {
+                self.plan_order(context, state, shop, command, now_ms, via_gateway)?
+            }
             Command::Job(command) => {
                 if context.role != Role::Staff {
                     return Ok(Plan::new(job_commands::staff_only()));

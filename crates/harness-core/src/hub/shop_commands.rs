@@ -14,15 +14,15 @@ use crate::requirement::RequirementKind;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::shop::{
-    price, profile_check, required_reach, DfmFinding, DfmIssue, DfmReport, MachineProfile,
-    PartShape, PriceBook, PriceBreakdown, PriceDelta, ProfileCheck, QuoteContent, DAY_MS,
-    DFM_CHECK,
+    estimate_lead_time, price, price_with_tier, profile_check, required_reach, DfmFinding,
+    DfmIssue, DfmReport, MachineProfile, PartShape, PriceBook, PriceBreakdown, PriceDelta,
+    ProfileCheck, QuoteContent, ServiceTier, DAY_MS, DFM_CHECK,
 };
 use crate::state::TenantState;
 
 type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 type Profiles = BTreeMap<String, MachineProfile>;
-const WORKER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+merged-bore-reach");
+const WORKER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+merged-bore-reach+remediation");
 
 fn refused(summary: impl Into<String>, hint: &str) -> Plan {
     Plan::new(ToolResult::refusal(summary, hint))
@@ -200,17 +200,30 @@ impl Hub {
         };
         let profiles = self.profiles(tenant, state)?;
         let materials: BTreeSet<_> = profiles.values().flat_map(|p| &p.materials).collect();
-        Ok(Plan::new(
-            ToolResult::success(format!(
-                "The shop has {} declared machine profiles.",
-                profiles.len()
-            ))
-            .meta(
-                "profiles",
-                serde_json::to_value(profiles.values().collect::<Vec<_>>())?,
-            )
-            .meta("materials", serde_json::to_value(materials)?),
+        let lead_time_schedule = state
+            .price_book
+            .as_ref()
+            .map(|digest| self.price_book(tenant, digest))
+            .transpose()?
+            .and_then(|book| book.lead_time);
+        let active_queue = state.orders.active_queue_by_profile();
+        let mut result = ToolResult::success(format!(
+            "The shop has {} declared machine profiles.",
+            profiles.len()
         ))
+        .meta(
+            "profiles",
+            serde_json::to_value(profiles.values().collect::<Vec<_>>())?,
+        )
+        .meta("materials", serde_json::to_value(materials)?)
+        .meta(
+            "active_queue_micro_minutes_by_profile",
+            serde_json::to_value(&active_queue)?,
+        );
+        if let Some(schedule) = lead_time_schedule {
+            result = result.meta("lead_time_schedule", serde_json::to_value(schedule)?);
+        }
+        Ok(Plan::new(result))
     }
 
     fn inspection<'a>(
@@ -354,7 +367,11 @@ impl Hub {
         .meta("capable_profiles", serde_json::to_value(capable)?)
         .meta("report", serde_json::to_value(report)?);
         result.findings = findings;
-        if !passed {
+        if passed {
+            result = result.next(
+                "Run request_quote to obtain a binding NZD price and lead time for this revision.",
+            );
+        } else {
             result = result
                 .next("Run propose_options to evaluate changes before creating a new revision.");
         }
@@ -396,6 +413,7 @@ impl Hub {
         Ok(Some((evidence, report)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_quote(
         &self,
         context: &Context,
@@ -403,6 +421,7 @@ impl Hub {
         shop: ShopRef<'_>,
         revision: Digest,
         quantity: Option<u32>,
+        service_tier: Option<ServiceTier>,
         now_ms: u64,
     ) -> Result<Plan> {
         let Some((tenant, shop)) = shop else {
@@ -427,19 +446,22 @@ impl Hub {
         let Some(inspection) = self.inspection(state, &revision) else {
             return Ok(inspection_required());
         };
-        let current_requirements = state
-            .latest_check(&revision, REQUIREMENTS_CHECK)
-            .filter(|evidence| evidence.passed)
-            .map(EvidenceContent::id)
-            .transpose()?;
-        let requirements = self.plan_requirements(context, state, revision.clone())?;
-        if current_requirements
-            .is_none_or(|id| requirements.result.metadata.get("evidence") != Some(&json!(id)))
-        {
-            return Ok(refused(
-                "The revision has no current passing requirements check.",
-                "Confirm the requirements and run check_requirements for the current revision.",
-            ));
+        let has_requirements = state.requirements_of(&content.part).next().is_some();
+        if has_requirements {
+            let current_requirements = state
+                .latest_check(&revision, REQUIREMENTS_CHECK)
+                .filter(|evidence| evidence.passed)
+                .map(EvidenceContent::id)
+                .transpose()?;
+            let requirements = self.plan_requirements(context, state, revision.clone())?;
+            if current_requirements
+                .is_none_or(|id| requirements.result.metadata.get("evidence") != Some(&json!(id)))
+            {
+                return Ok(refused(
+                    "The revision has no current passing requirements check.",
+                    "Confirm the requirements and run check_requirements for the current revision.",
+                ));
+            }
         }
         let Some(price_book) = &shop.price_book else {
             return Ok(price_book_required());
@@ -468,6 +490,19 @@ impl Hub {
             .ok_or_else(|| Error::invalid("revision", "it does not declare a material"))?;
         let shape = self.inspected_shape(context, inspection)?;
         let book = self.price_book(tenant, price_book)?;
+        let tier = service_tier.unwrap_or(ServiceTier::Standard);
+        if tier == ServiceTier::Expedite
+            && book
+                .lead_time
+                .as_ref()
+                .and_then(|l| l.expedite.as_ref())
+                .is_none()
+        {
+            return Ok(refused(
+                "Expedite service tier is not declared in the shop price book.",
+                "Request a standard quote or ask shop staff to declare an expedite tier.",
+            ));
+        }
         let mut best = None;
         let mut excluded = Vec::new();
         for (name, check) in report.profiles.iter().filter(|(_, check)| check.capable) {
@@ -477,7 +512,7 @@ impl Hub {
                 ));
                 continue;
             }
-            let priced = price(&shape, material, name, &book, qty)?;
+            let priced = price_with_tier(&shape, material, name, &book, qty, tier)?;
             if best
                 .as_ref()
                 .is_none_or(|(_, _, old): &(_, _, PriceBreakdown)| {
@@ -499,12 +534,45 @@ impl Hub {
         let expires_at_ms = created_at_ms
             .checked_add(u64::from(book.validity_days) * DAY_MS)
             .ok_or_else(|| Error::invalid("quote", "expiry time is out of range"))?;
+        let lead_time = book
+            .lead_time
+            .as_ref()
+            .map(|schedule| {
+                let queue_micro = shop.orders.active_queue_micro_minutes(profile_name);
+                estimate_lead_time(
+                    schedule,
+                    material,
+                    queue_micro,
+                    price.machining_micro_minutes_per_part,
+                    qty,
+                    tier,
+                    created_at_ms,
+                )
+            })
+            .transpose()?;
         let mut assumptions = report.assumptions;
         assumptions.extend(excluded);
+        if !has_requirements {
+            assumptions.push(
+                "Standard shop tolerances assumed: no explicit drawing tolerances, threads or surface-finish requirements were declared on this part."
+                    .to_owned(),
+            );
+        }
         assumptions.extend([
             format!("Material: {material}. Uses the declared density, removal rate and time per hole; no toolpath has been generated."),
             "Material and machining are rounded to cents per part. Setup, material and machining are the only charged lines; GST is rounded on the job total.".to_owned(),
         ]);
+        if let Some(lt) = &lead_time {
+            assumptions.push(format!(
+                "Lead time ({} tier): {} business day(s) including {} handling, {} material, {} production (live queue + job machining), {} buffer; UTC weekdays.",
+                lt.service_tier.as_str(),
+                lt.total_business_days,
+                lt.handling_business_days,
+                lt.material_lead_days,
+                lt.production_business_days,
+                lt.queue_buffer_business_days,
+            ));
+        }
         let content = QuoteContent {
             revision,
             shop: tenant.clone(),
@@ -517,6 +585,7 @@ impl Hub {
             assumptions,
             open_questions: Vec::new(),
             price,
+            lead_time,
         };
         let quote = content.id()?;
         let result = quote_result(&quote, &content, "valid")?;
@@ -666,13 +735,26 @@ pub(super) fn quote_status(
 
 fn quote_result(quote: &Digest, content: &QuoteContent, status: &str) -> Result<ToolResult> {
     let total = content.price.total;
-    Ok(ToolResult::success(format!(
-        "Quote {quote} is {status}: {} NZD cents ex GST, {} cents GST, {} cents incl GST.",
+    let lead_suffix = content.lead_time.as_ref().map_or_else(String::new, |lt| {
+        format!(
+            " Lead time ({}): {} business day(s).",
+            lt.service_tier.as_str(),
+            lt.total_business_days
+        )
+    });
+    let mut result = ToolResult::success(format!(
+        "Quote {quote} is {status}: {} NZD cents ex GST, {} cents GST, {} cents incl GST.{lead_suffix}",
         total.ex_gst_cents, total.gst_cents, total.incl_gst_cents,
     ))
     .meta("quote", quote.as_str())
     .meta("status", status)
-    .meta("record", serde_json::to_value(content)?))
+    .meta("record", serde_json::to_value(content)?);
+    if status == "valid" {
+        result = result.next(
+            "Run order.intent with a unique idempotency key to accept this quote, or compare_quotes to compare alternatives.",
+        );
+    }
+    Ok(result)
 }
 
 #[derive(Serialize)]
@@ -1070,6 +1152,7 @@ mod option_tests {
             stock_allowance_mm_per_side: 0.0,
             gst_basis_points: 0,
             validity_days: 1,
+            lead_time: None,
         };
         let profiles = BTreeMap::from([("mill".to_owned(), profile)]);
         let options = Options {
@@ -1171,6 +1254,7 @@ mod option_tests {
             stock_allowance_mm_per_side: 0.0,
             gst_basis_points: 0,
             validity_days: 1,
+            lead_time: None,
         };
         let profiles = BTreeMap::from([(name.to_owned(), profile)]);
         let options = Options {

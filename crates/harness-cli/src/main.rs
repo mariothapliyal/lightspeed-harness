@@ -2,6 +2,7 @@
 
 mod job;
 mod job_check;
+mod order;
 mod run_ledger;
 mod tooling;
 mod worker;
@@ -31,6 +32,7 @@ use harness_core::requirement::{
 };
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
+use harness_core::shop::ServiceTier;
 use harness_core::sourcing::SourcingCommand;
 use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
@@ -38,7 +40,9 @@ use harness_core::{
     ActorId, BuildId, CatalogueId, Command, Context, DesignClassId, Digest, Error, ExperimentId,
     Hub, Length, LengthUnit, PartId, PracticeId, ProductId, Role, StudyId, TenantId,
 };
-use harness_gateway::http::{Credentials, HttpServer, DEFAULT_MAX_BODY_BYTES};
+use harness_gateway::http::{
+    Credentials, HttpConfig, HttpServer, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_WORKERS,
+};
 use harness_gateway::{mcp, Identity};
 use harness_geometry::LocalGeometryWorker;
 
@@ -236,18 +240,24 @@ enum Action {
         revision: String,
         #[arg(long)]
         quantity: Option<u32>,
+        /// standard or expedite.
+        #[arg(long)]
+        service_tier: Option<String>,
     },
     /// Read a quote, including whether it is valid, expired, or void.
     GetQuote { quote: String },
     /// Compare two recorded quotes and show price and quantity deltas.
     CompareQuotes { a: String, b: String },
+    /// Manage customer orders, spending mandates, fulfillment, shop queue and handoffs.
+    #[command(subcommand)]
+    Order(order::Action),
     /// Serve MCP tools over stdio for the configured tenant and actor, as a customer.
     ServeMcp {
         /// Serve as Lightspeed staff, which adds the product development tools.
         #[arg(long)]
         staff: bool,
     },
-    /// Serve tools over HTTP; keep it on loopback or behind a TLS proxy.
+    /// Serve tools and MCP Streamable HTTP over HTTP; keep it on loopback or behind a TLS proxy.
     ServeHttp {
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
@@ -257,6 +267,18 @@ enum Action {
         /// Maximum HTTP request body size, in bytes.
         #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
         max_body_bytes: u64,
+        /// Maximum concurrent HTTP worker threads.
+        #[arg(long, default_value_t = DEFAULT_MAX_WORKERS)]
+        max_workers: usize,
+        /// Optional per-token rate limit (requests per minute; omit for unlimited).
+        #[arg(long)]
+        rate_limit_per_minute: Option<u32>,
+        /// Public base URL (e.g. https://api.lightspeed.nz) advertised in discovery manifests and OpenAPI.
+        #[arg(long, env = "LSH_PUBLIC_URL")]
+        public_url: Option<String>,
+        /// Emit structured JSON access logs (without tokens) to stderr.
+        #[arg(long)]
+        access_log: bool,
     },
     /// Show the tenant's current state.
     State,
@@ -2078,9 +2100,24 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::ProposeOptions { revision } => Command::ProposeOptions {
             revision: Digest::parse(&revision)?,
         },
-        Action::RequestQuote { revision, quantity } => Command::RequestQuote {
+        Action::RequestQuote {
+            revision,
+            quantity,
+            service_tier,
+        } => Command::RequestQuote {
             revision: Digest::parse(&revision)?,
             quantity,
+            service_tier: service_tier
+                .as_deref()
+                .map(|tier| match tier {
+                    "standard" => Ok(ServiceTier::Standard),
+                    "expedite" => Ok(ServiceTier::Expedite),
+                    _ => Err(Error::invalid(
+                        "service tier",
+                        "expected 'standard' or 'expedite'",
+                    )),
+                })
+                .transpose()?,
         },
         Action::GetQuote { quote } => Command::GetQuote {
             quote: Digest::parse(&quote)?,
@@ -2089,6 +2126,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             a: Digest::parse(&a)?,
             b: Digest::parse(&b)?,
         },
+        Action::Order(action) => return order::request(action),
         Action::ServeMcp { .. } | Action::ServeHttp { .. } => {
             return Err(Error::invalid(
                 "command",
@@ -2330,6 +2368,10 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         bind,
         credentials,
         max_body_bytes,
+        max_workers,
+        rate_limit_per_minute,
+        public_url,
+        access_log,
     } = &cli.action
     {
         let raw = read_bounded("credentials", credentials, MAX_CONFIG_BYTES)?;
@@ -2339,7 +2381,14 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         let tenants = credentials.tenant_count();
         check_shared_design_worker(tenants, unsandboxed_design)?;
         check_shared_assembly_worker(tenants, unsandboxed_assembly)?;
-        let server = HttpServer::bind_with_body_limit(bind, &hub, credentials, *max_body_bytes)?;
+        let config = HttpConfig {
+            max_body_bytes: *max_body_bytes,
+            max_workers: *max_workers,
+            rate_limit_per_minute: *rate_limit_per_minute,
+            public_url: public_url.clone(),
+            access_log: *access_log,
+        };
+        let server = HttpServer::bind_with_config(bind, &hub, credentials, config)?;
         let address = server.local_addr()?;
         let _ = writeln!(io::stderr().lock(), "Listening on http://{address}");
         server.serve()?;

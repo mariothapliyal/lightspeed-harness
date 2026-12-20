@@ -17,6 +17,7 @@ use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId, RunId, StepId, TenantId};
 use crate::job::JobEvent;
 use crate::ledger::LedgerEvent;
+use crate::order::OrderEvent;
 use crate::product::ProductEvent;
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchEvent;
@@ -97,6 +98,10 @@ pub enum EventKind {
     /// A record of a machining job.
     Job {
         record: JobEvent,
+    },
+    /// A record of customer ordering, mandates, fulfillment, shop queue or handoffs.
+    Order {
+        record: OrderEvent,
     },
 }
 

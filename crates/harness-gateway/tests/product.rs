@@ -52,6 +52,10 @@ const NEVER_TOOLS: &[&str] = &[
     "declare_machine_profile",
     "declare_price_book",
     "confirm_requirement",
+    "order.declare_mandate",
+    "order.advance",
+    "order.queue",
+    "handoff.resolve",
 ];
 
 const STAFF_TOOLS: &[&str] = &[

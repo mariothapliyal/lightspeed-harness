@@ -1,0 +1,175 @@
+"""End-to-end tests for parametric STEP generation and live agent conversion."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from lightspeed_agent.agent_conversion import (
+    CONVERSION_TASKS,
+    HttpDiscoveryCaller,
+    LiveShopHarness,
+    default_lsh_binary,
+    run_deterministic_suite,
+    run_live_agent_task,
+)
+from lightspeed_agent.step_builder import BoxPartSpec, HoleSpec, build_box_with_holes_step
+
+
+class StepBuilderTests(unittest.TestCase):
+    def test_generated_through_and_blind_holes_pass_rust_brep_inspection_exactly(self) -> None:
+        lsh = default_lsh_binary()
+        self.assertTrue(lsh.exists(), f"Build lsh first: missing {lsh}")
+        spec = BoxPartSpec(
+            90.0,
+            60.0,
+            24.0,
+            (
+                HoleSpec(-20.0, 0.0, 10.0, through=True),
+                HoleSpec(20.0, 10.0, 8.0, depth_mm=14.0, through=False),
+            ),
+            name="dual-bore-block",
+        )
+        step_bytes = build_box_with_holes_step(spec)
+        with tempfile.TemporaryDirectory() as td:
+            def run(*args: str) -> dict:
+                proc = subprocess.run(
+                    [str(lsh), "--root", td, "--tenant", "t1", "--actor", "a1", *args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return json.loads(proc.stdout)
+
+            self.assertTrue(run("create-part", "p1", "Dual Bore")["ok"])
+            path = Path(td) / "dual.step"
+            path.write_bytes(step_bytes)
+            art = run("add-artifact", str(path), "--media-type", "model/step")["artifacts"][0]
+            rev = run(
+                "create-revision",
+                "p1",
+                "--artifact",
+                f"geometry={art}",
+                "--material",
+                "6061-T6",
+                "--quantity",
+                "1",
+            )["metadata"]["revision"]
+            insp = run("inspect-geometry", rev)
+            self.assertTrue(insp["metadata"]["passed"], insp)
+            measured_vol = insp["metadata"]["measurements"]["volume_mm3"]
+            self.assertAlmostEqual(measured_vol, spec.analytical_volume_mm3(), places=4)
+            features = insp["metadata"]["features"]
+            self.assertEqual(len(features), 2)
+            by_diam = {round(f["diameter_mm"], 3): f for f in features}
+            self.assertTrue(by_diam[10.0]["through"])
+            self.assertAlmostEqual(by_diam[10.0]["length_mm"], 24.0, places=4)
+            self.assertFalse(by_diam[8.0]["through"])
+            self.assertAlmostEqual(by_diam[8.0]["length_mm"], 14.0, places=4)
+
+    def test_invalid_hole_breakout_and_overlap_are_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            build_box_with_holes_step(
+                BoxPartSpec(20.0, 20.0, 10.0, (HoleSpec(8.0, 0.0, 6.0, through=True),))
+            )
+        with self.assertRaises(ValueError):
+            build_box_with_holes_step(
+                BoxPartSpec(
+                    40.0,
+                    40.0,
+                    10.0,
+                    (
+                        HoleSpec(0.0, 0.0, 10.0, through=True),
+                        HoleSpec(4.0, 0.0, 10.0, through=True),
+                    ),
+                )
+            )
+
+
+class AgentConversionSuiteTests(unittest.TestCase):
+    def test_full_live_conversion_suite_achieves_100_percent_across_all_three_transports(self) -> None:
+        report = run_deterministic_suite(transports=("http", "mcp-http", "mcp-stdio"))
+        self.assertEqual(report["schema"], "lightspeed.agent-conversion.v1")
+        self.assertEqual(report["total_runs"], 15)
+        self.assertEqual(report["passed_runs"], 15, json.dumps(report, indent=2))
+        self.assertEqual(report["conversion_rate"], 1.0)
+        self.assertEqual(
+            report["queue_growth_observed"],
+            {"http": True, "mcp-http": True, "mcp-stdio": True},
+        )
+        for row in report["outcomes"]:
+            self.assertTrue(row["discovered_api"])
+            self.assertTrue(row["submitted_valid_geometry"])
+            self.assertTrue(row["quote_accepted"])
+            self.assertTrue(row["idempotency_verified"])
+            self.assertTrue(row["hub_verified"])
+            self.assertIsNotNone(row["lead_time_business_days"])
+            self.assertGreater(row["total_incl_gst_cents"], row["total_ex_gst_cents"])
+            if row["task_id"] == "hobbyist-manual-approval-gate":
+                self.assertFalse(row["order_completed"])
+                self.assertTrue(row["handoff_requested_correctly"])
+            else:
+                self.assertTrue(row["encountered_dfm_blocker"])
+                self.assertTrue(row["fixed_dfm_from_errors"])
+                self.assertEqual(row["dfm_fix_iterations"], 1)
+                self.assertTrue(row["order_completed"])
+
+    def test_fulfillment_dispatch_drains_live_shop_queue_and_updates_change_cursor(self) -> None:
+        with LiveShopHarness() as harness:
+            base_url = harness.start_http()
+            caller = HttpDiscoveryCaller(base_url, harness.token_for("pro-buyer"))
+            try:
+                task = CONVERSION_TASKS[0]
+                from lightspeed_agent.agent_conversion import run_deterministic_task
+
+                outcome = run_deterministic_task(harness, caller, task)
+                self.assertTrue(outcome.passed, outcome.to_dict())
+                assert outcome.order_id is not None
+
+                q_before = harness.shop_queue()
+                self.assertEqual(q_before["metadata"]["active_count"], 1)
+
+                before_cursor = caller.call_tool("order.get", {"order": outcome.order_id})["metadata"]["updated_at_ms"]
+                self.assertTrue(harness.advance_order("pro-buyer", outcome.order_id, "scheduled")["ok"])
+                self.assertTrue(harness.advance_order("pro-buyer", outcome.order_id, "in_production")["ok"])
+                dispatched = harness.advance_order(
+                    "pro-buyer",
+                    outcome.order_id,
+                    "dispatched",
+                    carrier="NZ Post",
+                    tracking="NZP-123456",
+                    note="Shipped from Auckland shop",
+                )
+                self.assertTrue(dispatched["ok"], dispatched)
+
+                # Queue must drain immediately upon dispatch!
+                q_after = harness.shop_queue()
+                self.assertEqual(q_after["metadata"]["active_count"], 0)
+
+                # Change cursor returns the updated order with tracking!
+                changed = caller.call_tool("order.list", {"updated_after_ms": before_cursor - 1})
+                self.assertEqual(len(changed["metadata"]["orders"]), 1)
+                self.assertEqual(
+                    changed["metadata"]["orders"][0]["tracking"]["tracking_number"],
+                    "NZP-123456",
+                )
+                self.assertTrue(harness.verify_tenant("pro-buyer"))
+                self.assertTrue(harness.verify_tenant("shop"))
+            finally:
+                caller.close()
+
+    def test_live_model_runner_refuses_without_explicit_flag(self) -> None:
+        with self.assertRaises(RuntimeError):
+            run_live_agent_task(
+                "openai",
+                "gpt-5",
+                CONVERSION_TASKS[0],
+                allow_live_model=False,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

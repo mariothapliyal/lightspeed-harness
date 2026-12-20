@@ -133,6 +133,7 @@ fn book() -> PriceBook {
         stock_allowance_mm_per_side: 1.0,
         gst_basis_points: 1500,
         validity_days: 2,
+        lead_time: None,
     }
 }
 
@@ -292,6 +293,7 @@ fn request_quote(hub: &Hub, revision: &Digest, quantity: Option<u32>) -> ToolRes
         Command::RequestQuote {
             revision: revision.clone(),
             quantity,
+            service_tier: None,
         },
     )
 }
@@ -547,8 +549,23 @@ fn quote_prices_matches_hand_math_and_versions_expire_or_void() {
     let part = part(&h, "plate");
     let original = revision(&h, &part, None, PLATE, AL);
     inspect(&h, &original);
+    refused(request_quote(&h, &original, None), "check_dfm");
+    let req = material_requirement(&h, &part, AL);
     refused(request_quote(&h, &original, None), "check_requirements");
-    requirements(&h, &part, &original);
+    ok(h.execute(
+        &context("buyer", Role::Staff),
+        Command::ConfirmRequirement {
+            requirement: req,
+            feature: None,
+        },
+    ));
+    let checked = ok(h.execute(
+        &customer(),
+        Command::CheckRequirements {
+            revision: original.clone(),
+        },
+    ));
+    assert_eq!(checked.metadata["passed"], true, "{checked:#?}");
     refused(request_quote(&h, &original, None), "check_dfm");
     let dfm = id(&ok(dfm(&h, &original)), "evidence");
     refused(request_quote(&h, &original, Some(0)), "positive quantity");

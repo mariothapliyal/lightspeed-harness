@@ -1,0 +1,157 @@
+---
+title: "Harness: live ordering, lead times and agent conversion"
+status: Current
+last_updated_utc: "2026-12-20"
+---
+
+# Live ordering, lead times and agent conversion
+
+## Purpose
+
+This document describes the live customer-facing gateway (`lsh serve-mcp` and `lsh serve-http`), the ordering, spending-mandate, live lead-time, fulfillment and handoff contracts in `harness-core`, structured 3D DFM self-healing, and the end-to-end agent discoverability and conversion benchmark.
+
+One contract serves every caller—from a hobbyist ordering a single bracket to an industry professional ordering a 25-unit batch with inspection reports—governed strictly by tenant data and policy, never separate code paths ([customer agents](08-customer-agents.md#customer-agnostic-by-design)).
+
+## Spending mandates and order lifecycle
+
+Ordering is implemented in `crates/harness-core/src/order.rs` and `crates/harness-core/src/hub/order_commands.rs` with append-only events (`EventKind::Order`) stored inside each tenant's hash-chained event log.
+
+### Spending mandates
+
+- **Safe default**: every new tenant starts with manual confirmation only (`$0` NZD ex GST autonomous limit).
+- **Pre-agreed autonomous limits**: authorised shop staff declare a tenant's mandate on the hub with `lsh order declare-mandate <mandate.json>` (`OrderMandateContent`):
+  - `max_order_ex_gst_cents`: maximum single-order total ex GST in integer NZD cents
+  - `max_quantity`: optional per-order quantity ceiling
+  - `allowed_materials`: optional allow-list of material names
+  - `allowed_actors`: optional allow-list of actor IDs permitted to confirm autonomously
+  - `min_evidence_level`: optional minimum `EvidenceLevel` (`finished_part_only`, `inspection_report`, `full_traceability`)
+  - `expires_at_ms`: optional UTC expiry timestamp in milliseconds
+  - `active`: boolean toggle to pause or revoke autonomous confirmation without editing history
+- Customer agents inspect their active mandate via `mandate.get` (or MCP resource `lightspeed://mandate`). Mandate declaration is never exposed on the gateway.
+
+### Two-step idempotent ordering
+
+1. **`order.intent`**: binds to a currently `valid` quote digest, a caller-supplied `idempotency_key` (which on HTTP may also be sent via the `Idempotency-Key` header), `delivery` (`recipient`, `method`: `courier` / `pickup` / `freight`, `destination`, optional `customer_reference` and `notes`), and `evidence_level`. Re-submitting the same `idempotency_key` with matching parameters replays the recorded order without duplicating events; reusing a key with different quote/delivery/evidence parameters is refused. Returns a live `mandate_evaluation` showing whether autonomous confirmation is permitted or why manual approval is required.
+2. **`order.confirm`**: transitions `intent_recorded` → `confirmed` only if the bound quote is still `valid` and—on the gateway or for customer callers—the tenant's active mandate covers the order. On confirmation, the hub acquires both the customer tenant lock and the shop tenant lock in canonical tenant-ID order (`Hub::lock_pair`, preventing deadlocks) and appends a `ShopQueueAdded` entry to the shop tenant's log so subsequent quotes immediately see the committed spindle-hour backlog.
+3. **`order.cancel`**: cancels an order before production begins (`intent_recorded`, `confirmed`, `scheduled`, `on_hold`), updating the shop queue atomically so freed spindle capacity is immediately reflected in new quotes.
+4. **Human handoff (`handoff.request`, `handoff.list`)**: when autonomous confirmation is not covered by a mandate, or when an order is placed `on_hold`, the agent records a structured, append-only handoff request referencing the part, revision, quote, or order. Shop staff resolve it on the hub with `lsh order resolve-handoff`.
+
+### Real parts going out the door (fulfillment milestones)
+
+Shop staff advance confirmed orders on the hub using `lsh order advance <order> --status <stage>` through the state machine:
+
+```
+intent_recorded -> confirmed -> scheduled -> in_production -> quality_check -> dispatched -> delivered
+                                   \            /                 /
+                                    +-> on_hold <----------------+
+```
+
+- `dispatched` and `cancelled` atomically drain the order from the shop's active production queue.
+- Each milestone may record optional `job` (`JobId`), `release_result` digest, `carrier`, `tracking_number`, customer-visible `evidence_artifacts` digests, and—for `on_hold`—a structured `action_required` note surfaced in `order.get` findings.
+- Raw G-code and shop-internal CAM data are never exposed on customer order reads.
+- `order.list` supports `part`, `status`, and `updated_after_ms` change-cursor polling so external agents can track orders incrementally without webhooks or outbound SSRF surface.
+
+## Live queue-aware lead times
+
+`PriceBook` (`crates/harness-core/src/shop.rs`) accepts an optional `lead_time: Option<LeadTimeSchedule>`:
+
+- `handling_business_days`: baseline shop intake, setup and pack days
+- `available_hours_per_business_day`: spindle hours available per business day
+- `default_material_lead_days` and per-material `material_lead_days`
+- `queue_buffer_business_days`: scheduling buffer added when queue load is present
+- Optional `expedite: Option<ExpediteOption>` (`price_multiplier_basis_points`, `handling_business_days`, `queue_bypass_basis_points`)
+
+When `quote.request` runs (with `service_tier: "standard"` or `"expedite"`), the hub reads the shop tenant's live `active_queue_micro_minutes` for the chosen machine profile, computes total production days from `(effective_queue + job_spindle_time) / available_hours_per_business_day`, adds material and handling days, and advances over UTC weekdays in O(1) calendar math (`add_business_days_utc_ms`). The resulting `LeadTimeEstimate` (breakdown in business days, `queue_micro_minutes`, `job_micro_minutes`, `estimated_ship_at_ms`, and `service_tier`) is cryptographically bound into `QuoteContent`. All quote totals and breakdowns report NZD ex GST first with incl GST alongside.
+
+## Structured 3D DFM self-healing
+
+Every blocking `DfmFinding` emitted by `profile_check` (`crates/harness-core/src/shop.rs`) carries both plain-text guidance and an optional structured `DfmRemediation`:
+
+- `axis_origin_mm` (`[f64; 3]`) and `axis_direction` (`[f64; 3]`) for hole blockers
+- `through` (`Option<bool>`), `measured_mm`, `limit_mm`
+- Concrete `fixes: Vec<DfmFix>`:
+  - `widen_hole` (`min_diameter_mm`, `matching_tool_diameter_mm`, `matching_tool_reach_mm`)
+  - `shorten_hole` (`max_depth_mm`, `matching_tool_diameter_mm`, `matching_tool_reach_mm`)
+  - `convert_to_through_hole` (`max_through_depth_mm`, `matching_tool_diameter_mm`, `matching_tool_reach_mm`)
+  - `shrink_axis` (`axis`, `max_part_mm`, `stock_allowance_mm_per_side`, `travel_mm`)
+  - `change_material` (`supported_materials`)
+
+This allows coding and engineering agents to locate the exact offending bore or bounding-box axis in 3D space, regenerate valid CAD geometry in one iteration, and re-verify via `geometry.inspect` and `dfm.check`, while keeping `option.propose` for cost/time trade-off estimates.
+
+## Live `lsh serve-mcp` and `lsh serve-http`
+
+### MCP `2025-06-18` (stdio and Streamable HTTP)
+
+Both `lsh serve-mcp` (newline-delimited JSON-RPC over stdio) and `POST /mcp` on `lsh serve-http` (MCP Streamable HTTP returning `MCP-Protocol-Version: 2025-06-18`, `200 OK` for requests, `202 Accepted` for notifications) share one handler (`crates/harness-gateway/src/mcp.rs`) implementing:
+
+- `initialize` with `instructions` describing the end-to-end CAD → DFM → quote → order workflow
+- `tools/list` backed by a `OnceLock`-cached registry with MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`)
+- `tools/call` returning both text `content` and parsed `structuredContent`
+- `resources/list` and `resources/read` (`lightspeed://capabilities`, `lightspeed://mandate`, `lightspeed://workflow`)
+- `prompts/list` and `prompts/get` (`design_quote_and_order`, `fix_dfm_blockers`)
+
+### Public unauthenticated discovery and HTTP production features
+
+`lsh serve-http` (`crates/harness-gateway/src/http.rs`, `crates/harness-gateway/src/discovery.rs`) exposes:
+
+- **Public unauthenticated discovery** (zero tenant data, zero pricing rates):
+  - `GET /healthz`, `GET /readyz`
+  - `GET /.well-known/mcp.json`, `GET /.well-known/agent-card.json`, `GET /v1/discovery`
+  - `GET /v1/openapi.json` (OpenAPI 3.1.0 schema covering all 28 customer tools and `/mcp`)
+  - `GET /llms.txt` (concise plain-text guide with declared materials, travels, tools, and workflow)
+  - `GET /v1/capabilities` (declared machine profiles, tools, materials, lead-time schedule, and active queue load)
+- **Performance and operational flags**:
+  - HTTP/1.1 persistent keep-alive (up to 64 requests per connection when requested via `Connection: keep-alive`), `TCP_NODELAY`, and single-buffer header+body writes to eliminate TCP Delayed ACK stalls
+  - `--max-workers <N>` (default 64), `--rate-limit-per-minute <N>` (per-token token bucket returning `429 Too Many Requests` + `Retry-After`)
+  - `--public-url <URL>` to advertise external HTTPS URLs behind a reverse proxy
+  - `X-Request-Id` (echoed or generated), `X-Response-Time-Ms`, and optional `--access-log` (JSON lines on stderr, never logging bearer tokens)
+
+### Deployment behind a TLS reverse proxy
+
+`lsh serve-http` binds loopback (`127.0.0.1`) by default and relies on a reverse proxy (for example Caddy, nginx, or Envoy) for public TLS termination:
+
+```sh
+lsh --root /var/lib/lightspeed/hub --shop shop serve-http \
+  --bind 127.0.0.1:8080 \
+  --credentials /etc/lightspeed/credentials.json \
+  --public-url https://api.lightspeed.example \
+  --max-workers 64 \
+  --rate-limit-per-minute 300 \
+  --access-log
+```
+
+Configure the reverse proxy to forward `Host`, `Authorization`, `Idempotency-Key`, `X-Request-Id`, and `Connection: keep-alive` to `http://127.0.0.1:8080`.
+
+## Agent discoverability and conversion suite
+
+Implemented in `python/lightspeed_agent/step_builder.py` and `python/lightspeed_agent/agent_conversion.py` with unit tests in `python/tests/test_agent_conversion.py`:
+
+- **Parametric STEP B-rep generator (`step_builder.py`)**: zero-dependency pure-Python ISO 10303-21 AP214 writer emitting exact solid B-rep prismatic parts with through and blind cylindrical holes, verified directly against `harness-geometry` (`lsh inspect-geometry`).
+- **Five real mechanical tasks (`CONVERSION_TASKS`)**:
+  1. `bracket-undersized-bore` — 4 mm through-hole blocked by 6 mm minimum cutter diameter; agent widens to 6 mm and confirms under mandate.
+  2. `manifold-deep-blind-bore` — 25 mm deep 6 mm blind bore exceeding 18 mm reach; agent converts to a through-hole (or widens/shortens) and confirms an `expedite` order under mandate.
+  3. `oversized-plate-material-mismatch` — 260 mm X dimension exceeding 240 mm travel plus unsupported `Ti-6Al-4V`; agent shrinks X within travel and switches to a supported material (`316L` / `6061-T6`) and confirms under mandate.
+  4. `hobbyist-manual-approval-gate` — same contract, tenant has default `$0` mandate; agent quotes, records `order.intent`, verifies autonomous `order.confirm` is refused, and escalates via `handoff.request`.
+  5. `multi-hole-production-batch` — 4-hole `7075-T6` cover with two blocked 4 mm bores and two passing 8 mm bores; agent uses 3D `axis_origin_mm` coordinates to widen only the blocked bores, quotes 25 units with `inspection_report` evidence, and confirms under mandate.
+- **Deterministic zero-knowledge reference agents (CI-safe)** across all three live transports (`http`, `mcp-http`, `mcp-stdio`) starting only from public discovery or MCP `initialize`.
+- **Pluggable live-model runners**: `--mode openai`, `--mode anthropic`, `--mode gemini`, and `--mode cli` (external coding/engineering agent CLI) strictly gated behind `--i-understand-this-calls-a-live-model` so tests never call a paid API accidentally.
+
+### Observed deterministic benchmark results
+
+Run locally against the compiled `target/debug/lsh` binary (`PYTHONPATH=python python3 -m lightspeed_agent.agent_conversion`):
+
+| Metric | Observed value |
+|---|---|
+| Report schema | `lightspeed.agent-conversion.v1` |
+| Transports tested | `http`, `mcp-http`, `mcp-stdio` |
+| Total runs / Passed runs | `15 / 15` (`100%` conversion) |
+| DFM fix iterations (blocked tasks) | `1` iteration across all 12 blocked runs |
+| Idempotent replay & `lsh verify` | `15 / 15` passed |
+| Live queue growth observed across runs | `true` on `http`, `mcp-http`, and `mcp-stdio` |
+| Aggregate tool-call median latency (`p50`) | `18.8 ms` (`mcp-http` ~11–21 ms, `mcp-stdio` ~16–22 ms after `TCP_NODELAY` + single-buffer writes) |
+
+## Limits of proof
+
+- All automated runs above used the deterministic zero-knowledge reference agents (`--mode deterministic`) against a local `lsh serve-http` and `lsh serve-mcp` process. **No live external LLM API (`openai`, `anthropic`, `gemini`) or external third-party coding-agent CLI has been executed in this repository.** Running live models requires supplying provider credentials and explicitly passing `--i-understand-this-calls-a-live-model`.
+- `lsh serve-http` was tested on loopback (`127.0.0.1`) and has not yet been tested behind a public internet-facing TLS reverse proxy.
+- Expiring/delegated OAuth customer credentials and real payment-processor settlement are not part of this milestone; ordering is governed by hub-recorded spending mandates and append-only order records.

@@ -61,6 +61,7 @@ fn hub(root: &Path) -> Hub {
         stock_allowance_mm_per_side: 1.0,
         gst_basis_points: 1500,
         validity_days: 2,
+        lead_time: None,
     };
     assert!(
         hub.execute(&shop, Command::DeclareMachineProfile { content: prof })
@@ -211,6 +212,14 @@ fn outside_agent_finds_a_blocker_revises_the_part_and_receives_a_changed_quote()
                 "quote.list",
                 "quote.get",
                 "quote.compare",
+                "mandate.get",
+                "order.intent",
+                "order.confirm",
+                "order.cancel",
+                "order.get",
+                "order.list",
+                "handoff.request",
+                "handoff.list",
             ]
         );
         let capability = client.tool("capabilities.get", json!({}));
