@@ -42,6 +42,15 @@ trap 'rm -rf "$staging"' EXIT
 app="$staging/Lightspeed Harness.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$repo/macos/Info.plist" "$app/Contents/Info.plist"
+if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then
+    if [[ ! "${GITHUB_REF_NAME:-}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+        echo "Tag a Lightspeed Mac release as vMAJOR.MINOR.PATCH." >&2
+        exit 1
+    fi
+    release_version="${GITHUB_REF_NAME#v}"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $release_version" \
+        -c "Set :CFBundleVersion $release_version" -c "Add :LightspeedReleaseBuild bool true" "$app/Contents/Info.plist"
+fi
 cp "$repo/target/aarch64-apple-darwin/release/lsh" "$app/Contents/MacOS/lsh"
 cp "$repo/crates/harness-geometry/tests/fixtures/plate_with_hole.step" "$app/Contents/Resources/"
 unzip -q "$cache/$web.zip" -d "$staging"

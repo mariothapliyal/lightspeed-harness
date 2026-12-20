@@ -59,6 +59,7 @@ struct HarnessSmokeTest {
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         let stlFixture = URL(fileURLWithPath: CommandLine.arguments[3])
         let jobFixtures = URL(fileURLWithPath: CommandLine.arguments[4], isDirectory: true)
+        try updaterRules(app: app, root: root)
         try optimizationRules(root: root)
         let harness = Harness(
             executable: app.appendingPathComponent("Contents/MacOS/lsh"),
@@ -161,6 +162,63 @@ struct HarnessSmokeTest {
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
+    static func updaterRules(app: URL, root: URL) throws {
+        guard let installed = MacReleaseVersion("0.9.2"), let newer = MacReleaseVersion("0.10.0") else {
+            preconditionFailure("Numbered versions must parse")
+        }
+        precondition(newer > installed && MacReleaseVersion("0.10.0-rc.1") == nil && MacReleaseVersion("+0.10.0") == nil)
+        let tag = MacUpdate.releases.appendingPathComponent("tag/v\(newer)")
+        let available = try MacUpdate.release(at: tag, newerThan: installed)
+        let unchanged = try MacUpdate.release(at: tag, newerThan: newer)
+        let noReleases = try MacUpdate.release(at: MacUpdate.releases, newerThan: installed)
+        precondition(available == newer && unchanged == nil && noReleases == nil)
+        do {
+            _ = try MacUpdate.release(at: URL(string: "https://example.org/tag/v0.10.0")!, newerThan: installed)
+            preconditionFailure("An unrelated redirect must not identify a release")
+        } catch MacUpdateError.invalidRelease {}
+
+        let fm = FileManager.default
+        let stage = root.appendingPathComponent("test-update", isDirectory: true)
+        let source = stage.appendingPathComponent(MacUpdate.appName, isDirectory: true)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
+        try fm.copyItem(at: app, to: source)
+        let plist = source.appendingPathComponent("Contents/Info.plist")
+        let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil)
+        guard var properties = info as? [String: Any] else { preconditionFailure("App plist is not a dictionary") }
+        properties["CFBundleShortVersionString"] = newer.description
+        properties["LightspeedReleaseBuild"] = true
+        try PropertyListSerialization.data(fromPropertyList: properties, format: .xml, options: 0).write(to: plist)
+        let signed = try MacUpdate.run("/usr/bin/codesign", ["--force", "--sign", "-", source.path])
+        precondition(signed, "Signing the packaged update fixture should succeed")
+        let zip = stage.appendingPathComponent(MacUpdate.archiveName)
+        let zipped = try MacUpdate.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", source.path, zip.path])
+        precondition(zipped, "Archiving the packaged update fixture should succeed")
+        let checksum = stage.appendingPathComponent(MacUpdate.archiveName + ".sha256")
+        try "\(String(repeating: "0", count: 64))  \(MacUpdate.archiveName)\n".write(to: checksum, atomically: true, encoding: .utf8)
+        do {
+            _ = try MacUpdate.unpack(zip, checksum: checksum, in: stage, version: newer)
+            preconditionFailure("A mismatched release checksum must be refused before unpacking")
+        } catch MacUpdateError.checksumMismatch {}
+        let digest = SHA256.hash(data: try Data(contentsOf: zip)).map { String(format: "%02x", $0) }.joined()
+        try "\(digest)  \(MacUpdate.archiveName)\n".write(to: checksum, atomically: true, encoding: .utf8)
+        let candidate = try MacUpdate.unpack(zip, checksum: checksum, in: stage, version: newer)
+        let installedCopy = root.appendingPathComponent("Renamed Lightspeed.app", isDirectory: true)
+        try fm.copyItem(at: app, to: installedCopy)
+        let marker = installedCopy.appendingPathComponent("old-app")
+        try Data().write(to: marker)
+        do {
+            try MacUpdate.install(candidate, over: installedCopy) { _ in throw CocoaError(.executableNotLoadable) }
+            preconditionFailure("A failed relaunch must report the error")
+        } catch let error as CocoaError where error.code == .executableNotLoadable {}
+        precondition(fm.fileExists(atPath: marker.path), "A failed relaunch must restore the old app")
+        try MacUpdate.install(candidate, over: installedCopy) { path in
+            precondition(path == installedCopy, "Relaunch uses the user's existing app path")
+            precondition(!fm.fileExists(atPath: marker.path), "The new bundle must be in place before relaunch")
+        }
+        precondition(fm.fileExists(atPath: candidate.appendingPathComponent("old-app").path))
+        print("Mac updater: validated release selection, checksum, bundle, atomic replacement and relaunch rollback.")
+    }
+
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
         do { _ = try call() } catch HarnessError.refused(let summary, _, _) { return summary }
         preconditionFailure(expected)
