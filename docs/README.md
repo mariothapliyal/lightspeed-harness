@@ -42,6 +42,7 @@ A model on its own only produces text. A harness is everything around it that tu
 | 20 | [Tool management](20-tool-management.md) | Which cutting tools does the shop hold, how are they measured, loaded and worn, and how does the engine get them? |
 | 21 | [Jobs and setup sheets](21-jobs-and-setup-sheets.md) | How does a job file become a checked, released program and a setup sheet, from the Mac app? |
 | 22 | [Job editor](22-job-editor.md) | How does a person make a new job, or the next version of one, in the Mac app? |
+| 23 | [Design tab](23-design-tab.md) | How does a person design a part with SolidCraft inside the Mac app, and save it to the hub? |
 
 ## Research behind the design
 
