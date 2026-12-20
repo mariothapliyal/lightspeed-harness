@@ -847,7 +847,7 @@ SolidCraft is the default design worker ([docs/05](05-geometry-and-cad.md)). Its
 
 - refuses any binary but the standalone `solidcraft-cli` 0.68.0 for Linux x86_64 or for macOS on Apple silicon, by its SHA-256, so the recorded version names the engine that ran;
 - sets each parameter on the design's own parameters, as `<value> <unit>` for `mm`, `cm`, `m`, `in` and `deg` and as a bare number for `count` and `ratio`. Any other unit, or a value that is not a decimal number, stops it before SolidCraft runs. SolidCraft refuses a parameter the design does not have and a value of the wrong kind, such as an angle for a length;
-- writes one STEP file per body, named by the body. It refuses a design with no bodies, a body that is not a closed solid, two bodies with one name, and a name outside `[A-Za-z0-9_-]{1,64}`;
+- writes one STEP file per body, named by the body. It refuses a design with no bodies, a body that is not a closed solid, two bodies with one name (ignoring case, since a Mac's file system does), and a name outside `[A-Za-z0-9_-]{1,64}`;
 - runs SolidCraft in a fresh copy of the submission's `source/` folder for each pass, so a relative file name in a command script is a submitted file and a file one pass saves is never read by the next. A command script that names an absolute path, a home folder, a parent folder (`..`), a URL or a backslash outside a comment, description, label, note or title, or that calls a command outside the design (`plugin.*`, `storage.*`, `settings.*`, `config.*`, the app's windows and panels, by `command` or `id`, in any case), is refused before SolidCraft runs;
 - refuses a `count` or `ratio` for a parameter the design gives a unit, which SolidCraft would otherwise read in that unit.
 

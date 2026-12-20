@@ -124,6 +124,24 @@ class EntryTest(unittest.TestCase):
                         worker.rebuild(pathlib.Path("/engine"), work)
                 run.assert_not_called()
 
+    def test_two_bodies_whose_names_differ_only_in_case_are_refused_before_any_export(self):
+        commands = []
+
+        def run(command, cwd, **_):
+            commands.append(command)
+            pathlib.Path(command[command.index("--json-out") + 1]).write_text(json.dumps(
+                {"bodies": [{"name": "Plate", "closed": True}, {"name": "plate", "closed": True}]}))
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        design = {"format": "solidcraft/96", "name": "plates", "units": "mm", "params": [], "features": []}
+        with tempfile.TemporaryDirectory() as folder:
+            work = work_area(folder, "plates.json", {}, {"plates.json": json.dumps(design).encode()})
+            with patch.object(worker, "pinned"), patch.object(worker.subprocess, "run", side_effect=run):
+                with self.assertRaisesRegex(worker.Refused, "ignoring case"):
+                    worker.rebuild(pathlib.Path("/engine"), work)
+            self.assertFalse((work / "out").exists())
+        self.assertEqual(len(commands), 1)
+
     def test_the_linux_and_the_mac_release_binaries_are_both_pinned_and_nothing_else(self):
         with tempfile.TemporaryDirectory() as folder:
             fake = pathlib.Path(folder) / "solidcraft-cli"

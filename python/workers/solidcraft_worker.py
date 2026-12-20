@@ -187,8 +187,9 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
             raise Refused(f"body name {name!r} is not letters, digits, '_' and '-'")
         if body.get("closed") is not True:
             raise Refused(f"body {name} is not a closed solid")
-    if len(set(names)) != len(names):
-        raise Refused("two bodies have the same name")
+    # A Mac's file system ignores case, so "Plate" and "plate" would be one STEP file there.
+    if len({name.casefold() for name in names}) != len(names):
+        raise Refused("two bodies have the same name, ignoring case")
     out = work / "out"
     out.mkdir(exist_ok=True)
     exports = [{"command": "file.export", "params": {"path": str(out / f"{name}.step"), "bodies": [name]}}
