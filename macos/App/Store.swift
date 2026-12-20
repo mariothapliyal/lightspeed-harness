@@ -133,6 +133,7 @@ private struct Declarations: Sendable {
 @MainActor
 final class WorkspaceStore: ObservableObject {
     let designEditor = DesignEditor()
+    private var designScope = DesignWorkspaceScope()
     @Published var route: Route = .overview
     @Published private(set) var state = WorkspaceState.empty {
         didSet { missingReports.removeAll() }
@@ -210,6 +211,7 @@ final class WorkspaceStore: ObservableObject {
     private var launchRead = false
 
     init() {
+        _ = designScope.changed(to: workspaceKey)
         loadRenderIndex()
     }
 
@@ -322,7 +324,7 @@ final class WorkspaceStore: ObservableObject {
         keptDimensions.removeAll()
         keptAnswers.removeAll()
         keptQuantities.removeAll()
-        designEditor.reset()
+        if designScope.changed(to: workspaceKey) { designEditor.reset() }
         objectWillChange.send()
         hubCache.reset()
         loadRenderIndex()

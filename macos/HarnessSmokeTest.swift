@@ -149,6 +149,11 @@ struct HarnessSmokeTest {
         try cuttingModelRules()
         launchTargetRules()
         try setupFlow(app: app, root: root, fixtures: jobFixtures)
+        var designScope = DesignWorkspaceScope()
+        precondition(!designScope.changed(to: "workspace-a"))
+        precondition(!designScope.changed(to: "workspace-a"), "Reloading the same workspace keeps the design editor")
+        precondition(designScope.changed(to: "workspace-b"), "A different workspace clears the design editor")
+        precondition(designScope.changed(to: "workspace-a"), "Returning to a workspace starts a fresh editor")
         try designFlow(app: app, root: root)
 
         print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option and design smoke tests.")

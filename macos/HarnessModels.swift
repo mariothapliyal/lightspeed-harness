@@ -194,6 +194,15 @@ struct DesignSourceRecord: Sendable, Equatable {
     let materials: [String: String]
 }
 
+struct DesignWorkspaceScope {
+    private var workspace: String?
+
+    mutating func changed(to next: String) -> Bool {
+        defer { workspace = next }
+        return workspace.map { $0 != next } ?? false
+    }
+}
+
 struct ArtifactRecord: Identifiable, Sendable, Equatable {
     let id: String
     let name: String
