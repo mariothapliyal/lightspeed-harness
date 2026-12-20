@@ -1,7 +1,7 @@
 ---
 title: "Harness: FieldCraft analysis"
 status: Approved
-last_updated_utc: "2026-12-07"
+last_updated_utc: "2026-12-20"
 ---
 
 # FieldCraft analysis
@@ -50,6 +50,8 @@ A FieldCraft result becomes a gate in two stages, following [the release gate](0
 
 1. **Advisory** until the phase 5 test part is cut on an X1 and measured.
 2. **Blocking** for a check once its measured deflections fall inside the stated tolerance of the prediction across the R&D experiment's trials. A check that fails qualification stays advisory.
+
+These stages are for the shop floor: programs and the release gate. Product gates are separate. Mario decided on 2026-12-20 that a simulated FieldCraft result may pass the `concept` and `prototype` product gates when it is clearly labelled simulated ("Allow, labelled simulated"); `pilot` still needs measurement ([maturity gates](19-product-development.md#maturity-gates-and-change)).
 
 Customer agents see the findings and their numbers, never FieldCraft itself.
 
