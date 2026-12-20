@@ -48,8 +48,14 @@ private struct DesignWorkspace: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
             }
             Divider()
-            DesignEditorView(editor: editor)
-                .id(editor.session)
+            HStack(spacing: 0) {
+                DesignEditorView(editor: editor)
+                    .id(editor.session)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Divider()
+                DesignResultsPanel(results: editor.results)
+                    .frame(width: 328)
+            }
         }
         .task(id: editor.ready ? dark : nil) {
             if editor.ready { _ = try? await editor.request("ui.set", ["dark": dark]) }
@@ -94,6 +100,7 @@ private struct DesignWorkspace: View {
         _ = try await editor.request("document.import", ["text": text, "name": name])
         guard editor.session == session else { return }
         editor.source = (source.outputs, source.materials)
+        editor.results = source.results
     }
 
     private func bundledWorker() throws -> URL {
@@ -129,6 +136,7 @@ private struct DesignWorkspace: View {
         }
         guard let reply, editor.session == session else { return }
         editor.source = (mapping, materials)
+        editor.results = DesignResults(outputs: reply.metadata["outputs"], findings: reply.findings)
         let recorded = DesignOutput.summary(reply.metadata["outputs"])
         do {
             let after = try await editor.request("document.revision")
@@ -196,6 +204,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     @Published private(set) var failure: String?
     @Published private(set) var session = UUID()
     @Published var busy = false
+    @Published var results: DesignResults?
     var source: (outputs: [String: String], materials: [String: String])?
     private var view: WKWebView?
 
@@ -206,6 +215,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         ready = false
         failure = nil
         source = nil
+        results = nil
         busy = false
         session = UUID()
     }

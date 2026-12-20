@@ -211,6 +211,11 @@ struct HarnessSmokeTest {
         precondition(volume(first) == 16_000, "The hub applies both the parameter and the feature dimension overrides")
         precondition(DesignOutput.summary(first.metadata["outputs"]) == "Recorded outputs: Body1_2.")
         let firstID = first.metadata["outputs"]?[output]?["revision"]?.string ?? ""
+        let saved = DesignResults(outputs: first.metadata["outputs"], findings: first.findings)
+        precondition(saved.bodies.map(\.name) == [output] && saved.bodies.map(\.revision) == [firstID])
+        precondition(saved.bodies.first?.volume.flatMap { Decimal(string: $0) } == 16_000)
+        precondition(saved.findings.contains("The design worker ran without a sandbox. Do not run source you have not read."),
+                     "The results panel must show the finding from the save that recorded this revision")
         let state = try WorkspaceState(json: client.state())
         guard let recipe = state.designSources[firstID] else {
             throw HarnessError.message("The recorded revision has no design source.")
@@ -218,6 +223,7 @@ struct HarnessSmokeTest {
         let opened = try client.designSource(recipe, worker: worker)
         precondition(recipe.outputs == outputs, "Open must keep the original part mapping")
         precondition(recipe.parameters == parameters, "Open must retain the recorded parameter overrides")
+        precondition(recipe.results.bodies == saved.bodies, "Open must use the submission's output revisions")
         let renamed = try runDesign("""
             {"commands":[{"command":"parameters.change","params":{"name":"base","new_name":"stock"}},
             {"command":"parameters.change","params":{"name":"stock","expression":"12 mm"}}]}
@@ -227,6 +233,14 @@ struct HarnessSmokeTest {
         let secondID = second.metadata["outputs"]?[output]?["revision"]?.string ?? ""
         let revised = try WorkspaceState(json: client.state())
         precondition(revised.revisions[secondID]?.parent == firstID && secondID != firstID)
+        let resaved = DesignResults(outputs: second.metadata["outputs"], findings: second.findings)
+        precondition(resaved.bodies.map(\.revision) == [secondID], "A later save refreshes the panel to the new revision")
+        let oldInspection = try client.inspect(firstID)
+        let inspected = try WorkspaceState(json: client.state())
+        let oldEvidence = inspected.latestEvidence("geometry.inspect", for: firstID)
+        precondition(oldEvidence != nil && oldInspection.checkPassed)
+        precondition(resaved.bodies.first?.inspectionFindings(oldEvidence, report: nil) == [],
+                     "A later revision must not show inspection findings from its predecessor")
         let edited = try runDesign("""
             {"commands":[{"command":"parameters.change","params":{"name":"wall","expression":"15 mm"}}]}
             """, startingAt: renamed)

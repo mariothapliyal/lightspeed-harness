@@ -1,6 +1,6 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Steps D1 and D2 built; D3 and D4 planned
+status: Steps D1 through D3 built; D4 planned
 last_updated_utc: "2026-12-20"
 ---
 
@@ -44,7 +44,7 @@ The geometry that counts is the hub's rebuild, never what the editor drew (princ
 
 ### Results beside the model
 
-A panel beside the editor shows, for the last saved revision, what the hub already gives the Part and Product pages: the reader's measurements and findings, DFM and FieldCraft advisories, PMI and open questions, the quote and the gate state. Each item links to its page. Nothing is computed in the tab.
+A read-only panel beside the editor shows each body's exact part revision from the last successful save or open. It shows the hub's submission measurements and findings, any recorded inspection and DFM findings, PMI and open questions, and the quote and its status. It also shows the recorded gate level of product revisions that use the part and any FieldCraft structural results recorded for it, marked simulated and advisory. A standalone FieldCraft DFM run does not record a result in the hub. Each section links to the matching Part or Product revision. No checks run in the tab, and missing results are shown as such. Changing workspace clears the panel.
 
 ## What stays out
 
@@ -62,7 +62,7 @@ SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interf
 |---|---|---|---|
 | D1 | The design worker takes a design saved as JSON (what `document.export` gives) as a design, and accepts the pinned macOS `solidcraft-cli` beside the Linux one | `python/workers/solidcraft_worker.py` | Built |
 | D2 | Bundle the pinned web build and CLI in the app; the Design tab with New, Open from a revision and Save to harness | `scripts/build_mac_app.sh`, `macos/App/DesignPage.swift`, `macos/Harness.swift` | Built |
-| D3 | The results panel beside the editor | `macos/App/` | Not started |
+| D3 | The results panel beside the editor | `macos/App/` | Built |
 | D4 | Agents working on the same design: SolidCraft's agent chat or MCP with the hub's design tools | Plan to follow | Not started |
 
 D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and dark, with `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.

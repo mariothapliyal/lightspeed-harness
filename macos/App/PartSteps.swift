@@ -44,9 +44,7 @@ struct InspectStep: View {
 
     private func failure(_ inspection: InspectionReport) -> some View {
         Panel("The geometry did not pass", subtitle: "Fix the model and import it as a new revision.") {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(inspection.findings, id: \.self) { AlertRow(text: $0, tone: .critical) }
-            }
+            RecordedFindings(findings: inspection.findings, tone: .critical)
         }
     }
 
@@ -79,19 +77,10 @@ struct InspectStep: View {
             }
         }) {
             CharacteristicsTable(rows: rows, selectedFeature: $selectedFeature, hoveredFeature: $hoveredFeature)
-            HStack(spacing: 22) {
-                summaryFigure("Volume", "\(Format.mm(inspection.volume)) mm³")
-                summaryFigure("Surface area", "\(Format.mm(inspection.area)) mm²")
-                summaryFigure("Closed solid", inspection.valid ? "Yes" : "No")
-            }
-            .padding(.top, 4)
-        }
-    }
-
-    private func summaryFigure(_ label: String, _ value: String) -> some View {
-        HStack(spacing: 6) {
-            Text(label).font(Typeface.caption).foregroundStyle(Palette.secondary)
-            Text(value).font(Typeface.mono(12)).foregroundStyle(Palette.text)
+            ReaderMeasurements(volume: inspection.volume.map { Format.mm($0) },
+                               area: inspection.area.map { Format.mm($0) }, envelope: [],
+                               closed: inspection.valid)
+                .padding(.top, 4)
         }
     }
 
@@ -124,6 +113,35 @@ struct InspectStep: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+}
+
+struct ReaderMeasurements: View {
+    let volume: String?
+    let area: String?
+    let envelope: [String]
+    var closed: Bool?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let volume { KeyValueRow(key: "Volume", value: "\(volume) mm³") }
+            if let area { KeyValueRow(key: "Surface area", value: "\(area) mm²") }
+            if envelope.count == 3 {
+                KeyValueRow(key: "Envelope", value: "\(envelope.joined(separator: " × ")) mm")
+            }
+            if let closed { KeyValueRow(key: "Closed solid", value: closed ? "Yes" : "No") }
+        }
+    }
+}
+
+struct RecordedFindings: View {
+    let findings: [String]
+    let tone: Tone
+
+    var body: some View {
+        ForEach(Array(findings.enumerated()), id: \.offset) { _, finding in
+            AlertRow(text: finding, tone: tone)
         }
     }
 }
@@ -212,7 +230,7 @@ private struct RequirementRow: View {
                 .frame(width: 30, height: 30)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.raised))
             VStack(alignment: .leading, spacing: 3) {
-                Text(requirement.statement).font(Typeface.ui(12.5, .medium)).foregroundStyle(Palette.text)
+                RequirementReadout(requirement: requirement, outcome: outcome, showDetails: false)
                 HStack(spacing: 6) {
                     if !requirement.sourceText.isEmpty {
                         Text("“\(requirement.sourceText)”").font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(1)
@@ -267,6 +285,26 @@ private struct RequirementRow: View {
         case "quantity": "number"
         default: "checklist"
         }
+    }
+}
+
+struct RequirementReadout: View {
+    let requirement: RequirementRecord
+    let outcome: JSON?
+    var showDetails = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(requirement.statement).font(Typeface.ui(12.5, .medium)).foregroundStyle(Palette.text)
+            if showDetails {
+                Text(requirement.isConfirmed ? "Confirmed" : "Unconfirmed")
+                    .font(Typeface.caption).foregroundStyle(Palette.secondary)
+                if let detail = Characteristic.verdictDetail(of: requirement, outcome: outcome) {
+                    Text(detail).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -534,16 +572,22 @@ private struct ProfileFitCard: View {
             }
             if !result.findings.isEmpty {
                 Divided()
-                ForEach(result.findings) { finding in
-                    AlertRow(text: finding.reason, tone: finding.severity == "blocking" ? .critical : .warning,
-                             detail: "\(finding.kind) · \(finding.location)")
-                }
+                ForEach(result.findings) { DFMFindingRow(finding: $0) }
             }
             Text("Bars are computed for display; the verdict is the hub's.")
                 .font(Typeface.mono(9.5)).foregroundStyle(Palette.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .card()
+    }
+}
+
+struct DFMFindingRow: View {
+    let finding: DFMFinding
+
+    var body: some View {
+        AlertRow(text: finding.reason, tone: finding.severity == "blocking" ? .critical : .warning,
+                 detail: "\(finding.severity == "blocking" ? "" : "Advisory · ")\(finding.kind) · \(finding.location)")
     }
 }
 

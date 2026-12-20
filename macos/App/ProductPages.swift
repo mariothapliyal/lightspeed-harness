@@ -319,7 +319,12 @@ struct ProductPage: View {
                 (ProductTab.bom, "BOM"), (.cost, "COST"), (.sourcing, "SOURCING"), (.build, "BUILD"), (.requirements, "REQUIREMENTS")
             ], selection: $tab)
             switch tab {
-            case .bom: BOMTab(product: product, revision: revision, isLatest: isLatest, update: { update(product) }).id(revision.id)
+            case .bom:
+                BOMTab(product: product, revision: revision, isLatest: isLatest, update: { update(product) }).id(revision.id)
+                Panel("FieldCraft & product gate") {
+                    ProductResultReadout(level: model.heldLevel(of: revision.id),
+                                         structural: model.structuralResults.filter { $0.productRevision == revision.id })
+                }
             case .cost: CostTab(revision: revision, openSourcing: { tab = .sourcing })
             case .sourcing: SourcingTab(revision: revision)
             case .build: BuildTab(product: product, revision: revision)
@@ -365,6 +370,42 @@ struct ProductPage: View {
 
     private func export(_ product: ProductRecord, _ revision: ProductRevisionRecord, _ format: String, _ quantity: Int?) {
         Task { await store.exportProduct(revision: revision.id, name: product.name, format: format, costQuantity: quantity) }
+    }
+}
+
+struct ProductResultReadout: View {
+    let level: String?
+    let structural: [StructuralResult]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            KeyValueRow(key: "Gate", value: level?.capitalized ?? "No level passed yet", mono: false)
+            if structural.isEmpty {
+                Text("No FieldCraft simulation recorded yet.")
+                    .font(Typeface.caption).foregroundStyle(Palette.secondary)
+            }
+            ForEach(structural) { result in
+                VStack(alignment: .leading, spacing: 4) {
+                    StatusPill(text: "SIMULATED · ADVISORY", tone: .accent)
+                    Text(result.feature).font(Typeface.caption).foregroundStyle(Palette.text)
+                    if !result.converged {
+                        AlertRow(text: result.failure ?? "Mesh did not converge.", tone: .warning)
+                    }
+                    measurement(result, "deflection_mm", "Deflection", "mm")
+                    measurement(result, "max_displacement_mm", "Max displacement", "mm")
+                    measurement(result, "peak_von_mises_mpa", "Peak von Mises", "MPa")
+                    measurement(result, "first_frequency_hz", "First frequency", "Hz")
+                    measurement(result, "mesh_change_percent", "Mesh change", "%")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func measurement(_ result: StructuralResult, _ key: String, _ title: String, _ unit: String) -> some View {
+        if let value = result.measurements[key]?.string {
+            KeyValueRow(key: title, value: "\(value) \(unit)")
+        }
     }
 }
 

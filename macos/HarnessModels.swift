@@ -193,6 +193,38 @@ struct DesignSourceRecord: Sendable, Equatable {
     let outputs: [String: String]
     let materials: [String: String]
     let parameters: [String: JSON]
+    let results: DesignResults
+}
+
+struct DesignResults: Sendable, Equatable {
+    struct Body: Identifiable, Sendable, Equatable {
+        let name: String
+        let revision: String
+        let volume: String?
+        let envelope: [String]
+
+        var id: String { name }
+
+        func inspectionFindings(_ evidence: EvidenceRecord?, report: InspectionReport?) -> [String] {
+            guard evidence?.revision == revision else { return [] }
+            let recorded = (report?.findings ?? []) + (report?.differences ?? []) + (evidence?.findings ?? [])
+            var seen: Set<String> = []
+            return recorded.filter { seen.insert($0).inserted }
+        }
+    }
+
+    let bodies: [Body]
+    let findings: [String]
+
+    init(outputs: JSON?, findings: [String]) {
+        self.findings = findings
+        bodies = (outputs?.object ?? [:]).sorted { $0.key < $1.key }.compactMap { name, value in
+            guard let revision = value["revision"]?.string else { return nil }
+            let measured = value["measured"]
+            return Body(name: name, revision: revision, volume: measured?["volume_mm3"]?.string,
+                        envelope: measured?["bbox_mm"]?.strings ?? [])
+        }
+    }
 }
 
 enum DesignOutput {
@@ -428,7 +460,10 @@ struct WorkspaceState: Sendable, Equatable {
             let parts = outputs.compactMapValues { $0["part"]?.string }
             let materials = revisions.compactMapValues { json["revisions"]?[$0]?["material"]?.string }
             let parameters = record["content"]?["parameters"]?.object ?? [:]
-            let source = DesignSourceRecord(tree: tree, outputs: parts, materials: materials, parameters: parameters)
+            let results = DesignResults(outputs: record["content"]?["outputs"],
+                                        findings: record["content"]?["findings"]?.strings ?? [])
+            let source = DesignSourceRecord(tree: tree, outputs: parts, materials: materials,
+                                            parameters: parameters, results: results)
             for id in revisions.values { sources[id] = source }
         }
         designSources = sources
@@ -1978,6 +2013,29 @@ struct CatalogueAttribute: Sendable, Equatable {
     let value: String
 }
 
+struct StructuralResult: Identifiable, Sendable, Equatable {
+    let id: String
+    let productRevision: String
+    let partRevision: String
+    let feature: String
+    let converged: Bool
+    let failure: String?
+    let measurements: JSON
+
+    init?(json: JSON) {
+        guard let content = json["content"], let report = content["report"]?.string,
+              let product = content["product_revision"]?.string,
+              let part = content["part_revision"]?.string else { return nil }
+        id = report
+        productRevision = product
+        partRevision = part
+        feature = content["feature"]?.string ?? ""
+        converged = content["converged"]?.bool == true
+        failure = content["failure"]?.string
+        measurements = content["measurements"] ?? .null
+    }
+}
+
 struct CatalogueEntry: Identifiable, Sendable, Equatable {
     let id: String
     let name: String
@@ -2030,6 +2088,8 @@ struct ProductsModel: Sendable, Equatable {
     let builds: [BuildRecord]
     /// The highest gate level each product revision holds.
     let heldLevels: [String: String]
+    let structuralResults: [StructuralResult]
+    private let productsByItem: [ItemRef: Set<String>]
     /// Offers approved or rejected, requirements confirmed and assumptions answered, as the state now shows.
     let settledIDs: Set<String>
     private let productsByID: [String: ProductRecord]
@@ -2055,6 +2115,12 @@ struct ProductsModel: Sendable, Equatable {
                 lines: (entry.value["lines"]?.array ?? []).compactMap(ProductLine.init(json:))
             )
         }
+        productsByItem = revisions.values.reduce(into: [:]) { index, revision in
+            for line in revision.lines {
+                index[line.item, default: []].insert(revision.id)
+            }
+        }
+        structuralResults = (json["verification"]?["structural"]?.array ?? []).compactMap(StructuralResult.init(json:))
         let sourcing = json["sourcing"] ?? .null
         catalogue = (sourcing["catalogue"]?.object ?? [:]).reduce(into: [:]) { result, entry in
             let content = entry.value["content"] ?? .null
@@ -2125,6 +2191,18 @@ struct ProductsModel: Sendable, Equatable {
     /// The highest gate level a product revision holds, if any.
     func heldLevel(of revision: String) -> String? {
         heldLevels[revision]
+    }
+
+    func revisions(containingPart revision: String) -> [ProductRevisionRecord] {
+        var seen: Set<String> = []
+        var remaining = Array(productsByItem[ItemRef(kind: "part_revision", reference: revision)] ?? [])
+        while let id = remaining.popLast() {
+            guard seen.insert(id).inserted else { continue }
+            remaining.append(contentsOf: productsByItem[ItemRef(kind: "product_revision", reference: id)] ?? [])
+        }
+        return products.flatMap { product in
+            product.revisions.reversed().filter { seen.contains($0) }.compactMap { revisions[$0] }
+        }
     }
 
     /// Whether a new revision of this product is a change that needs a reason:
