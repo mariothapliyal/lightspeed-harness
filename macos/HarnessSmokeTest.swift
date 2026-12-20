@@ -154,6 +154,7 @@ struct HarnessSmokeTest {
         precondition(!designScope.changed(to: "workspace-a"), "Reloading the same workspace keeps the design editor")
         precondition(designScope.changed(to: "workspace-b"), "A different workspace clears the design editor")
         precondition(designScope.changed(to: "workspace-a"), "Returning to a workspace starts a fresh editor")
+        try structuralPartNames()
         try designFlow(app: app, root: root)
 
         print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option and design smoke tests.")
@@ -163,6 +164,26 @@ struct HarnessSmokeTest {
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
         do { _ = try call() } catch HarnessError.refused(let summary, _, _) { return summary }
         preconditionFailure(expected)
+    }
+
+    static func structuralPartNames() throws {
+        let state = try WorkspaceState(json: JSON.parse(Data("""
+            {
+              "parts": {
+                "plate": {"name":"Plate","revisions":["plate-rev"]},
+                "bracket": {"name":"Bracket","revisions":["bracket-rev"]}
+              },
+              "revisions": {"plate-rev":{"part":"plate"}, "bracket-rev":{"part":"bracket"}},
+              "products": {"verification":{"structural":[
+                {"content":{"product_revision":"product-rev","part_revision":"plate-rev","feature":"Hole1","report":"plate-report"}},
+                {"content":{"product_revision":"product-rev","part_revision":"bracket-rev","feature":"Hole1","report":"bracket-report"}}
+              ]}}
+            }
+            """.utf8)))
+        let results = state.products.structuralResults
+        precondition(results.map(\.feature) == ["Hole1", "Hole1"])
+        precondition(results.compactMap { state.partName(forRevision: $0.partRevision) } == ["Plate", "Bracket"],
+                     "Simulations of identically named features must name the part of each")
     }
 
     static func designFlow(app: URL, root: URL) throws {
@@ -211,6 +232,11 @@ struct HarnessSmokeTest {
         precondition(volume(first) == 16_000, "The hub applies both the parameter and the feature dimension overrides")
         precondition(DesignOutput.summary(first.metadata["outputs"]) == "Recorded outputs: Body1_2.")
         let firstID = first.metadata["outputs"]?[output]?["revision"]?.string ?? ""
+        let saved = DesignResults(outputs: first.metadata["outputs"], findings: first.findings)
+        precondition(saved.bodies.map(\.name) == [output] && saved.bodies.map(\.revision) == [firstID])
+        precondition(saved.bodies.first?.volume.flatMap { Decimal(string: $0) } == 16_000)
+        precondition(saved.findings.contains("The design worker ran without a sandbox. Do not run source you have not read."),
+                     "The results panel must show the finding from the save that recorded this revision")
         let state = try WorkspaceState(json: client.state())
         guard let recipe = state.designSources[firstID] else {
             throw HarnessError.message("The recorded revision has no design source.")
@@ -218,6 +244,8 @@ struct HarnessSmokeTest {
         let opened = try client.designSource(recipe, worker: worker)
         precondition(recipe.outputs == outputs, "Open must keep the original part mapping")
         precondition(recipe.parameters == parameters, "Open must retain the recorded parameter overrides")
+        precondition(recipe.results.bodies == saved.bodies, "Open must use the submission's output revisions")
+        precondition(recipe.results.findings == saved.findings, "Open must keep the recorded worker's sandbox warning")
         let renamed = try runDesign("""
             {"commands":[{"command":"parameters.change","params":{"name":"base","new_name":"stock"}},
             {"command":"parameters.change","params":{"name":"stock","expression":"12 mm"}}]}
@@ -227,6 +255,14 @@ struct HarnessSmokeTest {
         let secondID = second.metadata["outputs"]?[output]?["revision"]?.string ?? ""
         let revised = try WorkspaceState(json: client.state())
         precondition(revised.revisions[secondID]?.parent == firstID && secondID != firstID)
+        let resaved = DesignResults(outputs: second.metadata["outputs"], findings: second.findings)
+        precondition(resaved.bodies.map(\.revision) == [secondID], "A later save refreshes the panel to the new revision")
+        let oldInspection = try client.inspect(firstID)
+        let inspected = try WorkspaceState(json: client.state())
+        let oldEvidence = inspected.latestEvidence("geometry.inspect", for: firstID)
+        precondition(oldEvidence != nil && oldInspection.checkPassed)
+        precondition(resaved.bodies.first?.inspectionFindings(oldEvidence, report: nil) == [],
+                     "A later revision must not show inspection findings from its predecessor")
         let edited = try runDesign("""
             {"commands":[{"command":"parameters.change","params":{"name":"wall","expression":"15 mm"}}]}
             """, startingAt: renamed)
@@ -809,6 +845,10 @@ struct HarnessSmokeTest {
 
         state = WorkspaceState(json: try workspace.state())
         precondition(state.quotes.contains { $0.id == id }, "The quote should be in the workspace state")
+        let breakdown = state.quotes.first { $0.id == id && $0.revision == revision }?.price
+        precondition(breakdown?.quantity == 4 && breakdown?.setup != nil && breakdown?.material != nil
+                     && breakdown?.machining != nil && breakdown?.perPart != nil && breakdown?.total != nil,
+                     "The shared quote card must have the recorded quantity and full price breakdown")
         let events = LedgerEvent.read(from: data.appendingPathComponent("workspace/events.jsonl"))
         precondition(events.count == state.seq && events.last?.type == "quote_recorded",
                      "The event log should match the state")

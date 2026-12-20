@@ -44,9 +44,7 @@ struct InspectStep: View {
 
     private func failure(_ inspection: InspectionReport) -> some View {
         Panel("The geometry did not pass", subtitle: "Fix the model and import it as a new revision.") {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(inspection.findings, id: \.self) { AlertRow(text: $0, tone: .critical) }
-            }
+            RecordedFindings(findings: inspection.findings, tone: .critical)
         }
     }
 
@@ -79,19 +77,10 @@ struct InspectStep: View {
             }
         }) {
             CharacteristicsTable(rows: rows, selectedFeature: $selectedFeature, hoveredFeature: $hoveredFeature)
-            HStack(spacing: 22) {
-                summaryFigure("Volume", "\(Format.mm(inspection.volume)) mm³")
-                summaryFigure("Surface area", "\(Format.mm(inspection.area)) mm²")
-                summaryFigure("Closed solid", inspection.valid ? "Yes" : "No")
-            }
-            .padding(.top, 4)
-        }
-    }
-
-    private func summaryFigure(_ label: String, _ value: String) -> some View {
-        HStack(spacing: 6) {
-            Text(label).font(Typeface.caption).foregroundStyle(Palette.secondary)
-            Text(value).font(Typeface.mono(12)).foregroundStyle(Palette.text)
+            ReaderMeasurements(volume: inspection.volume.map { Format.mm($0) },
+                               area: inspection.area.map { Format.mm($0) }, envelope: [],
+                               closed: inspection.valid)
+                .padding(.top, 4)
         }
     }
 
@@ -124,6 +113,35 @@ struct InspectStep: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+}
+
+struct ReaderMeasurements: View {
+    let volume: String?
+    let area: String?
+    let envelope: [String]
+    var closed: Bool?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let volume { KeyValueRow(key: "Volume", value: "\(volume) mm³") }
+            if let area { KeyValueRow(key: "Surface area", value: "\(area) mm²") }
+            if envelope.count == 3 {
+                KeyValueRow(key: "Envelope", value: "\(envelope.joined(separator: " × ")) mm")
+            }
+            if let closed { KeyValueRow(key: "Closed solid", value: closed ? "Yes" : "No") }
+        }
+    }
+}
+
+struct RecordedFindings: View {
+    let findings: [String]
+    let tone: Tone
+
+    var body: some View {
+        ForEach(Array(findings.enumerated()), id: \.offset) { _, finding in
+            AlertRow(text: finding, tone: tone)
         }
     }
 }
@@ -212,7 +230,7 @@ private struct RequirementRow: View {
                 .frame(width: 30, height: 30)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.raised))
             VStack(alignment: .leading, spacing: 3) {
-                Text(requirement.statement).font(Typeface.ui(12.5, .medium)).foregroundStyle(Palette.text)
+                RequirementReadout(requirement: requirement, outcome: outcome, showDetails: false)
                 HStack(spacing: 6) {
                     if !requirement.sourceText.isEmpty {
                         Text("“\(requirement.sourceText)”").font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(1)
@@ -267,6 +285,26 @@ private struct RequirementRow: View {
         case "quantity": "number"
         default: "checklist"
         }
+    }
+}
+
+struct RequirementReadout: View {
+    let requirement: RequirementRecord
+    let outcome: JSON?
+    var showDetails = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(requirement.statement).font(Typeface.ui(12.5, .medium)).foregroundStyle(Palette.text)
+            if showDetails {
+                Text(requirement.isConfirmed ? "Confirmed" : "Unconfirmed")
+                    .font(Typeface.caption).foregroundStyle(Palette.secondary)
+                if let detail = Characteristic.verdictDetail(of: requirement, outcome: outcome) {
+                    Text(detail).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -534,16 +572,22 @@ private struct ProfileFitCard: View {
             }
             if !result.findings.isEmpty {
                 Divided()
-                ForEach(result.findings) { finding in
-                    AlertRow(text: finding.reason, tone: finding.severity == "blocking" ? .critical : .warning,
-                             detail: "\(finding.kind) · \(finding.location)")
-                }
+                ForEach(result.findings) { DFMFindingRow(finding: $0) }
             }
             Text("Bars are computed for display; the verdict is the hub's.")
                 .font(Typeface.mono(9.5)).foregroundStyle(Palette.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .card()
+    }
+}
+
+struct DFMFindingRow: View {
+    let finding: DFMFinding
+
+    var body: some View {
+        AlertRow(text: finding.reason, tone: finding.severity == "blocking" ? .critical : .warning,
+                 detail: "\(finding.severity == "blocking" ? "" : "Advisory · ")\(finding.kind) · \(finding.location)")
     }
 }
 
@@ -739,11 +783,16 @@ struct QuoteStep: View {
 struct QuoteCard: View {
     let quote: QuoteRecord
     let status: String?
+    var compact = false
     @Environment(\.accent) private var accent
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .top) {
+        let header = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .top))
+        let footer = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout())
+        return VStack(alignment: .leading, spacing: compact ? 8 : 18) {
+            header {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         MonoLabel("Quote · \(Format.short(quote.id))")
@@ -751,7 +800,7 @@ struct QuoteCard: View {
                     }
                     if let total = quote.price?.total {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(Amount.dollars(total.exGST)).font(.system(size: 40, weight: .medium)).tracking(-1)
+                            Text(Amount.dollars(total.exGST)).font(.system(size: compact ? 24 : 40, weight: .medium)).tracking(-1)
                                 .foregroundStyle(Palette.text).monospacedDigit()
                                 .lineLimit(1).minimumScaleFactor(0.5)
                             Text("ex GST").font(Typeface.ui(13, .medium)).foregroundStyle(Palette.secondary)
@@ -760,7 +809,7 @@ struct QuoteCard: View {
                             .font(Typeface.mono(11.5)).foregroundStyle(Palette.secondary)
                     }
                 }
-                Spacer()
+                if !compact { Spacer() }
                 VStack(alignment: .trailing, spacing: 6) {
                     KeyValueRow(key: "Machine", value: quote.profileName)
                     KeyValueRow(key: "Quantity", value: quote.price.map { "\($0.quantity)" } ?? "—")
@@ -771,7 +820,8 @@ struct QuoteCard: View {
                         KeyValueRow(key: "Valid until", value: expires.formatted(date: .abbreviated, time: .shortened))
                     }
                 }
-                .frame(width: 260)
+                .frame(width: compact ? nil : 260)
+                .frame(maxWidth: compact ? .infinity : nil, alignment: .leading)
             }
             if let price = quote.price { breakdown(price) }
             if !quote.assumptions.isEmpty {
@@ -784,28 +834,30 @@ struct QuoteCard: View {
                     MonoLabel("\(quote.assumptions.count) assumptions", color: Palette.secondary)
                 }
             }
-            HStack {
+            footer {
                 Button { copyToPasteboard(summaryText) } label: { Label("Copy summary", systemImage: "doc.on.doc") }
                     .buttonStyle(GhostButtonStyle())
-                Spacer()
+                if !compact { Spacer() }
                 DigestLabel(digest: quote.id, length: 16)
             }
         }
-        .card(padding: 20)
+        .card(padding: compact ? 0 : 20)
         .overlay(alignment: .topLeading) {
-            Rectangle().fill(accent).frame(width: 64, height: 2).padding(.leading, 20)
+            if !compact { Rectangle().fill(accent).frame(width: 64, height: 2).padding(.leading, 20) }
         }
     }
 
     private func breakdown(_ price: PriceBreakdown) -> some View {
         VStack(spacing: 0) {
-            HStack {
-                MonoLabel("Line").frame(maxWidth: .infinity, alignment: .leading)
-                MonoLabel("Ex GST").frame(width: 110, alignment: .trailing)
-                MonoLabel("GST").frame(width: 90, alignment: .trailing)
-                MonoLabel("Incl GST").frame(width: 110, alignment: .trailing)
+            if !compact {
+                HStack {
+                    MonoLabel("Line").frame(maxWidth: .infinity, alignment: .leading)
+                    MonoLabel("Ex GST").frame(width: 110, alignment: .trailing)
+                    MonoLabel("GST").frame(width: 90, alignment: .trailing)
+                    MonoLabel("Incl GST").frame(width: 110, alignment: .trailing)
+                }
+                .padding(.bottom, 8)
             }
-            .padding(.bottom, 8)
             line("Setup", price.setup)
             line("Material", price.material)
             line("Machining", price.machining)
@@ -818,11 +870,27 @@ struct QuoteCard: View {
     }
 
     private func line(_ name: String, _ amount: Amount?, bold: Bool = false, muted: Bool = false) -> some View {
-        HStack {
-            Text(name).font(Typeface.ui(12.5, bold ? .semibold : .regular)).frame(maxWidth: .infinity, alignment: .leading)
-            Text(amount.map { Amount.dollars($0.exGST) } ?? "—").frame(width: 110, alignment: .trailing)
-            Text(amount.map { Amount.dollars($0.gst) } ?? "—").frame(width: 90, alignment: .trailing)
-            Text(amount.map { Amount.dollars($0.inclGST) } ?? "—").frame(width: 110, alignment: .trailing)
+        Group {
+            if compact {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(name).font(Typeface.ui(12.5, bold ? .semibold : .regular))
+                    if let amount {
+                        KeyValueRow(key: "Ex GST", value: Amount.dollars(amount.exGST))
+                        KeyValueRow(key: "GST", value: Amount.dollars(amount.gst))
+                        KeyValueRow(key: "Incl GST", value: Amount.dollars(amount.inclGST))
+                    } else {
+                        Text("—")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack {
+                    Text(name).font(Typeface.ui(12.5, bold ? .semibold : .regular)).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(amount.map { Amount.dollars($0.exGST) } ?? "—").frame(width: 110, alignment: .trailing)
+                    Text(amount.map { Amount.dollars($0.gst) } ?? "—").frame(width: 90, alignment: .trailing)
+                    Text(amount.map { Amount.dollars($0.inclGST) } ?? "—").frame(width: 110, alignment: .trailing)
+                }
+            }
         }
         .font(Typeface.mono(12, bold ? .semibold : .regular))
         .foregroundStyle(muted ? Palette.secondary : Palette.text)
