@@ -579,6 +579,10 @@ struct WorkspaceState: Sendable, Equatable {
     }
 
     func partID(forRevision revision: String) -> String? { revisions[revision]?.part }
+
+    func partName(forRevision revision: String) -> String? {
+        partID(forRevision: revision).flatMap { part($0)?.name }
+    }
 }
 
 // MARK: - Reports stored as artifacts

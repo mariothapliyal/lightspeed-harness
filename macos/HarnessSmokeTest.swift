@@ -154,6 +154,7 @@ struct HarnessSmokeTest {
         precondition(!designScope.changed(to: "workspace-a"), "Reloading the same workspace keeps the design editor")
         precondition(designScope.changed(to: "workspace-b"), "A different workspace clears the design editor")
         precondition(designScope.changed(to: "workspace-a"), "Returning to a workspace starts a fresh editor")
+        try structuralPartNames()
         try designFlow(app: app, root: root)
 
         print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option and design smoke tests.")
@@ -163,6 +164,26 @@ struct HarnessSmokeTest {
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
         do { _ = try call() } catch HarnessError.refused(let summary, _, _) { return summary }
         preconditionFailure(expected)
+    }
+
+    static func structuralPartNames() throws {
+        let state = try WorkspaceState(json: JSON.parse(Data("""
+            {
+              "parts": {
+                "plate": {"name":"Plate","revisions":["plate-rev"]},
+                "bracket": {"name":"Bracket","revisions":["bracket-rev"]}
+              },
+              "revisions": {"plate-rev":{"part":"plate"}, "bracket-rev":{"part":"bracket"}},
+              "products": {"verification":{"structural":[
+                {"content":{"product_revision":"product-rev","part_revision":"plate-rev","feature":"Hole1","report":"plate-report"}},
+                {"content":{"product_revision":"product-rev","part_revision":"bracket-rev","feature":"Hole1","report":"bracket-report"}}
+              ]}}
+            }
+            """.utf8)))
+        let results = state.products.structuralResults
+        precondition(results.map(\.feature) == ["Hole1", "Hole1"])
+        precondition(results.compactMap { state.partName(forRevision: $0.partRevision) } == ["Plate", "Bracket"],
+                     "Simulations of identically named features must name the part of each")
     }
 
     static func designFlow(app: URL, root: URL) throws {

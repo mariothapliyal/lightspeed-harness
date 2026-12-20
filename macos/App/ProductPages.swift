@@ -376,6 +376,7 @@ struct ProductPage: View {
 struct ProductResultReadout: View {
     let level: String?
     let structural: [StructuralResult]
+    @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -387,6 +388,9 @@ struct ProductResultReadout: View {
             ForEach(structural) { result in
                 VStack(alignment: .leading, spacing: 4) {
                     StatusPill(text: "SIMULATED · ADVISORY", tone: .accent)
+                    Text(store.state.partName(forRevision: result.partRevision) ?? "Unknown part")
+                        .font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
+                    DigestLabel(digest: result.partRevision)
                     Text(result.feature).font(Typeface.caption).foregroundStyle(Palette.text)
                     if !result.converged {
                         AlertRow(text: result.failure ?? "Mesh did not converge.", tone: .warning)
@@ -594,7 +598,7 @@ private struct ItemDetail: View {
         let revision = store.state.revisions[line.item.reference]
         let partID = store.state.partID(forRevision: line.item.reference)
         DrawingThumbnail(drawing: revision.flatMap { store.drawing(for: $0) }).frame(height: 150)
-        Text(partID.flatMap { store.state.part($0)?.name } ?? "Unknown part").font(Typeface.headline).foregroundStyle(Palette.text)
+        Text(store.state.partName(forRevision: line.item.reference) ?? "Unknown part").font(Typeface.headline).foregroundStyle(Palette.text)
         KeyValueRow(key: "Material", value: revision?.material ?? "Not stated")
         HStack {
             DigestLabel(digest: line.item.reference)
