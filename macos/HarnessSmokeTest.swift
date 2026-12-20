@@ -245,6 +245,7 @@ struct HarnessSmokeTest {
         precondition(recipe.outputs == outputs, "Open must keep the original part mapping")
         precondition(recipe.parameters == parameters, "Open must retain the recorded parameter overrides")
         precondition(recipe.results.bodies == saved.bodies, "Open must use the submission's output revisions")
+        precondition(recipe.results.findings == saved.findings, "Open must keep the recorded worker's sandbox warning")
         let renamed = try runDesign("""
             {"commands":[{"command":"parameters.change","params":{"name":"base","new_name":"stock"}},
             {"command":"parameters.change","params":{"name":"stock","expression":"12 mm"}}]}

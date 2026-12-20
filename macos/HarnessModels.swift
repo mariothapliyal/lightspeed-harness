@@ -197,6 +197,8 @@ struct DesignSourceRecord: Sendable, Equatable {
 }
 
 struct DesignResults: Sendable, Equatable {
+    private static let unsandboxedFinding = "The design worker ran without a sandbox. Do not run source you have not read."
+
     struct Body: Identifiable, Sendable, Equatable {
         let name: String
         let revision: String
@@ -215,6 +217,14 @@ struct DesignResults: Sendable, Equatable {
 
     let bodies: [Body]
     let findings: [String]
+
+    init(submission: JSON) {
+        var findings = submission["findings"]?.strings ?? []
+        if submission["worker"]?["sandboxed"]?.bool == false {
+            findings.insert(Self.unsandboxedFinding, at: 0)
+        }
+        self.init(outputs: submission["outputs"], findings: findings)
+    }
 
     init(outputs: JSON?, findings: [String]) {
         self.findings = findings
@@ -454,14 +464,13 @@ struct WorkspaceState: Sendable, Equatable {
             let left = $0.value["at_ms"]?.double ?? 0, right = $1.value["at_ms"]?.double ?? 0
             return left == right ? $0.key < $1.key : left < right
         }) {
-            guard let tree = record["content"]?["tree"]?.string,
-                  let outputs = record["content"]?["outputs"]?.object else { continue }
+            guard let content = record["content"], let tree = content["tree"]?.string,
+                  let outputs = content["outputs"]?.object else { continue }
             let revisions = outputs.compactMapValues { $0["revision"]?.string }
             let parts = outputs.compactMapValues { $0["part"]?.string }
             let materials = revisions.compactMapValues { json["revisions"]?[$0]?["material"]?.string }
-            let parameters = record["content"]?["parameters"]?.object ?? [:]
-            let results = DesignResults(outputs: record["content"]?["outputs"],
-                                        findings: record["content"]?["findings"]?.strings ?? [])
+            let parameters = content["parameters"]?.object ?? [:]
+            let results = DesignResults(submission: content)
             let source = DesignSourceRecord(tree: tree, outputs: parts, materials: materials,
                                             parameters: parameters, results: results)
             for id in revisions.values { sources[id] = source }
