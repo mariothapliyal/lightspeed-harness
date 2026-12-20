@@ -235,6 +235,19 @@ struct DesignResults: Sendable, Equatable {
                         envelope: measured?["bbox_mm"]?.strings ?? [])
         }
     }
+
+    func replacingRevision(_ original: String, with revision: String) -> DesignResults {
+        DesignResults(bodies: bodies.map { body in
+            body.revision == original
+                ? Body(name: body.name, revision: revision, volume: body.volume, envelope: body.envelope)
+                : body
+        }, findings: findings)
+    }
+
+    private init(bodies: [Body], findings: [String]) {
+        self.bodies = bodies
+        self.findings = findings
+    }
 }
 
 enum DesignOutput {
@@ -570,7 +583,7 @@ struct WorkspaceState: Sendable, Equatable {
                   let revision = revisions[id], let number = numbers[id],
                   let part = part(revision.part) else { return nil }
             let input: DesignRevision.Input
-            if let source = designSources[id] {
+            if let source = designSource(for: revision) {
                 input = .design(source)
             } else if let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
                 input = .step(geometry)
@@ -579,6 +592,28 @@ struct WorkspaceState: Sendable, Equatable {
             }
             return DesignRevision(id: id, name: part.name, number: number, input: input)
         }
+    }
+
+    private func designSource(for revision: RevisionRecord) -> DesignSourceRecord? {
+        if let source = designSources[revision.id] { return source }
+        guard let tree = revision.artifacts["design_source"], let geometry = revision.artifacts["geometry"] else {
+            return nil
+        }
+        var ancestor = revision
+        while let parentID = ancestor.parent, let parent = revisions[parentID],
+              parent.part == revision.part, parent.artifacts["design_source"] == tree,
+              parent.artifacts["geometry"] == geometry {
+            if let source = designSources[parentID],
+               let output = source.results.bodies.first(where: { $0.revision == parentID })?.name {
+                var materials = source.materials
+                materials[output] = revision.material
+                return DesignSourceRecord(tree: source.tree, outputs: source.outputs, materials: materials,
+                                          parameters: source.parameters,
+                                          results: source.results.replacingRevision(parentID, with: revision.id))
+            }
+            ancestor = parent
+        }
+        return nil
     }
 
     func latestRevision(of part: PartRecord) -> RevisionRecord? {

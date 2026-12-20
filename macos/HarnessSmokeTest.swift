@@ -155,7 +155,7 @@ struct HarnessSmokeTest {
         precondition(designScope.changed(to: "workspace-b"), "A different workspace clears the design editor")
         precondition(designScope.changed(to: "workspace-a"), "Returning to a workspace starts a fresh editor")
         try structuralPartNames()
-        try designFlow(app: app, root: root)
+        try designFlow(app: app, root: root, stlFixture: stlFixture)
 
         print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option and design smoke tests.")
     }
@@ -186,7 +186,7 @@ struct HarnessSmokeTest {
                      "Simulations of identically named features must name the part of each")
     }
 
-    static func designFlow(app: URL, root: URL) throws {
+    static func designFlow(app: URL, root: URL, stlFixture: URL) throws {
         let resources = app.appendingPathComponent("Contents/Resources")
         let editor = resources.appendingPathComponent("DesignEditor")
         let build = try JSON.parse(Data(contentsOf: editor.appendingPathComponent("build.json")))
@@ -280,6 +280,35 @@ struct HarnessSmokeTest {
         let recent = afterRefusal.designRevisions(events: LedgerEvent.read(from: log))
         precondition(recent.map(\.number) == [3, 2, 1] && recent.last?.input == .design(recipe),
                      "Recent design revisions should be newest first and open their exact source")
+
+        guard let thirdID = third.metadata["outputs"]?[output]?["revision"]?.string,
+              let original = afterRefusal.revisions[thirdID] else {
+            throw HarnessError.message("The last design submission did not record a revision.")
+        }
+        let materialID = try client.createRevision(part: original.part, artifacts: original.artifacts,
+                                                   parent: thirdID, material: "6061-T6", quantity: original.quantity,
+                                                   units: original.units)
+        var meshArtifacts = original.artifacts
+        meshArtifacts["mesh"] = try client.addArtifact(stlFixture, mediaType: "model/stl")
+        let meshID = try client.createRevision(part: original.part, artifacts: meshArtifacts, parent: materialID,
+                                               material: "6061-T6", units: ["mesh": "mm"])
+        let derived = try WorkspaceState(json: client.state()).designRevisions(events: LedgerEvent.read(from: log))
+        precondition(derived.prefix(2).map(\.id) == [meshID, materialID])
+        for (id, entry) in zip([meshID, materialID], derived.prefix(2)) {
+            guard entry.id == id, case .design(let source) = entry.input else {
+                throw HarnessError.message("A derived design revision did not open its retained source.")
+            }
+            precondition(source.outputs == outputs && source.materials == [output: "6061-T6"])
+            precondition(source.results.bodies.first?.revision == id)
+            let reopened = try client.designSource(source, worker: worker)
+            precondition(reopened == edited, "Derived revisions preserve the original editable design")
+            if id == meshID {
+                let saved = try client.submitDesign(reopened, outputs: source.outputs, materials: source.materials, worker: worker)
+                let savedID = saved.metadata["outputs"]?[output]?["revision"]?.string ?? ""
+                let resaved = try WorkspaceState(json: client.state()).revisions[savedID]
+                precondition(resaved?.part == original.part && resaved?.parent == meshID && resaved?.material == "6061-T6")
+            }
+        }
 
         let plate = resources.appendingPathComponent("plate_with_hole.step")
         let bracket = resources.appendingPathComponent("l_bracket.step")
