@@ -1,7 +1,7 @@
 ---
 title: "Getting started with the Lightspeed Harness"
 status: Current
-last_updated_utc: "2026-12-04"
+last_updated_utc: "2026-12-20"
 ---
 
 # Run the Lightspeed Harness on your laptop
@@ -21,6 +21,12 @@ You need a Mac with an Apple chip (M1 or newer) and macOS Ventura 13 or later. Y
 The app keeps its data in `~/Library/Application Support/Lightspeed Harness`. It doesn’t change your original file, connect to an X1, or send instructions to any machine.
 
 To change how the app looks, open **Settings → Appearance** or use **View → Interface** (⌥⌘1 to ⌥⌘6). **Studio** is the default and primary interface; the other five show the same screens in a different style.
+
+## Update the Mac app
+
+Install a numbered GitHub release once. Lightspeed then checks for a newer release when it starts. You can also choose **Lightspeed Harness → Check for Updates…** at any time. Save unfinished work before choosing **Download and Restart**. Lightspeed verifies the download, replaces the installed app and reopens it without changing your workspace data.
+
+The app must be in a writable folder. If macOS won’t let Lightspeed replace it, move it to an Applications folder you can write to and try again. Local builds and GitHub Actions previews do not receive updates; switch to a numbered release to enable the updater.
 
 ## Run from Terminal instead
 

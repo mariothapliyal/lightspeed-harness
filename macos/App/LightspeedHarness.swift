@@ -2,8 +2,20 @@ import AppKit
 import SwiftUI
 
 @main
+enum LightspeedHarnessEntry {
+    @MainActor static func main() {
+        let arguments = CommandLine.arguments.dropFirst()
+        if arguments.first == MacUpdateInstaller.argument {
+            MacUpdateInstaller.run(Array(arguments.dropFirst()))
+        } else {
+            LightspeedHarnessApp.main()
+        }
+    }
+}
+
 struct LightspeedHarnessApp: App {
     @StateObject private var store = WorkspaceStore()
+    @StateObject private var updates = MacUpdateController()
     @AppStorage(SettingsKey.theme) private var themeRaw = InterfaceTheme.studio.rawValue
     @AppStorage(SettingsKey.appearance) private var appearanceRaw = Appearance.system.rawValue
 
@@ -20,10 +32,11 @@ struct LightspeedHarnessApp: App {
                 .tint(spec.accent)
                 .preferredColorScheme(spec.colorScheme)
                 .onAppear { NSApp.appearance = spec.nsAppearance }
+                .task { await updates.checkOnLaunch() }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 900)
-        .commands { HarnessCommands(store: store) }
+        .commands { HarnessCommands(store: store, updates: updates) }
 
         Settings {
             // Not rebuilt on a theme change, so the open tab and unapplied fields stay.
@@ -48,8 +61,15 @@ struct LightspeedHarnessApp: App {
 
 struct HarnessCommands: Commands {
     @ObservedObject var store: WorkspaceStore
+    @ObservedObject var updates: MacUpdateController
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button(updates.checking ? "Checking for Updates…" : "Check for Updates…") {
+                Task { await updates.check() }
+            }
+            .disabled(updates.checking || updates.installing)
+        }
         CommandGroup(replacing: .newItem) {
             Button("Import Part…") { store.importRequest = ImportRequest() }
                 .keyboardShortcut("o")
