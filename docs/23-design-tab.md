@@ -18,19 +18,19 @@ The harness and SolidCraft stay two products that meet at a contract. The harnes
 
 | Piece | What it is | Pinned by |
 |---|---|---|
-| Editor | SolidCraft's browser build, `solidcraft-web-0.68.0.zip`, run from the app bundle in a web view in the Design tab, as `index.html?embed=editor` | The zip's SHA-256 `4e26450dbf7bd565e1c54c09cfb153b0c1f7db1e071248c60e2f1d66ead033aa` and its `build.json` version `0.68.0-15d9c15905ce32c6` |
+| Editor | SolidCraft's browser build, `solidcraft-web-0.68.0.zip`, run from the app bundle in a web view in the Design tab, as `index.html` | The zip's SHA-256 `4e26450dbf7bd565e1c54c09cfb153b0c1f7db1e071248c60e2f1d66ead033aa` and its `build.json` version `0.68.0-15d9c15905ce32c6` |
 | Rebuild | The standalone `solidcraft-cli` 0.68.0 for macOS on Apple silicon, run by the existing design worker | The binary's SHA-256 `32423c586c61f6175922da59cd50da5adc6e9e8264a887c6059d44748143ecdf` (from `solidcraft-cli-0.68.0-macos-aarch64.zip`, SHA-256 `602c8619918b3b72e3aa7ec4f954a66225a05166e083313bd70944c2b0e92a3c`) |
-| Contract | SolidCraft's [browser command API](https://github.com/tangency-labs/solidcraft/blob/main/docs/browser-api.md): `document.import`, `document.export` and `document.saved` move a design in and out of the embedded editor as its JSON; `inspect` names its bodies | SolidCraft's documented control methods |
+| Contract | SolidCraft's [browser command API](https://github.com/tangency-labs/solidcraft/blob/main/docs/browser-api.md): `document.import`, `document.export` and `document.saved` move a design in and out of the embedded editor as its JSON; `document.inspect` names its bodies; `document.list` reports Start and which design is active | SolidCraft's documented control methods |
 
-`?embed=editor` is SolidCraft's mode for a host page that keeps the designs itself: the ribbon, browser, timeline and properties, without the application bar or start page, and with nothing kept in the browser. The harness is that host: the hub keeps the designs.
+The tab uses SolidCraft's own Start page and editor. SolidCraft's `?embed=editor` mode hides Start, so the tab loads the full browser interface from the same bundled assets. Use **Save to harness** to record hub revisions; the browser's own file commands do not record them.
 
 The packaging script downloads both zip files to a build cache, checks both hashes even on a cache hit, and keeps the signed CLI bytes unchanged. The editor's resources are served by a bundle-only URL handler inside the web view, with no local server.
 
 ### Open
 
-- **New design:** the Start screen opens a blank design in millimetres or inches.
-- **Recent harness revisions:** a part revision made by a design submission opens its stored design JSON in the editor with `document.import`. The app reads both the source manifest and its entry through the hub. If the submission recorded parameter overrides, the bundled CLI applies them to a temporary editable copy before import; the editor shows the rebuilt values and the next save uses the edited source, not the old overrides. A command script is not a design document and is not replayed in the editor.
-- **Samples and import:** open a bundled sample, a local STEP file, or a recorded STEP revision without design source. The bundled CLI wraps the geometry in a new design; this does not recover the original modelling history or write a revision to the hub. Saving it creates new design outputs.
+- **SolidCraft Start:** create a blank design in millimetres or inches, open a file in SolidCraft, or choose one of SolidCraft's built-in samples.
+- **Open in Design → Harness revision:** a part revision made by a design submission opens its stored design JSON in the editor with `document.import`. The app reads both the source manifest and its entry through the hub. If the submission recorded parameter overrides, the bundled CLI applies them to a temporary editable copy before import; the editor shows the rebuilt values and the next save uses the edited source, not the old overrides. A command script is not a design document and is not replayed in the editor.
+- **STEP import:** use **Open in Design → Import STEP file…** for a local STEP, or choose a recorded STEP revision without design source. The bundled CLI wraps the geometry in a new design; this does not recover the original modelling history or write a revision to the hub. Saving it creates new design outputs.
 - **Start and full screen:** return to Start and resume the active design without discarding it. Use the full-screen button or Shift–Command–F to hide the Harness navigation and Design results without leaving the window.
 
 ### Save
@@ -51,12 +51,12 @@ A read-only panel beside the editor shows each body's exact part revision from t
 ## What stays out
 
 - **No network.** The web view loads only from the app bundle and blocks every other request. The release web build includes SolidCraft's optional anonymous usage statistics; with the network blocked nothing is sent. A build without the `usage-stats` feature is the cleaner answer and is a later choice.
-- **No browser storage.** The embed keeps nothing in the browser, and the web view uses a store that is not written to disk. The hub is the only place a design is kept.
+- **No persistent browser storage.** The web view uses a nonpersistent data store. A SolidCraft browser save is not a hub revision; use **Save to harness** to keep the design in the workspace.
 - **No second CAD.** The tab adds no modelling of its own. What SolidCraft can do, the tab can do, and each SolidCraft update that is pinned brings its features.
 
 ## Brand
 
-SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interface icon artwork are under a separate brand licence. Mario confirmed permission for this internal tool. The Design Start screen identifies the embedded SolidCraft editor with its name and mark; the Harness app and tab retain their own names.
+SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interface icon artwork are under a separate brand licence. Mario confirmed permission for this internal tool. The bundled SolidCraft app draws its own branding; the Harness app and tab retain their own names.
 
 ## Steps
 

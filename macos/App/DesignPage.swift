@@ -15,31 +15,30 @@ private struct DesignWorkspace: View {
     @EnvironmentObject private var store: WorkspaceStore
     @ObservedObject var editor: DesignEditor
     let dark: Bool
-    @State private var replacement: DesignStartAction?
+    @State private var replacement: DesignReplacement?
 
     var body: some View {
         let actionsDisabled = !editor.ready || editor.busy
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                if editor.surface == .design {
-                    Button {
-                        editor.surface = .startWithDesign
-                    } label: {
-                        Label("Start", systemImage: "chevron.left")
+                Text("Design").font(Typeface.headline).foregroundStyle(Palette.text)
+                Menu("Open in Design") {
+                    let revisions = store.state.designRevisions(events: store.events)
+                    Menu("Harness revision") {
+                        if revisions.isEmpty { Text("No design or STEP revisions") }
+                        ForEach(revisions) { revision in
+                            Button("\(revision.name) · Revision \(revision.number)") { select(.revision(revision)) }
+                        }
                     }
-                    .disabled(editor.busy)
-                } else if editor.surface == .startWithDesign {
-                    Button("Resume design") { editor.surface = .design }
-                        .disabled(actionsDisabled)
-                } else {
-                    Text("Design").font(Typeface.headline).foregroundStyle(Palette.text)
+                    Button("Import STEP file…", action: chooseModel)
                 }
+                .disabled(actionsDisabled)
                 Spacer()
                 if editor.busy { ProgressView().controlSize(.small) }
                 if !editor.ready, editor.failure == nil {
                     Text("Starting editor…").foregroundStyle(Palette.secondary)
                 }
-                if editor.surface == .design {
+                if editor.documentVisible {
                     Button("Save to harness") { run { _ in try await save() } }
                         .buttonStyle(.borderedProminent)
                         .disabled(actionsDisabled)
@@ -60,29 +59,24 @@ private struct DesignWorkspace: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
             }
             Divider()
-            ZStack {
-                editorPane
-                    .opacity(editor.surface == .design && editor.ready ? 1 : 0)
-                    .allowsHitTesting(editor.surface == .design && editor.ready)
-                    .accessibilityHidden(editor.surface != .design || !editor.ready)
-                if editor.surface != .design {
-                    DesignStartScreen(revisions: store.state.designRevisions(events: store.events),
-                                      workspaceLoaded: store.loaded,
-                                      onAction: select,
-                                      onImport: chooseModel)
-                        .disabled(actionsDisabled)
-                }
-            }
+            editorPane
         }
         .task(id: editor.ready ? dark : nil) {
             if editor.ready { _ = try? await editor.request("ui.set", ["dark": dark]) }
         }
+        .task(id: editor.session) {
+            let session = editor.session
+            while !Task.isCancelled, session == editor.session {
+                if editor.ready { try? await editor.refreshDocument() }
+                try? await Task.sleep(for: .milliseconds(400))
+            }
+        }
         .confirmationDialog("Replace the current design?", isPresented: Binding(
             get: { replacement != nil },
             set: { if !$0 { replacement = nil } }
-        ), presenting: replacement) { action in
+        ), presenting: replacement) { replacement in
             Button("Discard changes and continue", role: .destructive) {
-                run { session in try await open(action, session: session) }
+                run { session in try await open(replacement, session: session) }
             }
         } message: {
             _ in Text("Unsaved changes to the current design will be lost.")
@@ -95,7 +89,7 @@ private struct DesignWorkspace: View {
             DesignEditorView(editor: editor)
                 .id(editor.session)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !store.designFullScreen, editor.surface == .design {
+            if !store.designFullScreen, editor.documentVisible {
                 Divider()
                 DesignResultsPanel(results: editor.results)
                     .frame(width: 328)
@@ -114,16 +108,20 @@ private struct DesignWorkspace: View {
 
     private func select(_ action: DesignStartAction) {
         run { session in
-            if editor.surface == .startWithDesign {
-                let documents = try await editor.request("engine.execute", ["command": "document.list"])
-                guard editor.session == session else { return }
-                let active = documents["documents"]?.array?.first { $0["active"]?.bool == true }
-                if active?["dirty"]?.bool != false {
-                    replacement = action
-                    return
-                }
+            let documents = try await editor.request("engine.execute", ["command": "document.list"])
+            let revision = try await editor.request("document.revision")
+            guard editor.session == session else { return }
+            guard let active = documents["documents"]?.array?.first(where: { $0["active"]?.bool == true }),
+                  let document = active["document_id"]?.string, revision["document_id"]?.string == document,
+                  let version = revision["revision"]?.int else {
+                throw HarnessError.message("The active design changed. Choose the file or revision again.")
             }
-            try await open(action, session: session)
+            let opening = DesignReplacement(action: action, document: document, revision: version)
+            if active["dirty"]?.bool != false {
+                replacement = opening
+            } else {
+                try await open(opening, session: session)
+            }
         }
     }
 
@@ -138,44 +136,45 @@ private struct DesignWorkspace: View {
         }
     }
 
-    private func open(_ action: DesignStartAction, session: UUID) async throws {
+    private func open(_ replacement: DesignReplacement, session: UUID) async throws {
+        let worker = try bundledWorker()
+        let text: String
+        let name: String
         var source: DesignSourceRecord?
-        switch action {
-        case .new(let units):
-            _ = try await editor.request("engine.execute", ["command": "file.new"])
-            guard editor.session == session else { return }
-            _ = try await editor.request("engine.execute", ["command": "document.units", "params": ["units": units]])
+        switch replacement.action {
         case .revision(let revision):
             guard let client = store.client else { throw HarnessError.message(Banner.missingHarnessText) }
-            let worker = try bundledWorker()
-            let text = try await Task.detached {
+            text = try await Task.detached {
                 switch revision.input {
                 case .design(let source): try client.designSource(source, worker: worker)
                 case .step(let digest): try client.designModel(digest, worker: worker)
                 }
             }.value
-            guard editor.session == session else { return }
-            _ = try await editor.request("document.import", ["text": text, "name": revision.name])
+            name = revision.name
             if case .design(let recorded) = revision.input { source = recorded }
-        case .sample(let sample):
-            guard let file = Bundle.main.url(forResource: sample.resource, withExtension: "step") else {
-                throw HarnessError.message("This copy of the app is missing the \(sample.name) sample.")
-            }
-            try await importModel(file, name: sample.name, session: session)
         case .file(let file):
-            try await importModel(file, name: file.deletingPathExtension().lastPathComponent, session: session)
+            text = try await Task.detached { try DesignModelImport.step(file, worker: worker) }.value
+            name = file.deletingPathExtension().lastPathComponent
         }
         guard editor.session == session else { return }
-        editor.source = source.map { ($0.outputs, $0.materials) }
-        editor.results = source?.results
-        editor.surface = .design
-    }
-
-    private func importModel(_ file: URL, name: String, session: UUID) async throws {
-        let worker = try bundledWorker()
-        let text = try await Task.detached { try DesignModelImport.step(file, worker: worker) }.value
+        let current = try await editor.request("document.revision")
         guard editor.session == session else { return }
-        _ = try await editor.request("document.import", ["text": text, "name": name])
+        guard current["document_id"]?.string == replacement.document,
+              current["revision"]?.int == replacement.revision else {
+            throw HarnessError.message("The active design changed. Choose the file or revision again.")
+        }
+        let imported = try await editor.request("document.import", ["text": text, "name": name])
+        guard editor.session == session else { return }
+        let active = try await editor.request("document.revision")
+        guard editor.session == session else { return }
+        editor.forgetDocument(replacement.document)
+        try await editor.refreshDocument()
+        guard editor.session == session else { return }
+        if let source, let document = active["document_id"]?.string,
+           let revision = imported["revision"]?.int, active["revision"]?.int == revision {
+            editor.record(.init(outputs: source.outputs, materials: source.materials, results: source.results),
+                          for: document)
+        }
     }
 
     private func bundledWorker() throws -> URL {
@@ -187,6 +186,8 @@ private struct DesignWorkspace: View {
 
     private func save() async throws {
         let session = editor.session
+        try await editor.refreshDocument()
+        guard editor.session == session, editor.documentVisible else { return }
         let exported = try await editor.request("document.export")
         let inspected = try await editor.request("document.inspect", ["timeline": false, "bodies": "names"])
         let current = try await editor.request("document.revision")
@@ -196,37 +197,56 @@ private struct DesignWorkspace: View {
               let names = inspected["bodies"]?.array?.compactMap(\.string) else {
             throw HarnessError.message("The editor did not return a design and its body names.")
         }
-        guard current["revision"]?.int == revision, current["document_id"]?.string == document else {
+        guard current["revision"]?.int == revision, current["document_id"]?.string == document,
+              editor.active?.activeID == document else {
             throw HarnessError.message("The design changed while preparing the save. Save again to record the new version.")
         }
         let worker = try bundledWorker()
+        let source = editor.record(for: document)
         var outputs: [String: String] = [:]
         for name in names.map(DesignOutput.name(for:)) where outputs[name] == nil {
-            outputs[name] = editor.source?.outputs[name] ?? "design-\(UUID().uuidString.lowercased())"
+            outputs[name] = source?.outputs[name] ?? "design-\(UUID().uuidString.lowercased())"
         }
         let mapping = outputs
-        let materials = (editor.source?.materials ?? [:]).filter { mapping[$0.key] != nil }
+        let materials = (source?.materials ?? [:]).filter { mapping[$0.key] != nil }
         let reply = await store.perform("design-submit", "Rebuilding design") { client in
             try client.submitDesign(text, outputs: mapping, materials: materials, worker: worker)
         }
         guard let reply, editor.session == session else { return }
-        editor.source = (mapping, materials)
-        editor.results = DesignResults(outputs: reply.metadata["outputs"], findings: reply.findings)
         let recorded = DesignOutput.summary(reply.metadata["outputs"])
         do {
+            try await editor.refreshDocument()
+            guard editor.session == session else { return }
+            editor.record(.init(outputs: mapping, materials: materials,
+                                results: DesignResults(outputs: reply.metadata["outputs"], findings: reply.findings)),
+                          for: document)
             let after = try await editor.request("document.revision")
+            guard editor.session == session else { return }
             guard after["document_id"]?.string == document else {
                 throw HarnessError.message("The active design changed.")
             }
             _ = try await editor.request("document.saved", ["revision": revision])
+            guard editor.session == session else { return }
             var banner = Banner(reply: reply, passed: true)
             banner.detail = ([recorded] + reply.findings).joined(separator: " ")
             store.banner = banner
         } catch {
+            guard editor.session == session else { return }
             store.banner = Banner(kind: .info, title: reply.summary,
                                   detail: "\(recorded) The editor did not mark the design saved: \(error.localizedDescription)")
         }
     }
+}
+
+private enum DesignStartAction {
+    case revision(DesignRevision)
+    case file(URL)
+}
+
+private struct DesignReplacement {
+    let action: DesignStartAction
+    let document: String
+    let revision: Int
 }
 
 private struct DesignEditorView: NSViewRepresentable {
@@ -237,16 +257,41 @@ private struct DesignEditorView: NSViewRepresentable {
 
 @MainActor
 final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
-    enum Surface { case start, startWithDesign, design }
+    struct Record {
+        let outputs: [String: String]
+        let materials: [String: String]
+        let results: DesignResults
+    }
 
     @Published private(set) var ready = false
     @Published private(set) var failure: String?
     @Published private(set) var session = UUID()
     @Published var busy = false
-    @Published var results: DesignResults?
-    @Published var surface = Surface.start
-    var source: (outputs: [String: String], materials: [String: String])?
+    @Published private(set) var active: SolidCraftDocuments?
+    @Published private var records: [String: Record] = [:]
     private var view: WKWebView?
+
+    var documentVisible: Bool { ready && active?.startPage == false }
+    var results: DesignResults? { active.flatMap { record(for: $0.activeID)?.results } }
+
+    func record(for document: String) -> Record? {
+        guard active?.identifies(document) == true else { return nil }
+        return records[document]
+    }
+    func record(_ record: Record, for document: String) {
+        if active?.identifies(document) == true { records[document] = record }
+    }
+    func forgetDocument(_ document: String) { records.removeValue(forKey: document) }
+
+    func refreshDocument() async throws {
+        let session = self.session
+        let documents = try await request("engine.execute", ["command": "document.list"])
+        guard !Task.isCancelled, self.session == session, ready,
+              let state = SolidCraftDocuments(documents) else { return }
+        if active != state { active = state }
+        let stale = records.keys.filter { !state.identifies($0) }
+        for id in stale { records.removeValue(forKey: id) }
+    }
 
     func reset() {
         view?.stopLoading()
@@ -254,9 +299,8 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         view = nil
         ready = false
         failure = nil
-        source = nil
-        results = nil
-        surface = .start
+        active = nil
+        records = [:]
         busy = false
         session = UUID()
     }
@@ -322,6 +366,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         if webView === view {
             ready = false
+            active = nil
             failure = "The design editor stopped."
         }
     }
@@ -329,7 +374,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
 
 private final class DesignAssets: NSObject, WKURLSchemeHandler {
     static let scheme = "harness-design"
-    static let entry = URL(string: "\(scheme)://editor/index.html?embed=editor")
+    static let entry = URL(string: "\(scheme)://editor/index.html")
     private let bundleRoot = Bundle.main.resourceURL?.appendingPathComponent("DesignEditor")
         .resolvingSymlinksInPath()
 

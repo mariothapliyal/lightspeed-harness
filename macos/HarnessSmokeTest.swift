@@ -21,6 +21,17 @@ struct HarnessSmokeTest {
         precondition(Format.cents(fromMoneyText: "1e300") == nil && Format.cents(fromMoneyText: "12.5") == 1250,
                      "A typed amount that cannot be held is refused")
 
+        let craftDocuments = SolidCraftDocuments(.object([
+            "active_document_id": .string("new-design"),
+            "start_page": .bool(true),
+            "documents": .array(["sample", "sample", "new-design"].map { .object(["document_id": .string($0)]) })
+        ]))
+        precondition(craftDocuments?.startPage == true && craftDocuments?.activeID == "new-design",
+                     "SolidCraft reports Start separately from the active design")
+        precondition(craftDocuments?.identifies("new-design") == true &&
+                     craftDocuments?.identifies("sample") == false && craftDocuments?.identifies("closed-design") == false,
+                     "Harness results must not be attached to a closed or ambiguous design")
+
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()
         let older = order.next(workspace: "a")
