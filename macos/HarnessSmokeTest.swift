@@ -175,9 +175,9 @@ struct HarnessSmokeTest {
                                    root: root, tenant: "design-smoke", actor: "mario", shop: nil)
         let script = root.appendingPathComponent("test-design-commands.json")
         let design = root.appendingPathComponent("test-design.json")
-        func box(_ length: Int) throws -> String {
+        func box(_ length: Int, wall: Int = 10) throws -> String {
             try """
-            {"commands":[{"command":"parameters.add","params":{"name":"wall","expression":"10","unit":"mm"}},
+            {"commands":[{"command":"parameters.add","params":{"name":"wall","expression":"\(wall)","unit":"mm"}},
             {"command":"solid.box","params":{"length":\(length),"width":20,"height":"wall","body_name":"Box"}}]}
             """.write(to: script, atomically: true, encoding: .utf8)
             let result = try Lsh.run(worker.appendingPathComponent("solidcraft-cli"),
@@ -199,18 +199,28 @@ struct HarnessSmokeTest {
         let stored = try client.designSource(recipe)
         precondition(recipe.outputs == outputs && stored == text, "Open must read the original design and keep its part")
         precondition(recipe.parameters == parameters, "Open must retain the recorded parameter overrides")
-        let second = try client.submitDesign(box(35), outputs: recipe.outputs, materials: [:],
-                                             parameters: recipe.parameters, worker: worker)
+        let overrides = try DesignParameterOverrides(recipe.parameters, source: stored)
+        let unedited = try box(35)
+        let retained = try overrides.retainingUnedited(in: unedited)
+        let second = try client.submitDesign(unedited, outputs: recipe.outputs, materials: [:],
+                                             parameters: retained.parameters, worker: worker)
         let volume = second.metadata["outputs"]?["Box"]?["measured"]?["volume_mm3"]?.string.flatMap { Decimal(string: $0) }
         precondition(volume == 14_000, "Re-saving must use the recorded wall override, not the source's default")
         let secondID = second.metadata["outputs"]?["Box"]?["revision"]?.string ?? ""
         let revised = try WorkspaceState(json: client.state())
         precondition(revised.revisions[secondID]?.parent == firstID && secondID != firstID)
+        let edited = try box(35, wall: 15)
+        let afterEdit = try retained.retainingUnedited(in: edited)
+        let third = try client.submitDesign(edited, outputs: recipe.outputs, materials: [:],
+                                            parameters: afterEdit.parameters, worker: worker)
+        let editedVolume = third.metadata["outputs"]?["Box"]?["measured"]?["volume_mm3"]?.string.flatMap { Decimal(string: $0) }
+        precondition(editedVolume == 10_500, "A new wall expression must supersede the recorded override")
+        let beforeRefusal = try WorkspaceState(json: client.state())
         let refused = try refusal("A missing body must be refused") {
             try client.submitDesign(text, outputs: ["Missing": "design-box"], materials: [:], worker: worker)
         }
         let afterRefusal = try WorkspaceState(json: client.state())
-        precondition(refused.contains("Missing") && afterRefusal.seq == revised.seq)
+        precondition(refused.contains("Missing") && afterRefusal.seq == beforeRefusal.seq)
     }
 
     /// What the forms accept before anything is sent to the hub.

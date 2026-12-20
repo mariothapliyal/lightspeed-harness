@@ -195,6 +195,42 @@ struct DesignSourceRecord: Sendable, Equatable {
     let parameters: [String: JSON]
 }
 
+struct DesignParameterOverrides {
+    private(set) var parameters: [String: JSON]
+    private let original: [String: Expression]
+
+    private struct Expression: Equatable {
+        let text: String
+        let unit: String?
+    }
+
+    init(_ parameters: [String: JSON], source: String) throws {
+        self.parameters = parameters
+        original = parameters.isEmpty ? [:] : try Self.expressions(in: source)
+    }
+
+    func retainingUnedited(in exported: String) throws -> Self {
+        guard !parameters.isEmpty else { return self }
+        let current = try Self.expressions(in: exported)
+        var retained = self
+        retained.parameters = parameters.filter { name, _ in
+            guard let before = original[name] else { return false }
+            return current[name] == before
+        }
+        return retained
+    }
+
+    private static func expressions(in source: String) throws -> [String: Expression] {
+        let document = try JSON.parse(Data(source.utf8))
+        var expressions: [String: Expression] = [:]
+        for param in document["params"]?.array ?? [] {
+            guard let name = param["name"]?.string, let expression = param["expr"]?.string else { continue }
+            expressions[name] = Expression(text: expression, unit: param["unit"]?.string)
+        }
+        return expressions
+    }
+}
+
 struct DesignWorkspaceScope {
     private var workspace: String?
 

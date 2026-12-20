@@ -90,9 +90,10 @@ private struct DesignWorkspace: View {
         guard let client = store.client else { throw HarnessError.message(Banner.missingHarnessText) }
         let text = try await Task.detached { try client.designSource(source) }.value
         guard editor.session == session else { return }
+        let overrides = try DesignParameterOverrides(source.parameters, source: text)
         _ = try await editor.request("document.import", ["text": text, "name": name])
         guard editor.session == session else { return }
-        editor.source = source
+        editor.source = (source.outputs, source.materials, overrides)
     }
 
     private func save() async throws {
@@ -118,12 +119,13 @@ private struct DesignWorkspace: View {
         }
         let mapping = outputs
         let materials = (editor.source?.materials ?? [:]).filter { mapping[$0.key] != nil }
-        let parameters = editor.source?.parameters ?? [:]
+        let overrides = try editor.source?.overrides?.retainingUnedited(in: text)
+        let parameters = overrides?.parameters ?? [:]
         let reply = await store.perform("design-submit", "Rebuilding design") { client in
             try client.submitDesign(text, outputs: mapping, materials: materials, parameters: parameters, worker: worker)
         }
         guard let reply, editor.session == session else { return }
-        editor.source = DesignSourceRecord(tree: "", outputs: mapping, materials: materials, parameters: parameters)
+        editor.source = (mapping, materials, overrides)
         do {
             let after = try await editor.request("document.revision")
             guard after["document_id"]?.string == document else {
@@ -188,7 +190,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     @Published private(set) var failure: String?
     @Published private(set) var session = UUID()
     @Published var busy = false
-    var source: DesignSourceRecord?
+    var source: (outputs: [String: String], materials: [String: String], overrides: DesignParameterOverrides?)?
     private var view: WKWebView?
 
     func reset() {
