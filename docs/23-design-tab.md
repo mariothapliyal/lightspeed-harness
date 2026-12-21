@@ -89,6 +89,8 @@ Staff agents working on a SolidCraft part over MCP (`lsh serve-mcp` / `POST /mcp
 2. **Run agent** files a `design.request` and launches the command from **Settings → Design Agent**. Without a runner, **Copy MCP prompt & setup** files the same request and copies a prompt and registration JSON for a local stdio MCP client. Paste the setup into your client and send the prompt there. Both paths name the saved part and revision, the request ID and the recorded geometry hint.
 3. The agent reads `design.context`, dry-runs with `design.preflight`, and submits through `design.propose` with the same base and request ID. The app checks `design.changes` for the linked proposal, not the runner's exit code or text. A checked proposal appears in the **Proposal inbox** for **Safe Preview**, **Adopt** or **Decline**. If the run fails or is cancelled, its filed request remains in **Open requests**. Cancellation stops the configured command; it cannot undo a proposal already recorded.
 
+If the revision has saved parameter overrides, open it and save the editable SolidCraft design first. This preserves the applied values in the design JSON; the prompt does not hand the agent the original, unapplied source.
+
 Enter a JSON array with the runner's absolute executable path and its arguments. The app substitutes `{mcpConfig}` (the path to the generated MCP registration JSON) and either `{promptFile}` or `{prompt}`, without invoking a shell. For example, a runner that accepts a registration file and prompt file can use:
 
 ```json

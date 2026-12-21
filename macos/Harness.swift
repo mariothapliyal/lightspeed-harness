@@ -509,13 +509,20 @@ struct HarnessClient: Sendable {
     // MARK: Design agent (local MCP stdio)
 
     func prepareDesignAgent(_ request: DesignAgentPrompt, worker: URL) throws -> DesignAgentSetup {
+        let pin: [String: JSON] = ["part": .string(request.part), "revision": .string(request.revision)]
+        let context = try designMCP("design.context", pin).metadata
+        if let parameters = context["design_source"]?["parameters"]?.object, !parameters.isEmpty {
+            throw HarnessError.refused(summary: "This revision has saved parameter overrides.",
+                                       hint: "Open it and save the editable SolidCraft design before asking an agent.",
+                                       findings: [])
+        }
         let directory = root.appendingPathComponent("Design Agent")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let declaration = directory.appendingPathComponent("worker.json")
         try designWorkerDeclaration(worker).write(to: declaration, options: .atomic)
-        var args: [String: JSON] = ["part": .string(request.part), "revision": .string(request.revision),
-                                    "goal": .string(request.goal)]
+        var args = pin
+        args["goal"] = .string(request.goal)
         var targetText = "No geometry target was recorded."
         if let target = request.target {
             let data = try JSONEncoder().encode(target)

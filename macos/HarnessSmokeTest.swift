@@ -703,6 +703,13 @@ struct HarnessSmokeTest {
         precondition(saved.findings.contains("The design worker ran without a sandbox. Do not run source you have not read."),
                      "The results panel must show the finding from the save that recorded this revision")
         let state = try WorkspaceState(json: client.state())
+        let overrides = try refusalInFull("Saved overrides must not be dropped by the agent") {
+            try client.prepareDesignAgent(.init(part: "design-box", revision: firstID, goal: "Edit the wall", target: nil),
+                                          worker: worker)
+        }
+        precondition(overrides.summary.contains("saved parameter overrides"))
+        let afterOverrides = try WorkspaceState(json: client.state())
+        precondition(afterOverrides.seq == state.seq, "Refusing an overridden revision must not file a request")
         guard let recipe = state.designSources[firstID] else {
             throw HarnessError.message("The recorded revision has no design source.")
         }
