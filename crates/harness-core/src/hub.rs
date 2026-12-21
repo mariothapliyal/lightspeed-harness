@@ -846,7 +846,8 @@ impl Hub {
             return Ok(None);
         };
         let _lock = self.log.lock_tenant(shop)?;
-        self.reconcile_shop_queue(shop, None, None).map(Some)
+        self.reconcile_shop_queue(shop, None, None)
+            .map(|queue| Some(queue.state))
     }
 
     /// Current clock timestamp in milliseconds since Unix epoch.
@@ -1110,7 +1111,7 @@ impl Hub {
                 None
             } else {
                 let _lock = self.log.lock_tenant(shop)?;
-                Some(self.reconcile_shop_queue(shop, None, None)?)
+                Some(self.reconcile_shop_queue(shop, None, None)?.state)
             }
         } else {
             shop.filter(|shop| *shop != &context.tenant)
@@ -1133,7 +1134,10 @@ impl Hub {
         let writer = self.log.lock_tenant(&context.tenant)?;
         let at_ms = self.clock.now_ms();
         let shop_snapshot = if shop == Some(&context.tenant) && command.reads_queue() {
-            Some(self.reconcile_shop_queue(&context.tenant, None, None)?)
+            Some(
+                self.reconcile_shop_queue(&context.tenant, None, None)?
+                    .state,
+            )
         } else {
             shop_snapshot
         };
@@ -1160,7 +1164,7 @@ impl Hub {
         for _ in 0..2 {
             let shop_snapshot = if command.reads_queue() {
                 let _lock = self.log.lock_tenant(shop)?;
-                self.reconcile_shop_queue(shop, None, None)?
+                self.reconcile_shop_queue(shop, None, None)?.state
             } else {
                 let mut cached = Self::lock(&shop_slot)?;
                 self.loaded(&mut cached, shop)?.clone()
@@ -1191,7 +1195,7 @@ impl Hub {
             let (writer, _shop_reader) = self.lock_pair(&context.tenant, shop)?;
             let shop_changed = {
                 let current = if command.reads_queue() {
-                    self.reconcile_shop_queue(shop, None, None)?
+                    self.reconcile_shop_queue(shop, None, None)?.state
                 } else {
                     self.state(shop)?
                 };

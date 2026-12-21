@@ -22,6 +22,11 @@ use crate::state::{statement, TenantState};
 
 type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 
+pub(super) struct ReconciledShopQueue {
+    pub(super) state: TenantState,
+    complete: bool,
+}
+
 fn refused(summary: impl Into<String>, hint: &str) -> Plan {
     Plan::new(ToolResult::refusal(summary, hint))
 }
@@ -310,11 +315,21 @@ impl Hub {
         let result = {
             let mut cached = Self::lock(&customer_slot)?;
             let state = self.loaded(&mut cached, &context.tenant)?;
+            if !shop_snapshot.complete
+                && matches!(&command, OrderCommand::Confirm { order }
+                    if state.orders.orders.get(order).is_some_and(|record|
+                        record.status == OrderStatus::IntentRecorded))
+            {
+                return Ok(ToolResult::refusal(
+                    "Order cannot be confirmed because the shop backlog could not be verified.",
+                    "Have shop staff restore access to the order records, then retry order.confirm.",
+                ));
+            }
             if shop == &context.tenant {
                 let plan = self.plan(
                     context,
                     state,
-                    Some((shop, &shop_snapshot)),
+                    Some((shop, &shop_snapshot.state)),
                     super::Command::Order(command),
                     at_ms,
                     via_gateway,
@@ -337,7 +352,7 @@ impl Hub {
             let (plan, queue_sync) = self.plan_order_with_sync(
                 context,
                 state,
-                Some((shop, &shop_snapshot)),
+                Some((shop, &shop_snapshot.state)),
                 command,
                 at_ms,
                 via_gateway,
@@ -375,8 +390,9 @@ impl Hub {
         shop: &TenantId,
         target: Option<(&TenantId, &Digest)>,
         publish: Option<(&TenantLock, u64)>,
-    ) -> Result<TenantState> {
+    ) -> Result<ReconciledShopQueue> {
         let mut state = self.state(shop)?;
+        let mut complete = true;
         let mut plan = Plan::new(ToolResult::success(""));
         let actor = ActorId::parse("shop-queue-reconciler")?;
         let customers = match target {
@@ -413,6 +429,7 @@ impl Hub {
                             "error": detail,
                         })
                     );
+                    complete = false;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -518,7 +535,7 @@ impl Hub {
             }
         }
         if plan.kinds.is_empty() {
-            return Ok(state);
+            return Ok(ReconciledShopQueue { state, complete });
         }
         let Some((writer, at_ms)) = publish else {
             for kind in &plan.kinds {
@@ -526,7 +543,7 @@ impl Hub {
                     state.orders.apply(record, &actor, 0, state.seq)?;
                 }
             }
-            return Ok(state);
+            return Ok(ReconciledShopQueue { state, complete });
         };
         let slot = self.slot(shop)?;
         let mut cached = Self::lock(&slot)?;
@@ -537,7 +554,10 @@ impl Hub {
             run: None,
         };
         self.commit_plan(&mut cached, &context, writer, at_ms, plan)?;
-        Ok(self.loaded(&mut cached, shop)?.clone())
+        Ok(ReconciledShopQueue {
+            state: self.loaded(&mut cached, shop)?.clone(),
+            complete,
+        })
     }
 
     fn queue_entry(

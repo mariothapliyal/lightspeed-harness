@@ -561,6 +561,75 @@ fn confirmation_refuses_backlog_or_elapsed_date_slippage_without_committing() {
     assert_eq!(hub.state(&tenant("shop")).unwrap().seq, shop_seq);
 }
 
+#[test]
+fn confirmation_refuses_when_unreadable_customer_has_unprojected_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = setup_hub(dir.path(), Arc::new(AtomicU64::new(START_MS)));
+    let first = staff("first", "mario");
+    let second = staff("second", "mario");
+    let (_, order_a) = record_plate_intent(&hub, &first, 60, ServiceTier::Standard);
+    let (_, order_b) = record_plate_intent(&hub, &second, 60, ServiceTier::Standard);
+    let shop = tenant("shop");
+    let shop_seq = hub.state(&shop).unwrap().seq;
+    let confirm = |buyer: &Context, order: &Digest| {
+        hub.try_execute(
+            buyer,
+            Command::Order(OrderCommand::Confirm {
+                order: order.clone(),
+            }),
+        )
+    };
+
+    let obstruction = dir.path().join("shop/events.head.tmp");
+    std::fs::create_dir(&obstruction).unwrap();
+    assert!(matches!(
+        confirm(&first, &order_a),
+        Err(harness_core::Error::ShopQueueProjection(_))
+    ));
+    std::fs::remove_dir(&obstruction).unwrap();
+    assert_eq!(
+        hub.state(&first.tenant).unwrap().orders.orders[&order_a].status,
+        OrderStatus::Confirmed
+    );
+    assert_eq!(hub.state(&shop).unwrap().seq, shop_seq);
+    let readiness = || harness_gateway::discovery::readyz(&hub).1;
+    assert_eq!(readiness()["active_queued_orders"], 1);
+    let stale = confirm(&second, &order_b).unwrap();
+    assert!(!stale.ok, "{stale:#?}");
+    assert!(stale.metadata.contains_key("current_lead_time"));
+
+    let head = dir.path().join("first/events.head");
+    let backup = head.with_extension("backup");
+    std::fs::rename(&head, &backup).unwrap();
+    std::fs::create_dir(&head).unwrap();
+    assert_eq!(readiness()["active_queued_orders"], 0);
+    let second_seq = hub.state(&second.tenant).unwrap().seq;
+    let refused = confirm(&second, &order_b).unwrap();
+    assert!(!refused.ok, "{refused:#?}");
+    assert!(refused
+        .summary
+        .contains("shop backlog could not be verified"));
+    assert_eq!(hub.state(&second.tenant).unwrap().seq, second_seq);
+    assert_eq!(hub.state(&shop).unwrap().seq, shop_seq);
+
+    std::fs::remove_dir(&head).unwrap();
+    std::fs::rename(&backup, &head).unwrap();
+    assert_eq!(readiness()["active_queued_orders"], 1);
+    let stale = confirm(&second, &order_b).unwrap();
+    assert!(!stale.ok, "{stale:#?}");
+    assert!(stale.metadata.contains_key("current_lead_time"));
+    assert_eq!(hub.state(&second.tenant).unwrap().seq, second_seq);
+
+    let head = dir.path().join("second/events.head");
+    std::fs::remove_file(&head).unwrap();
+    std::fs::create_dir(&head).unwrap();
+    let first_seq = hub.state(&first.tenant).unwrap().seq;
+    let replay = confirm(&first, &order_a).unwrap();
+    assert!(replay.ok, "{replay:#?}");
+    assert_eq!(replay.metadata["idempotent_replay"], true);
+    assert_eq!(hub.state(&first.tenant).unwrap().seq, first_seq);
+}
+
 fn http_raw(
     address: SocketAddr,
     method: &str,
