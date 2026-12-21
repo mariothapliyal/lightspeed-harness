@@ -793,7 +793,7 @@ struct WorkspaceState: Sendable, Equatable {
     }
 
     private func designSource(for revision: RevisionRecord) -> DesignSourceRecord? {
-        if let source = designSources[revision.id] { return source }
+        if let source = designSources[revision.id] { return advancingProposalSiblings(source, for: revision) }
         guard let tree = revision.artifacts["design_source"], let geometry = revision.artifacts["geometry"] else {
             return nil
         }
@@ -802,6 +802,7 @@ struct WorkspaceState: Sendable, Equatable {
               parent.part == revision.part, parent.artifacts["design_source"] == tree,
               parent.artifacts["geometry"] == geometry {
             if let source = designSources[parentID] {
+                let source = advancingProposalSiblings(source, for: parent)
                 var materials = source.materials
                 var baseRevisions = source.baseRevisions
                 for body in source.results.bodies {
@@ -824,6 +825,20 @@ struct WorkspaceState: Sendable, Equatable {
             ancestor = parent
         }
         return nil
+    }
+
+    private func advancingProposalSiblings(_ source: DesignSourceRecord, for revision: RevisionRecord) -> DesignSourceRecord {
+        guard revision.artifacts["design_verification"] != nil else { return source }
+        var bases = source.baseRevisions
+        var materials = source.materials
+        for (output, partID) in source.outputs where partID != revision.part {
+            guard let base = bases[output], let sibling = part(partID), let latest = latestRevision(of: sibling),
+                  retainsDesign(from: base, through: latest) else { continue }
+            bases[output] = latest.id
+            materials[output] = latest.material
+        }
+        return DesignSourceRecord(tree: source.tree, outputs: source.outputs, baseRevisions: bases,
+                                  materials: materials, parameters: source.parameters, results: source.results)
     }
 
     private func retainsDesign(from original: String, through latest: RevisionRecord) -> Bool {

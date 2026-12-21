@@ -333,6 +333,10 @@ struct HarnessSmokeTest {
                 "command": .string("solid.box"),
                 "params": .object(["length": .number(Double(length)), "width": .number(10),
                                    "height": .number(10), "body_name": .string("Plate")])
+            ]), .object([
+                "command": .string("solid.box"),
+                "params": .object(["length": .number(12), "width": .number(10), "height": .number(10),
+                                   "corner": .array([.number(40), .number(0), .number(0)]), "body_name": .string("Mate")])
             ])])]), name: "\(name)-commands")
             let source = root.appendingPathComponent("proposal-\(name).json")
             let result = try Lsh.run(worker.appendingPathComponent("solidcraft-cli"),
@@ -355,8 +359,9 @@ struct HarnessSmokeTest {
             ])
         ]), name: "worker")
         let baseSource = try seed("base", length: 20)
-        let saved = try client.submitDesign(String(contentsOf: baseSource, encoding: .utf8), outputs: ["Plate": "plate"],
-                                            baseRevisions: [:], materials: ["Plate": "6061-T6"], worker: worker)
+        let saved = try client.submitDesign(String(contentsOf: baseSource, encoding: .utf8),
+                                            outputs: ["Plate": "plate", "Mate": "mate"], baseRevisions: [:],
+                                            materials: ["Plate": "6061-T6"], worker: worker)
         let base = saved.metadata["outputs"]?["Plate"]?["revision"]?.string ?? ""
         let baseline = try client.drainDesignChanges(afterSeq: 0)
         let empty = try client.designChanges(afterSeq: baseline.nextSeq)
@@ -408,6 +413,10 @@ struct HarnessSmokeTest {
 
         _ = try refusalInFull("An unnamed actor cannot adopt") { try agent.adoptDesignProposal(id) }
         _ = try client.declineDesignProposal(declined, reason: "Keep the longer plate")
+        guard let mateID = saved.metadata["outputs"]?["Mate"]?["revision"]?.string,
+              let mate = pending.revisions[mateID] else { throw HarnessError.message("The mate revision is missing.") }
+        let materialID = try client.createRevision(part: mate.part, artifacts: mate.artifacts, parent: mate.id,
+                                                   material: "6061-T6")
         _ = try client.adoptDesignProposal(id)
         let decisions = try client.drainDesignChanges(afterSeq: proposedCursor.nextSeq)
         let decided = try WorkspaceState(json: client.state())
@@ -419,18 +428,24 @@ struct HarnessSmokeTest {
             throw HarnessError.message("The adopted revision did not appear in the Design revision picker.")
         }
         let reopened = try client.designSource(recipe, worker: worker)
-        precondition(reopened == previewText && recipe.baseRevisions == ["Plate": id])
+        precondition(reopened == previewText && recipe.baseRevisions["Plate"] == id)
+        precondition(recipe.outputs["Mate"] == mate.part && recipe.baseRevisions["Mate"] == materialID
+                     && recipe.materials["Mate"] == "6061-T6",
+                     "A retained sibling must use the latest base and material when reopening an adoption")
+        _ = try client.submitDesign(reopened, outputs: recipe.outputs, baseRevisions: recipe.baseRevisions,
+                                    materials: recipe.materials, worker: worker)
 
         // A feed can cross a page boundary and can advance over unrelated events without matches.
+        let afterSave = try client.drainDesignChanges(afterSeq: decisions.nextSeq)
         try client.createPart("cursor", name: "Cursor coverage")
         let artifact = try client.addArtifact(baseSource, mediaType: "application/json")
         var parent: String?
         for quantity in 1...101 {
             parent = try client.createRevision(part: "cursor", artifacts: ["source": artifact], parent: parent, quantity: quantity)
         }
-        let firstPage = try client.designChanges(afterSeq: decisions.nextSeq)
-        let drained = try client.drainDesignChanges(afterSeq: decisions.nextSeq)
-        let filtered = try client.designChanges(afterSeq: decisions.nextSeq, part: "plate")
+        let firstPage = try client.designChanges(afterSeq: afterSave.nextSeq)
+        let drained = try client.drainDesignChanges(afterSeq: afterSave.nextSeq)
+        let filtered = try client.designChanges(afterSeq: afterSave.nextSeq, part: "plate")
         precondition(firstPage.hasMore && firstPage.hasChanges && drained.hasChanges && drained.nextSeq > firstPage.nextSeq)
         precondition(!filtered.hasMore && !filtered.hasChanges && filtered.nextSeq == drained.nextSeq)
         _ = try refusalInFull("A future design cursor must be refused") {
