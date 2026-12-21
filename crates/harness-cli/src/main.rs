@@ -969,6 +969,9 @@ enum Design {
         /// Quantity override for pricing.
         #[arg(long)]
         quantity: Option<u32>,
+        /// Optional JSON file of parameter overrides (same map shape as design submit's `parameters`).
+        #[arg(long)]
+        parameters: Option<PathBuf>,
     },
 }
 
@@ -1142,7 +1145,12 @@ fn design(action: Design) -> Result<Request, Error> {
             output,
             material,
             quantity,
+            parameters,
         } => {
+            let parameters: BTreeMap<String, Parameter> = match parameters {
+                Some(path) => spec_file(&path)?,
+                None => BTreeMap::new(),
+            };
             let (files, entry) = if source.is_dir() {
                 let files = source_files(&source)?;
                 let entry = entry.unwrap_or_else(|| "design.json".to_owned());
@@ -1164,7 +1172,7 @@ fn design(action: Design) -> Result<Request, Error> {
                 files,
                 entry,
                 base: Digest::parse(&base)?,
-                parameters: BTreeMap::new(),
+                parameters,
                 output,
                 material,
                 quantity,
