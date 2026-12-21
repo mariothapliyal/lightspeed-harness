@@ -383,18 +383,7 @@ fn design_change(
         }
         EventKind::Product {
             record: ProductEvent::RevisionCreated { revision, .. },
-        } if part.is_none_or(|part| product_revision_uses_part(state, revision, part))
-            && state.products.assumptions_under(revision).into_iter().any(
-                |(id, assumption)| {
-                    assumption.is_open()
-                        && part.is_none_or(|part| {
-                            !assumption_affects_part(state, id, None, Some(revision), part)
-                        })
-                },
-            ) =>
-        {
-            Some("design_request")
-        }
+        } if revision_adds_inherited_request(state, revision, part) => Some("design_request"),
         EventKind::Product {
             record:
                 ProductEvent::Verification {
@@ -449,6 +438,25 @@ fn handoff_for_part(state: &TenantState, content: &HandoffContent, part: &PartId
             .is_some_and(|order| &order.content.part == part)
 }
 
+fn revision_adds_inherited_request(
+    state: &TenantState,
+    revision: &Digest,
+    part: Option<&PartId>,
+) -> bool {
+    let open = state.products.assumptions_under(revision);
+    if !open.iter().any(|(_, assumption)| assumption.is_open()) {
+        return false;
+    }
+    product_revision_parts(state, revision)
+        .filter(|found| part.is_none_or(|part| part == *found))
+        .any(|found| {
+            open.iter().any(|(id, assumption)| {
+                assumption.is_open()
+                    && !assumption_affects_part(state, id, None, Some(revision), found)
+            })
+        })
+}
+
 fn assumption_affects_part(
     state: &TenantState,
     assumption: &Digest,
@@ -479,38 +487,39 @@ fn assumption_affects_part(
         {
             affected.insert(id);
         }
-        if affected.contains(id) && product_revision_uses_part(state, id, part) {
+        if affected.contains(id) && product_revision_parts(state, id).any(|found| found == part) {
             return true;
         }
     }
     false
 }
 
-fn product_revision_uses_part(state: &TenantState, root: &Digest, part: &PartId) -> bool {
-    let mut pending = vec![root];
+fn product_revision_parts<'a>(
+    state: &'a TenantState,
+    root: &'a Digest,
+) -> impl Iterator<Item = &'a PartId> {
+    let mut pending = Vec::new();
+    if let Some(revision) = state.products.revisions.get(root) {
+        pending.extend(revision.lines.iter().map(|line| &line.item));
+    }
     let mut visited = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if !visited.insert(id) {
-            continue;
-        }
-        if let Some(revision) = state.products.revisions.get(id) {
-            for line in &revision.lines {
-                match &line.item {
-                    Item::PartRevision(id)
-                        if state
-                            .revisions
-                            .get(id)
-                            .is_some_and(|revision| &revision.part == part) =>
-                    {
-                        return true
-                    }
-                    Item::ProductRevision(id) => pending.push(id),
-                    _ => {}
+    let mut parts = BTreeSet::new();
+    while let Some(item) = pending.pop() {
+        match item {
+            Item::PartRevision(id) => {
+                if let Some(revision) = state.revisions.get(id) {
+                    parts.insert(&revision.part);
                 }
             }
+            Item::ProductRevision(id) if visited.insert(id) => {
+                if let Some(revision) = state.products.revisions.get(id) {
+                    pending.extend(revision.lines.iter().map(|line| &line.item));
+                }
+            }
+            _ => {}
         }
     }
-    false
+    parts.into_iter()
 }
 
 #[cfg(test)]

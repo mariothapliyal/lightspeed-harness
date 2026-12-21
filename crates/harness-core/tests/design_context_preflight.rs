@@ -1333,15 +1333,20 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
 
 #[test]
 fn part_feed_reports_assumptions_linked_to_an_ancestor_without_the_part() {
-    inherited_request_feed(false);
+    inherited_request_feed(false, false);
 }
 
 #[test]
 fn part_feed_does_not_backdate_an_inherited_request() {
-    inherited_request_feed(true);
+    inherited_request_feed(true, false);
 }
 
-fn inherited_request_feed(link_first: bool) {
+#[test]
+fn unfiltered_feed_reports_inherited_requests_only_for_newly_affected_parts() {
+    inherited_request_feed(true, true);
+}
+
+fn inherited_request_feed(link_first: bool, check_unfiltered: bool) {
     let (_root, hub, _) = setup_hub();
     let revision = proposal_base(&hub);
     let other = body_revision(
@@ -1439,8 +1444,7 @@ fn inherited_request_feed(link_first: bool) {
         assert_eq!(poll.metadata["changes"], json!([]));
         assert_eq!(poll.metadata["next_seq"], seq(&hub));
         assert_eq!(context().metadata["outstanding_requests"], json!([]));
-        add_plate();
-        Some(poll)
+        Some((poll, add_plate()))
     } else {
         None
     };
@@ -1448,10 +1452,9 @@ fn inherited_request_feed(link_first: bool) {
         context().metadata["outstanding_requests"][0]["assumption"],
         assumption.as_str()
     );
-    let page = read(
-        poll.as_ref()
-            .map_or(before, |poll| poll.metadata["next_seq"].as_u64().unwrap()),
-    );
+    let page = read(poll.as_ref().map_or(before, |(poll, _)| {
+        poll.metadata["next_seq"].as_u64().unwrap()
+    }));
     let fresh = read(before);
     assert_eq!(fresh.metadata["changes"], page.metadata["changes"]);
     assert_eq!(fresh.metadata["next_seq"], page.metadata["next_seq"]);
@@ -1475,6 +1478,27 @@ fn inherited_request_feed(link_first: bool) {
         read(page.metadata["next_seq"].as_u64().unwrap()).metadata["changes"],
         json!([])
     );
+    if check_unfiltered {
+        let (poll, plate_product_revision) = poll.unwrap();
+        let read_all = |after_seq| {
+            ok(design(
+                &hub,
+                "agent",
+                DesignCommand::Changes {
+                    part: None,
+                    after_seq,
+                },
+            ))
+        };
+        assert_eq!(
+            read_all(poll.metadata["next_seq"].as_u64().unwrap()).metadata["changes"],
+            page.metadata["changes"]
+        );
+        let after_add = seq(&hub);
+        revise(Some(plate_product_revision), revision);
+        assert_eq!(read(after_add).metadata["changes"], json!([]));
+        assert_eq!(read_all(after_add).metadata["changes"], json!([]));
+    }
 }
 
 #[test]
