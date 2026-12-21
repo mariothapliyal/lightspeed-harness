@@ -60,6 +60,19 @@ pub enum EventKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    DesignRequestCreated {
+        request_id: Digest,
+        tenant: TenantId,
+        content: Box<crate::design::DesignRequestInput>,
+    },
+    DesignRequestClosed {
+        request_id: Digest,
+        status: crate::design::DesignRequestDecision,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proposal: Option<Digest>,
+    },
     RequirementAdded {
         requirement: Digest,
         content: RequirementContent,

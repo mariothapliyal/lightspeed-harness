@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{ActorId, Digest, PartId};
+use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::product::Decimal;
 use crate::state::MAX_FIELD_LEN;
 
@@ -147,6 +147,8 @@ pub struct ProposalInput {
     pub base: Digest,
     pub rationale: String,
     pub predictions: BTreeMap<String, Prediction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Digest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +156,84 @@ pub struct ProposalContent {
     pub revision: crate::revision::RevisionContent,
     pub output: String,
     pub rationale: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Digest>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignTargetKind {
+    Face,
+    Edge,
+    Body,
+    Point,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesignTarget {
+    pub kind: DesignTargetKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// JSON numbers cannot represent NaN or infinity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_mm: Option<[serde_json::Number; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal: Option<[serde_json::Number; 3]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignRequestInput {
+    pub part: PartId,
+    pub revision: Digest,
+    pub goal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<DesignTarget>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignRequestStatus {
+    Open,
+    Resolved,
+    Dismissed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignRequestDecision {
+    Resolved,
+    Dismissed,
+}
+
+impl From<DesignRequestDecision> for DesignRequestStatus {
+    fn from(value: DesignRequestDecision) -> Self {
+        match value {
+            DesignRequestDecision::Resolved => Self::Resolved,
+            DesignRequestDecision::Dismissed => Self::Dismissed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignRequest {
+    pub id: Digest,
+    pub tenant: TenantId,
+    #[serde(flatten)]
+    pub content: DesignRequestInput,
+    pub author: ActorId,
+    pub created_at_ms: u64,
+    pub status: DesignRequestStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_by_proposal: Option<Digest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_by: Option<ActorId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +288,17 @@ pub enum DesignCommand {
     Changes {
         part: Option<PartId>,
         after_seq: u64,
+    },
+    Request(Box<DesignRequestInput>),
+    Requests {
+        part: Option<PartId>,
+        status: Option<DesignRequestStatus>,
+    },
+    ResolveRequest {
+        request_id: Digest,
+        status: DesignRequestDecision,
+        note: Option<String>,
+        proposal: Option<Digest>,
     },
 }
 

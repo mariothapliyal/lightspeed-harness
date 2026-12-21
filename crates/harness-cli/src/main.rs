@@ -21,8 +21,8 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::{AutonomyCommand, ClassContent, DesignLevel, Versions};
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::design::{
-    DesignCommand, FileBytes, Parameter, Prediction, PreflightInput, ProposalInput, ProposalSource,
-    SourceInput, SubmitInput, MAX_SOURCE_BYTES, MAX_SOURCE_FILES,
+    DesignCommand, DesignRequestInput, FileBytes, Parameter, Prediction, PreflightInput,
+    ProposalInput, ProposalSource, SourceInput, SubmitInput, MAX_SOURCE_BYTES, MAX_SOURCE_FILES,
 };
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
@@ -284,11 +284,11 @@ enum Action {
         /// Emit structured JSON access logs (without tokens) to stderr.
         #[arg(long)]
         access_log: bool,
-        /// Enable unauthenticated MCP OAuth 2.1 Dynamic Client Registration (POST /oauth/register)
+        /// Enable proprietary trial onboarding (POST /v1/tokens/trial)
         /// minting isolated $0-mandate trial credentials.
         #[arg(long)]
         allow_trial_registration: bool,
-        /// Rate limit for POST /oauth/register across all callers (requests per minute).
+        /// Rate limit for POST /v1/tokens/trial across all callers (requests per minute).
         #[arg(long, default_value_t = 30)]
         trial_registrations_per_minute: u32,
         /// Lifetime in hours for self-registered trial tokens.
@@ -988,6 +988,9 @@ enum Design {
         /// Optional JSON file of predictions by output name.
         #[arg(long)]
         predictions: Option<PathBuf>,
+        /// Open design request addressed by this proposal.
+        #[arg(long)]
+        request_id: Option<String>,
     },
     /// Adopt a proposal as the named person if its base is still current.
     Adopt { proposal: String },
@@ -1003,6 +1006,34 @@ enum Design {
         part: Option<String>,
         #[arg(long)]
         after_seq: u64,
+    },
+    /// File a goal pinned to a saved revision, with optional selected geometry.
+    Request {
+        part: String,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        goal: String,
+        /// Selected geometry as a JSON object.
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// List design requests, optionally filtered by part and status.
+    Requests {
+        #[arg(long)]
+        part: Option<String>,
+        #[arg(long, value_parser = ["open", "resolved", "dismissed"])]
+        status: Option<String>,
+    },
+    /// Resolve or dismiss an open design request.
+    ResolveRequest {
+        request_id: String,
+        #[arg(long, value_parser = ["resolved", "dismissed"])]
+        status: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        proposal: Option<String>,
     },
 }
 
@@ -1222,6 +1253,7 @@ fn design(action: Design) -> Result<Request, Error> {
             rationale,
             entry,
             predictions,
+            request_id,
         } => DesignCommand::Propose(Box::new(ProposalInput {
             part: PartId::parse(&part)?,
             source: proposal_source(&source, entry)?,
@@ -1232,6 +1264,7 @@ fn design(action: Design) -> Result<Request, Error> {
                 .map(spec_file)
                 .transpose()?
                 .unwrap_or_default(),
+            request_id: request_id.as_deref().map(Digest::parse).transpose()?,
         })),
         Design::Adopt { proposal } => DesignCommand::Adopt {
             proposal: Digest::parse(&proposal)?,
@@ -1243,6 +1276,34 @@ fn design(action: Design) -> Result<Request, Error> {
         Design::Changes { part, after_seq } => DesignCommand::Changes {
             part: part.as_deref().map(PartId::parse).transpose()?,
             after_seq,
+        },
+        Design::Request {
+            part,
+            revision,
+            goal,
+            target,
+        } => DesignCommand::Request(Box::new(DesignRequestInput {
+            part: PartId::parse(&part)?,
+            revision: Digest::parse(&revision)?,
+            goal,
+            target: target.as_deref().map(serde_json::from_str).transpose()?,
+        })),
+        Design::Requests { part, status } => DesignCommand::Requests {
+            part: part.as_deref().map(PartId::parse).transpose()?,
+            status: status
+                .map(|value| serde_json::from_value(serde_json::Value::String(value)))
+                .transpose()?,
+        },
+        Design::ResolveRequest {
+            request_id,
+            status,
+            note,
+            proposal,
+        } => DesignCommand::ResolveRequest {
+            request_id: Digest::parse(&request_id)?,
+            status: serde_json::from_value(serde_json::Value::String(status))?,
+            note,
+            proposal: proposal.as_deref().map(Digest::parse).transpose()?,
         },
     };
     product_request(ProductCommand::Design(command))

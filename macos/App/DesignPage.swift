@@ -19,6 +19,7 @@ private struct DesignWorkspace: View {
     @State private var draftToSave: String?
     @State private var declining: DesignProposal?
     @State private var declineReason = ""
+    @State private var requestDraft: DesignRequestDraft?
 
     var body: some View {
         let actionsDisabled = !editor.ready || editor.busy
@@ -44,6 +45,10 @@ private struct DesignWorkspace: View {
                 if editor.isPreview {
                     Text("Proposal preview").font(Typeface.caption).foregroundStyle(Palette.secondary)
                 } else if editor.documentVisible {
+                    Button("Request agent fix", action: startRequest)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(actionsDisabled || requestPins.isEmpty)
                     Button("Save to harness") { run { _ in try await save() } }
                         .buttonStyle(.borderedProminent)
                         .disabled(actionsDisabled)
@@ -118,10 +123,14 @@ private struct DesignWorkspace: View {
         } message: { _ in
             Text("Declining closes the proposal without changing the current revision.")
         }
+        .sheet(item: $requestDraft) { draft in
+            DesignRequestSheet(draft: draft)
+        }
         .onChange(of: editor.session) { _ in
             replacement = nil
             draftToSave = nil
             declining = nil
+            requestDraft = nil
         }
     }
 
@@ -131,7 +140,7 @@ private struct DesignWorkspace: View {
                 .id(editor.session)
                 .allowsHitTesting(!editor.busy)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !store.designFullScreen, editor.documentVisible || !store.designProposals.isEmpty
+            if !store.designFullScreen, editor.documentVisible || !store.designProposals.isEmpty || !store.designRequests.isEmpty
                 || store.designSyncError != nil {
                 Divider()
                 DesignResultsPanel(results: editor.results, actionsDisabled: !editor.ready || editor.busy,
@@ -141,6 +150,43 @@ private struct DesignWorkspace: View {
                                    })
                     .frame(width: 328)
             }
+        }
+    }
+
+    private var requestPins: [DesignRequestDraft.Pin] {
+        guard editor.documentVisible, !editor.isPreview else { return [] }
+        return (editor.results?.bodies ?? []).compactMap { body in
+            guard let revision = store.state.revisions[body.revision],
+                  let part = store.state.part(revision.part),
+                  let index = part.revisions.firstIndex(of: body.revision) else { return nil }
+            return .init(id: body.revision, part: part.id, name: part.name, body: body.name, number: index + 1)
+        }
+    }
+
+    private func startRequest() {
+        run { session in
+            try await editor.refreshDocument()
+            guard let document = editor.active?.activeID, let first = requestPins.first,
+                  let record = editor.record(for: document), editor.session == session else { return }
+            let pins = requestPins
+            var pin = first
+            var target: DesignTarget?
+            if let before = try? await editor.request("document.revision"),
+               before["document_id"]?.string == document, before["revision"]?.int == record.editorRevision,
+               let selection = try? await editor.request("engine.execute", ["command": "selection.get"]),
+               let picked = selection["items"]?.array?.lazy.compactMap({ SolidCraftTarget($0) }).first,
+               let after = try? await editor.request("document.revision"), after == before {
+                if let body = picked.body {
+                    if let matched = pins.first(where: { DesignOutput.name(for: $0.body) == DesignOutput.name(for: body) }) {
+                        pin = matched
+                        target = picked.target
+                    }
+                } else {
+                    target = picked.target
+                }
+            }
+            guard editor.session == session else { return }
+            requestDraft = .init(pins: pins, preferred: pin.id, target: target)
         }
     }
 
@@ -243,10 +289,14 @@ private struct DesignWorkspace: View {
         editor.forgetDocument(replacement.document)
         try await editor.refreshDocument()
         guard editor.session == session else { return }
-        if let source, let document = active["document_id"]?.string,
+        if case .revision(let selected) = replacement.action,
+           let document = active["document_id"]?.string,
            let revision = imported["revision"]?.int, active["revision"]?.int == revision {
-            editor.record(.init(outputs: source.outputs, baseRevisions: source.baseRevisions,
-                                materials: source.materials, results: source.results),
+            let output = store.state.designProposals[selected.id]?.output ?? name
+            let results = source?.results ?? DesignResults(
+                outputs: .object([output: .object(["revision": .string(selected.id)])]), findings: [])
+            editor.record(.init(outputs: source?.outputs ?? [:], baseRevisions: source?.baseRevisions ?? [:],
+                                materials: source?.materials ?? [:], results: results, editorRevision: revision),
                           for: document)
         }
     }
@@ -296,7 +346,8 @@ private struct DesignWorkspace: View {
         let recorded = DesignOutput.summary(reply.metadata["outputs"])
         let results = DesignResults(outputs: reply.metadata["outputs"], findings: reply.findings)
         let savedBases = Dictionary(uniqueKeysWithValues: results.bodies.map { ($0.name, $0.revision) })
-        editor.record(.init(outputs: mapping, baseRevisions: savedBases, materials: materials, results: results),
+        editor.record(.init(outputs: mapping, baseRevisions: savedBases, materials: materials,
+                            results: results, editorRevision: revision),
                       for: document)
         do {
             try await editor.refreshDocument()
@@ -315,6 +366,73 @@ private struct DesignWorkspace: View {
             guard editor.session == session else { return }
             store.banner = Banner(kind: .info, title: reply.summary,
                                   detail: "\(recorded) The editor did not mark the design saved: \(error.localizedDescription)")
+        }
+    }
+}
+
+private struct DesignRequestDraft: Identifiable {
+    struct Pin: Identifiable {
+        let id: String
+        let part: String
+        let name: String
+        let body: String
+        let number: Int
+    }
+
+    let id = UUID()
+    let pins: [Pin]
+    let preferred: String
+    let target: DesignTarget?
+}
+
+private struct DesignRequestSheet: View {
+    @EnvironmentObject private var store: WorkspaceStore
+    let draft: DesignRequestDraft
+    @State private var revision: String
+    @State private var includeTarget = true
+    @State private var goal = ""
+
+    init(draft: DesignRequestDraft) {
+        self.draft = draft
+        _revision = State(initialValue: draft.preferred)
+    }
+
+    var body: some View {
+        let pin = draft.pins.first { $0.id == revision }
+        let goalText = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        ToolSheetFrame(title: "Request agent fix",
+                       message: "File a goal for a staff agent to review. This does not edit the design.", width: 460) {
+            if draft.pins.count > 1 {
+                Picker("Part", selection: $revision) {
+                    ForEach(draft.pins) { pin in
+                        Text("\(pin.name) · \(pin.body)").tag(pin.id)
+                    }
+                }
+            }
+            if let pin {
+                KeyValueRow(key: "Pinned revision", value: "\(pin.name) · Rev \(pin.number) · \(Format.short(pin.id))", mono: false)
+            }
+            if let target = draft.target, revision == draft.preferred {
+                Toggle(isOn: $includeTarget) {
+                    Text("Attach \(target.summary)").fixedSize(horizontal: false, vertical: true)
+                }
+                .font(Typeface.caption).foregroundStyle(Palette.text)
+            } else {
+                Text("No geometry attached. To attach a selection, choose geometry on the saved design.")
+                    .font(Typeface.caption).foregroundStyle(Palette.secondary)
+            }
+            LabeledField(label: "Goal") {
+                TextField("Describe what should change", text: $goal, axis: .vertical)
+                    .lineLimit(2...5).textFieldStyle(.plain).fieldStyle()
+            }
+            SheetActions(title: "File request", systemImage: "plus", enabled: pin != nil && !goalText.isEmpty) {
+                guard let pin else { return false }
+                let part = pin.part, revision = pin.id
+                let target = includeTarget && revision == draft.preferred ? draft.target : nil
+                return await store.perform("design-request", "Filing design request…", success: "Design request filed") {
+                    try $0.createDesignRequest(part: part, revision: revision, goal: goalText, target: target)
+                } != nil
+            }
         }
     }
 }
@@ -343,6 +461,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         let baseRevisions: [String: String]
         let materials: [String: String]
         let results: DesignResults
+        let editorRevision: Int
     }
 
     @Published private(set) var ready = false

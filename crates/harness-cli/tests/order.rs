@@ -597,17 +597,16 @@ fn lsh_order_job_draft_auth_lifecycle_and_trial_http_server() {
         (status, serde_json::from_str::<Value>(body_str).unwrap())
     };
 
-    // OAuth 2.1 Protected Resource Metadata + Dynamic Trial Registration.
-    let (st_oauth, oauth_meta) =
-        http_call("GET", "/.well-known/oauth-protected-resource", None, None);
-    assert_eq!(st_oauth, 200);
+    // Discover proprietary trial onboarding without a pre-provisioned credential.
+    let (st_discovery, manifest) = http_call("GET", "/.well-known/mcp.json", None, None);
+    assert_eq!(st_discovery, 200);
     assert_eq!(
-        oauth_meta["registration_endpoint"],
-        "https://live.lightspeed.nz/oauth/register"
+        manifest["authentication"]["proprietary_trial_token_endpoint"],
+        "https://live.lightspeed.nz/v1/tokens/trial"
     );
     let (st_reg, trial_reg) = http_call(
         "POST",
-        "/oauth/register",
+        "/v1/tokens/trial",
         None,
         Some(&json!({"client_name": "Zero Onboarding CLI Agent"})),
     );
@@ -709,6 +708,28 @@ fn lsh_order_job_draft_auth_lifecycle_and_trial_http_server() {
     assert_eq!(
         job_draft["metadata"]["draft"]["values"]["setup"],
         "shop:mill-vice-1"
+    );
+    let draft_path = dir.path().join("cam-draft.json");
+    std::fs::write(&draft_path, job_draft["metadata"]["draft"].to_string()).unwrap();
+    let editor = run_json({
+        let mut c = lsh(&root, "shop");
+        c.args(["job", "draft"]).arg(&draft_path);
+        c
+    });
+    assert_eq!(editor["ok"], true, "{editor}");
+    for field in ["part", "revision"] {
+        assert_eq!(
+            editor["metadata"]["draft"]["values"][field],
+            job_draft["metadata"]["draft"]["values"][field]
+        );
+    }
+    assert!(
+        editor["metadata"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["section"] != "job"),
+        "{editor:#}"
     );
 
     let (st_conf, confirmed) = http_call(

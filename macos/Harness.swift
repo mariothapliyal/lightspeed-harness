@@ -575,6 +575,21 @@ struct HarnessClient: Sendable {
         return try command(["design", "decline"], options, positionals: [id])
     }
 
+    func createDesignRequest(part: String, revision: String, goal: String, target: DesignTarget?) throws -> Reply {
+        var options: [LshOption] = [.value("revision", revision), .value("goal", goal)]
+        if let target {
+            options.append(.value("target", String(decoding: try JSONEncoder().encode(target), as: UTF8.self)))
+        }
+        return try command(["design", "request"], options, positionals: [part])
+    }
+
+    func resolveDesignRequest(_ id: String, status: String, note: String? = nil, proposal: String? = nil) throws -> Reply {
+        var options: [LshOption] = [.value("status", status)]
+        if let note { options.append(.value("note", note)) }
+        if let proposal { options.append(.value("proposal", proposal)) }
+        return try command(["design", "resolve-request"], options, positionals: [id])
+    }
+
     func designModel(_ digest: String, worker: URL) throws -> String {
         try DesignModelImport.step(artifactBytes(digest), worker: worker)
     }
