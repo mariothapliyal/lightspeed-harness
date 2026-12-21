@@ -380,11 +380,18 @@ fn design_change(
             Some("design_request_resolved")
         }
         EventKind::Product {
+            record:
+                ProductEvent::Verification {
+                    record: VerificationEvent::AssumptionRestedOn { revision, .. },
+                },
+        } => part
+            .is_none_or(|part| product_revisions_use_part(state, std::iter::once(revision), part))
+            .then_some("design_request"),
+        EventKind::Product {
             record: ProductEvent::Verification { record },
         } => {
             let (assumption, kind) = match record {
-                VerificationEvent::AssumptionRecorded { assumption, .. }
-                | VerificationEvent::AssumptionRestedOn { assumption, .. } => {
+                VerificationEvent::AssumptionRecorded { assumption, .. } => {
                     (assumption, "design_request")
                 }
                 VerificationEvent::AssumptionAnswered { assumption, .. } => {
@@ -427,12 +434,12 @@ fn handoff_for_part(state: &TenantState, content: &HandoffContent, part: &PartId
             .is_some_and(|order| &order.content.part == part)
 }
 
-fn product_revisions_use_part(
+fn product_revisions_use_part<'a>(
     state: &TenantState,
-    roots: &BTreeSet<Digest>,
+    roots: impl IntoIterator<Item = &'a Digest>,
     part: &PartId,
 ) -> bool {
-    let mut pending: Vec<_> = roots.iter().collect();
+    let mut pending: Vec<_> = roots.into_iter().collect();
     let mut visited = BTreeSet::new();
     while let Some(id) = pending.pop() {
         if !visited.insert(id) {
@@ -460,7 +467,72 @@ fn product_revisions_use_part(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
+
+    #[test]
+    fn scoped_assumption_link_depends_on_the_linked_revision_only() {
+        let part = PartId::parse("plate").unwrap();
+        let revision = Digest::of(b"plate revision");
+        let including = Digest::of(b"product with plate");
+        let excluding = Digest::of(b"product without plate");
+        let assumption = Digest::of(b"assumption");
+        let mut state = TenantState::default();
+        state.revisions.insert(
+            revision.clone(),
+            RevisionContent {
+                part: part.clone(),
+                parent: None,
+                artifacts: BTreeMap::new(),
+                material: None,
+                quantity: None,
+                units: BTreeMap::new(),
+            },
+        );
+        let line = json!({
+            "designator": "P1", "item": {"part_revision": revision},
+            "quantity": {"value": 1, "unit": "each"}, "route": "make"
+        });
+        for (id, parent, lines) in [
+            (&including, None, vec![line]),
+            (&excluding, Some(&including), vec![]),
+        ] {
+            state.products.revisions.insert(
+                id.clone(),
+                serde_json::from_value(json!({
+                    "product": "assembly", "parent": parent, "lines": lines
+                }))
+                .unwrap(),
+            );
+        }
+        state.products.verification.assumptions.insert(
+            assumption.clone(),
+            serde_json::from_value(json!({
+                "content": {"product": "assembly", "question": "Does it fit?", "assumed": "Yes"},
+                "recorded": {"by": "mario", "at_ms": 1},
+                "rests": [&including, &excluding]
+            }))
+            .unwrap(),
+        );
+        let link = |revision: &Digest| EventKind::Product {
+            record: ProductEvent::Verification {
+                record: VerificationEvent::AssumptionRestedOn {
+                    assumption: assumption.clone(),
+                    revision: revision.clone(),
+                },
+            },
+        };
+        assert_eq!(
+            design_change(&state, Some(&part), &link(&including)),
+            Some("design_request")
+        );
+        assert_eq!(design_change(&state, Some(&part), &link(&excluding)), None);
+        assert_eq!(
+            design_change(&state, None, &link(&excluding)),
+            Some("design_request")
+        );
+    }
 
     #[test]
     fn quote_delta_matches_only_comparable_tiers_and_keeps_signed_totals() {
