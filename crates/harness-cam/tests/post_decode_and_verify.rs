@@ -5,7 +5,7 @@ mod common;
 use harness_cam::{
     compare_decoded_to_plan, decode_program, execute_cam_stages, plan_job, post_program,
     reverify_decoded, verify_plan, DeclaredBodyFrame, DecodeError, DrillRetract, FindingCode,
-    FindingSeverity, FixtureDeclaration, MillingDirection, RecordedScope, Strategy3Axis,
+    FindingSeverity, FixtureDeclaration, MillingDirection, PostError, RecordedScope, Strategy3Axis,
 };
 use harness_kinematics::{RotaryAxis, RotaryKind, Side, Travel, Vec3};
 
@@ -99,38 +99,7 @@ fn indexed_five_axis_machine_and_shared_tool_multi_feed_operations_verify_and_ca
     manifest.verification_subdivisions = 16;
     manifest.target.inner = [Vec3(0.0, 0.0, 0.0), Vec3(40.0, 30.0, 7.8)];
     manifest.target.check_leftover = false;
-    manifest.machine_profile.rotary = vec![
-        RotaryAxis {
-            name: "C".into(),
-            side: Side::Table,
-            direction: Vec3(0.0, 0.0, 1.0),
-            pivot_mm: Vec3(0.0, 0.0, 0.0),
-            kind: RotaryKind::Bounded,
-            travel_deg: Travel {
-                min: -180.0,
-                max: 180.0,
-                margin: 2.0,
-            },
-            max_rate: Some(1800.0),
-            max_accel: Some(200.0),
-            load: None,
-        },
-        RotaryAxis {
-            name: "B".into(),
-            side: Side::Head,
-            direction: Vec3(0.0, 1.0, 0.0),
-            pivot_mm: Vec3(0.0, 0.0, 90.0),
-            kind: RotaryKind::Bounded,
-            travel_deg: Travel {
-                min: -90.0,
-                max: 90.0,
-                margin: 2.0,
-            },
-            max_rate: Some(1800.0),
-            max_accel: Some(200.0),
-            load: None,
-        },
-    ];
+    manifest.machine_profile.rotary = table_c_head_b_rotaries();
     manifest.machine_profile.pole_cone_deg = Some(0.5);
 
     // Operation 2 uses the SAME tool T1 at a much slower finishing feed (300 mm/min vs 1200 mm/min).
@@ -463,4 +432,93 @@ fn round_bar_tolerance_floor_uses_oriented_axis_envelope() {
         "expected ~20.0 mm max cell edge for X-aligned bar, got {}",
         floor.max_stock_cell_edge_mm
     );
+}
+
+/// A table C about Z and a head B about Y: an indexed five-axis machine.
+fn table_c_head_b_rotaries() -> Vec<RotaryAxis> {
+    vec![
+        RotaryAxis {
+            name: "C".into(),
+            side: Side::Table,
+            direction: Vec3(0.0, 0.0, 1.0),
+            pivot_mm: Vec3(0.0, 0.0, 0.0),
+            kind: RotaryKind::Bounded,
+            travel_deg: Travel {
+                min: -180.0,
+                max: 180.0,
+                margin: 2.0,
+            },
+            max_rate: Some(1800.0),
+            max_accel: Some(200.0),
+            load: None,
+        },
+        RotaryAxis {
+            name: "B".into(),
+            side: Side::Head,
+            direction: Vec3(0.0, 1.0, 0.0),
+            pivot_mm: Vec3(0.0, 0.0, 90.0),
+            kind: RotaryKind::Bounded,
+            travel_deg: Travel {
+                min: -90.0,
+                max: 90.0,
+                margin: 2.0,
+            },
+            max_rate: Some(1800.0),
+            max_accel: Some(200.0),
+            load: None,
+        },
+    ]
+}
+
+#[test]
+fn a_rotary_away_from_zero_is_refused_by_the_post_and_by_the_independent_reader() {
+    // The same job on two indexed five-axis machines. On the first the
+    // spindle points along machine Z at home, so the tool reaches part +Z
+    // with every rotary at 0. On the second it points along machine X at
+    // home, so the head must turn B to -90 to reach part +Z.
+    let mut level = sample_facing_manifest();
+    level.stock.refinement = None;
+    level.stock.divisions = [10, 8, 6];
+    level.verification_subdivisions = 16;
+    level.target.check_leftover = false;
+    level.machine_profile.rotary = table_c_head_b_rotaries();
+    level.machine_profile.pole_cone_deg = Some(0.5);
+    let mut tilted = level.clone();
+    tilted.machine_profile.tool_axis = Vec3(1.0, 0.0, 0.0);
+    tilted.machine_profile.rotary[1].travel_deg = Travel {
+        min: -120.0,
+        max: 120.0,
+        margin: 2.0,
+    };
+
+    // The post refuses a plan whose rotaries are away from 0: a controller
+    // with no rotation or tool-centre-point mode reads X, Y and Z as a shift.
+    let tilted_compiled = tilted.compile().unwrap();
+    let tilted_plan = plan_job(&tilted_compiled).unwrap();
+    let home = &tilted_plan.operations[0].home_joints.rotary_deg;
+    assert!(home.iter().any(|angle| angle.abs() > 1.0), "{home:?}");
+    let refused = post_program(&tilted_compiled, &tilted_plan).unwrap_err();
+    assert!(
+        matches!(&refused, PostError::RotaryAwayFromZero { axis: 'B', .. }),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("every rotary must stay at 0"));
+
+    // The reader refuses on its own. Take the level program, which posts and
+    // reads cleanly, and write the tilted pose's rotary angles into every
+    // line: read against the tilted job, each X, Y and Z solves to those same
+    // angles, so only the rule that rotaries stay at 0 can refuse it.
+    let artifacts = execute_cam_stages(&level).unwrap();
+    assert!(artifacts.decode_agreement.matched);
+    let level_words = "C0.0000 B0.0000";
+    assert!(artifacts.posted.text.contains(level_words));
+    let tilted_words = format!("C{:.4} B{:.4}", home[0], home[1]);
+    let retargeted = artifacts.posted.text.replace(level_words, &tilted_words);
+    match decode_program(&tilted_compiled, &retargeted) {
+        Err(DecodeError::TurnedFrame { line, reason }) => {
+            assert!(line > 1, "{line}");
+            assert!(reason.contains("rotary B"), "{reason}");
+        }
+        other => panic!("expected a turned-frame refusal, got {other:?}"),
+    }
 }

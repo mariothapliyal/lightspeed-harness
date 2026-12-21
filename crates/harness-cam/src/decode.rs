@@ -41,6 +41,8 @@ pub enum DecodeError {
         line: usize,
         source: MotionSolveError,
     },
+    #[error("line {line}: {reason}")]
+    TurnedFrame { line: usize, reason: String },
     #[error("G-code program ended without M30 or M02")]
     MissingProgramEnd,
     #[error("decoded G-code contains zero motion moves")]
@@ -344,6 +346,45 @@ fn decode_iso_rs274(
     let mut global_move_index = 0usize;
 
     let rotary_tol = 0.5 * 10_f64.powi(-i32::from(dialect.rotary_decimals)) + 1e-6;
+
+    // This decoder reads X, Y and Z as the part tip shifted by the work
+    // coordinate, which is what a controller does with no rotation,
+    // tilted-plane or tool-centre-point mode. That reading is only true while
+    // the part's axes are the machine's: refuse a turned work offset here,
+    // and a rotary away from zero at each solved pose below.
+    let offset = &manifest.work_offset;
+    let leans = |axis: Vec3, expected: Vec3| {
+        let norm = axis.norm();
+        !(norm.is_finite() && norm > 0.0)
+            || (axis.0 / norm - expected.0).abs() > 1e-6
+            || (axis.1 / norm - expected.1).abs() > 1e-6
+            || (axis.2 / norm - expected.2).abs() > 1e-6
+    };
+    if leans(offset.x_axis, Vec3(1.0, 0.0, 0.0)) || leans(offset.z_axis, Vec3(0.0, 0.0, 1.0)) {
+        return Err(DecodeError::TurnedFrame {
+            line: 1,
+            reason: format!(
+                "the work offset turns the part's axes (x_axis {:?}, z_axis {:?}); an ISO RS-274 \
+                 program with no rotation command cannot be read against it",
+                offset.x_axis, offset.z_axis
+            ),
+        });
+    }
+    let require_zero_rotaries = |line: usize, joints: &JointPose| -> Result<(), DecodeError> {
+        for (letter, angle) in rotary_letters.iter().zip(&joints.rotary_deg) {
+            if angle.abs() > rotary_tol {
+                return Err(DecodeError::TurnedFrame {
+                    line,
+                    reason: format!(
+                        "this pose needs rotary {letter} at {angle} degrees; with no rotation, \
+                         tilted-plane or tool-centre-point mode the controller reads X, Y and Z \
+                         as a plain shift, so every rotary must stay at 0"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    };
 
     // Only a CR that ends a CRLF pair is dropped: a bare CR, including one at
     // the end of the file, stays in the line and is refused as a syntax error.
@@ -813,6 +854,7 @@ fn decode_iso_rs274(
                         line: line_no,
                         source,
                     })?;
+                    require_zero_rotaries(line_no, &solved.joints)?;
                     for (r_idx, r_opt) in rot_vals.iter().enumerate() {
                         if let Some(r_deg) = r_opt {
                             if (solved.joints.rotary_deg[r_idx] - r_deg).abs() > rotary_tol {
@@ -895,6 +937,7 @@ fn decode_iso_rs274(
                         line: line_no,
                         source,
                     })?;
+                    require_zero_rotaries(line_no, &solved.joints)?;
 
                     for (r_idx, r_opt) in rot_vals.iter().enumerate() {
                         if let Some(r_val) = r_opt {

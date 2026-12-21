@@ -367,6 +367,17 @@ pub enum CompileError {
     MissingAxisRate { axis: String },
     #[error("invalid work offset: {0}")]
     WorkOffset(#[from] WorkOffsetError),
+    #[error(
+        "the work offset turns the part's axes (x_axis {x_axis:?}, z_axis {z_axis:?}). The {dialect} \
+         post shifts the work coordinate (G54 to G59) but has no rotation, tilted-plane or \
+         tool-centre-point command, so the machine would cut the unturned path. Keep x_axis \
+         (1, 0, 0) and z_axis (0, 0, 1) and turn the part model to match the machine instead"
+    )]
+    RotatedWorkOffset {
+        dialect: &'static str,
+        x_axis: Vec3,
+        z_axis: Vec3,
+    },
     #[error("invalid spindle limits: {0}")]
     SpindleLimits(&'static str),
     #[error("invalid controller dialect: {0}")]
@@ -466,6 +477,28 @@ pub(crate) fn check_identifier(field: &'static str, value: &str) -> Result<(), C
     Ok(())
 }
 
+/// How far a unit axis may lean from a machine axis and still be that axis:
+/// 1e-6 of a radian, a micrometre across a metre of part.
+const MACHINE_AXIS_TOLERANCE: f64 = 1e-6;
+
+/// True when the work offset only shifts the part: its X and Z directions,
+/// scaled to unit length, are the machine's X and Z within
+/// [`MACHINE_AXIS_TOLERANCE`]. A work offset that has passed
+/// [`WorkOffset::validate`] has finite axes of unit length within 1e-6.
+pub(crate) fn keeps_machine_axes(offset: &WorkOffset) -> bool {
+    let along = |axis: Vec3, expected: Vec3| {
+        let norm = axis.norm();
+        if !(norm.is_finite() && norm > 0.0) {
+            return false;
+        }
+        let unit = axis * norm.recip();
+        (unit.0 - expected.0).abs() <= MACHINE_AXIS_TOLERANCE
+            && (unit.1 - expected.1).abs() <= MACHINE_AXIS_TOLERANCE
+            && (unit.2 - expected.2).abs() <= MACHINE_AXIS_TOLERANCE
+    };
+    along(offset.x_axis, Vec3(1.0, 0.0, 0.0)) && along(offset.z_axis, Vec3(0.0, 0.0, 1.0))
+}
+
 fn canonical_digest<T: Serialize>(value: &T) -> Result<Digest, CompileError> {
     canonical::digest(value).map_err(|e| CompileError::Canonical(e.to_string()))
 }
@@ -505,6 +538,20 @@ impl JobManifest {
 
         // Work offset
         self.work_offset.validate()?;
+        match self.dialect.family {
+            // The ISO RS-274 post writes part coordinates under a plain
+            // G54..G59 shift, so the part's axes must be the machine's
+            // (docs/15-multi-axis-engine.md, "Tool-centre-point mode").
+            DialectFamily::IsoRs274 => {
+                if !keeps_machine_axes(&self.work_offset) {
+                    return Err(CompileError::RotatedWorkOffset {
+                        dialect: "ISO RS-274",
+                        x_axis: self.work_offset.x_axis,
+                        z_axis: self.work_offset.z_axis,
+                    });
+                }
+            }
+        }
 
         // Spindle limits
         if !positive_finite(self.spindle_limits.min_rpm)

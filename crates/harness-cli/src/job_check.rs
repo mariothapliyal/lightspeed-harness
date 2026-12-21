@@ -80,7 +80,9 @@ fn place(error: &CompileError) -> ProblemPlace {
         | CompileError::AllowedContact(..)
         | CompileError::RotaryWorkpieceCount { .. }
         | CompileError::MissingRotaryWorkpiece { .. } => ProblemPlace::Setup,
-        CompileError::Dialect(_) | CompileError::WorkOffset(_) => ProblemPlace::WorkOffset,
+        CompileError::Dialect(_)
+        | CompileError::WorkOffset(_)
+        | CompileError::RotatedWorkOffset { .. } => ProblemPlace::WorkOffset,
         CompileError::Pose(_) => ProblemPlace::Home,
         CompileError::Tool { record_id, .. } => ProblemPlace::Tool(record_id.clone()),
         CompileError::DuplicateTool(_) => ProblemPlace::Tool(String::new()),

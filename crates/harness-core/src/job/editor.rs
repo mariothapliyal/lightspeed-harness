@@ -1771,6 +1771,10 @@ fn work_offset_section(
         "Tool axis",
         "+Z (0, 0, 1), the only axis the engine plans for",
     ));
+    section.facts.push(fact(
+        "Directions",
+        "X (1, 0, 0) and Z (0, 0, 1), the machine's own: the post shifts the work zero and cannot turn it",
+    ));
     let mut reader = Reader::new(&draft.values, "work_offset", None, findings);
     let codes = choices(&WORK_COORDINATES);
     let code = reader.choice("work_coordinate_code", "Work coordinate", &codes);

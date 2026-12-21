@@ -353,3 +353,34 @@ fn the_move_bound_is_never_below_the_planned_moves_for_any_strategy() {
     );
     assert!(planned_cases > 100, "only {planned_cases} cases planned");
 }
+
+#[test]
+fn compiler_refuses_a_work_offset_that_turns_the_part_and_keeps_one_that_shifts_it() {
+    // A shift alone: the post's G54 is exactly this.
+    let mut shifted = sample_facing_manifest();
+    shifted.work_offset.origin_mm = Vec3(20.0, 10.0, -5.0);
+    assert!(shifted.compile().is_ok());
+
+    // Turned 90 degrees about Z, and tilted 10 degrees about X. Each is a
+    // valid frame, but the ISO RS-274 post has no rotation command.
+    let mut turned = sample_facing_manifest();
+    turned.work_offset.x_axis = Vec3(0.0, 1.0, 0.0);
+    let tilt = 10_f64.to_radians();
+    let mut tilted = sample_facing_manifest();
+    tilted.work_offset.z_axis = Vec3(0.0, -tilt.sin(), tilt.cos());
+    for manifest in [turned, tilted] {
+        match manifest.compile() {
+            Err(error @ CompileError::RotatedWorkOffset { .. }) => {
+                let text = error.to_string();
+                assert!(text.contains("ISO RS-274"), "{text}");
+                assert!(text.contains("turn the part model"), "{text}");
+            }
+            other => panic!("expected a turned work offset refusal, got {other:?}"),
+        }
+    }
+
+    // A lean below a micrometre across a metre is still the machine's axis.
+    let mut nearly = sample_facing_manifest();
+    nearly.work_offset.x_axis = Vec3(1.0, 5e-7, 0.0);
+    assert!(nearly.compile().is_ok());
+}

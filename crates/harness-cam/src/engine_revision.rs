@@ -58,6 +58,15 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         7,
         "5bb7532e11aec4e3f7a61e1d76e52419697bb048371673985fc73cb6bbffdec1",
     ),
+    // The ISO RS-274 post has no rotation, tilted-plane or tool-centre-point
+    // command, so compile refuses a work offset that turns the part, and the
+    // post and the reader each refuse a pose with a rotary away from 0.
+    // Jobs that ran before are unchanged; the refused ones would have cut
+    // the unturned path.
+    (
+        8,
+        "3cd599e74baee47d3f699d3b6e9947b817edd1fdd10410c0f8ac03efb7e30319",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].

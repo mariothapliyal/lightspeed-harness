@@ -471,6 +471,18 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
             "Compile:",
         ),
         (
+            // A valid frame turned 90 degrees about Z: the post can only
+            // shift the work zero, so the engine refuses it here.
+            |d| {
+                d["values"]["x_axis_x"] = json!("0");
+                d["values"]["x_axis_y"] = json!("1");
+            },
+            "work_offset",
+            None,
+            None,
+            "turns the part's axes",
+        ),
+        (
             |d| d["values"]["stock"] = json!("bar-1"),
             "stock",
             None,

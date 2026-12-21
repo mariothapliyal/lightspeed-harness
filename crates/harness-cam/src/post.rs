@@ -24,6 +24,43 @@ pub enum PostError {
     SubResolutionMove { op_id: String, move_index: usize },
     #[error("operation {op_id:?} move {move_index} is missing a feed rate for G01")]
     MissingFeedRate { op_id: String, move_index: usize },
+    #[error(
+        "operation {op_id:?} {place} puts rotary {axis} at {angle_deg} degrees. The ISO RS-274 \
+         post declares no rotation, tilted-plane or tool-centre-point mode, so the controller \
+         would read X, Y and Z as a plain shift and cut somewhere else: every rotary must stay at 0"
+    )]
+    RotaryAwayFromZero {
+        op_id: String,
+        place: String,
+        axis: char,
+        angle_deg: f64,
+    },
+}
+
+/// Refuses a pose whose rotaries do not post as zero. With every rotary at
+/// zero and a work offset that only shifts the part (compile refuses any
+/// other), part coordinates are machine displacements from the work zero,
+/// which is all a plain G54..G59 program can say.
+fn require_rotaries_at_zero(
+    letters: &[char],
+    angles_deg: &[f64],
+    decimals: u8,
+    op_id: &str,
+    place: impl Fn() -> String,
+) -> Result<(), PostError> {
+    let scale = 10_f64.powi(i32::from(decimals));
+    for (&axis, &angle_deg) in letters.iter().zip(angles_deg) {
+        let posts_as_zero = (angle_deg * scale).abs() < 0.5;
+        if !posts_as_zero {
+            return Err(PostError::RotaryAwayFromZero {
+                op_id: op_id.to_owned(),
+                place: place(),
+                axis,
+                angle_deg,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Posted machine program bound to the exact manifest, plan and post version.
@@ -167,6 +204,13 @@ fn post_iso_rs274(
                 let _ = writeln!(out, "G43 H{}", op.tool_number);
             }
             let _ = writeln!(out, "S{rpm_str} M03");
+            require_rotaries_at_zero(
+                &rotary_letters,
+                &op.home_joints.rotary_deg,
+                dialect.rotary_decimals,
+                &op.operation_id,
+                || "home position".to_owned(),
+            )?;
             format_coords(
                 &mut coord_buf,
                 home.0,
@@ -186,6 +230,13 @@ fn post_iso_rs274(
         }
 
         for mv in &op.moves {
+            require_rotaries_at_zero(
+                &rotary_letters,
+                &mv.end_joints.rotary_deg,
+                dialect.rotary_decimals,
+                &op.operation_id,
+                || format!("move {}", mv.index),
+            )?;
             format_coords(
                 &mut coord_buf,
                 mv.end_part_tip_mm.0,

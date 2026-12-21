@@ -677,9 +677,9 @@ fn the_setup_sheet_has_the_fixture_jobs_stock_work_zero_fixtures_tools_and_opera
 #[test]
 fn a_part_frame_fixture_is_converted_through_the_work_offset_and_others_are_named_only() {
     let mut manifest = library_manifest(fixture_revision());
-    // Part X along machine Y, so part Y = Z cross X runs along machine -X.
+    // The work zero is shifted from the machine's zero; the axes stay the
+    // machine's, the only work offset the ISO RS-274 post can run.
     manifest.work_offset.origin_mm = Vec3(20.0, 10.0, -5.0);
-    manifest.work_offset.x_axis = Vec3(0.0, 1.0, 0.0);
     let mut machine_fixture = manifest.fixtures[0].clone();
     machine_fixture.record_id = "table-stop".into();
     machine_fixture.frame = harness_cam::DeclaredBodyFrame::Machine;
@@ -693,17 +693,17 @@ fn a_part_frame_fixture_is_converted_through_the_work_offset_and_others_are_name
     let fixtures = sheet["fixtures"].as_array().unwrap();
 
     // The front jaw, part X -5 to 45, Y -12 to 0, Z -5 to 7, worked by hand:
-    // machine X = 20 - part Y, machine Y = 10 + part X, machine Z = -5 + part Z.
+    // machine X = 20 + part X, machine Y = 10 + part Y, machine Z = -5 + part Z.
     let jaw = &fixtures[0];
     assert_eq!(jaw["min_text"], "X -5 Y -12 Z -5 mm");
-    assert_eq!(jaw["converted"]["min_text"], "X 20 Y 5 Z -10 mm");
-    assert_eq!(jaw["converted"]["max_text"], "X 32 Y 55 Z 2 mm");
+    assert_eq!(jaw["converted"]["min_text"], "X 15 Y -2 Z -10 mm");
+    assert_eq!(jaw["converted"]["max_text"], "X 65 Y 10 Z 2 mm");
     assert!(jaw["converted_text"]
         .as_str()
         .unwrap()
         .starts_with("In machine coordinates through the planned work offset"));
     assert_eq!(sheet["work_zero"]["origin_text"], "X 20 Y 10 Z -5 mm");
-    assert_eq!(sheet["work_zero"]["x_axis_text"], "(0, 1, 0)");
+    assert_eq!(sheet["work_zero"]["x_axis_text"], "(1, 0, 0)");
 
     let stop = &fixtures[2];
     assert_eq!(stop["frame"], "machine");
