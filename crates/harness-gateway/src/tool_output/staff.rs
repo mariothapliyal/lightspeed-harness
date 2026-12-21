@@ -234,7 +234,7 @@ fn design_context() -> Value {
     "design_json": nullable(object(json!({}))),
     "design_source": nullable(object(json!({"tree": digest(), "entry": text(), "submission": nullable(digest()),
         "parameters": nullable(parameters()), "is_solidcraft_json": flag()}))),
-    "body_names": strings(), "output_name": nullable(design_output_name()),
+    "body_names": strings(), "output_name": nullable(design_output_name()), "proposal": design_proposal_context(),
     "sibling_outputs": map(object(json!({"part": name(), "revision": digest(), "current_revision": nullable(digest())}))),
     "measurements": nullable(object(json!({"recorded": flag(), "evidence": digest(), "valid": flag(),
         "measurements": measurements(), "features": features(), "thin_sections": thin_sections(),
@@ -277,18 +277,48 @@ fn design_preflight() -> Value {
             "findings": strings(), "prediction_findings": strings()})))})
 }
 
-fn design_propose() -> Value {
+fn design_proposal_verification() -> Value {
     let mut fields = design_preflight();
-    fields["committed"] = flag();
     fields["predictions_verified"] = flag();
-    fields["proposal"] = digest();
-    fields["revision"] = digest();
-    fields["verification"] = digest();
     fields["base_estimates"] = design_estimates();
+    fields["base_measurements"] = nullable(measurements());
+    fields["base_dfm_findings"] = nullable(strings());
     fields["quote_delta"] = map(object(json!({
         "currency": {"const": "NZD"}, "ex_gst_cents": super::integer(), "incl_gst_cents": super::integer()
     })));
     fields
+}
+
+fn design_propose() -> Value {
+    let mut fields = design_proposal_verification();
+    fields["committed"] = flag();
+    fields["proposal"] = digest();
+    fields["revision"] = digest();
+    fields["verification"] = digest();
+    fields
+}
+
+fn design_proposal_context() -> Value {
+    let revision = object(json!({
+        "part": name(), "parent": nullable(digest()), "artifacts": map(digest()),
+        "material": nullable(text()), "quantity": nullable(count()), "units": map(super::field::unit())
+    }));
+    let decision = json!({"oneOf": [
+        super::schema(&[("status", json!({"const": "adopted"}), true)]),
+        super::schema(&[("status", json!({"const": "declined"}), true), ("reason", text(), false)])
+    ]});
+    object(json!({
+        "record": object(json!({
+            "content": object(json!({"revision": revision, "output": design_output_name(), "rationale": text()})),
+            "proposed_by": name(), "proposed_at_ms": unsigned(),
+            "decision": {"type": "array", "prefixItems": [decision, name(), unsigned()], "minItems": 3, "maxItems": 3}
+        })),
+        "report": digest(),
+        "verification": object(json!({
+            "part": name(), "base": digest(), "rationale": text(), "source": digest(), "geometry": digest(),
+            "predictions": map(measured()), "verification": object(design_proposal_verification()), "findings": strings()
+        }))
+    }))
 }
 
 fn assembly_checks() -> Value {

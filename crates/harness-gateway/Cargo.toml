@@ -16,6 +16,7 @@ httparse = "=1.10.1"
 
 [dev-dependencies]
 harness-geometry = { path = "../harness-geometry" }
+jsonschema = { version = "0.37.4", default-features = false }
 tempfile = "3"
 
 [lints]

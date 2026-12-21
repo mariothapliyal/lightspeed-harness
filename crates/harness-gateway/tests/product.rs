@@ -1062,14 +1062,18 @@ impl harness_core::design::DesignWorker for GatewaySolidCraftWorker {
             .ok_or_else(|| harness_core::Error::invalid("entry", "missing entry"))?;
         let doc: Value = serde_json::from_slice(bytes)
             .map_err(|e| harness_core::Error::invalid("solidcraft", e.to_string()))?;
-        let bodies = doc["bodies"]
+        let features = doc["features"]
             .as_array()
-            .ok_or_else(|| harness_core::Error::invalid("solidcraft", "missing bodies"))?;
+            .ok_or_else(|| harness_core::Error::invalid("solidcraft", "missing features"))?;
         let mut out = std::collections::BTreeMap::new();
-        for body in bodies {
-            let name = body["name"].as_str().unwrap().replace(' ', "_");
-            let size = body["size"].clone();
-            out.insert(name, serde_json::to_vec(&json!({ "size": size })).unwrap());
+        for feature in features {
+            let names = feature["body_names"].as_array().unwrap();
+            for name in names {
+                let name = name.as_str().unwrap().replace(' ', "_");
+                let size = ["length", "width", "height"]
+                    .map(|key| feature[key].as_str().unwrap().parse::<f64>().unwrap());
+                out.insert(name, serde_json::to_vec(&json!({ "size": size })).unwrap());
+            }
         }
         Ok(out)
     }
@@ -1203,7 +1207,7 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         let doc_v1 = json!({
             "format": "solidcraft/1",
             "units": "mm",
-            "bodies": [{ "name": "plate", "size": [100.0, 60.0, 10.0], "features": [{ "kind": "extrude" }] }]
+            "features": [{ "type": "box", "body_names": ["Plate 2-A"], "length": "100", "width": "60", "height": "10" }]
         });
         let doc_v1_b64 = STANDARD.encode(serde_json::to_vec(&doc_v1).unwrap());
         let (status, submitted) = request(
@@ -1213,14 +1217,14 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             Some(&json!({
                 "script_files": { "design.json": doc_v1_b64 },
                 "entry": "design.json",
-                "outputs": { "plate": "plate" },
-                "base_revisions": { "plate": null },
-                "materials": { "plate": "6061-T6" }
+                "outputs": { "Plate_2-A": "plate" },
+                "base_revisions": { "Plate_2-A": null },
+                "materials": { "Plate_2-A": "6061-T6" }
             })),
         );
         assert_eq!(status, 200, "{submitted:#?}");
         assert!(submitted["ok"].as_bool().unwrap(), "{submitted:#?}");
-        let rev1 = submitted["metadata"]["outputs"]["plate"]["revision"]
+        let rev1 = submitted["metadata"]["outputs"]["Plate_2-A"]["revision"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -1236,13 +1240,14 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         assert!(ctx["ok"].as_bool().unwrap(), "{ctx:#?}");
         assert_eq!(ctx["metadata"]["current_revision"], rev1);
         assert_eq!(ctx["metadata"]["design_json"]["format"], "solidcraft/1");
-        assert_eq!(ctx["metadata"]["body_names"], json!(["plate"]));
+        assert_eq!(ctx["metadata"]["body_names"], json!(["Plate 2-A"]));
+        assert_eq!(ctx["metadata"]["output_name"], "Plate_2-A");
 
         // 3. Call design.preflight over REST as staff passing SolidCraft JSON object directly as `source`.
         let doc_v2_edit = json!({
             "format": "solidcraft/1",
             "units": "mm",
-            "bodies": [{ "name": "Plate 2-A", "size": [125.0, 60.0, 10.0], "features": [{ "kind": "extrude" }] }]
+            "features": [{ "type": "box", "body_names": ["Plate 2-A"], "length": "125", "width": "60", "height": "10" }]
         });
         let (status, pf) = request(
             address,
@@ -1328,6 +1333,10 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             json!({"proposal": proposal, "reason": "Keep original"}),
         );
         assert_eq!(declined["ok"], true, "{declined:#?}");
+        let declined_context = call_design(
+            "design.context",
+            json!({"part": "plate", "revision": proposal}),
+        );
         let feed = call_design("design.changes", json!({"part": "plate", "after_seq": 0}));
         let kinds = feed["metadata"]["changes"]
             .as_array()
@@ -1346,10 +1355,16 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         );
         assert_eq!(status, 200);
         let mcp_tools = mcp_list["result"]["tools"].as_array().unwrap();
-        let schema_fields = |name| {
-            &mcp_tools.iter().find(|tool| tool["name"] == name).unwrap()["outputSchema"]
-                ["properties"]["metadata"]["properties"]
-        };
+        let output_schema =
+            |name| &mcp_tools.iter().find(|tool| tool["name"] == name).unwrap()["outputSchema"];
+        let schema_fields = |name| &output_schema(name)["properties"]["metadata"]["properties"];
+        let context_validator =
+            jsonschema::draft202012::new(output_schema("design.context")).unwrap();
+        for result in [&proposal_context, &declined_context] {
+            assert!(result["metadata"]["proposal"]["verification"].is_object());
+            let errors: Vec<_> = context_validator.iter_errors(result).collect();
+            assert!(errors.is_empty(), "{errors:#?}");
+        }
         assert_eq!(
             schema_fields("design.propose")["primary_output"]["pattern"],
             "^[A-Za-z0-9_-]{1,64}$"
