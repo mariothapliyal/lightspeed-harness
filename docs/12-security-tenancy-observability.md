@@ -1,7 +1,7 @@
 ---
 title: "Harness: security, tenancy and observability"
 status: Current
-last_updated_utc: "2026-12-09"
+last_updated_utc: "2026-12-20"
 ---
 
 # Security, tenancy and observability
@@ -31,14 +31,15 @@ The gateway (`crates/harness-gateway`) runs each call with the tenant, actor and
 
 | Role | How it is given | What it can do |
 |---|---|---|
-| Customer | An HTTP token mapped to `{"tenant", "actor"}`, or `lsh serve-mcp` | The 20 customer tools, 6 of them read-only ([customer agents](08-customer-agents.md#what-a-customer-agent-can-do)). Product commands are refused by the hub |
-| Staff | An HTTP token mapped to `{"tenant", "actor", "role": "staff"}`, or `lsh serve-mcp --staff` | The customer tools and the product development tools an agent may use ([step 11's gateway tools](19-product-development.md#built-so-far)) |
+| Unauthenticated (HTTP only) | No bearer token on public discovery routes | `GET /healthz`, `GET /readyz`, `GET /.well-known/mcp.json`, `GET /.well-known/agent-card.json`, `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-authorization-server`, `GET /v1/discovery`, `GET /v1/openapi.json`, `GET /llms.txt`, `GET /v1/capabilities`, and (only when `--allow-trial-registration` is enabled) rate-limited `POST /oauth/register` / `POST /v1/tokens/trial` minting isolated `$0`-mandate trial tenants. Never exposes tenant data, order records, credentials or shop pricing rates |
+| Customer | A static HTTP token, hub-backed customer/trial token (`lsh auth issue` or `/oauth/register`), or `lsh serve-mcp` | The 30 customer tools, 11 of them read-only ([customer agents](08-customer-agents.md#what-a-customer-agent-can-do)). Product commands, credential administration, and staff-only ordering commands are refused by the hub |
+| Staff | A static or hub-backed HTTP token with `"role": "staff"`, or `lsh serve-mcp --staff` | The customer tools and the product development tools an agent may use ([step 11's gateway tools](19-product-development.md#built-so-far)) |
 
-A credentials file with any other role, or any other set of keys, is refused at start-up. A customer token does not see the staff tools; calling one gets the answer an unknown tool gets.
+A credentials file with any other role, or any other set of keys, is refused at start-up. Hub-backed tokens store only SHA-256 hashes (`token_hash`) and metadata (`token_id`) in the shop tenant's append-only log, support expiry and immediate zero-restart revocation (`lsh auth revoke`), and cannot be issued for the shop tenant itself ([3-turn preflight, onboarding and physics quotes](25-preflight-onboarding-and-physics-quotes.md)). A customer token does not see the staff tools; calling one gets the answer an unknown tool gets.
 
-What a staff token cannot do is listed in the [left-out table](19-product-development.md#built-so-far) under step 11's gateway tools: declaring the sourcing policy, every decision the hub keeps for a named approver, and every change to design autonomy. It can read the levels with `autonomy.show`. It also cannot declare shop machine profiles or price books, or confirm part requirements.
+What a staff token cannot do is listed in the [left-out table](19-product-development.md#built-so-far) under step 11's gateway tools: declaring the sourcing policy, every decision the hub keeps for a named approver, and every change to design autonomy. It can read the levels with `autonomy.show`. It also cannot declare shop machine profiles or price books, confirm part requirements, declare customer spending mandates (`order.declare_mandate`), advance shop production milestones (`order.advance`), read the cross-tenant shop queue (`order.queue`), inspect auto-drafted shop CAM job briefs (`order.job_draft`), issue/revoke/list gateway credentials (`auth.issue_token`, `auth.revoke_token`, `auth.list_tokens`), or resolve handoffs (`handoff.resolve`).
 
-The gateway refuses every call by a staff token whose actor is a declared approver ("named-person identities do not act through the gateway with a staff credential"), and the hub refuses it again under the tenant lock, so such a token cannot make those decisions. The refusal covers a staff credential only: a customer credential with an approver's actor name still calls the 20 customer tools, and no product command is reachable that way. What the hub cannot tell, a person from an agent, is stated once, in [limits of the gateway](19-product-development.md#limits-of-the-gateway). Tokens do not expire. These were tested in `crates/harness-gateway/tests/product.rs`; nothing was run against a deployed server.
+The gateway refuses every call by a staff token whose actor is a declared approver ("named-person identities do not act through the gateway with a staff credential"), and the hub refuses it again under the tenant lock, so such a token cannot make those decisions. The refusal covers a staff credential only: a customer credential with an approver's actor name still calls the 30 customer tools, and no product command is reachable that way. Per-token rate limiting (`--rate-limit-per-minute`) and trial registration rate limiting (`--trial-registrations-per-minute`) return HTTP 429 with `Retry-After`, and optional `--access-log` emits structured JSON access records to stderr without bearer tokens. What the hub cannot tell, a person from an agent, is stated once, in [limits of the gateway](19-product-development.md#limits-of-the-gateway). Static tokens in `--credentials` files do not expire; hub-backed tokens support explicit TTL expiry and instant revocation. These were tested in `crates/harness-gateway/tests/product.rs`, `crates/harness-gateway/tests/live_ordering.rs`, and `crates/harness-cli/tests/order.rs`; nothing was run against an internet-facing deployed TLS proxy.
 
 ## Threats and controls
 

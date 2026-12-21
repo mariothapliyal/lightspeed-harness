@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::geometry::{Feature, FeatureKind, GeometryReport};
-use crate::ids::{Digest, TenantId};
+use crate::geometry::{Feature, FeatureKind, GeometryReport, SectionKind, ThinSection};
+use crate::ids::{Digest, SetupId, TenantId};
 
 pub const DFM_CHECK: &str = "dfm.check";
 pub(crate) const DAY_MS: u64 = 86_400_000;
@@ -28,6 +28,18 @@ pub struct MachineProfile {
     pub travel_mm: [f64; 3],
     pub materials: BTreeSet<String>,
     pub tools: Vec<CuttingTool>,
+    /// Optional minimum machinable vertical wall thickness in mm (checked against inspected thin_sections).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wall_thickness_mm: Option<f64>,
+    /// Optional minimum machinable horizontal floor thickness in mm (checked against inspected thin_sections).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_floor_thickness_mm: Option<f64>,
+    /// Optional maximum thin-section governing span-to-thickness ratio (chatter/deflection guard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_thin_aspect_ratio: Option<f64>,
+    /// Optional link to a declared shop machine setup (`job.declare_setup`) for auto-drafted CAM jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_id: Option<SetupId>,
 }
 
 fn positive(value: f64) -> bool {
@@ -65,6 +77,15 @@ impl MachineProfile {
                 "declare tools with positive, finite diameter and reach in mm",
             ));
         }
+        if self.min_wall_thickness_mm.is_some_and(|v| !positive(v))
+            || self.min_floor_thickness_mm.is_some_and(|v| !positive(v))
+            || self.max_thin_aspect_ratio.is_some_and(|v| !positive(v))
+        {
+            return Err(Error::invalid(
+                "machine profile",
+                "thin-section limits and aspect ratio must be positive and finite",
+            ));
+        }
         Ok(())
     }
 }
@@ -77,6 +98,290 @@ pub struct MaterialPrice {
     pub removal_rate_mm3_min: f64,
 }
 
+/// Optional rush / expedite tier declared inside [`LeadTimeSchedule`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpediteOption {
+    /// Multiplier applied to setup + machining ex GST, in basis points (e.g. 13500 = 1.35x).
+    pub price_multiplier_basis_points: u32,
+    /// Baseline handling business days for expedite orders.
+    pub handling_business_days: u32,
+    /// Fraction of existing machine queue bypassed by expedite orders, in basis points (0..=10000).
+    #[serde(default)]
+    pub queue_bypass_basis_points: u32,
+}
+
+/// Shop lead-time policy declared inside [`PriceBook`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeadTimeSchedule {
+    /// Baseline business days for CAM prep, inspection, packing and dispatch.
+    pub handling_business_days: u32,
+    /// Productive spindle hours per business day per machine profile (0 < h <= 24).
+    pub available_hours_per_business_day: f64,
+    /// Default stock procurement / prep business days for materials not listed below.
+    #[serde(default)]
+    pub default_material_lead_days: u32,
+    /// Material-specific stock lead days (0 means stocked on shelf).
+    #[serde(default)]
+    pub material_lead_days: BTreeMap<String, u32>,
+    /// Scheduling buffer in business days.
+    #[serde(default)]
+    pub queue_buffer_business_days: u32,
+    /// Optional expedite service tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expedite: Option<ExpediteOption>,
+}
+
+impl LeadTimeSchedule {
+    pub fn validate(&self) -> Result<()> {
+        if self.handling_business_days > 365
+            || self.default_material_lead_days > 365
+            || self.queue_buffer_business_days > 365
+        {
+            return Err(Error::invalid(
+                "lead time schedule",
+                "handling, default material and buffer days must be at most 365",
+            ));
+        }
+        if !positive(self.available_hours_per_business_day)
+            || self.available_hours_per_business_day > 24.0
+            || micro(self.available_hours_per_business_day).is_none_or(|v| v == 0)
+        {
+            return Err(Error::invalid(
+                "lead time schedule",
+                "available_hours_per_business_day must be positive and at most 24",
+            ));
+        }
+        if self
+            .material_lead_days
+            .iter()
+            .any(|(name, &days)| name.trim().is_empty() || days > 365)
+        {
+            return Err(Error::invalid(
+                "lead time schedule",
+                "material_lead_days keys must be non-empty and values at most 365",
+            ));
+        }
+        if let Some(exp) = &self.expedite {
+            if exp.price_multiplier_basis_points < 10_000
+                || exp.price_multiplier_basis_points > 100_000
+            {
+                return Err(Error::invalid(
+                    "lead time schedule",
+                    "expedite price_multiplier_basis_points must be between 10000 and 100000",
+                ));
+            }
+            if exp.handling_business_days > self.handling_business_days {
+                return Err(Error::invalid(
+                    "lead time schedule",
+                    "expedite handling_business_days must not exceed standard handling_business_days",
+                ));
+            }
+            if exp.queue_bypass_basis_points > 10_000 {
+                return Err(Error::invalid(
+                    "lead time schedule",
+                    "expedite queue_bypass_basis_points must be between 0 and 10000",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn material_days(&self, material: &str) -> u32 {
+        self.material_lead_days
+            .get(material)
+            .copied()
+            .unwrap_or(self.default_material_lead_days)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceTier {
+    #[default]
+    Standard,
+    Expedite,
+}
+
+impl ServiceTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Expedite => "expedite",
+        }
+    }
+}
+
+/// Deterministic, cryptographically bound lead-time breakdown recorded on a quote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadTimeEstimate {
+    pub service_tier: ServiceTier,
+    pub handling_business_days: u32,
+    pub material_lead_days: u32,
+    pub queue_micro_minutes: u64,
+    pub job_machining_micro_minutes: u64,
+    pub production_business_days: u32,
+    pub queue_buffer_business_days: u32,
+    pub total_business_days: u32,
+    pub estimated_ship_at_ms: u64,
+}
+
+/// Advances a UTC millisecond timestamp by `business_days` (skipping Saturdays
+/// and Sundays) in O(1) integer arithmetic. Unix epoch (1970-01-01) was Thursday.
+pub fn add_business_days_utc_ms(start_ms: u64, business_days: u32) -> Option<u64> {
+    if business_days == 0 {
+        return Some(start_ms);
+    }
+    let days_since_epoch = start_ms / DAY_MS;
+    let time_of_day = start_ms % DAY_MS;
+    // 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri, 5=Sat, 6=Sun.
+    let mut weekday = (days_since_epoch + 3) % 7;
+    let mut calendar_days: u64 = 0;
+    let mut remaining = u64::from(business_days);
+    // Normalize weekend start to Monday morning before counting business days.
+    if weekday == 5 {
+        calendar_days += 2;
+        weekday = 0;
+    } else if weekday == 6 {
+        calendar_days += 1;
+        weekday = 0;
+    }
+    let full_weeks = remaining / 5;
+    calendar_days = calendar_days.checked_add(full_weeks.checked_mul(7)?)?;
+    remaining %= 5;
+    if remaining > 0 {
+        let end_weekday = weekday + remaining;
+        calendar_days = calendar_days.checked_add(remaining)?;
+        if end_weekday >= 5 {
+            calendar_days = calendar_days.checked_add(2)?;
+        }
+    }
+    days_since_epoch
+        .checked_add(calendar_days)?
+        .checked_mul(DAY_MS)?
+        .checked_add(time_of_day)
+}
+
+/// Computes a deterministic [`LeadTimeEstimate`] from the shop schedule, live
+/// profile queue backlog, material, machining time and service tier.
+pub fn estimate_lead_time(
+    schedule: &LeadTimeSchedule,
+    material: &str,
+    queue_micro_minutes: u64,
+    machining_micro_minutes_per_part: u64,
+    quantity: u32,
+    tier: ServiceTier,
+    created_at_ms: u64,
+) -> Result<LeadTimeEstimate> {
+    let (handling, bypass_bps) = match tier {
+        ServiceTier::Standard => (schedule.handling_business_days, 0_u32),
+        ServiceTier::Expedite => {
+            let exp = schedule.expedite.as_ref().ok_or_else(|| {
+                Error::invalid(
+                    "service tier",
+                    "expedite tier is not declared in the shop price book",
+                )
+            })?;
+            (exp.handling_business_days, exp.queue_bypass_basis_points)
+        }
+    };
+    let daily_micro = micro(schedule.available_hours_per_business_day)
+        .and_then(|h| h.checked_mul(60))
+        .filter(|&m| m > 0)
+        .ok_or_else(|| Error::invalid("lead time schedule", "invalid daily machine hours"))?;
+    let job_micro_u128 = u128::from(machining_micro_minutes_per_part)
+        .checked_mul(u128::from(quantity))
+        .ok_or_else(|| Error::invalid("lead time", "machining time is out of range"))?;
+    let job_machining_micro_minutes = u64::try_from(job_micro_u128)
+        .map_err(|_| Error::invalid("lead time", "machining time is out of range"))?;
+    let effective_queue_u128 = u128::from(queue_micro_minutes)
+        .checked_mul(u128::from(10_000 - bypass_bps))
+        .and_then(|v| v.checked_div(10_000))
+        .ok_or_else(|| Error::invalid("lead time", "queue time is out of range"))?;
+    let effective_queue_micro = u64::try_from(effective_queue_u128)
+        .map_err(|_| Error::invalid("lead time", "queue time is out of range"))?;
+    let total_floor_micro = effective_queue_u128
+        .checked_add(job_micro_u128)
+        .ok_or_else(|| Error::invalid("lead time", "total machine load is out of range"))?;
+    let production_days_u128 = if total_floor_micro == 0 {
+        0
+    } else {
+        total_floor_micro
+            .checked_add(daily_micro - 1)
+            .and_then(|n| n.checked_div(daily_micro))
+            .ok_or_else(|| Error::invalid("lead time", "production days overflowed"))?
+    };
+    let production_business_days = u32::try_from(production_days_u128)
+        .map_err(|_| Error::invalid("lead time", "production days are out of range"))?;
+    let material_lead_days = schedule.material_days(material);
+    let queue_buffer_business_days = match tier {
+        ServiceTier::Standard => schedule.queue_buffer_business_days,
+        ServiceTier::Expedite => 0,
+    };
+    let total_business_days = handling
+        .checked_add(material_lead_days)
+        .and_then(|d| d.checked_add(production_business_days))
+        .and_then(|d| d.checked_add(queue_buffer_business_days))
+        .ok_or_else(|| Error::invalid("lead time", "total business days overflowed"))?
+        .max(1);
+    let estimated_ship_at_ms = add_business_days_utc_ms(created_at_ms, total_business_days)
+        .ok_or_else(|| Error::invalid("lead time", "estimated ship timestamp overflowed"))?;
+    Ok(LeadTimeEstimate {
+        service_tier: tier,
+        handling_business_days: handling,
+        material_lead_days,
+        queue_micro_minutes: effective_queue_micro,
+        job_machining_micro_minutes,
+        production_business_days,
+        queue_buffer_business_days,
+        total_business_days,
+        estimated_ship_at_ms,
+    })
+}
+
+/// Optional physics-backed cycle-time parameters declared on [`PriceBook`].
+/// When present, machining time includes surface finishing passes over the
+/// inspected B-rep area, depth-integrated axial drilling feed, tool-change
+/// overhead by distinct bore diameters, and chatter-safe finishing slowdown
+/// when thin walls or floors are present.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicsPricingConfig {
+    /// Surface finishing sweep rate in mm^2 per minute over the inspected B-rep surface area.
+    pub finishing_area_mm2_per_min: f64,
+    /// Axial drilling feed rate in mm per minute integrated over actual hole lengths.
+    pub drilling_feed_mm_per_min: f64,
+    /// Spindle tool-change overhead in minutes per tool (rough/finish + distinct hole diameters).
+    #[serde(default)]
+    pub tool_change_minutes: f64,
+    /// Multiplier applied to surface finishing time in basis points when thin walls/floors exist
+    /// (e.g. 12500 = 1.25x finishing time to avoid deflection/chatter; must be >= 10000).
+    #[serde(default = "default_thin_section_factor_bps")]
+    pub thin_section_finish_factor_bps: u32,
+}
+
+fn default_thin_section_factor_bps() -> u32 {
+    10_000
+}
+
+impl PhysicsPricingConfig {
+    pub fn validate(&self) -> Result<()> {
+        if micro(self.finishing_area_mm2_per_min).is_none_or(|v| v == 0)
+            || micro(self.drilling_feed_mm_per_min).is_none_or(|v| v == 0)
+            || micro(self.tool_change_minutes).is_none()
+            || self.thin_section_finish_factor_bps < 10_000
+            || self.thin_section_finish_factor_bps > 100_000
+        {
+            return Err(Error::invalid(
+                "physics pricing",
+                "declare positive finishing/drilling rates, nonnegative tool_change_minutes, and thin_section_finish_factor_bps in 10000..=100000",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriceBook {
@@ -87,6 +392,10 @@ pub struct PriceBook {
     pub stock_allowance_mm_per_side: f64,
     pub gst_basis_points: u32,
     pub validity_days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_time: Option<LeadTimeSchedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics_pricing: Option<PhysicsPricingConfig>,
 }
 
 impl PriceBook {
@@ -119,6 +428,12 @@ impl PriceBook {
         {
             return Err(Error::invalid("price book", "declare nonnegative finite time and stock allowance, GST from 0 to 10000 basis points, and positive validity days"));
         }
+        if let Some(lead_time) = &self.lead_time {
+            lead_time.validate()?;
+        }
+        if let Some(physics) = &self.physics_pricing {
+            physics.validate()?;
+        }
         Ok(())
     }
 }
@@ -137,24 +452,81 @@ pub enum DfmIssue {
     Material,
     HoleDiameter,
     HoleReach,
+    ThinWall,
+    ThinFloor,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A concrete, machine-readable CAD or material change that resolves a DFM blocker.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DfmFix {
+    WidenHole {
+        min_diameter_mm: f64,
+        note: String,
+    },
+    ShortenHole {
+        max_depth_mm: f64,
+        note: String,
+    },
+    ConvertToThroughHole {
+        required_reach_mm: f64,
+        max_tool_reach_mm: f64,
+        note: String,
+    },
+    ShrinkAxis {
+        axis: String,
+        max_part_mm: f64,
+        stock_allowance_per_side_mm: f64,
+        note: String,
+    },
+    ChangeMaterial {
+        allowed_materials: Vec<String>,
+        note: String,
+    },
+    ThickenSection {
+        section_kind: String,
+        min_thickness_mm: f64,
+        centre_mm: [f64; 3],
+        note: String,
+    },
+}
+
+/// Quantitative constraints and 3D feature coordinates attached to a DFM finding
+/// so coding/CAD agents can remediate blockers accurately in one revision.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DfmRemediation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_origin_mm: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_direction: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixes: Vec<DfmFix>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DfmFinding {
     pub severity: Severity,
     pub location: String,
     pub reason: String,
     pub issue: DfmIssue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<DfmRemediation>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProfileCheck {
     pub profile: Digest,
     pub capable: bool,
     pub findings: Vec<DfmFinding>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DfmReport {
     pub revision: Digest,
     pub inspection: Digest,
@@ -167,7 +539,9 @@ pub struct DfmReport {
 pub(crate) struct PartShape {
     pub bbox_mm: [f64; 3],
     pub volume_mm3: f64,
+    pub area_mm2: f64,
     pub holes: Vec<Feature>,
+    pub thin_sections: Vec<ThinSection>,
 }
 
 impl PartShape {
@@ -182,20 +556,31 @@ impl PartShape {
             .filter(|f| f.kind == FeatureKind::Hole)
             .cloned()
             .collect();
+        let thin_ok = report.thin_sections.iter().all(|s| {
+            positive(s.thickness_mm)
+                && positive(s.span_mm[0])
+                && positive(s.span_mm[1])
+                && s.centre_mm.iter().all(|v| v.is_finite())
+                && s.normal.iter().all(|v| v.is_finite())
+        });
         let sizes_ok = positive(m.volume_mm3)
+            && positive(m.area_mm2)
+            && thin_ok
             && holes
                 .iter()
                 .all(|f| positive(f.diameter_mm) && positive(f.length_mm));
         let Some(bbox_mm) = report.bbox_size_mm().filter(|_| sizes_ok) else {
             return Err(Error::invalid(
                 "geometry inspection",
-                "part size, volume and hole sizes must be positive and finite",
+                "part size, volume, hole sizes and thin sections must be positive and finite",
             ));
         };
         Ok(Self {
             bbox_mm,
             volume_mm3: m.volume_mm3,
+            area_mm2: m.area_mm2,
             holes,
+            thin_sections: report.thin_sections.clone(),
         }
         .normalize_bores())
     }
@@ -208,7 +593,9 @@ impl PartShape {
         let mut adjusted = Self {
             bbox_mm: self.bbox_mm,
             volume_mm3: self.volume_mm3,
+            area_mm2: self.area_mm2,
             holes: self.holes.clone(),
+            thin_sections: self.thin_sections.clone(),
         };
         if let Some(hole) = adjusted.holes.iter_mut().find(|h| h.id == id) {
             let volume = |d: f64, l: f64| PI * (d / 2.0).powi(2) * l;
@@ -329,12 +716,13 @@ pub(crate) fn profile_check(
     allowance: f64,
 ) -> Vec<DfmFinding> {
     let mut findings = Vec::new();
-    let mut block = |location: &str, issue, reason| {
+    let mut block = |location: &str, issue, reason, remediation| {
         findings.push(DfmFinding {
             severity: Severity::Blocking,
             location: location.to_owned(),
             reason,
             issue,
+            remediation: Some(remediation),
         })
     };
     for (axis, ((required, available), axis_name)) in shape
@@ -345,20 +733,79 @@ pub(crate) fn profile_check(
         .enumerate()
     {
         if !fits(required, available) {
-            block("part", DfmIssue::Travel { axis }, format!(
-                "Part (including stock) needs {required:.3} mm on {axis_name}; {} has {available:.3} mm of travel.",
-                profile.name
-            ));
+            let max_part = (available - 2.0 * allowance).max(0.0);
+            let fix_note = format!(
+                "Reduce part {axis_name} dimension to at most {max_part:.3} mm (allowing {allowance:.3} mm stock per side)."
+            );
+            block(
+                "part",
+                DfmIssue::Travel { axis },
+                format!(
+                    "Part (including stock) needs {required:.3} mm on {axis_name}; {} has {available:.3} mm of travel. {fix_note}",
+                    profile.name
+                ),
+                DfmRemediation {
+                    measured_mm: Some(required),
+                    limit_mm: Some(available),
+                    axis_origin_mm: None,
+                    axis_direction: None,
+                    through: None,
+                    fixes: vec![DfmFix::ShrinkAxis {
+                        axis: axis_name.to_owned(),
+                        max_part_mm: max_part,
+                        stock_allowance_per_side_mm: allowance,
+                        note: fix_note,
+                    }],
+                },
+            );
         }
     }
+    let allowed_materials: Vec<String> = profile.materials.iter().cloned().collect();
     match material {
         Some(material) if profile.materials.contains(material) => {}
-        Some(material) => block("material", DfmIssue::Material, format!(
-            "{} is not declared to cut {material}; declared materials: {}.",
-            profile.name, profile.materials.iter().cloned().collect::<Vec<_>>().join(", ")
-        )),
-        None => block("material", DfmIssue::Material,
-            "The revision does not declare a material; select a material and create a new revision.".to_owned()),
+        Some(material) => {
+            let joined = allowed_materials.join(", ");
+            let fix_note = format!("Switch revision material to one of: {joined}.");
+            block(
+                "material",
+                DfmIssue::Material,
+                format!(
+                    "{} is not declared to cut {material}; declared materials: {joined}.",
+                    profile.name
+                ),
+                DfmRemediation {
+                    measured_mm: None,
+                    limit_mm: None,
+                    axis_origin_mm: None,
+                    axis_direction: None,
+                    through: None,
+                    fixes: vec![DfmFix::ChangeMaterial {
+                        allowed_materials: allowed_materials.clone(),
+                        note: fix_note,
+                    }],
+                },
+            );
+        }
+        None => {
+            let joined = allowed_materials.join(", ");
+            let fix_note = format!("Declare a revision material from: {joined}.");
+            block(
+                "material",
+                DfmIssue::Material,
+                "The revision does not declare a material; select a material and create a new revision.".to_owned(),
+                DfmRemediation {
+                    measured_mm: None,
+                    limit_mm: None,
+                    axis_origin_mm: None,
+                    axis_direction: None,
+                    through: None,
+                    fixes: vec![DfmFix::ChangeMaterial {
+                        allowed_materials: allowed_materials.clone(),
+                        note: fix_note,
+                    }],
+                },
+            );
+        }
     }
     for hole in &shape.holes {
         let diameter = hole.diameter_mm;
@@ -374,22 +821,219 @@ pub(crate) fn profile_check(
             "Hole {} is {diameter:.3} mm in diameter and {length:.3} mm deep",
             hole.id
         );
+        let origin = hole.axis_origin_mm;
+        let direction = hole.axis_direction;
         match best_reach {
             None => {
-                if let Some(smallest) = profile.tools.iter().map(|t| t.diameter_mm).reduce(f64::min) {
-                    block(&hole.id, DfmIssue::HoleDiameter, format!(
-                        "{prefix}; the smallest tool on {} is {smallest:.3} mm.", profile.name
-                    ));
+                if let Some(smallest) = profile.tools.iter().map(|t| t.diameter_mm).reduce(f64::min)
+                {
+                    let mut fixes = Vec::new();
+                    let min_reaching_tool = profile
+                        .tools
+                        .iter()
+                        .filter(|t| fits(reach, t.reach_mm))
+                        .min_by(|a, b| a.diameter_mm.total_cmp(&b.diameter_mm));
+                    let (target_diam, fix_note) = if let Some(tool) = min_reaching_tool {
+                        (
+                            tool.diameter_mm,
+                            format!(
+                                "Widen {} at ({:.2}, {:.2}, {:.2}) mm to at least {:.3} mm diameter (tool reach {:.3} mm covers {:.3} mm).",
+                                hole.id, origin[0], origin[1], origin[2], tool.diameter_mm, tool.reach_mm, reach
+                            ),
+                        )
+                    } else {
+                        let max_reach_for_smallest = profile
+                            .tools
+                            .iter()
+                            .filter(|t| (t.diameter_mm - smallest).abs() <= 1e-9)
+                            .map(|t| t.reach_mm)
+                            .reduce(f64::max)
+                            .unwrap_or(0.0);
+                        (
+                            smallest,
+                            format!(
+                                "Widen {} at ({:.2}, {:.2}, {:.2}) mm to at least {smallest:.3} mm diameter and keep required reach <= {max_reach_for_smallest:.3} mm.",
+                                hole.id, origin[0], origin[1], origin[2]
+                            ),
+                        )
+                    };
+                    fixes.push(DfmFix::WidenHole {
+                        min_diameter_mm: target_diam,
+                        note: fix_note.clone(),
+                    });
+                    block(
+                        &hole.id,
+                        DfmIssue::HoleDiameter,
+                        format!(
+                            "{prefix}; the smallest tool on {} is {smallest:.3} mm. {fix_note}",
+                            profile.name
+                        ),
+                        DfmRemediation {
+                            measured_mm: Some(diameter),
+                            limit_mm: Some(smallest),
+                            axis_origin_mm: Some(origin),
+                            axis_direction: Some(direction),
+                            through: hole.through,
+                            fixes,
+                        },
+                    );
                 }
             }
-            Some(best) if !fits(reach, best) => block(&hole.id, DfmIssue::HoleReach, format!(
-                "{prefix} and needs {reach:.3} mm of reach; a tool that fits on {} reaches at most {best:.3} mm.",
-                profile.name
-            )),
+            Some(best) if !fits(reach, best) => {
+                let mut fixes = Vec::new();
+                let mut option_notes = Vec::new();
+                if let Some(wider) = profile
+                    .tools
+                    .iter()
+                    .filter(|t| fits(reach, t.reach_mm))
+                    .min_by(|a, b| a.diameter_mm.total_cmp(&b.diameter_mm))
+                {
+                    let note = format!(
+                        "widen {} to >= {:.3} mm diameter (tool reaches {:.3} mm)",
+                        hole.id, wider.diameter_mm, wider.reach_mm
+                    );
+                    option_notes.push(note.clone());
+                    fixes.push(DfmFix::WidenHole {
+                        min_diameter_mm: wider.diameter_mm,
+                        note,
+                    });
+                }
+                if hole.through != Some(true) {
+                    let note = format!("reduce {} depth to <= {best:.3} mm", hole.id);
+                    option_notes.push(note.clone());
+                    fixes.push(DfmFix::ShortenHole {
+                        max_depth_mm: best,
+                        note,
+                    });
+                    let half_reach = length / 2.0;
+                    if fits(half_reach, best)
+                        && !shape
+                            .holes
+                            .iter()
+                            .any(|other| hole.id != other.id && shares_bore(hole, other))
+                    {
+                        let note = format!(
+                            "convert {} to a through-hole (two-sided access halves reach to {half_reach:.3} mm <= {best:.3} mm)",
+                            hole.id
+                        );
+                        option_notes.push(note.clone());
+                        fixes.push(DfmFix::ConvertToThroughHole {
+                            required_reach_mm: half_reach,
+                            max_tool_reach_mm: best,
+                            note,
+                        });
+                    }
+                }
+                let suffix = if option_notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " Fix at ({:.2}, {:.2}, {:.2}) mm: {}.",
+                        origin[0],
+                        origin[1],
+                        origin[2],
+                        option_notes.join("; OR ")
+                    )
+                };
+                block(
+                    &hole.id,
+                    DfmIssue::HoleReach,
+                    format!(
+                        "{prefix} and needs {reach:.3} mm of reach; a tool that fits on {} reaches at most {best:.3} mm.{suffix}",
+                        profile.name
+                    ),
+                    DfmRemediation {
+                        measured_mm: Some(reach),
+                        limit_mm: Some(best),
+                        axis_origin_mm: Some(origin),
+                        axis_direction: Some(direction),
+                        through: hole.through,
+                        fixes,
+                    },
+                );
+            }
             Some(_) => {}
         }
     }
+    for section in &shape.thin_sections {
+        let (kind_label, issue, min_limit) = match section.kind {
+            SectionKind::Wall => ("wall", DfmIssue::ThinWall, profile.min_wall_thickness_mm),
+            SectionKind::Floor => ("floor", DfmIssue::ThinFloor, profile.min_floor_thickness_mm),
+        };
+        let governing_span = thin_section_governing_span_mm(section);
+        let aspect_required_mm = profile
+            .max_thin_aspect_ratio
+            .filter(|&ratio| positive(ratio) && governing_span > 0.0)
+            .map(|ratio| governing_span / ratio);
+        let required_mm = match (min_limit, aspect_required_mm) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(limit_mm) = required_mm {
+            if !fits(limit_mm, section.thickness_mm) {
+                let c = section.centre_mm;
+                let fix_note = format!(
+                    "Thicken {kind_label} {} centred at ({:.2}, {:.2}, {:.2}) mm from {:.3} mm to at least {:.3} mm.",
+                    section.id, c[0], c[1], c[2], section.thickness_mm, limit_mm
+                );
+                block(
+                    &section.id,
+                    issue,
+                    format!(
+                        "Thin {kind_label} {} is {:.3} mm thick (span {:.2} x {:.2} mm), below the {:.3} mm limit on {}. {fix_note}",
+                        section.id,
+                        section.thickness_mm,
+                        section.span_mm[0],
+                        section.span_mm[1],
+                        limit_mm,
+                        profile.name
+                    ),
+                    DfmRemediation {
+                        measured_mm: Some(section.thickness_mm),
+                        limit_mm: Some(limit_mm),
+                        axis_origin_mm: Some(c),
+                        axis_direction: Some(section.normal),
+                        through: None,
+                        fixes: vec![DfmFix::ThickenSection {
+                            section_kind: kind_label.to_owned(),
+                            min_thickness_mm: limit_mm,
+                            centre_mm: c,
+                            note: fix_note,
+                        }],
+                    },
+                );
+            }
+        }
+    }
     findings
+}
+
+/// Governing unsupported span for a thin section, matching
+/// `crates/harness-geometry/src/brep/sections.rs`:
+/// - Held along one direction only (cantilevered fin/wall or strut): span along that held direction.
+/// - Held along both directions (bounded wall/floor): shorter span.
+/// - Held nowhere: longer span if slender across both directions (`long >= 8 * max(short, thickness)`), else shorter span.
+pub fn thin_section_governing_span_mm(section: &ThinSection) -> f64 {
+    const SLENDER: f64 = 8.0;
+    let spans = section.span_mm;
+    if !spans[0].is_finite() || !spans[1].is_finite() || !section.thickness_mm.is_finite() {
+        return 0.0;
+    }
+    let held = section.attached.map(|ends| ends[0] || ends[1]);
+    let governing = match held {
+        [true, false] => spans[0],
+        [false, true] => spans[1],
+        [false, false] => {
+            let (long, short) = (spans[0].max(spans[1]), spans[0].min(spans[1]));
+            if long >= SLENDER * short.max(section.thickness_mm) {
+                long
+            } else {
+                short
+            }
+        }
+        [true, true] => spans[0].min(spans[1]),
+    };
+    governing.max(0.0)
 }
 
 #[cfg(test)]
@@ -519,6 +1163,10 @@ mod reach_tests {
                 diameter_mm: 8.0,
                 reach_mm: 5.0,
             }],
+            min_wall_thickness_mm: None,
+            min_floor_thickness_mm: None,
+            max_thin_aspect_ratio: None,
+            setup_id: None,
         };
         assert!(profile_check(&shape, Some("steel"), &profile, 0.0).is_empty());
         assert_eq!(shape.holes.len(), 1);
@@ -550,7 +1198,9 @@ mod reach_tests {
         let mut shape = PartShape {
             bbox_mm: [20.0, 20.0, 8.0],
             volume_mm3: 3000.0,
+            area_mm2: 1440.0,
             holes: vec![wide, pilot],
+            thin_sections: Vec::new(),
         };
         let profile = MachineProfile {
             name: "mill".to_owned(),
@@ -560,6 +1210,10 @@ mod reach_tests {
                 diameter_mm: 3.0,
                 reach_mm: 4.0,
             }],
+            min_wall_thickness_mm: None,
+            min_floor_thickness_mm: None,
+            max_thin_aspect_ratio: None,
+            setup_id: None,
         };
         let findings = profile_check(&shape, Some("steel"), &profile, 0.0);
         assert_eq!(findings.len(), 1);
@@ -653,6 +1307,8 @@ pub struct QuoteContent {
     pub assumptions: Vec<String>,
     pub open_questions: Vec<Digest>,
     pub price: PriceBreakdown,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_time: Option<LeadTimeEstimate>,
 }
 
 impl QuoteContent {
@@ -681,6 +1337,7 @@ fn price_from_inputs(
     rate: u64,
     book: &PriceBook,
     qty: u32,
+    multiplier_bps: u32,
 ) -> Option<PriceBreakdown> {
     let stock = shape
         .stock_mm(book.stock_allowance_mm_per_side)
@@ -698,19 +1355,67 @@ fn price_from_inputs(
             .checked_mul(u128::from(material.price_per_kg_cents))?,
         MICRO * MICRO * 1_000_000_000,
     )?;
-    let time_micro = round_ratio(
+    let mut time_micro = round_ratio(
         removed_micro.checked_mul(MICRO)?,
         micro(material.removal_rate_mm3_min)?,
     )?
     .checked_add(micro(book.per_hole_minutes)?.checked_mul(shape.holes.len() as u128)?)?;
-    let machining_per_part = cents(time_micro.checked_mul(u128::from(rate))?, 60 * MICRO)?;
+    if let Some(physics) = &book.physics_pricing {
+        let area_micro = micro(shape.area_mm2)?;
+        let base_finish = round_ratio(
+            area_micro.checked_mul(MICRO)?,
+            micro(physics.finishing_area_mm2_per_min)?,
+        )?;
+        let finish_micro =
+            if shape.thin_sections.is_empty() || physics.thin_section_finish_factor_bps == 10_000 {
+                base_finish
+            } else {
+                round_ratio(
+                    base_finish.checked_mul(u128::from(physics.thin_section_finish_factor_bps))?,
+                    10_000,
+                )?
+            };
+        let mut total_drill_len = 0.0_f64;
+        let mut distinct_diameters: BTreeSet<u64> = BTreeSet::new();
+        for hole in &shape.holes {
+            total_drill_len += hole.length_mm;
+            // Quantize to 0.01 mm so identical-nominal bores share one drill tool change.
+            distinct_diameters.insert((hole.diameter_mm * 100.0).round() as u64);
+        }
+        let drill_micro = if total_drill_len > 0.0 {
+            round_ratio(
+                micro(total_drill_len)?.checked_mul(MICRO)?,
+                micro(physics.drilling_feed_mm_per_min)?,
+            )?
+        } else {
+            0
+        };
+        let tool_changes = 1_u128.saturating_add(distinct_diameters.len() as u128);
+        let change_micro = micro(physics.tool_change_minutes)?.checked_mul(tool_changes)?;
+        time_micro = time_micro
+            .checked_add(finish_micro)?
+            .checked_add(drill_micro)?
+            .checked_add(change_micro)?;
+    }
+    let base_machining_per_part = cents(time_micro.checked_mul(u128::from(rate))?, 60 * MICRO)?;
+    let scale = |amount: i64| -> Option<i64> {
+        if multiplier_bps == 10_000 {
+            Some(amount)
+        } else {
+            cents(
+                (amount as u128).checked_mul(u128::from(multiplier_bps))?,
+                10_000,
+            )
+        }
+    };
+    let machining_per_part = scale(base_machining_per_part)?;
     let gst = |cost: i64| {
         cents(
             (cost as u128).checked_mul(u128::from(book.gst_basis_points))?,
             10_000,
         )
     };
-    let setup = i64::try_from(book.setup_cents).ok()?;
+    let setup = scale(i64::try_from(book.setup_cents).ok()?)?;
     let material = material_per_part.checked_mul(i64::from(qty))?;
     let machining = machining_per_part.checked_mul(i64::from(qty))?;
     let setup_plus_material = setup.checked_add(material)?;
@@ -737,6 +1442,32 @@ pub(crate) fn price(
     book: &PriceBook,
     qty: u32,
 ) -> Result<PriceBreakdown> {
+    price_with_tier(shape, material, profile, book, qty, ServiceTier::Standard)
+}
+
+pub(crate) fn price_with_tier(
+    shape: &PartShape,
+    material: &str,
+    profile: &str,
+    book: &PriceBook,
+    qty: u32,
+    tier: ServiceTier,
+) -> Result<PriceBreakdown> {
+    let multiplier_bps = match tier {
+        ServiceTier::Standard => 10_000,
+        ServiceTier::Expedite => {
+            book.lead_time
+                .as_ref()
+                .and_then(|schedule| schedule.expedite.as_ref())
+                .ok_or_else(|| {
+                    Error::invalid(
+                        "service tier",
+                        "expedite tier is not declared in the shop price book",
+                    )
+                })?
+                .price_multiplier_basis_points
+        }
+    };
     let material_price = book.materials.get(material).ok_or_else(|| {
         Error::invalid(
             "price book",
@@ -752,10 +1483,244 @@ pub(crate) fn price(
                 format!("declare an hourly rate for profile {profile}"),
             )
         })?;
-    price_from_inputs(shape, material_price, *rate, book, qty).ok_or_else(|| {
+    price_from_inputs(shape, material_price, *rate, book, qty, multiplier_bps).ok_or_else(|| {
         Error::invalid(
             "quote estimate",
             "volume, machining time or totals are outside the supported range",
         )
     })
+}
+
+#[cfg(test)]
+mod lead_time_and_remediation_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn utc_business_days_skip_weekends_exactly() {
+        // 1970-01-01T09:00:00Z is Thursday (day 0).
+        let thu_9am = 9 * 3_600_000;
+        // +1 business day = Friday (day 1).
+        assert_eq!(add_business_days_utc_ms(thu_9am, 1), Some(DAY_MS + thu_9am));
+        // +2 business days = Monday (day 4, skipping Sat=2 and Sun=3).
+        assert_eq!(
+            add_business_days_utc_ms(thu_9am, 2),
+            Some(4 * DAY_MS + thu_9am)
+        );
+        // +5 business days = next Thursday (day 7).
+        assert_eq!(
+            add_business_days_utc_ms(thu_9am, 5),
+            Some(7 * DAY_MS + thu_9am)
+        );
+        // Starting on Saturday (day 2) + 1 business day = Tuesday (day 5).
+        let sat_noon = 2 * DAY_MS + 12 * 3_600_000;
+        assert_eq!(
+            add_business_days_utc_ms(sat_noon, 1),
+            Some(5 * DAY_MS + 12 * 3_600_000)
+        );
+    }
+
+    #[test]
+    fn lead_time_reflects_material_queue_and_expedite_bypass() {
+        let schedule = LeadTimeSchedule {
+            handling_business_days: 2,
+            available_hours_per_business_day: 8.0,
+            default_material_lead_days: 2,
+            material_lead_days: BTreeMap::from([("6061-T6".to_owned(), 0)]),
+            queue_buffer_business_days: 1,
+            expedite: Some(ExpediteOption {
+                price_multiplier_basis_points: 13_500,
+                handling_business_days: 1,
+                queue_bypass_basis_points: 10_000,
+            }),
+        };
+        schedule.validate().unwrap();
+        let now = 10 * DAY_MS; // Sunday -> normalized cleanly
+                               // Empty queue, 60 min job on 8 hr/day machine => 1 prod day.
+                               // Standard: 2 handling + 0 material + 1 prod + 1 buffer = 4 business days.
+        let standard_empty = estimate_lead_time(
+            &schedule,
+            "6061-T6",
+            0,
+            60 * MICRO as u64,
+            1,
+            ServiceTier::Standard,
+            now,
+        )
+        .unwrap();
+        assert_eq!(standard_empty.production_business_days, 1);
+        assert_eq!(standard_empty.total_business_days, 4);
+
+        // Add 16 hours (960 min) of existing shop backlog => 960 + 60 = 1020 min => ceil(1020/480) = 3 prod days!
+        let standard_busy = estimate_lead_time(
+            &schedule,
+            "6061-T6",
+            960 * MICRO as u64,
+            60 * MICRO as u64,
+            1,
+            ServiceTier::Standard,
+            now,
+        )
+        .unwrap();
+        assert_eq!(standard_busy.production_business_days, 3);
+        assert_eq!(standard_busy.total_business_days, 6);
+
+        // Expedite bypasses 100% of queue, uses 1 handling day, 0 buffer => 1 + 0 + 1 + 0 = 2 business days.
+        let expedite = estimate_lead_time(
+            &schedule,
+            "6061-T6",
+            960 * MICRO as u64,
+            60 * MICRO as u64,
+            1,
+            ServiceTier::Expedite,
+            now,
+        )
+        .unwrap();
+        assert_eq!(expedite.queue_micro_minutes, 0);
+        assert_eq!(expedite.production_business_days, 1);
+        assert_eq!(expedite.total_business_days, 2);
+        assert!(expedite.estimated_ship_at_ms < standard_busy.estimated_ship_at_ms);
+    }
+
+    #[test]
+    fn dfm_reach_finding_exposes_all_three_valid_fixes_and_3d_coordinates() {
+        let shape = PartShape {
+            bbox_mm: [70.0, 50.0, 28.0],
+            volume_mm3: 90_000.0,
+            area_mm2: 14_000.0,
+            holes: vec![Feature {
+                id: "hole_1".to_owned(),
+                kind: FeatureKind::Hole,
+                diameter_mm: 6.0,
+                length_mm: 24.0,
+                through: Some(false),
+                axis_origin_mm: [10.0, -5.0, 4.0],
+                axis_direction: [0.0, 0.0, 1.0],
+            }],
+            thin_sections: Vec::new(),
+        };
+        let profile = MachineProfile {
+            name: "mill".to_owned(),
+            travel_mm: [200.0, 200.0, 100.0],
+            materials: BTreeSet::from(["6061-T6".to_owned()]),
+            tools: vec![
+                CuttingTool {
+                    diameter_mm: 6.0,
+                    reach_mm: 15.0,
+                },
+                CuttingTool {
+                    diameter_mm: 10.0,
+                    reach_mm: 30.0,
+                },
+            ],
+            min_wall_thickness_mm: None,
+            min_floor_thickness_mm: None,
+            max_thin_aspect_ratio: None,
+            setup_id: None,
+        };
+        let findings = profile_check(&shape, Some("6061-T6"), &profile, 1.0);
+        assert_eq!(findings.len(), 1);
+        let rem = findings[0].remediation.as_ref().unwrap();
+        assert_eq!(rem.axis_origin_mm, Some([10.0, -5.0, 4.0]));
+        assert_eq!(rem.measured_mm, Some(24.0));
+        assert_eq!(rem.limit_mm, Some(15.0));
+        assert!(rem
+            .fixes
+            .iter()
+            .any(|f| matches!(f, DfmFix::WidenHole { min_diameter_mm, .. } if (*min_diameter_mm - 10.0).abs() < 1e-9)));
+        assert!(rem
+            .fixes
+            .iter()
+            .any(|f| matches!(f, DfmFix::ShortenHole { max_depth_mm, .. } if (*max_depth_mm - 15.0).abs() < 1e-9)));
+        assert!(rem
+            .fixes
+            .iter()
+            .any(|f| matches!(f, DfmFix::ConvertToThroughHole { required_reach_mm, .. } if (*required_reach_mm - 12.0).abs() < 1e-9)));
+    }
+
+    #[test]
+    fn thin_wall_and_floor_dfm_emit_3d_remediation_and_physics_pricing_scales_time() {
+        let thin_wall = ThinSection {
+            id: "wall_1".to_owned(),
+            kind: SectionKind::Wall,
+            thickness_mm: 0.6,
+            span_mm: [30.0, 15.0],
+            centre_mm: [12.0, 0.0, 7.5],
+            normal: [1.0, 0.0, 0.0],
+            span_directions: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            attached: [[true, true], [true, false]],
+            middle_mm: None,
+        };
+        let shape_thin = PartShape {
+            bbox_mm: [60.0, 40.0, 15.0],
+            volume_mm3: 30_000.0,
+            area_mm2: 12_000.0,
+            holes: vec![Feature {
+                id: "hole_1".to_owned(),
+                kind: FeatureKind::Hole,
+                diameter_mm: 8.0,
+                length_mm: 15.0,
+                through: Some(true),
+                axis_origin_mm: [0.0, 0.0, 0.0],
+                axis_direction: [0.0, 0.0, 1.0],
+            }],
+            thin_sections: vec![thin_wall],
+        };
+        let profile = MachineProfile {
+            name: "mill".to_owned(),
+            travel_mm: [200.0, 200.0, 100.0],
+            materials: BTreeSet::from(["6061-T6".to_owned()]),
+            tools: vec![CuttingTool {
+                diameter_mm: 8.0,
+                reach_mm: 20.0,
+            }],
+            min_wall_thickness_mm: Some(1.0),
+            min_floor_thickness_mm: Some(1.2),
+            max_thin_aspect_ratio: Some(10.0),
+            setup_id: None,
+        };
+        let findings = profile_check(&shape_thin, Some("6061-T6"), &profile, 1.0);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].issue, DfmIssue::ThinWall);
+        let rem = findings[0].remediation.as_ref().unwrap();
+        assert_eq!(rem.axis_origin_mm, Some([12.0, 0.0, 7.5]));
+        // Governing span is 15.0 mm / aspect 10.0 = 1.5 mm > 1.0 mm min_wall_thickness_mm!
+        assert_eq!(rem.limit_mm, Some(1.5));
+        assert!(matches!(
+            &rem.fixes[0],
+            DfmFix::ThickenSection { section_kind, min_thickness_mm, .. }
+                if section_kind == "wall" && (*min_thickness_mm - 1.5).abs() < 1e-9
+        ));
+
+        let base_book = PriceBook {
+            materials: BTreeMap::from([(
+                "6061-T6".to_owned(),
+                MaterialPrice {
+                    density_kg_m3: 2700.0,
+                    price_per_kg_cents: 1200,
+                    removal_rate_mm3_min: 5000.0,
+                },
+            )]),
+            machine_rate_cents_per_hour: BTreeMap::from([("mill".to_owned(), 9000)]),
+            setup_cents: 2500,
+            per_hole_minutes: 0.5,
+            stock_allowance_mm_per_side: 1.0,
+            gst_basis_points: 1500,
+            validity_days: 7,
+            lead_time: None,
+            physics_pricing: None,
+        };
+        let mut phys_book = base_book.clone();
+        phys_book.physics_pricing = Some(PhysicsPricingConfig {
+            finishing_area_mm2_per_min: 6000.0,
+            drilling_feed_mm_per_min: 60.0,
+            tool_change_minutes: 0.5,
+            thin_section_finish_factor_bps: 15_000,
+        });
+        let p_mrr = price(&shape_thin, "6061-T6", "mill", &base_book, 1).unwrap();
+        let p_phys = price(&shape_thin, "6061-T6", "mill", &phys_book, 1).unwrap();
+        assert!(p_phys.machining_micro_minutes_per_part > p_mrr.machining_micro_minutes_per_part);
+        assert!(p_phys.total.ex_gst_cents > p_mrr.total.ex_gst_cents);
+    }
 }

@@ -45,6 +45,10 @@ fn hub(root: &Path) -> Hub {
             diameter_mm: 20.0,
             reach_mm: 15.0,
         }],
+        min_wall_thickness_mm: None,
+        min_floor_thickness_mm: None,
+        max_thin_aspect_ratio: None,
+        setup_id: None,
     };
     let book = PriceBook {
         materials: BTreeMap::from([(
@@ -61,6 +65,8 @@ fn hub(root: &Path) -> Hub {
         stock_allowance_mm_per_side: 1.0,
         gst_basis_points: 1500,
         validity_days: 2,
+        lead_time: None,
+        physics_pricing: None,
     };
     assert!(
         hub.execute(&shop, Command::DeclareMachineProfile { content: prof })
@@ -207,10 +213,20 @@ fn outside_agent_finds_a_blocker_revises_the_part_and_receives_a_changed_quote()
                 "requirements.check",
                 "dfm.check",
                 "option.propose",
+                "part.preflight",
+                "quote.submit",
                 "quote.request",
                 "quote.list",
                 "quote.get",
                 "quote.compare",
+                "mandate.get",
+                "order.intent",
+                "order.confirm",
+                "order.cancel",
+                "order.get",
+                "order.list",
+                "handoff.request",
+                "handoff.list",
             ]
         );
         let capability = client.tool("capabilities.get", json!({}));

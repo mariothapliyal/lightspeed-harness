@@ -5,9 +5,10 @@ use std::io::{self, BufRead, Read, Write};
 use harness_core::Hub;
 use serde_json::{json, Map, Value};
 
+use crate::discovery::{workflow_steps, AGENT_INSTRUCTIONS};
 use crate::{call, tools_for, CallError, Identity, MAX_REQUEST_BYTES};
 
-const PROTOCOL_VERSION: &str = "2025-06-18";
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub fn serve(
     hub: &Hub,
@@ -43,7 +44,7 @@ fn serve_with_limit(
             continue;
         }
         let response = match serde_json::from_slice(&line) {
-            Ok(value) => handle(hub, identity, &value)?,
+            Ok(value) => handle_request(hub, identity, &value)?,
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response {
@@ -77,7 +78,158 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn handle(hub: &Hub, identity: &Identity, request: &Value) -> io::Result<Option<Value>> {
+fn resources_list() -> Value {
+    json!({
+        "resources": [
+            {
+                "uri": "lightspeed://capabilities",
+                "name": "Shop Capabilities & Lead-Time Schedule",
+                "description": "Declared machine travels (mm), supported materials, cutting tool diameters & reaches, lead-time schedule, and live queue load.",
+                "mimeType": "application/json"
+            },
+            {
+                "uri": "lightspeed://mandate",
+                "name": "Tenant Spending Mandate",
+                "description": "Caller tenant's active autonomous ordering spending limit, quantity/material bounds, and expiry.",
+                "mimeType": "application/json"
+            },
+            {
+                "uri": "lightspeed://workflow",
+                "name": "Lightspeed Agent Workflow",
+                "description": "Step-by-step CAD submission, DFM self-healing, NZD quoting, and idempotent ordering workflow.",
+                "mimeType": "application/json"
+            }
+        ]
+    })
+}
+
+fn read_resource(hub: &Hub, identity: &Identity, uri: &str) -> Result<Value, (i32, String)> {
+    match uri {
+        "lightspeed://capabilities" => {
+            let result = call(hub, identity, "capabilities.get", &json!({}))
+                .map_err(|e| (-32603, format!("Failed to read capabilities: {e:?}")))?;
+            let text =
+                serde_json::to_string_pretty(&result).map_err(|e| (-32603, e.to_string()))?;
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": text,
+                }]
+            }))
+        }
+        "lightspeed://mandate" => {
+            let result = call(hub, identity, "mandate.get", &json!({}))
+                .map_err(|e| (-32603, format!("Failed to read spending mandate: {e:?}")))?;
+            let text =
+                serde_json::to_string_pretty(&result).map_err(|e| (-32603, e.to_string()))?;
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": text,
+                }]
+            }))
+        }
+        "lightspeed://workflow" => {
+            let payload = json!({
+                "instructions": AGENT_INSTRUCTIONS,
+                "steps": workflow_steps(),
+            });
+            let text =
+                serde_json::to_string_pretty(&payload).map_err(|e| (-32603, e.to_string()))?;
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": text,
+                }]
+            }))
+        }
+        _ => Err((-32002, format!("Unknown resource URI: {uri}"))),
+    }
+}
+
+fn prompts_list() -> Value {
+    json!({
+        "prompts": [
+            {
+                "name": "design_quote_and_order",
+                "description": "Take a mechanical part requirement from CAD upload through DFM verification, self-healing remediation, binding NZD quote, and mandate-checked ordering.",
+                "arguments": [
+                    {"name": "part_description", "description": "Target mechanical design brief and functional dimensions", "required": true},
+                    {"name": "material", "description": "Desired engineering material (e.g. 6061-T6)", "required": false},
+                    {"name": "quantity", "description": "Order quantity", "required": false}
+                ]
+            },
+            {
+                "name": "fix_dfm_blockers",
+                "description": "Diagnose failing DFM findings on a revision using structured 3D remediation coordinates and option.propose, then submit a fixed revision.",
+                "arguments": [
+                    {"name": "revision", "description": "64-hex revision digest with failing DFM", "required": true}
+                ]
+            }
+        ]
+    })
+}
+
+fn get_prompt(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, String)> {
+    match name {
+        "design_quote_and_order" => {
+            let desc = args
+                .get("part_description")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    (
+                        -32602,
+                        "Prompt argument 'part_description' is required".to_owned(),
+                    )
+                })?;
+            let material = args
+                .get("material")
+                .and_then(Value::as_str)
+                .unwrap_or("(choose from capabilities.get)");
+            let quantity = args.get("quantity").and_then(Value::as_str).unwrap_or("1");
+            let text = format!(
+                "Design, verify, quote and order the following mechanical part through Lightspeed:\n\
+                 - Brief: {desc}\n\
+                 - Material: {material}\n\
+                 - Quantity: {quantity}\n\n\
+                 {AGENT_INSTRUCTIONS}"
+            );
+            Ok(json!({
+                "description": "End-to-end Lightspeed design, DFM fix, quote and order workflow.",
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}]
+            }))
+        }
+        "fix_dfm_blockers" => {
+            let revision = args
+                .get("revision")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "Prompt argument 'revision' is required".to_owned()))?;
+            let text = format!(
+                "Revision {revision} has blocking DFM findings. Follow these exact steps:\n\
+                 1. Run dfm.check on revision {revision} and inspect every finding's remediation (axis_origin_mm, measured_mm, limit_mm, fixes).\n\
+                 2. Run option.propose on revision {revision} to compare cost/lead-time trade-offs.\n\
+                 3. Update the CAD STEP geometry or material to resolve all blocking findings while preserving function.\n\
+                 4. Upload the new STEP file with file.attach, call revision.create with parent={revision}, and re-run geometry.inspect, requirements.check, and dfm.check until passed=true."
+            );
+            Ok(json!({
+                "description": "Diagnose and remediate blocking DFM findings in one revision.",
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}]
+            }))
+        }
+        _ => Err((-32602, format!("Unknown prompt: {name}"))),
+    }
+}
+
+/// Handles one MCP JSON-RPC 2.0 message. Shared between stdio (`lsh serve-mcp`)
+/// and Streamable HTTP (`POST /mcp` on `lsh serve-http`).
+pub fn handle_request(
+    hub: &Hub,
+    identity: &Identity,
+    request: &Value,
+) -> io::Result<Option<Value>> {
     // MCP 2025-06-18 forbids `null` as a request ID; only strings and integers are valid.
     let valid_id = |id: &Value| id.is_string() || id.is_i64() || id.is_u64();
     let id = request.get("id").filter(|id| valid_id(id));
@@ -92,7 +244,7 @@ fn handle(hub: &Hub, identity: &Identity, request: &Value) -> io::Result<Option<
         )));
     };
     let Some(id) = id else {
-        // The initialized notification (like any notification) has no response.
+        // Notifications (including notifications/initialized) produce no response.
         return Ok(None);
     };
     let empty = Map::new();
@@ -121,8 +273,19 @@ fn handle(hub: &Hub, identity: &Identity, request: &Value) -> io::Result<Option<
                     "Initialize needs capabilities and clientInfo with a name and version",
                 )));
             }
-            json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
-                "serverInfo": {"name": "lightspeed-harness", "version": env!("CARGO_PKG_VERSION")}})
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {},
+                    "resources": {},
+                    "prompts": {}
+                },
+                "serverInfo": {
+                    "name": "lightspeed-harness",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "instructions": AGENT_INSTRUCTIONS,
+            })
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools_for(identity.role())}),
@@ -144,10 +307,44 @@ fn handle(hub: &Hub, identity: &Identity, request: &Value) -> io::Result<Option<
                 }
                 Err(CallError::Fault(message)) => return Ok(Some(error(id, -32603, &message))),
             };
+            let structured = serde_json::to_value(&tool_result)?;
             json!({
                 "content": [{"type": "text", "text": serde_json::to_string(&tool_result)?}],
+                "structuredContent": structured,
                 "isError": !tool_result.ok,
             })
+        }
+        "resources/list" => resources_list(),
+        "resources/read" => {
+            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                return Ok(Some(error(id, -32602, "Resource uri must be a string")));
+            };
+            match read_resource(hub, identity, uri) {
+                Ok(res) => res,
+                Err((code, msg)) => return Ok(Some(error(id, code, &msg))),
+            }
+        }
+        "prompts/list" => prompts_list(),
+        "prompts/get" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Ok(Some(error(id, -32602, "Prompt name must be a string")));
+            };
+            let empty_args = Map::new();
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => &empty_args,
+                Some(Value::Object(map)) => map,
+                Some(_) => {
+                    return Ok(Some(error(
+                        id,
+                        -32602,
+                        "Prompt arguments must be an object",
+                    )))
+                }
+            };
+            match get_prompt(name, args) {
+                Ok(res) => res,
+                Err((code, msg)) => return Ok(Some(error(id, code, &msg))),
+            }
         }
         _ => return Ok(Some(error(id, -32601, "Method not found"))),
     };

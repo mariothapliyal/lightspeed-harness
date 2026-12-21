@@ -4,25 +4,44 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
 
-use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK, REQUIREMENTS_CHECK};
+use super::{
+    Context, Hub, InspectionReport, Plan, Role, CROSS_CHECK_ABSOLUTE_MM, CROSS_CHECK_RELATIVE,
+    INSPECT_CHECK, REQUIREMENTS_CHECK,
+};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::evidence::EvidenceContent;
-use crate::ids::{Digest, TenantId};
+use crate::geometry::GeometryInput;
+use crate::ids::{Digest, PartId, TenantId};
+use crate::order::{evaluate_mandate, EvidenceLevel};
 use crate::requirement::RequirementKind;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::shop::{
-    price, profile_check, required_reach, DfmFinding, DfmIssue, DfmReport, MachineProfile,
-    PartShape, PriceBook, PriceBreakdown, PriceDelta, ProfileCheck, QuoteContent, DAY_MS,
-    DFM_CHECK,
+    estimate_lead_time, price, price_with_tier, profile_check, required_reach, DfmFinding,
+    DfmIssue, DfmReport, MachineProfile, PartShape, PriceBook, PriceBreakdown, PriceDelta,
+    ProfileCheck, QuoteContent, ServiceTier, DAY_MS, DFM_CHECK,
 };
 use crate::state::TenantState;
+use crate::units::LengthUnit;
 
 type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 type Profiles = BTreeMap<String, MachineProfile>;
-const WORKER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+merged-bore-reach");
+const WORKER_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+merged-bore-reach+remediation+thin-sections"
+);
+
+/// Whether a media type is a triangle mesh (STL) whose inspection deliberately
+/// omits holes and thin sections and therefore cannot back DFM or quoting.
+pub(super) fn is_mesh_media_type(media_type: &str) -> bool {
+    let normalized = media_type.trim().to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "model/stl" | "application/sla" | "model/x.stl-binary"
+    )
+}
 
 fn refused(summary: impl Into<String>, hint: &str) -> Plan {
     Plan::new(ToolResult::refusal(summary, hint))
@@ -200,17 +219,30 @@ impl Hub {
         };
         let profiles = self.profiles(tenant, state)?;
         let materials: BTreeSet<_> = profiles.values().flat_map(|p| &p.materials).collect();
-        Ok(Plan::new(
-            ToolResult::success(format!(
-                "The shop has {} declared machine profiles.",
-                profiles.len()
-            ))
-            .meta(
-                "profiles",
-                serde_json::to_value(profiles.values().collect::<Vec<_>>())?,
-            )
-            .meta("materials", serde_json::to_value(materials)?),
+        let lead_time_schedule = state
+            .price_book
+            .as_ref()
+            .map(|digest| self.price_book(tenant, digest))
+            .transpose()?
+            .and_then(|book| book.lead_time);
+        let active_queue = state.orders.active_queue_by_profile();
+        let mut result = ToolResult::success(format!(
+            "The shop has {} declared machine profiles.",
+            profiles.len()
         ))
+        .meta(
+            "profiles",
+            serde_json::to_value(profiles.values().collect::<Vec<_>>())?,
+        )
+        .meta("materials", serde_json::to_value(materials)?)
+        .meta(
+            "active_queue_micro_minutes_by_profile",
+            serde_json::to_value(&active_queue)?,
+        );
+        if let Some(schedule) = lead_time_schedule {
+            result = result.meta("lead_time_schedule", serde_json::to_value(schedule)?);
+        }
+        Ok(Plan::new(result))
     }
 
     fn inspection<'a>(
@@ -221,10 +253,7 @@ impl Hub {
         let evidence = state.latest_check(revision, INSPECT_CHECK)?;
         let primary = state.artifacts.get(evidence.inputs.first()?)?;
         // Mesh inspections deliberately omit holes, so an empty mesh feature list is not proof.
-        let mesh = matches!(
-            primary.media_type.as_str(),
-            "model/stl" | "application/sla" | "model/x.stl-binary"
-        );
+        let mesh = is_mesh_media_type(&primary.media_type);
         (evidence.passed
             && !mesh
             && self.geometry.as_ref().is_none_or(|worker| {
@@ -354,7 +383,11 @@ impl Hub {
         .meta("capable_profiles", serde_json::to_value(capable)?)
         .meta("report", serde_json::to_value(report)?);
         result.findings = findings;
-        if !passed {
+        if passed {
+            result = result.next(
+                "Run request_quote to obtain a binding NZD price and lead time for this revision.",
+            );
+        } else {
             result = result
                 .next("Run propose_options to evaluate changes before creating a new revision.");
         }
@@ -396,6 +429,7 @@ impl Hub {
         Ok(Some((evidence, report)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_quote(
         &self,
         context: &Context,
@@ -403,6 +437,7 @@ impl Hub {
         shop: ShopRef<'_>,
         revision: Digest,
         quantity: Option<u32>,
+        service_tier: Option<ServiceTier>,
         now_ms: u64,
     ) -> Result<Plan> {
         let Some((tenant, shop)) = shop else {
@@ -427,19 +462,23 @@ impl Hub {
         let Some(inspection) = self.inspection(state, &revision) else {
             return Ok(inspection_required());
         };
-        let current_requirements = state
-            .latest_check(&revision, REQUIREMENTS_CHECK)
-            .filter(|evidence| evidence.passed)
-            .map(EvidenceContent::id)
-            .transpose()?;
-        let requirements = self.plan_requirements(context, state, revision.clone())?;
-        if current_requirements
-            .is_none_or(|id| requirements.result.metadata.get("evidence") != Some(&json!(id)))
-        {
-            return Ok(refused(
-                "The revision has no current passing requirements check.",
-                "Confirm the requirements and run check_requirements for the current revision.",
-            ));
+        let has_requirements = state.requirements_of(&content.part).next().is_some();
+        let has_req_check = state.latest_check(&revision, REQUIREMENTS_CHECK).is_some();
+        if has_requirements || has_req_check {
+            let current_requirements = state
+                .latest_check(&revision, REQUIREMENTS_CHECK)
+                .filter(|evidence| evidence.passed)
+                .map(EvidenceContent::id)
+                .transpose()?;
+            let requirements = self.plan_requirements(context, state, revision.clone())?;
+            if current_requirements
+                .is_none_or(|id| requirements.result.metadata.get("evidence") != Some(&json!(id)))
+            {
+                return Ok(refused(
+                    "The revision has no current passing requirements check.",
+                    "Confirm the requirements and run check_requirements for the current revision.",
+                ));
+            }
         }
         let Some(price_book) = &shop.price_book else {
             return Ok(price_book_required());
@@ -468,6 +507,19 @@ impl Hub {
             .ok_or_else(|| Error::invalid("revision", "it does not declare a material"))?;
         let shape = self.inspected_shape(context, inspection)?;
         let book = self.price_book(tenant, price_book)?;
+        let tier = service_tier.unwrap_or(ServiceTier::Standard);
+        if tier == ServiceTier::Expedite
+            && book
+                .lead_time
+                .as_ref()
+                .and_then(|l| l.expedite.as_ref())
+                .is_none()
+        {
+            return Ok(refused(
+                "Expedite service tier is not declared in the shop price book.",
+                "Request a standard quote or ask shop staff to declare an expedite tier.",
+            ));
+        }
         let mut best = None;
         let mut excluded = Vec::new();
         for (name, check) in report.profiles.iter().filter(|(_, check)| check.capable) {
@@ -477,7 +529,7 @@ impl Hub {
                 ));
                 continue;
             }
-            let priced = price(&shape, material, name, &book, qty)?;
+            let priced = price_with_tier(&shape, material, name, &book, qty, tier)?;
             if best
                 .as_ref()
                 .is_none_or(|(_, _, old): &(_, _, PriceBreakdown)| {
@@ -499,12 +551,51 @@ impl Hub {
         let expires_at_ms = created_at_ms
             .checked_add(u64::from(book.validity_days) * DAY_MS)
             .ok_or_else(|| Error::invalid("quote", "expiry time is out of range"))?;
+        let lead_time = book
+            .lead_time
+            .as_ref()
+            .map(|schedule| {
+                let queue_micro = shop.orders.active_queue_micro_minutes(profile_name);
+                estimate_lead_time(
+                    schedule,
+                    material,
+                    queue_micro,
+                    price.machining_micro_minutes_per_part,
+                    qty,
+                    tier,
+                    created_at_ms,
+                )
+            })
+            .transpose()?;
         let mut assumptions = report.assumptions;
         assumptions.extend(excluded);
+        if !has_requirements {
+            assumptions.push(
+                "Standard shop tolerances assumed: no explicit drawing tolerances, threads or surface-finish requirements were declared on this part."
+                    .to_owned(),
+            );
+        }
         assumptions.extend([
             format!("Material: {material}. Uses the declared density, removal rate and time per hole; no toolpath has been generated."),
             "Material and machining are rounded to cents per part. Setup, material and machining are the only charged lines; GST is rounded on the job total.".to_owned(),
         ]);
+        if book.physics_pricing.is_some() {
+            assumptions.push(
+                "Physics cycle-time model active: includes surface finishing over B-rep area, axial drilling feed and tool-change overhead."
+                    .to_owned(),
+            );
+        }
+        if let Some(lt) = &lead_time {
+            assumptions.push(format!(
+                "Lead time ({} tier): {} business day(s) including {} handling, {} material, {} production (live queue + job machining), {} buffer; UTC weekdays.",
+                lt.service_tier.as_str(),
+                lt.total_business_days,
+                lt.handling_business_days,
+                lt.material_lead_days,
+                lt.production_business_days,
+                lt.queue_buffer_business_days,
+            ));
+        }
         let content = QuoteContent {
             revision,
             shop: tenant.clone(),
@@ -517,6 +608,7 @@ impl Hub {
             assumptions,
             open_questions: Vec::new(),
             price,
+            lead_time,
         };
         let quote = content.id()?;
         let result = quote_result(&quote, &content, "valid")?;
@@ -529,6 +621,617 @@ impl Hub {
                 content: Box::new(content),
             })
         })
+    }
+
+    /// Zero-commit, zero-fsync in-memory CAD preflight: runs geometry
+    /// inspection, DFM (including 3D hole + thin-section remediation), and
+    /// live-queue NZD price/lead-time previews for both standard and expedite
+    /// tiers in one single call. Writes nothing to disk.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_preflight_part(
+        &self,
+        shop: ShopRef<'_>,
+        bytes: Vec<u8>,
+        media_type: String,
+        material: String,
+        quantity: u32,
+        declared_unit: Option<LengthUnit>,
+        now_ms: u64,
+    ) -> Result<Plan> {
+        let Some((tenant, shop)) = shop else {
+            return Ok(shop_required());
+        };
+        if shop.machine_profiles.is_empty() {
+            return Ok(profile_required());
+        }
+        if quantity == 0 {
+            return Ok(refused(
+                "Preflight requires a positive quantity.",
+                "Supply a quantity of at least 1.",
+            ));
+        }
+        if material.trim().is_empty() {
+            return Ok(refused(
+                "Preflight requires a material name.",
+                "Supply a material supported by the shop capabilities.",
+            ));
+        }
+        if is_mesh_media_type(&media_type) {
+            return Ok(refused(
+                "Preflight requires an exact B-rep STEP solid, not a triangle mesh (STL): mesh inspections omit holes and thin sections.",
+                "Export an ISO 10303-21 STEP model (model/step) and call part.preflight again.",
+            ));
+        }
+        let worker = self.worker()?;
+        let primary = worker.inspect(&GeometryInput {
+            media_type: &media_type,
+            bytes: &bytes,
+            declared_unit,
+        })?;
+        if !primary.valid || primary.measurements.is_none() {
+            let mut result = ToolResult::success(
+                "Preflight geometry check failed: the model is invalid or has no solid measurements.",
+            )
+            .meta("committed", false)
+            .meta("passed", false)
+            .meta("geometry_valid", false)
+            .meta("report", serde_json::to_value(&primary)?);
+            result.findings = primary.findings;
+            result = result.next("Fix the geometry issues and call part.preflight again.");
+            return Ok(Plan::new(result));
+        }
+        let shape = PartShape::from_report(&primary)?;
+        let profiles = self.profiles(tenant, shop)?;
+        let book = shop
+            .price_book
+            .as_ref()
+            .map(|digest| self.price_book(tenant, digest))
+            .transpose()?;
+        let allowance = book.as_ref().map_or(0.0, |b| b.stock_allowance_mm_per_side);
+        let mut profile_checks = BTreeMap::new();
+        for (name, profile) in &profiles {
+            let findings = profile_check(&shape, Some(&material), profile, allowance);
+            let digest = shop
+                .machine_profiles
+                .get(name)
+                .ok_or_else(|| Error::not_found("machine profile", name))?;
+            profile_checks.insert(
+                name.clone(),
+                ProfileCheck {
+                    profile: digest.clone(),
+                    capable: findings.is_empty(),
+                    findings,
+                },
+            );
+        }
+        let capable: Vec<String> = profile_checks
+            .iter()
+            .filter(|(_, p)| p.capable)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let passed = !capable.is_empty();
+        let findings: Vec<String> = profile_checks
+            .iter()
+            .flat_map(|(name, check)| {
+                check
+                    .findings
+                    .iter()
+                    .map(move |f| format!("{name}: {}", f.reason))
+            })
+            .collect();
+
+        let mut estimates = serde_json::Map::new();
+        if passed {
+            if let Some(book) = &book {
+                for tier in [ServiceTier::Standard, ServiceTier::Expedite] {
+                    if tier == ServiceTier::Expedite
+                        && book
+                            .lead_time
+                            .as_ref()
+                            .and_then(|s| s.expedite.as_ref())
+                            .is_none()
+                    {
+                        continue;
+                    }
+                    let mut best: Option<(String, PriceBreakdown)> = None;
+                    for name in &capable {
+                        if !book.machine_rate_cents_per_hour.contains_key(name)
+                            || !book.materials.contains_key(&material)
+                        {
+                            continue;
+                        }
+                        if let Ok(priced) =
+                            price_with_tier(&shape, &material, name, book, quantity, tier)
+                        {
+                            let better = best.as_ref().is_none_or(|(_, cur)| {
+                                priced.total.ex_gst_cents < cur.total.ex_gst_cents
+                            });
+                            if better {
+                                best = Some((name.clone(), priced));
+                            }
+                        }
+                    }
+                    if let Some((profile_name, priced)) = best {
+                        let lead_time = match &book.lead_time {
+                            Some(schedule) => {
+                                let queue_micro =
+                                    shop.orders.active_queue_micro_minutes(&profile_name);
+                                Some(estimate_lead_time(
+                                    schedule,
+                                    &material,
+                                    queue_micro,
+                                    priced.machining_micro_minutes_per_part,
+                                    quantity,
+                                    tier,
+                                    now_ms,
+                                )?)
+                            }
+                            None => None,
+                        };
+                        estimates.insert(
+                            tier.as_str().to_owned(),
+                            json!({
+                                "profile_name": profile_name,
+                                "price": priced,
+                                "lead_time": lead_time,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+
+        let summary = if passed {
+            if let Some(std_est) = estimates.get("standard") {
+                let ex = std_est["price"]["total"]["ex_gst_cents"]
+                    .as_i64()
+                    .unwrap_or(0);
+                let inc = std_est["price"]["total"]["incl_gst_cents"]
+                    .as_i64()
+                    .unwrap_or(0);
+                let days = std_est["lead_time"]["total_business_days"].as_u64();
+                let lt_note = days
+                    .map(|d| format!(", est. {d} business day(s)"))
+                    .unwrap_or_default();
+                format!(
+                    "Preflight passed on {} profile(s): est. NZD ${:.2} ex GST (NZD ${:.2} incl GST){lt_note}. Nothing was committed yet.",
+                    capable.len(),
+                    ex as f64 / 100.0,
+                    inc as f64 / 100.0
+                )
+            } else {
+                format!(
+                    "Preflight passed on {} profile(s) (no price book or rate for {material}). Nothing was committed yet.",
+                    capable.len()
+                )
+            }
+        } else {
+            format!(
+                "Preflight blocked: none of the {} declared machine profile(s) can make this part in {material}.",
+                profile_checks.len()
+            )
+        };
+        let mut result = ToolResult::success(summary)
+            .meta("committed", false)
+            .meta("passed", passed)
+            .meta("geometry_valid", true)
+            .meta("measurements", serde_json::to_value(&primary.measurements)?)
+            .meta("features", serde_json::to_value(&primary.features)?)
+            .meta(
+                "thin_sections",
+                serde_json::to_value(&primary.thin_sections)?,
+            )
+            .meta("capable_profiles", serde_json::to_value(&capable)?)
+            .meta("profiles", serde_json::to_value(&profile_checks)?)
+            .meta("estimates", serde_json::Value::Object(estimates));
+        result.findings = findings;
+        if passed {
+            result = result.next(
+                "Call quote.submit to atomically record this part and lock a binding NZD quote.",
+            );
+        } else {
+            result = result.next(
+                "Fix each blocking finding using the 3D remediation coordinates and call part.preflight again.",
+            );
+        }
+        Ok(Plan::new(result))
+    }
+
+    /// Atomic single-commit submission: creates the part (if new), stores the
+    /// geometry artifact, creates the next revision, records geometry
+    /// inspection and DFM evidence, and issues a binding NZD quote with live
+    /// queue-aware lead time in ONE hub commit. If geometry or DFM fails,
+    /// refuses cleanly and writes NOTHING to the append-only log.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_submit_quote(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        part: PartId,
+        name: Option<String>,
+        bytes: Vec<u8>,
+        media_type: String,
+        file_name: Option<String>,
+        material: String,
+        quantity: u32,
+        declared_unit: Option<LengthUnit>,
+        service_tier: Option<ServiceTier>,
+        now_ms: u64,
+    ) -> Result<Plan> {
+        let Some((tenant, shop)) = shop else {
+            return Ok(shop_required());
+        };
+        if shop.machine_profiles.is_empty() {
+            return Ok(profile_required());
+        }
+        let Some(price_book_digest) = &shop.price_book else {
+            return Ok(price_book_required());
+        };
+        if quantity == 0 {
+            return Ok(refused(
+                "The quote needs a positive quantity.",
+                "Supply a quantity of at least 1.",
+            ));
+        }
+        if material.trim().is_empty() {
+            return Ok(refused(
+                "The quote needs a material name.",
+                "Supply a material supported by the shop capabilities.",
+            ));
+        }
+        if is_mesh_media_type(&media_type) {
+            return Ok(refused(
+                "Quoting requires an exact B-rep STEP solid, not a triangle mesh (STL): mesh inspections omit holes and thin sections.",
+                "Export an ISO 10303-21 STEP model (model/step) and call part.preflight before quote.submit.",
+            ));
+        }
+        if state.parts.contains_key(&part) {
+            if state.open_questions(&part).next().is_some() {
+                return Ok(refused(
+                    "The part still has open questions.",
+                    "Answer the open questions first.",
+                ));
+            }
+            if state.requirements_of(&part).next().is_some() {
+                return Ok(refused(
+                    "This part has explicit declared requirements; use revision.create and requirements.check before quote.request.",
+                    "Submit a new revision with revision.create, run geometry.inspect, requirements.check, dfm.check and quote.request.",
+                ));
+            }
+        }
+        let worker = self.worker()?;
+        let primary = worker.inspect(&GeometryInput {
+            media_type: &media_type,
+            bytes: &bytes,
+            declared_unit,
+        })?;
+        if !primary.valid || primary.measurements.is_none() {
+            let mut result = ToolResult::refusal(
+                "Geometry check failed; nothing was committed.",
+                "Fix the geometry errors and call part.preflight before quote.submit.",
+            )
+            .meta("passed", false)
+            .meta("geometry_valid", false)
+            .meta("report", serde_json::to_value(&primary)?);
+            result.findings = primary.findings;
+            return Ok(Plan::new(result));
+        }
+        let shape = PartShape::from_report(&primary)?;
+        let profiles = self.profiles(tenant, shop)?;
+        let book = self.price_book(tenant, price_book_digest)?;
+        if !book.materials.contains_key(&material) {
+            return Ok(refused(
+                format!("The shop price book has no rate for material {material}."),
+                "Check capabilities.get for supported materials and call part.preflight.",
+            ));
+        }
+        let mut dfm_profiles = BTreeMap::new();
+        for (pname, profile) in &profiles {
+            let findings = profile_check(
+                &shape,
+                Some(&material),
+                profile,
+                book.stock_allowance_mm_per_side,
+            );
+            let digest = shop
+                .machine_profiles
+                .get(pname)
+                .ok_or_else(|| Error::not_found("machine profile", pname))?;
+            dfm_profiles.insert(
+                pname.clone(),
+                ProfileCheck {
+                    profile: digest.clone(),
+                    capable: findings.is_empty(),
+                    findings,
+                },
+            );
+        }
+        let capable: Vec<String> = dfm_profiles
+            .iter()
+            .filter(|(_, p)| p.capable)
+            .map(|(pname, _)| pname.clone())
+            .collect();
+        if capable.is_empty() {
+            let findings: Vec<String> = dfm_profiles
+                .iter()
+                .flat_map(|(pname, check)| {
+                    check
+                        .findings
+                        .iter()
+                        .map(move |f| format!("{pname}: {}", f.reason))
+                })
+                .collect();
+            let mut result = ToolResult::refusal(
+                format!(
+                    "DFM blocked on all {} declared machine profile(s); nothing was committed.",
+                    dfm_profiles.len()
+                ),
+                "Fix each blocking finding using the 3D remediation coordinates, verify with part.preflight, then call quote.submit.",
+            )
+            .meta("passed", false)
+            .meta("profiles", serde_json::to_value(&dfm_profiles)?);
+            result.findings = findings;
+            return Ok(Plan::new(result));
+        }
+
+        let tier = service_tier.unwrap_or(ServiceTier::Standard);
+        if tier == ServiceTier::Expedite
+            && book
+                .lead_time
+                .as_ref()
+                .and_then(|s| s.expedite.as_ref())
+                .is_none()
+        {
+            return Ok(refused(
+                "Expedite service tier is not offered by the shop price book.",
+                "Request a standard tier quote instead.",
+            ));
+        }
+        let mut priced_choices = Vec::new();
+        for pname in &capable {
+            if !book.machine_rate_cents_per_hour.contains_key(pname) {
+                continue;
+            }
+            let priced = price_with_tier(&shape, &material, pname, &book, quantity, tier)?;
+            let profile_digest = dfm_profiles[pname].profile.clone();
+            priced_choices.push((pname.clone(), profile_digest, priced));
+        }
+        let Some((profile_name, profile_digest, price_breakdown)) = priced_choices
+            .into_iter()
+            .min_by_key(|(pname, _, p)| (p.total.ex_gst_cents, pname.clone()))
+        else {
+            return Ok(refused(
+                "None of the capable machine profiles have a declared hourly rate.",
+                "Ask shop staff to declare an hourly rate in the price book.",
+            ));
+        };
+
+        let lead_time = match &book.lead_time {
+            Some(schedule) => {
+                let queue_micro = shop.orders.active_queue_micro_minutes(&profile_name);
+                Some(estimate_lead_time(
+                    schedule,
+                    &material,
+                    queue_micro,
+                    price_breakdown.machining_micro_minutes_per_part,
+                    quantity,
+                    tier,
+                    now_ms,
+                )?)
+            }
+            None => None,
+        };
+
+        // Compose the single atomic Plan.
+        let mut plan = Plan::new(ToolResult::success(""));
+        if !state.parts.contains_key(&part) {
+            let part_name = name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| part.as_str().to_owned());
+            plan.kinds.push(EventKind::PartCreated {
+                part: part.clone(),
+                name: part_name,
+            });
+        }
+        let geom_name = file_name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| format!("{}.step", part.as_str()));
+        let geom_digest = plan.add_artifact(state, bytes, &media_type, &geom_name);
+
+        let mut units = BTreeMap::new();
+        if let Some(u) = declared_unit {
+            units.insert("geometry".to_owned(), u);
+        }
+        let parent = state
+            .parts
+            .get(&part)
+            .and_then(|record| record.revisions.last())
+            .cloned();
+        let rev_content = RevisionContent {
+            part: part.clone(),
+            parent,
+            artifacts: BTreeMap::from([("geometry".to_owned(), geom_digest.clone())]),
+            material: Some(material.clone()),
+            quantity: Some(quantity),
+            units,
+        };
+        let rev_digest = rev_content.id()?;
+        if !state.revisions.contains_key(&rev_digest) {
+            plan.kinds.push(EventKind::RevisionCreated {
+                revision: rev_digest.clone(),
+                content: rev_content,
+            });
+        }
+
+        // Geometry inspection evidence.
+        let mut inspect_findings = primary.findings.clone();
+        inspect_findings.push(
+            "Measured by one method only; inspect again with a cross_check file before relying on the numbers."
+                .to_owned(),
+        );
+        let inspect_report = InspectionReport {
+            primary: primary.clone(),
+            second: None,
+            differences: Vec::new(),
+            relative_tolerance: CROSS_CHECK_RELATIVE,
+            absolute_tolerance_mm: CROSS_CHECK_ABSOLUTE_MM,
+        };
+        let inspect_report_digest = plan.add_artifact(
+            state,
+            serde_json::to_vec_pretty(&inspect_report)?,
+            "application/json",
+            "geometry-inspection.json",
+        );
+        let inspect_evidence = EvidenceContent {
+            revision: rev_digest.clone(),
+            check: INSPECT_CHECK.to_owned(),
+            worker: worker.name().to_owned(),
+            worker_version: worker.version().to_owned(),
+            inputs: vec![geom_digest.clone()],
+            report: inspect_report_digest.clone(),
+            passed: true,
+            findings: inspect_findings,
+            features: primary.features.iter().map(|f| f.id.clone()).collect(),
+            unchecked: Vec::new(),
+        };
+        let inspect_evidence_id = inspect_evidence.id()?;
+        if state.latest_check(&rev_digest, INSPECT_CHECK) != Some(&inspect_evidence) {
+            plan.kinds.push(EventKind::EvidenceRecorded {
+                evidence: inspect_evidence_id.clone(),
+                content: inspect_evidence,
+            });
+        }
+
+        // DFM evidence.
+        let dfm_assumptions = vec![
+            "Uses the inspected X/Y/Z orientation; workholding, setup access and toolpaths are not verified.".to_owned(),
+            "Adjacent coaxial sections of the same diameter are measured as one bore. Straight through bores assume access from both faces; stepped and blind bores require full reach.".to_owned(),
+            format!(
+                "The price book specifies {} mm of stock allowance per side.",
+                book.stock_allowance_mm_per_side
+            ),
+        ];
+        let dfm_report = DfmReport {
+            revision: rev_digest.clone(),
+            inspection: inspect_evidence_id,
+            shop: tenant.clone(),
+            price_book: Some(price_book_digest.clone()),
+            profiles: dfm_profiles,
+            assumptions: dfm_assumptions.clone(),
+        };
+        let dfm_findings: Vec<String> = dfm_report
+            .profiles
+            .iter()
+            .flat_map(|(name, check)| {
+                check
+                    .findings
+                    .iter()
+                    .map(move |f| format!("{name}: {}", f.reason))
+            })
+            .collect();
+        let dfm_report_digest = plan.add_artifact(
+            state,
+            canonical::to_bytes(&dfm_report)?,
+            "application/json",
+            "dfm-check.json",
+        );
+        let dfm_evidence = EvidenceContent {
+            revision: rev_digest.clone(),
+            check: DFM_CHECK.to_owned(),
+            worker: "harness-core".to_owned(),
+            worker_version: WORKER_VERSION.to_owned(),
+            inputs: vec![inspect_report_digest],
+            report: dfm_report_digest,
+            passed: true,
+            findings: dfm_findings,
+            features: shape.holes.iter().map(|f| f.id.clone()).collect(),
+            unchecked: Vec::new(),
+        };
+        let dfm_evidence_id = dfm_evidence.id()?;
+        if state.latest_check(&rev_digest, DFM_CHECK) != Some(&dfm_evidence) {
+            plan.kinds.push(EventKind::EvidenceRecorded {
+                evidence: dfm_evidence_id.clone(),
+                content: dfm_evidence,
+            });
+        }
+
+        // Quote record.
+        let validity_ms = u64::from(book.validity_days)
+            .checked_mul(DAY_MS)
+            .ok_or_else(|| Error::invalid("price book", "validity_days overflowed"))?;
+        let expires_at_ms = now_ms
+            .checked_add(validity_ms)
+            .ok_or_else(|| Error::invalid("quote", "expiry timestamp overflowed"))?;
+        let mut quote_assumptions = dfm_assumptions;
+        quote_assumptions.push(
+            "Standard shop tolerances assumed: no explicit drawing tolerances, threads or surface-finish requirements were declared on this part."
+                .to_owned(),
+        );
+        quote_assumptions.extend([
+            format!("Material: {material}. Uses the declared density, removal rate and time per hole."),
+            "Material and machining are rounded to cents per part. Setup, material and machining are the only charged lines; GST is rounded on the job total."
+                .to_owned(),
+        ]);
+        if book.physics_pricing.is_some() {
+            quote_assumptions.push(
+                "Physics cycle-time model active: includes surface finishing over B-rep area, axial drilling feed and tool-change overhead."
+                    .to_owned(),
+            );
+        }
+        if let Some(lt) = &lead_time {
+            quote_assumptions.push(format!(
+                "Lead time ({} tier): {} business day(s) including {} handling, {} material, {} production (live queue + job machining), {} buffer; UTC weekdays.",
+                lt.service_tier.as_str(),
+                lt.total_business_days,
+                lt.handling_business_days,
+                lt.material_lead_days,
+                lt.production_business_days,
+                lt.queue_buffer_business_days,
+            ));
+        }
+        let quote_content = QuoteContent {
+            revision: rev_digest.clone(),
+            shop: tenant.clone(),
+            profile_name,
+            profile: profile_digest,
+            price_book: price_book_digest.clone(),
+            dfm_evidence: dfm_evidence_id.clone(),
+            created_at_ms: now_ms,
+            expires_at_ms,
+            assumptions: quote_assumptions,
+            open_questions: Vec::new(),
+            price: price_breakdown,
+            lead_time,
+        };
+        let quote_id = quote_content.id()?;
+        if !state.quotes.contains_key(&quote_id) {
+            plan.kinds.push(EventKind::QuoteRecorded {
+                quote: quote_id.clone(),
+                content: Box::new(quote_content.clone()),
+            });
+        }
+        let mandate_eval = evaluate_mandate(
+            state.orders.mandate.as_ref(),
+            &context.actor,
+            quote_content.price.total.ex_gst_cents,
+            quantity,
+            &material,
+            EvidenceLevel::FinishedPartOnly,
+            now_ms,
+        );
+        let mut result = quote_result(&quote_id, &quote_content, "valid")?
+            .meta("part", part.as_str())
+            .meta("revision", rev_digest.as_str())
+            .meta("geometry_artifact", geom_digest.as_str())
+            .meta("dfm_evidence", dfm_evidence_id.as_str())
+            .meta("mandate_evaluation", serde_json::to_value(&mandate_eval)?);
+        result.next_actions.clear();
+        result = result.next(
+            "Call order.intent with this quote digest and a unique idempotency key to place your order.",
+        );
+        plan.result = result;
+        Ok(plan)
     }
 
     pub(super) fn plan_get_quote(
@@ -666,13 +1369,26 @@ pub(super) fn quote_status(
 
 fn quote_result(quote: &Digest, content: &QuoteContent, status: &str) -> Result<ToolResult> {
     let total = content.price.total;
-    Ok(ToolResult::success(format!(
-        "Quote {quote} is {status}: {} NZD cents ex GST, {} cents GST, {} cents incl GST.",
+    let lead_suffix = content.lead_time.as_ref().map_or_else(String::new, |lt| {
+        format!(
+            " Lead time ({}): {} business day(s).",
+            lt.service_tier.as_str(),
+            lt.total_business_days
+        )
+    });
+    let mut result = ToolResult::success(format!(
+        "Quote {quote} is {status}: {} NZD cents ex GST, {} cents GST, {} cents incl GST.{lead_suffix}",
         total.ex_gst_cents, total.gst_cents, total.incl_gst_cents,
     ))
     .meta("quote", quote.as_str())
     .meta("status", status)
-    .meta("record", serde_json::to_value(content)?))
+    .meta("record", serde_json::to_value(content)?);
+    if status == "valid" {
+        result = result.next(
+            "Run order.intent with a unique idempotency key to accept this quote, or compare_quotes to compare alternatives.",
+        );
+    }
+    Ok(result)
 }
 
 #[derive(Serialize)]
@@ -698,6 +1414,9 @@ enum Change<'a> {
     Tool {
         max_diameter_mm: f64,
         min_reach_mm: f64,
+    },
+    ThickenSection {
+        min_thickness_mm: f64,
     },
 }
 
@@ -850,15 +1569,46 @@ impl Options<'_> {
                             hole.axis_origin_mm =
                                 hole.axis_origin_mm.map(|coordinate| coordinate * factor);
                         }
+                        let mut thin_sections = self.shape.thin_sections.clone();
+                        for section in &mut thin_sections {
+                            section.thickness_mm *= factor;
+                            section.span_mm = section.span_mm.map(|s| s * factor);
+                            section.centre_mm = section.centre_mm.map(|c| c * factor);
+                        }
                         shape = Some(
                             PartShape {
                                 bbox_mm,
                                 volume_mm3: self.shape.volume_mm3 * factor.powi(3),
+                                area_mm2: self.shape.area_mm2 * factor.powi(2),
                                 holes,
+                                thin_sections,
                             }
                             .normalize_bores(),
                         );
                         (Change::Scale { factor, bbox_mm }, format!("Scale the design to {:.2}% to fit the travel with stock; verify all dimensions still meet the requirements.", 100.0 * factor))
+                    }
+                    DfmIssue::ThinWall | DfmIssue::ThinFloor => {
+                        let min_thickness_mm = finding
+                            .remediation
+                            .as_ref()
+                            .and_then(|r| r.limit_mm)
+                            .unwrap_or(1.0);
+                        options.push(OptionEstimate {
+                            profile: name,
+                            finding,
+                            change: Change::ThickenSection { min_thickness_mm },
+                            reason: finding.reason.clone(),
+                            remaining_findings: vec![finding.clone()],
+                            before: None,
+                            after: None,
+                            before_profile: None,
+                            after_profile: None,
+                            deltas: None,
+                            estimate_limits: vec![
+                                "Thickening a wall or floor changes local geometry; edit CAD using the 3D remediation coordinates and re-run part.preflight.".to_owned(),
+                            ],
+                        });
+                        continue;
                     }
                     DfmIssue::HoleDiameter | DfmIssue::HoleReach => {
                         let Some(hole) = self
@@ -1035,6 +1785,10 @@ mod option_tests {
                 diameter_mm: 8.0,
                 reach_mm: 7.0,
             }],
+            min_wall_thickness_mm: None,
+            min_floor_thickness_mm: None,
+            max_thin_aspect_ratio: None,
+            setup_id: None,
         };
         let findings = profile_check(&shape, Some("steel"), &profile, 0.0);
         assert_eq!(findings.len(), 1);
@@ -1070,6 +1824,8 @@ mod option_tests {
             stock_allowance_mm_per_side: 0.0,
             gst_basis_points: 0,
             validity_days: 1,
+            lead_time: None,
+            physics_pricing: None,
         };
         let profiles = BTreeMap::from([("mill".to_owned(), profile)]);
         let options = Options {
@@ -1125,7 +1881,9 @@ mod option_tests {
         let shape = PartShape {
             bbox_mm: [20.0, 20.0, 12.0],
             volume_mm3: 4400.0,
+            area_mm2: 1760.0,
             holes: vec![pilot, counterbore],
+            thin_sections: Vec::new(),
         };
         let material = "steel";
         let name = "mill";
@@ -1137,6 +1895,10 @@ mod option_tests {
                 diameter_mm: 3.0,
                 reach_mm: 4.0,
             }],
+            min_wall_thickness_mm: None,
+            min_floor_thickness_mm: None,
+            max_thin_aspect_ratio: None,
+            setup_id: None,
         };
         let digest = Digest::of(b"test");
         let findings = profile_check(&shape, Some(material), &profile, 0.0);
@@ -1171,6 +1933,8 @@ mod option_tests {
             stock_allowance_mm_per_side: 0.0,
             gst_basis_points: 0,
             validity_days: 1,
+            lead_time: None,
+            physics_pricing: None,
         };
         let profiles = BTreeMap::from([(name.to_owned(), profile)]);
         let options = Options {

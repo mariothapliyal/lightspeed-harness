@@ -1,26 +1,122 @@
 //! Authenticated HTTP access to the tool registry. Each bearer token names a
 //! tenant, an actor and, for staff, a role; nothing in a request can change them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use harness_core::auth::{AuthRole, DEFAULT_TRIAL_TTL_MS};
 use harness_core::{ActorId, Digest, Error, Hub, TenantId, ToolResult};
 use serde_json::{json, Value};
 
+use crate::discovery;
+use crate::mcp;
 use crate::{call, has_tool, tools_for, CallError, Identity, MAX_REQUEST_BYTES};
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = MAX_REQUEST_BYTES;
+pub const DEFAULT_MAX_WORKERS: usize = 64;
+#[cfg(test)]
 const MAX_WORKERS: usize = 16;
 const MAX_HEAD_BYTES: u64 = 16 * 1024;
+const MAX_KEEPALIVE_REQUESTS: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// After answering, how long and how much of an unread request the server
 /// still takes in before it closes the connection.
 const LINGER: Duration = Duration::from_millis(250);
 const LINGER_BYTES: usize = 1024 * 1024;
+const DEFAULT_TRIAL_REGISTRATIONS_PER_MINUTE: u32 = 30;
+
+/// Configuration for [`HttpServer`].
+#[derive(Clone, Debug)]
+pub struct HttpConfig {
+    pub max_body_bytes: u64,
+    pub max_workers: usize,
+    /// Optional per-token rate limit in requests per minute (None = unlimited).
+    pub rate_limit_per_minute: Option<u32>,
+    /// Public base URL (e.g. `https://api.lightspeed.nz`) advertised in discovery
+    /// manifests and OpenAPI when deployed behind a TLS reverse proxy.
+    pub public_url: Option<String>,
+    /// Emit structured JSON access logs (without tokens) to stderr.
+    pub access_log: bool,
+    /// Allow unauthenticated MCP OAuth 2.1 Dynamic Client Registration
+    /// (`POST /oauth/register`) minting isolated `$0`-mandate trial tokens.
+    pub allow_trial_registration: bool,
+    /// Rate limit for `POST /oauth/register` across all callers (default 30/min).
+    pub trial_registrations_per_minute: u32,
+    /// Expiration TTL for self-registered trial tokens in milliseconds.
+    pub trial_ttl_ms: u64,
+    /// Whether to authenticate bearer tokens against the hub's append-only
+    /// auth registry (`lsh auth issue`). Disabled automatically when a
+    /// single-tenant server runs an unsandboxed design/assembly worker.
+    pub allow_hub_tokens: bool,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_workers: DEFAULT_MAX_WORKERS,
+            rate_limit_per_minute: None,
+            public_url: None,
+            access_log: false,
+            allow_trial_registration: false,
+            trial_registrations_per_minute: DEFAULT_TRIAL_REGISTRATIONS_PER_MINUTE,
+            trial_ttl_ms: DEFAULT_TRIAL_TTL_MS,
+            allow_hub_tokens: true,
+        }
+    }
+}
+
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+struct RateLimiter {
+    capacity: f64,
+    refill_per_sec: f64,
+    buckets: Mutex<HashMap<Digest, TokenBucket>>,
+}
+
+impl RateLimiter {
+    fn new(per_minute: u32) -> Self {
+        let cap = f64::from(per_minute.max(1));
+        Self {
+            capacity: cap,
+            refill_per_sec: cap / 60.0,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns `Ok(())` if a token was consumed, or `Err(retry_after_secs)` when limited.
+    fn allow(&self, key: &Digest) -> Result<(), u64> {
+        let now = Instant::now();
+        let Ok(mut map) = self.buckets.lock() else {
+            return Ok(());
+        };
+        let bucket = map.entry(key.clone()).or_insert_with(|| TokenBucket {
+            tokens: self.capacity,
+            last_refill: now,
+        });
+        let elapsed = now
+            .saturating_duration_since(bucket.last_refill)
+            .as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        bucket.last_refill = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            Ok(())
+        } else {
+            let needed = (1.0 - bucket.tokens).max(0.0);
+            let wait_secs = (needed / self.refill_per_sec).ceil().max(1.0) as u64;
+            Err(wait_secs)
+        }
+    }
+}
 
 pub struct Credentials(BTreeMap<Digest, Identity>);
 
@@ -94,6 +190,12 @@ impl Credentials {
         Ok(Self(entries))
     }
 
+    /// An empty static credential map for servers using hub-backed tokens or
+    /// dynamic trial registration exclusively.
+    pub fn empty() -> Self {
+        Self(BTreeMap::new())
+    }
+
     /// How many tenants the tokens belong to.
     pub fn tenant_count(&self) -> usize {
         self.0
@@ -107,20 +209,27 @@ impl Credentials {
         self.0.values().any(|identity| identity.tenant() == tenant)
     }
 
-    fn identify(&self, headers: &[httparse::Header<'_>]) -> Option<&Identity> {
-        let (scheme, token) = header(headers, "Authorization").ok()??.split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case("Bearer") {
-            return None;
-        }
-        self.0.get(&Digest::of(token.as_bytes()))
+    fn identify(&self, digest: &Digest) -> Option<Identity> {
+        self.0.get(digest).cloned()
     }
+}
+
+fn extract_bearer_digest(headers: &[httparse::Header<'_>]) -> Option<Digest> {
+    let (scheme, token) = header(headers, "Authorization").ok()??.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Bearer") || token.is_empty() {
+        return None;
+    }
+    Some(Digest::of(token.as_bytes()))
 }
 
 pub struct HttpServer<'a> {
     listener: TcpListener,
     hub: &'a Hub,
     credentials: Credentials,
-    max_body_bytes: u64,
+    config: HttpConfig,
+    rate_limiter: Option<RateLimiter>,
+    trial_limiter: RateLimiter,
+    request_counter: AtomicU64,
 }
 
 impl<'a> HttpServer<'a> {
@@ -134,10 +243,33 @@ impl<'a> HttpServer<'a> {
         credentials: Credentials,
         max_body_bytes: u64,
     ) -> io::Result<Self> {
-        if max_body_bytes == 0 || max_body_bytes == u64::MAX {
+        Self::bind_with_config(
+            address,
+            hub,
+            credentials,
+            HttpConfig {
+                max_body_bytes,
+                ..HttpConfig::default()
+            },
+        )
+    }
+
+    pub fn bind_with_config(
+        address: &str,
+        hub: &'a Hub,
+        credentials: Credentials,
+        config: HttpConfig,
+    ) -> io::Result<Self> {
+        if config.max_body_bytes == 0 || config.max_body_bytes == u64::MAX {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid HTTP body limit",
+            ));
+        }
+        if config.max_workers == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP worker limit",
             ));
         }
         if let Some(shop) = hub.shop() {
@@ -151,12 +283,44 @@ impl<'a> HttpServer<'a> {
             }
         }
         let listener = TcpListener::bind(address)?;
+        let rate_limiter = config
+            .rate_limit_per_minute
+            .filter(|&limit| limit > 0)
+            .map(RateLimiter::new);
+        let trial_limiter = RateLimiter::new(config.trial_registrations_per_minute.max(1));
         Ok(Self {
             listener,
             hub,
             credentials,
-            max_body_bytes,
+            config,
+            rate_limiter,
+            trial_limiter,
+            request_counter: AtomicU64::new(1),
         })
+    }
+
+    /// Resolves a bearer token against static credentials first, then against
+    /// the hub's live append-only auth registry (hot-reloaded via `TailRead::Delta`).
+    fn authenticate(&self, headers: &[httparse::Header<'_>]) -> Option<(Digest, Identity)> {
+        let digest = extract_bearer_digest(headers)?;
+        if let Some(identity) = self.credentials.identify(&digest) {
+            return Some((digest, identity));
+        }
+        if !self.config.allow_hub_tokens {
+            return None;
+        }
+        let record = self.hub.authenticate_token(&digest).ok().flatten()?;
+        if self.hub.shop() == Some(&record.tenant) {
+            return None;
+        }
+        if record.trial && record.role != AuthRole::Customer {
+            return None;
+        }
+        let identity = match record.role {
+            AuthRole::Customer => Identity::new(record.tenant, record.actor),
+            AuthRole::Staff => Identity::staff(record.tenant, record.actor),
+        };
+        Some((digest, identity))
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -164,7 +328,7 @@ impl<'a> HttpServer<'a> {
     }
 
     pub fn serve(&self) -> io::Result<()> {
-        self.serve_connections(self.listener.incoming(), MAX_WORKERS)
+        self.serve_connections(self.listener.incoming(), self.config.max_workers)
     }
 
     fn serve_connections(
@@ -215,7 +379,7 @@ impl<'a> HttpServer<'a> {
         self.listener.set_nonblocking(false)?;
         if let Some(stream) = accepted? {
             stream.set_nonblocking(false)?;
-            self.respond(stream);
+            self.respond_before(stream, Instant::now() + IO_TIMEOUT);
             Ok(true)
         } else {
             Ok(false)
@@ -223,10 +387,14 @@ impl<'a> HttpServer<'a> {
     }
 
     fn respond(&self, stream: TcpStream) {
-        self.respond_before(stream, Instant::now() + IO_TIMEOUT);
+        self.respond_connection(stream, true);
     }
 
     fn respond_before(&self, stream: TcpStream, deadline: Instant) {
+        self.respond_single(stream, deadline);
+    }
+
+    fn respond_single(&self, stream: TcpStream, deadline: Instant) {
         if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
             return;
         }
@@ -235,9 +403,11 @@ impl<'a> HttpServer<'a> {
             deadline,
             expired: false,
         });
-        let response = self.read_request(&mut reader);
+        let started = Instant::now();
+        let outcome = self.read_request(&mut reader, false, false);
         let expired = reader.get_ref().expired;
         let stream = &mut reader.get_mut().stream;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         if expired {
             if stream
                 .set_write_timeout(Some(Duration::from_millis(100)))
@@ -248,10 +418,17 @@ impl<'a> HttpServer<'a> {
                     "Request timed out.",
                     "Send the complete HTTP request within the timeout.",
                 );
-                let _ = write_response(stream, status, None, &body);
+                let resp = HttpResponse::new(status, body);
+                let _ = write_http_response(stream, &resp, None, elapsed_ms);
             }
-        } else {
-            let _ = write_response(stream, response.status, response.allow, &response.body);
+        } else if let Some(handled) = outcome {
+            let _ = write_http_response(
+                stream,
+                &handled.response,
+                Some(&handled.request_id),
+                elapsed_ms,
+            );
+            self.maybe_log(&handled, elapsed_ms);
         }
         let _ = stream.shutdown(Shutdown::Write);
         // Always drain before closing, even when the request was read to its
@@ -262,7 +439,113 @@ impl<'a> HttpServer<'a> {
         }
     }
 
-    fn read_request(&self, reader: &mut BufReader<RequestReader>) -> HttpResponse {
+    fn respond_connection(&self, stream: TcpStream, allow_keep_alive: bool) {
+        let _ = stream.set_nodelay(true);
+        if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
+            return;
+        }
+        let mut reader = BufReader::new(RequestReader {
+            stream,
+            deadline: Instant::now() + IO_TIMEOUT,
+            expired: false,
+        });
+        let mut served = 0_usize;
+        let mut last_expired = false;
+        while served < MAX_KEEPALIVE_REQUESTS {
+            reader.get_mut().deadline = Instant::now() + IO_TIMEOUT;
+            reader.get_mut().expired = false;
+            let started = Instant::now();
+            let can_keep_alive = allow_keep_alive && served + 1 < MAX_KEEPALIVE_REQUESTS;
+            let outcome = self.read_request(&mut reader, can_keep_alive, served > 0);
+            let expired = reader.get_ref().expired;
+            last_expired = expired;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if expired {
+                if served == 0 {
+                    let stream = &mut reader.get_mut().stream;
+                    if stream
+                        .set_write_timeout(Some(Duration::from_millis(100)))
+                        .is_ok()
+                    {
+                        let (status, body) = refusal(
+                            408,
+                            "Request timed out.",
+                            "Send the complete HTTP request within the timeout.",
+                        );
+                        let resp = HttpResponse::new(status, body);
+                        let _ = write_http_response(stream, &resp, None, elapsed_ms);
+                    }
+                }
+                break;
+            }
+            let Some(handled) = outcome else {
+                // Clean EOF on idle keep-alive socket.
+                break;
+            };
+            let keep_alive = handled.response.keep_alive;
+            let stream = &mut reader.get_mut().stream;
+            if write_http_response(
+                stream,
+                &handled.response,
+                Some(&handled.request_id),
+                elapsed_ms,
+            )
+            .is_err()
+            {
+                break;
+            }
+            self.maybe_log(&handled, elapsed_ms);
+            served += 1;
+            if !keep_alive {
+                break;
+            }
+        }
+        let stream = &mut reader.get_mut().stream;
+        let _ = stream.shutdown(Shutdown::Write);
+        if !last_expired {
+            discard_unread(stream);
+        }
+    }
+
+    fn next_request_id(&self, headers: &[httparse::Header<'_>]) -> String {
+        if let Ok(Some(client_id)) = header(headers, "X-Request-Id") {
+            if !client_id.is_empty()
+                && client_id.len() <= 128
+                && client_id.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return client_id.to_owned();
+            }
+        }
+        let seq = self.request_counter.fetch_add(1, Ordering::Relaxed);
+        format!("lsh-{seq:08x}")
+    }
+
+    fn maybe_log(&self, handled: &HandledRequest, elapsed_ms: f64) {
+        if !self.config.access_log {
+            return;
+        }
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let entry = json!({
+            "ts_ms": ts_ms,
+            "request_id": handled.request_id,
+            "method": handled.method,
+            "path": handled.path,
+            "status": handled.response.status,
+            "duration_ms": (elapsed_ms * 1000.0).round() / 1000.0,
+            "tenant": handled.tenant,
+            "actor": handled.actor,
+        });
+        let _ = writeln!(io::stderr().lock(), "{entry}");
+    }
+
+    fn read_request(
+        &self,
+        reader: &mut BufReader<RequestReader>,
+        allow_keep_alive: bool,
+        allow_clean_eof: bool,
+    ) -> Option<HandledRequest> {
         let mut head = Vec::new();
         loop {
             let start = head.len();
@@ -270,16 +553,31 @@ impl<'a> HttpServer<'a> {
             match read_line(reader, &mut head, remaining) {
                 Ok(()) if &head[start..] == b"\r\n" => break,
                 Ok(()) => {}
+                Err(LineError::Eof) if allow_clean_eof && head.is_empty() => return None,
                 Err(LineError::TooLong) => {
-                    return HttpResponse::new(
-                        431,
-                        json!(ToolResult::refusal(
-                            "Request headers are too large.",
-                            format!("Send no more than {MAX_HEAD_BYTES} bytes of HTTP headers."),
-                        )),
-                    );
+                    return Some(HandledRequest::anonymous(
+                        self.next_request_id(&[]),
+                        "",
+                        "",
+                        HttpResponse::new(
+                            431,
+                            json!(ToolResult::refusal(
+                                "Request headers are too large.",
+                                format!(
+                                    "Send no more than {MAX_HEAD_BYTES} bytes of HTTP headers."
+                                ),
+                            )),
+                        ),
+                    ));
                 }
-                Err(LineError::Invalid) => return HttpResponse::from_tuple(bad_request()),
+                Err(LineError::Invalid | LineError::Eof) => {
+                    return Some(HandledRequest::anonymous(
+                        self.next_request_id(&[]),
+                        "",
+                        "",
+                        HttpResponse::from_tuple(bad_request()),
+                    ));
+                }
             }
         }
         let mut headers = [httparse::EMPTY_HEADER; 64];
@@ -287,100 +585,113 @@ impl<'a> HttpServer<'a> {
         match request.parse(&head) {
             Ok(httparse::Status::Complete(_)) => {}
             Err(httparse::Error::TooManyHeaders) => {
-                return HttpResponse::new(
-                    431,
-                    json!(ToolResult::refusal(
-                        "Request has too many headers.",
-                        "Send at most 64 HTTP headers.",
-                    )),
-                );
+                return Some(HandledRequest::anonymous(
+                    self.next_request_id(&[]),
+                    "",
+                    "",
+                    HttpResponse::new(
+                        431,
+                        json!(ToolResult::refusal(
+                            "Request has too many headers.",
+                            "Send at most 64 HTTP headers.",
+                        )),
+                    ),
+                ));
             }
-            _ => return HttpResponse::from_tuple(bad_request()),
+            _ => {
+                return Some(HandledRequest::anonymous(
+                    self.next_request_id(&[]),
+                    "",
+                    "",
+                    HttpResponse::from_tuple(bad_request()),
+                ));
+            }
         }
+        let request_id = self.next_request_id(request.headers);
         if request.version == Some(1) {
             match header(request.headers, "Host") {
                 Ok(Some(host)) if !host.is_empty() => {}
-                _ => return HttpResponse::from_tuple(bad_request()),
+                _ => {
+                    return Some(HandledRequest::anonymous(
+                        request_id,
+                        request.method.unwrap_or(""),
+                        request.path.unwrap_or(""),
+                        HttpResponse::from_tuple(bad_request()),
+                    ));
+                }
             }
         }
         let (Some(method), Some(raw_path)) = (request.method, request.path) else {
-            return HttpResponse::from_tuple(bad_request());
+            return Some(HandledRequest::anonymous(
+                request_id,
+                "",
+                "",
+                HttpResponse::from_tuple(bad_request()),
+            ));
         };
         let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
-        self.route(reader, method, path, request.headers)
+        let client_wants_keep_alive = header(request.headers, "Connection")
+            .ok()
+            .flatten()
+            .is_some_and(|v| {
+                v.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("keep-alive"))
+            });
+        let wants_keep_alive =
+            allow_keep_alive && request.version == Some(1) && client_wants_keep_alive;
+        let (mut response, tenant, actor) = self.route(reader, method, path, request.headers);
+        // Only keep the socket alive when the full request was cleanly handled without 4xx/5xx errors.
+        if wants_keep_alive && response.status < 400 && response.body_consumed {
+            response.keep_alive = true;
+        }
+        Some(HandledRequest {
+            request_id,
+            method: method.to_owned(),
+            path: path.to_owned(),
+            tenant,
+            actor,
+            response,
+        })
     }
 
-    fn route(
+    fn read_body(
         &self,
         reader: &mut BufReader<RequestReader>,
-        method: &str,
-        path: &str,
         headers: &[httparse::Header<'_>],
-    ) -> HttpResponse {
-        let Some(identity) = self.credentials.identify(headers) else {
-            return HttpResponse::from_tuple(refusal(
-                401,
-                "Authentication required.",
-                "Supply a valid bearer token.",
-            ));
-        };
-        if path == "/v1/tools" {
-            if method == "GET" {
-                return HttpResponse::new(200, json!({"tools": tools_for(identity.role())}));
-            }
-            return HttpResponse::method_not_allowed(
-                "GET",
-                "Listing tools requires GET.",
-                "Send GET /v1/tools.",
-            );
-        }
-        let Some(name) = path
-            .strip_prefix("/v1/tools/")
-            .filter(|name| !name.is_empty() && !name.contains('/'))
-        else {
-            return HttpResponse::from_tuple(refusal(
-                404,
-                "Route not found.",
-                "Use GET /v1/tools or POST /v1/tools/{name}.",
-            ));
-        };
-        if method != "POST" {
-            return HttpResponse::method_not_allowed(
-                "POST",
-                "Tool calls require POST.",
-                "Send a POST request with a JSON object.",
-            );
-        }
-        if !has_tool(identity.role(), name) {
-            return HttpResponse::from_tuple(refusal(
-                404,
-                "Unknown tool.",
-                "List the available tools with GET /v1/tools.",
-            ));
-        }
+    ) -> Result<Vec<u8>, HttpResponse> {
+        self.read_body_with_limit(reader, headers, self.config.max_body_bytes)
+    }
+
+    fn read_body_with_limit(
+        &self,
+        reader: &mut BufReader<RequestReader>,
+        headers: &[httparse::Header<'_>],
+        max_body_bytes: u64,
+    ) -> Result<Vec<u8>, HttpResponse> {
         let too_large = || {
             HttpResponse::from_tuple(refusal(
                 413,
                 "Request body is too large.",
-                &format!("Send no more than {} bytes of JSON.", self.max_body_bytes),
+                &format!("Send no more than {max_body_bytes} bytes of JSON."),
             ))
+            .unconsumed()
         };
         let Ok(length) = header(headers, "Content-Length") else {
-            return HttpResponse::from_tuple(bad_request());
+            return Err(HttpResponse::from_tuple(bad_request()).unconsumed());
         };
         let Ok(transfer) = header(headers, "Transfer-Encoding") else {
-            return HttpResponse::from_tuple(bad_request());
+            return Err(HttpResponse::from_tuple(bad_request()).unconsumed());
         };
         let (length, chunked) = match (length, transfer) {
             (None, None) => (0, false),
             (Some(len), None) if !len.is_empty() && len.bytes().all(|b| b.is_ascii_digit()) => {
                 match len.parse::<u64>() {
-                    Ok(len) if len <= self.max_body_bytes => (len, false),
-                    _ => return too_large(),
+                    Ok(len) if len <= max_body_bytes => (len, false),
+                    _ => return Err(too_large()),
                 }
             }
             (None, Some(encoding)) if encoding.eq_ignore_ascii_case("chunked") => (0, true),
-            _ => return HttpResponse::from_tuple(bad_request()),
+            _ => return Err(HttpResponse::from_tuple(bad_request()).unconsumed()),
         };
         match header(headers, "Expect") {
             Ok(None) => {}
@@ -391,36 +702,447 @@ impl<'a> HttpServer<'a> {
                     .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                     .is_err()
                 {
-                    return HttpResponse::from_tuple(bad_request());
+                    return Err(HttpResponse::from_tuple(bad_request()).unconsumed());
                 }
             }
             _ => {
-                return HttpResponse::from_tuple(refusal(
+                return Err(HttpResponse::from_tuple(refusal(
                     417,
                     "Unsupported expectation.",
                     "Use Expect: 100-continue or omit the header.",
                 ))
+                .unconsumed());
             }
         }
         let mut body = Vec::new();
         let read = if chunked {
-            read_chunks(reader, &mut body, self.max_body_bytes)
+            read_chunks(reader, &mut body, max_body_bytes)
         } else {
             read_bytes(reader, &mut body, length)
         };
         match read {
-            Ok(()) => {}
-            Err(BodyError::TooLarge) => return too_large(),
-            Err(BodyError::Invalid) => return HttpResponse::from_tuple(bad_request()),
+            Ok(()) => Ok(body),
+            Err(BodyError::TooLarge) => Err(too_large()),
+            Err(BodyError::Invalid) => Err(HttpResponse::from_tuple(bad_request()).unconsumed()),
         }
-        let Ok(arguments) = serde_json::from_slice(&body) else {
-            return HttpResponse::from_tuple(refusal(
-                400,
-                "Invalid JSON body.",
-                "Send a JSON object of tool arguments.",
-            ));
+    }
+
+    fn route_public(
+        &self,
+        reader: &mut BufReader<RequestReader>,
+        method: &str,
+        path: &str,
+        headers: &[httparse::Header<'_>],
+    ) -> Option<HttpResponse> {
+        let public_url = self.config.public_url.as_deref();
+        let allow_trial = self.config.allow_trial_registration;
+        match path {
+            "/healthz" => {
+                if method == "GET" {
+                    Some(HttpResponse::new(200, discovery::healthz()))
+                } else {
+                    Some(HttpResponse::method_not_allowed(
+                        "GET",
+                        "Health check requires GET.",
+                        "Send GET /healthz.",
+                    ))
+                }
+            }
+            "/readyz" => {
+                if method == "GET" {
+                    let (status, body) = discovery::readyz(self.hub);
+                    Some(HttpResponse::new(status, body))
+                } else {
+                    Some(HttpResponse::method_not_allowed(
+                        "GET",
+                        "Readiness check requires GET.",
+                        "Send GET /readyz.",
+                    ))
+                }
+            }
+            "/.well-known/mcp.json" | "/.well-known/agent-card.json" | "/v1/discovery" => {
+                if method == "GET" {
+                    Some(HttpResponse::new(
+                        200,
+                        discovery::well_known_manifest(self.hub, public_url, allow_trial),
+                    ))
+                } else {
+                    Some(HttpResponse::method_not_allowed(
+                        "GET",
+                        "Discovery manifest requires GET.",
+                        "Send GET /.well-known/mcp.json.",
+                    ))
+                }
+            }
+            "/.well-known/oauth-protected-resource" => {
+                if method == "GET" {
+                    Some(HttpResponse::new(
+                        200,
+                        discovery::oauth_protected_resource(public_url, allow_trial),
+                    ))
+                } else {
+                    Some(HttpResponse::method_not_allowed(
+                        "GET",
+                        "OAuth protected resource metadata requires GET.",
+                        "Send GET /.well-known/oauth-protected-resource.",
+                    ))
+                }
+            }
+            "/.well-known/oauth-authorization-server" => {
+                if method == "GET" {
+                    Some(HttpResponse::new(
+                        200,
+                        discovery::oauth_authorization_server(public_url, allow_trial),
+                    ))
+                } else {
+                    Some(HttpResponse::method_not_allowed(
+                        "GET",
+                        "OAuth authorization server metadata requires GET.",
+                        "Send GET /.well-known/oauth-authorization-server.",
+                    ))
+                }
+            }
+            "/oauth/register" | "/v1/tokens/trial" => {
+                if method != "POST" {
+                    return Some(
+                        HttpResponse::method_not_allowed(
+                            "POST",
+                            "Dynamic client registration requires POST.",
+                            "Send POST /oauth/register with an optional JSON body {\"client_name\": \"...\"}.",
+                        )
+                        .unconsumed(),
+                    );
+                }
+                if !allow_trial {
+                    return Some(
+                        HttpResponse::from_tuple(refusal(
+                            403,
+                            "Dynamic trial registration is disabled on this server.",
+                            "Request a bearer credential from shop staff, or launch serve-http with --allow-trial-registration.",
+                        ))
+                        .unconsumed(),
+                    );
+                }
+                let global_bucket = Digest::of(b"oauth-trial-registration");
+                if let Err(retry_after) = self.trial_limiter.allow(&global_bucket) {
+                    let mut resp = HttpResponse::from_tuple(refusal(
+                        429,
+                        "Trial registration rate limit exceeded.",
+                        &format!("Retry after {retry_after} second(s)."),
+                    ))
+                    .unconsumed();
+                    resp.retry_after = Some(retry_after);
+                    return Some(resp);
+                }
+                // Tight 4 KiB cap on unauthenticated dynamic registration payloads.
+                const MAX_TRIAL_REGISTER_BODY_BYTES: u64 = 4096;
+                let body = match self.read_body_with_limit(
+                    reader,
+                    headers,
+                    MAX_TRIAL_REGISTER_BODY_BYTES.min(self.config.max_body_bytes),
+                ) {
+                    Ok(body) => body,
+                    Err(resp) => return Some(resp),
+                };
+                let client_name = if body.iter().all(u8::is_ascii_whitespace) {
+                    None
+                } else {
+                    match serde_json::from_slice::<Value>(&body) {
+                        Ok(Value::Object(map)) => match map.get("client_name") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(s)) => Some(s.clone()),
+                            Some(_) => {
+                                return Some(HttpResponse::from_tuple(refusal(
+                                    400,
+                                    "client_name must be a string.",
+                                    "Send {\"client_name\": \"your-agent-name\"} or an empty object.",
+                                )));
+                            }
+                        },
+                        _ => {
+                            return Some(HttpResponse::from_tuple(refusal(
+                                400,
+                                "Invalid JSON body.",
+                                "Send a JSON object such as {\"client_name\": \"my-agent\"}.",
+                            )));
+                        }
+                    }
+                };
+                let clean_name =
+                    match harness_core::auth::validate_client_name(client_name.as_deref()) {
+                        Ok(name) => name,
+                        Err(err) => {
+                            return Some(HttpResponse::from_tuple(refusal(
+                                400,
+                                &format!("Invalid client_name: {err}"),
+                                "Provide a printable client_name up to 128 characters, or omit it.",
+                            )));
+                        }
+                    };
+                let effective_ttl_ms =
+                    harness_core::auth::clamp_trial_ttl_ms(self.config.trial_ttl_ms);
+                match self.hub.issue_trial_token(clean_name, effective_ttl_ms) {
+                    Ok(issued) => Some(HttpResponse::new(
+                        201,
+                        json!({
+                            "client_id": issued.token_id,
+                            "access_token": issued.access_token,
+                            "token_type": "Bearer",
+                            "expires_in": effective_ttl_ms / 1000,
+                            "expires_at_ms": issued.expires_at_ms,
+                            "tenant": issued.tenant,
+                            "actor": issued.actor,
+                            "trial": true,
+                            "mandate_limit_ex_gst_cents": 0,
+                            "scope": "preflight quote order:intent",
+                            "next_steps": [
+                                "Use Authorization: Bearer <access_token> on POST /mcp, POST /v1/preflight, or POST /v1/tools/{name}.",
+                                "This isolated trial tenant defaults to $0 autonomous spend: you can preflight, quote, and record order.intent immediately, then call handoff.request for human confirmation."
+                            ]
+                        }),
+                    )),
+                    Err(err) => Some(HttpResponse::from_tuple(refusal(
+                        503,
+                        &format!("Could not mint trial credential: {err}"),
+                        "Ensure the server is configured with a shop tenant.",
+                    ))),
+                }
+            }
+            "/v1/openapi.json" => {
+                if method == "GET" {
+                    Some(HttpResponse::new(
+                        200,
+                        discovery::openapi_spec(public_url, allow_trial),
+                    ))
+                } else {
+                    Some(HttpResponse::method_not_allowed(
+                        "GET",
+                        "OpenAPI specification requires GET.",
+                        "Send GET /v1/openapi.json.",
+                    ))
+                }
+            }
+            "/llms.txt" => {
+                if method == "GET" {
+                    Some(HttpResponse::plain_text(
+                        200,
+                        discovery::llms_txt(self.hub, public_url, allow_trial),
+                    ))
+                } else {
+                    Some(HttpResponse::method_not_allowed(
+                        "GET",
+                        "/llms.txt requires GET.",
+                        "Send GET /llms.txt.",
+                    ))
+                }
+            }
+            "/v1/capabilities" => {
+                if method == "GET" {
+                    match discovery::public_capabilities(self.hub) {
+                        Ok(caps) => Some(HttpResponse::new(200, caps)),
+                        Err((status, msg)) => Some(HttpResponse::from_tuple(refusal(
+                            status,
+                            &msg,
+                            "Ask shop staff to configure the shop tenant and declare machine profiles.",
+                        ))),
+                    }
+                } else {
+                    Some(HttpResponse::method_not_allowed(
+                        "GET",
+                        "Public capabilities require GET.",
+                        "Send GET /v1/capabilities.",
+                    ))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn route(
+        &self,
+        reader: &mut BufReader<RequestReader>,
+        method: &str,
+        path: &str,
+        headers: &[httparse::Header<'_>],
+    ) -> (HttpResponse, Option<String>, Option<String>) {
+        if let Some(public_resp) = self.route_public(reader, method, path, headers) {
+            return (public_resp, None, None);
+        }
+        let Some((token_digest, identity)) = self.authenticate(headers) else {
+            let hint = if self.config.allow_trial_registration {
+                "Supply a valid bearer token, call POST /oauth/register for an instant trial token, or inspect GET /.well-known/mcp.json."
+            } else {
+                "Supply a valid bearer token, or inspect public discovery at GET /.well-known/mcp.json."
+            };
+            return (
+                HttpResponse::from_tuple(refusal(401, "Authentication required.", hint))
+                    .unconsumed(),
+                None,
+                None,
+            );
         };
-        match call(self.hub, identity, name, &arguments) {
+        let tenant = Some(identity.tenant().as_str().to_owned());
+        let actor = Some(identity.actor().as_str().to_owned());
+        if let Some(limiter) = &self.rate_limiter {
+            if let Err(retry_after) = limiter.allow(&token_digest) {
+                let mut resp = HttpResponse::from_tuple(refusal(
+                    429,
+                    "Rate limit exceeded for this credential.",
+                    &format!("Retry after {retry_after} second(s)."),
+                ))
+                .unconsumed();
+                resp.retry_after = Some(retry_after);
+                return (resp, tenant, actor);
+            }
+        }
+        if path == "/mcp" {
+            if method != "POST" {
+                return (
+                    HttpResponse::method_not_allowed(
+                        "POST",
+                        "MCP Streamable HTTP requests require POST.",
+                        "Send a POST /mcp JSON-RPC 2.0 request with Authorization: Bearer <token>.",
+                    )
+                    .unconsumed(),
+                    tenant,
+                    actor,
+                );
+            }
+            let body = match self.read_body(reader, headers) {
+                Ok(body) => body,
+                Err(resp) => return (resp, tenant, actor),
+            };
+            let request: Value = match serde_json::from_slice(&body) {
+                Ok(val) => val,
+                Err(_) => {
+                    return (
+                        HttpResponse::new(
+                            200,
+                            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}),
+                        )
+                        .with_mcp_protocol(),
+                        tenant,
+                        actor,
+                    );
+                }
+            };
+            let resp = match mcp::handle_request(self.hub, &identity, &request) {
+                Ok(Some(reply)) => HttpResponse::new(200, reply).with_mcp_protocol(),
+                Ok(None) => HttpResponse::empty(202).with_mcp_protocol(),
+                Err(err) => HttpResponse::from_tuple(refusal(
+                    500,
+                    &format!("MCP handler error: {err}"),
+                    "Retry the request or inspect server logs.",
+                )),
+            };
+            return (resp, tenant, actor);
+        }
+        if path == "/v1/tools" {
+            if method == "GET" {
+                return (
+                    HttpResponse::new(200, json!({"tools": tools_for(identity.role())})),
+                    tenant,
+                    actor,
+                );
+            }
+            return (
+                HttpResponse::method_not_allowed(
+                    "GET",
+                    "Listing tools requires GET.",
+                    "Send GET /v1/tools.",
+                )
+                .unconsumed(),
+                tenant,
+                actor,
+            );
+        }
+        let name = if path == "/v1/preflight" {
+            "part.preflight"
+        } else {
+            let Some(name) = path
+                .strip_prefix("/v1/tools/")
+                .filter(|name| !name.is_empty() && !name.contains('/'))
+            else {
+                return (
+                    HttpResponse::from_tuple(refusal(
+                        404,
+                        "Route not found.",
+                        "Use GET /.well-known/mcp.json, POST /v1/preflight, GET /v1/tools, POST /v1/tools/{name}, or POST /mcp.",
+                    ))
+                    .unconsumed(),
+                    tenant,
+                    actor,
+                );
+            };
+            name
+        };
+        if method != "POST" {
+            return (
+                HttpResponse::method_not_allowed(
+                    "POST",
+                    "Tool calls require POST.",
+                    "Send a POST request with a JSON object.",
+                )
+                .unconsumed(),
+                tenant,
+                actor,
+            );
+        }
+        if !has_tool(identity.role(), name) {
+            return (
+                HttpResponse::from_tuple(refusal(
+                    404,
+                    "Unknown tool.",
+                    "List the available tools with GET /v1/tools.",
+                ))
+                .unconsumed(),
+                tenant,
+                actor,
+            );
+        }
+        let body = match self.read_body(reader, headers) {
+            Ok(body) => body,
+            Err(resp) => return (resp, tenant, actor),
+        };
+        let Ok(mut arguments) = serde_json::from_slice::<Value>(&body) else {
+            return (
+                HttpResponse::from_tuple(refusal(
+                    400,
+                    "Invalid JSON body.",
+                    "Send a JSON object of tool arguments.",
+                )),
+                tenant,
+                actor,
+            );
+        };
+        // Support HTTP `Idempotency-Key` header seamlessly on `order.intent`.
+        if name == "order.intent" {
+            if let Ok(Some(header_key)) = header(headers, "Idempotency-Key") {
+                if let Some(obj) = arguments.as_object_mut() {
+                    match obj.get("idempotency_key").and_then(Value::as_str) {
+                        None => {
+                            obj.insert(
+                                "idempotency_key".to_owned(),
+                                Value::String(header_key.to_owned()),
+                            );
+                        }
+                        Some(body_key) if body_key != header_key => {
+                            return (
+                                HttpResponse::from_tuple(refusal(
+                                    400,
+                                    "Idempotency-Key header does not match body idempotency_key.",
+                                    "Send matching idempotency keys or supply it in one place only.",
+                                )),
+                                tenant,
+                                actor,
+                            );
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        let resp = match call(self.hub, &identity, name, &arguments) {
             Ok(result) => HttpResponse::new(200, json!(result)),
             Err(CallError::Internal(result)) => HttpResponse::new(500, json!(result)),
             Err(CallError::UnknownTool) => HttpResponse::from_tuple(refusal(
@@ -438,14 +1160,47 @@ impl<'a> HttpServer<'a> {
                 &message,
                 "This is a fault in the gateway, not in the request. Nothing was changed.",
             )),
+        };
+        (resp, tenant, actor)
+    }
+}
+
+struct HandledRequest {
+    request_id: String,
+    method: String,
+    path: String,
+    tenant: Option<String>,
+    actor: Option<String>,
+    response: HttpResponse,
+}
+
+impl HandledRequest {
+    fn anonymous(request_id: String, method: &str, path: &str, response: HttpResponse) -> Self {
+        Self {
+            request_id,
+            method: method.to_owned(),
+            path: path.to_owned(),
+            tenant: None,
+            actor: None,
+            response,
         }
     }
+}
+
+enum ResponseBody {
+    Json(Value),
+    Text(String),
+    Empty,
 }
 
 struct HttpResponse {
     status: u16,
     allow: Option<&'static str>,
-    body: Value,
+    retry_after: Option<u64>,
+    mcp_protocol: bool,
+    keep_alive: bool,
+    body_consumed: bool,
+    body: ResponseBody,
 }
 
 impl HttpResponse {
@@ -453,8 +1208,46 @@ impl HttpResponse {
         Self {
             status,
             allow: None,
-            body,
+            retry_after: None,
+            mcp_protocol: false,
+            keep_alive: false,
+            body_consumed: true,
+            body: ResponseBody::Json(body),
         }
+    }
+
+    fn plain_text(status: u16, text: String) -> Self {
+        Self {
+            status,
+            allow: None,
+            retry_after: None,
+            mcp_protocol: false,
+            keep_alive: false,
+            body_consumed: true,
+            body: ResponseBody::Text(text),
+        }
+    }
+
+    fn empty(status: u16) -> Self {
+        Self {
+            status,
+            allow: None,
+            retry_after: None,
+            mcp_protocol: false,
+            keep_alive: false,
+            body_consumed: true,
+            body: ResponseBody::Empty,
+        }
+    }
+
+    fn with_mcp_protocol(mut self) -> Self {
+        self.mcp_protocol = true;
+        self
+    }
+
+    fn unconsumed(mut self) -> Self {
+        self.body_consumed = false;
+        self
     }
 
     fn from_tuple((status, body): (u16, Value)) -> Self {
@@ -466,7 +1259,11 @@ impl HttpResponse {
         Self {
             status,
             allow: Some(allow),
-            body,
+            retry_after: None,
+            mcp_protocol: false,
+            keep_alive: false,
+            body_consumed: true,
+            body: ResponseBody::Json(body),
         }
     }
 }
@@ -609,6 +1406,7 @@ fn header<'a>(headers: &[httparse::Header<'a>], name: &str) -> Result<Option<&'a
 }
 
 enum LineError {
+    Eof,
     Invalid,
     TooLong,
 }
@@ -622,6 +1420,9 @@ fn read_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>, limit: u64) -> Resu
         .take(limit)
         .read_until(b'\n', bytes)
         .map_err(|_| LineError::Invalid)?;
+    if count == 0 {
+        return Err(LineError::Eof);
+    }
     if bytes[start..].ends_with(b"\r\n") {
         Ok(())
     } else if count as u64 == limit {
@@ -655,7 +1456,7 @@ fn read_chunks(reader: &mut impl BufRead, body: &mut Vec<u8>, limit: u64) -> Res
         line.clear();
         read_line(reader, &mut line, framing_budget).map_err(|err| match err {
             LineError::TooLong => BodyError::TooLarge,
-            LineError::Invalid => BodyError::Invalid,
+            LineError::Invalid | LineError::Eof => BodyError::Invalid,
         })?;
         framing_budget = framing_budget.saturating_sub(line.len() as u64);
         let raw_size = line[..line.len() - 2]
@@ -681,7 +1482,7 @@ fn read_chunks(reader: &mut impl BufRead, body: &mut Vec<u8>, limit: u64) -> Res
                 line.clear();
                 read_line(reader, &mut line, framing_budget).map_err(|err| match err {
                     LineError::TooLong => BodyError::TooLarge,
-                    LineError::Invalid => BodyError::Invalid,
+                    LineError::Invalid | LineError::Eof => BodyError::Invalid,
                 })?;
                 framing_budget = framing_budget.saturating_sub(line.len() as u64);
                 if line == b"\r\n" {
@@ -704,41 +1505,96 @@ fn read_chunks(reader: &mut impl BufRead, body: &mut Vec<u8>, limit: u64) -> Res
     }
 }
 
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Content Too Large",
+        417 => "Expectation Failed",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    response: &HttpResponse,
+    request_id: Option<&str>,
+    elapsed_ms: f64,
+) -> io::Result<()> {
+    let status = response.status;
+    let reason = status_reason(status);
+    let auth = if status == 401 {
+        "WWW-Authenticate: Bearer\r\n"
+    } else {
+        ""
+    };
+    let allow_header = response
+        .allow
+        .map(|methods| format!("Allow: {methods}\r\n"))
+        .unwrap_or_default();
+    let retry_header = response
+        .retry_after
+        .map(|secs| format!("Retry-After: {secs}\r\n"))
+        .unwrap_or_default();
+    let mcp_header = if response.mcp_protocol {
+        format!("MCP-Protocol-Version: {}\r\n", mcp::PROTOCOL_VERSION)
+    } else {
+        String::new()
+    };
+    let req_id_header = request_id
+        .map(|id| format!("X-Request-Id: {id}\r\n"))
+        .unwrap_or_default();
+    let connection = if response.keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=10, max=64\r\n"
+    } else {
+        "Connection: close\r\n"
+    };
+    let (content_type, body_bytes): (Option<&str>, Vec<u8>) = match &response.body {
+        ResponseBody::Json(value) => (
+            Some("application/json"),
+            serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
+        ),
+        ResponseBody::Text(text) => (Some("text/plain; charset=utf-8"), text.as_bytes().to_vec()),
+        ResponseBody::Empty => (None, Vec::new()),
+    };
+    let content_type_header = content_type
+        .map(|ct| format!("Content-Type: {ct}\r\n"))
+        .unwrap_or_default();
+    let headers = format!(
+        "HTTP/1.1 {status} {reason}\r\n{auth}{allow_header}{retry_header}{mcp_header}{req_id_header}X-Response-Time-Ms: {elapsed_ms:.3}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n{connection}{content_type_header}Content-Length: {}\r\n\r\n",
+        body_bytes.len()
+    );
+    let mut wire = Vec::with_capacity(headers.len() + body_bytes.len());
+    wire.extend_from_slice(headers.as_bytes());
+    wire.extend_from_slice(&body_bytes);
+    stream.write_all(&wire)?;
+    Ok(())
+}
+
 fn write_response(
     stream: &mut TcpStream,
     status: u16,
     allow: Option<&str>,
     body: &Value,
 ) -> io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        413 => "Content Too Large",
-        417 => "Expectation Failed",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        _ => "Error",
-    };
-    let auth = if status == 401 {
-        "WWW-Authenticate: Bearer\r\n"
-    } else {
-        ""
-    };
-    let allow_header = allow
-        .map(|methods| format!("Allow: {methods}\r\n"))
-        .unwrap_or_default();
-    let body = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
-    let headers = format!(
-        "HTTP/1.1 {status} {reason}\r\n{auth}{allow_header}X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(headers.as_bytes())?;
-    stream.write_all(&body)
+    let mut resp = HttpResponse::new(status, body.clone());
+    resp.allow = allow.map(|a| match a {
+        "GET" => "GET",
+        "POST" => "POST",
+        _ => "",
+    });
+    write_http_response(stream, &resp, None, 0.0)
 }
 
 fn bad_request() -> (u16, Value) {
@@ -1027,7 +1883,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::open(dir.path());
         let mut server = server(&hub);
-        server.max_body_bytes = 256;
+        server.config.max_body_bytes = 256;
         let address = server.local_addr().unwrap();
         let mut client = TcpStream::connect(address).unwrap();
         let body = br#"{"part":"plate","name":"Plate"}"#;
@@ -1052,9 +1908,12 @@ mod tests {
                 value: length.as_bytes(),
             },
         ];
-        let response = server.route(&mut reader, "POST", "/v1/tools/part.create", &headers);
+        let (response, _, _) = server.route(&mut reader, "POST", "/v1/tools/part.create", &headers);
         assert_eq!(response.status, 200);
-        assert_eq!(response.body["ok"], true);
+        let ResponseBody::Json(json_body) = response.body else {
+            panic!("expected JSON response");
+        };
+        assert_eq!(json_body["ok"], true);
         assert!(!reader.get_ref().expired);
         assert_eq!(
             hub.state(&TenantId::parse("buyer").unwrap()).unwrap().seq,
@@ -1441,5 +2300,89 @@ mod tests {
                 .collect()
         });
         assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    #[test]
+    fn http_keep_alive_serves_multiple_requests_on_one_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let mut server = server(&hub);
+        server.config.max_body_bytes = 1024;
+        let address = server.local_addr().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                // Accept exactly ONE TCP connection and serve 3 requests over it.
+                server
+                    .serve_connections(server.listener.incoming().take(1), MAX_WORKERS)
+                    .unwrap();
+            });
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+
+            let read_resp = |reader: &mut BufReader<TcpStream>| -> (u16, String, String) {
+                let mut status_line = String::new();
+                reader.read_line(&mut status_line).unwrap();
+                let code: u16 = status_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut conn = String::new();
+                let mut len = 0_usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap();
+                        } else if k.eq_ignore_ascii_case("connection") {
+                            conn = v.trim().to_ascii_lowercase();
+                        }
+                    }
+                }
+                let mut body = vec![0_u8; len];
+                reader.read_exact(&mut body).unwrap();
+                (code, conn, String::from_utf8(body).unwrap())
+            };
+
+            write!(
+                socket,
+                "GET /healthz HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\n\r\n"
+            )
+            .unwrap();
+            let (st1, conn1, body1) = read_resp(&mut reader);
+            assert_eq!(st1, 200);
+            assert_eq!(conn1, "keep-alive");
+            assert!(body1.contains("\"ok\""));
+
+            write!(
+                socket,
+                "GET /v1/tools HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\nAuthorization: Bearer token\r\n\r\n"
+            )
+            .unwrap();
+            let (st2, conn2, body2) = read_resp(&mut reader);
+            assert_eq!(st2, 200);
+            assert_eq!(conn2, "keep-alive");
+            assert!(body2.contains("\"tools\""));
+
+            let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"keepalive-test","version":"1.0"}}}"#;
+            write!(
+                socket,
+                "POST /mcp HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{init}",
+                init.len()
+            )
+            .unwrap();
+            let (st3, conn3, body3) = read_resp(&mut reader);
+            assert_eq!(st3, 200);
+            assert_eq!(conn3, "close");
+            assert!(body3.contains("2025-06-18"));
+        });
     }
 }

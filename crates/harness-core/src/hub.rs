@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::artifact::{ArtifactStore, FsArtifactStore};
 use crate::assembly::{AssemblyCommand, AssemblyWorker};
+use crate::auth::AuthCommand;
 use crate::autonomy::AutonomyCommand;
 use crate::build::BuildCommand;
 use crate::canonical;
@@ -28,12 +29,13 @@ use crate::job::editor::StoredVersion;
 use crate::job::{CamEngine, JobCommand};
 use crate::ledger::{LedgerCommand, LedgerEvent, RunMeasureEvents};
 use crate::lots::UnitCommand;
+use crate::order::OrderCommand;
 use crate::product::{ProductCommand, ProductEvent};
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::research::ResearchCommand;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
-use crate::shop::{MachineProfile, PriceBook};
+use crate::shop::{MachineProfile, PriceBook, ServiceTier};
 use crate::sourcing::{Env, SourcingCommand};
 use crate::state::{TenantState, MAX_STATEMENT_LEN};
 use crate::study::StudyCommand;
@@ -42,12 +44,14 @@ use crate::units::LengthUnit;
 use crate::verification::VerificationCommand;
 
 mod assembly_commands;
+mod auth_commands;
 mod design_commands;
 mod job_commands;
 mod job_editor;
 mod job_export;
 mod job_record_commands;
 mod job_setup;
+mod order_commands;
 mod shop_commands;
 
 /// The media type the hub stores STEP geometry under.
@@ -185,6 +189,37 @@ pub enum Command {
     RequestQuote {
         revision: Digest,
         quantity: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier: Option<ServiceTier>,
+    },
+    /// Zero-commit in-memory CAD preflight: inspect, DFM (with 3D remediation),
+    /// and multi-tier NZD price + live lead-time preview without writing events.
+    PreflightPart {
+        #[serde(serialize_with = "canonical::serialize_bytes_digest")]
+        bytes: Vec<u8>,
+        media_type: String,
+        material: String,
+        quantity: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        declared_unit: Option<LengthUnit>,
+    },
+    /// Single-commit atomic submission: part + artifact + revision + inspection
+    /// + DFM + valid NZD quote with live lead time in one hub transaction.
+    SubmitQuote {
+        part: PartId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(serialize_with = "canonical::serialize_bytes_digest")]
+        bytes: Vec<u8>,
+        media_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_name: Option<String>,
+        material: String,
+        quantity: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        declared_unit: Option<LengthUnit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier: Option<ServiceTier>,
     },
     GetQuote {
         quote: Digest,
@@ -198,6 +233,10 @@ pub enum Command {
     Tooling(ToolingCommand),
     /// A command of machining jobs.
     Job(JobCommand),
+    /// A command of customer ordering, mandates, fulfillment, shop queue or handoffs.
+    Order(OrderCommand),
+    /// A command of hub-backed gateway credentials (staff only in shop tenant).
+    Auth(AuthCommand),
 }
 
 macro_rules! command_kinds {
@@ -207,6 +246,8 @@ macro_rules! command_kinds {
             match self {
                 Self::Tooling(command) => command.kind(),
                 Self::Job(command) => command.kind(),
+                Self::Order(command) => command.kind(),
+                Self::Auth(command) => command.kind(),
                 $($variant => $name,)+
             }
         }
@@ -218,6 +259,8 @@ macro_rules! command_kinds {
                 $($name)|+
             ) || crate::tooling::COMMAND_KINDS.contains(&name)
                 || crate::job::COMMAND_KINDS.contains(&name)
+                || crate::order::COMMAND_KINDS.contains(&name)
+                || crate::auth::COMMAND_KINDS.contains(&name)
         }
 
         #[cfg(test)]
@@ -322,6 +365,8 @@ impl Command {
         Self::CheckDfm { .. } => "check_dfm",
         Self::ProposeOptions { .. } => "propose_options",
         Self::RequestQuote { .. } => "request_quote",
+        Self::PreflightPart { .. } => "preflight_part",
+        Self::SubmitQuote { .. } => "submit_quote",
         Self::GetQuote { .. } => "get_quote",
         Self::CompareQuotes { .. } => "compare_quotes",
         Self::GetCapabilities => "get_capabilities",
@@ -337,6 +382,7 @@ impl Command {
             self,
             Self::CheckDfm { .. }
                 | Self::RequestQuote { .. }
+                | Self::SubmitQuote { .. }
                 | Self::Product(
                     ProductCommand::Gate(GateCommand::Pass { .. })
                         | ProductCommand::Verify(VerificationCommand::RunChecks { .. })
@@ -348,6 +394,7 @@ impl Command {
         matches!(
             self,
             Self::SummarizeGeometry { .. }
+                | Self::PreflightPart { .. }
                 | Self::GetQuote { .. }
                 | Self::CompareQuotes { .. }
                 | Self::GetCapabilities
@@ -398,7 +445,8 @@ impl Command {
                                 | SourcingCommand::RollUp { .. }
                         )
                 )
-        )
+        ) || matches!(self, Self::Order(command) if command.is_read_only())
+            || matches!(self, Self::Auth(command) if command.is_read_only())
     }
 
     fn reads_shop(&self) -> bool {
@@ -406,6 +454,7 @@ impl Command {
             || matches!(
                 self,
                 Self::ProposeOptions { .. }
+                    | Self::PreflightPart { .. }
                     | Self::GetQuote { .. }
                     | Self::CompareQuotes { .. }
                     | Self::GetCapabilities
@@ -414,6 +463,7 @@ impl Command {
             )
             || matches!(self, Self::Product(command) if command.reads_quotes())
             || matches!(self, Self::Job(command) if command.reads_shop())
+            || matches!(self, Self::Order(command) if command.reads_shop())
     }
 }
 
@@ -448,6 +498,7 @@ mod tests {
             .iter()
             .chain(crate::tooling::COMMAND_KINDS)
             .chain(crate::job::COMMAND_KINDS)
+            .chain(crate::order::COMMAND_KINDS)
         {
             assert!(Command::is_known_kind(kind));
             assert!(seen.insert(kind), "duplicate command kind {kind}");
@@ -778,6 +829,11 @@ impl Hub {
         self.shop.as_ref()
     }
 
+    /// Current clock timestamp in milliseconds since Unix epoch.
+    pub fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
     /// Runs one command, returning underlying storage/corruption errors to
     /// callers (such as gateways) that need to map them to server errors.
     pub fn try_execute(&self, context: &Context, command: Command) -> Result<ToolResult> {
@@ -992,6 +1048,7 @@ impl Hub {
                 };
                 self.job_export(context, cam, result, via_gateway)
             }
+            Command::Order(command) => self.run_order_command(context, command, via_gateway),
             command => self.run_planned(context, command, via_gateway),
         }
     }
@@ -1079,6 +1136,7 @@ impl Hub {
                 let current = self.loaded(&mut cached, shop)?;
                 current.price_book != shop_snapshot.price_book
                     || current.machine_profiles != shop_snapshot.machine_profiles
+                    || current.orders.shop_queue != shop_snapshot.orders.shop_queue
             };
             if shop_changed {
                 continue;
@@ -1617,14 +1675,70 @@ impl Hub {
             Command::ProposeOptions { revision } => {
                 self.plan_options(context, state, shop, revision)?
             }
-            Command::RequestQuote { revision, quantity } => {
-                self.plan_quote(context, state, shop, revision, quantity, now_ms)?
-            }
+            Command::RequestQuote {
+                revision,
+                quantity,
+                service_tier,
+            } => self.plan_quote(
+                context,
+                state,
+                shop,
+                revision,
+                quantity,
+                service_tier,
+                now_ms,
+            )?,
+            Command::PreflightPart {
+                bytes,
+                media_type,
+                material,
+                quantity,
+                declared_unit,
+            } => self.plan_preflight_part(
+                shop,
+                bytes,
+                media_type,
+                material,
+                quantity,
+                declared_unit,
+                now_ms,
+            )?,
+            Command::SubmitQuote {
+                part,
+                name,
+                bytes,
+                media_type,
+                file_name,
+                material,
+                quantity,
+                declared_unit,
+                service_tier,
+            } => self.plan_submit_quote(
+                context,
+                state,
+                shop,
+                part,
+                name,
+                bytes,
+                media_type,
+                file_name,
+                material,
+                quantity,
+                declared_unit,
+                service_tier,
+                now_ms,
+            )?,
             Command::GetQuote { quote } => self.plan_get_quote(state, shop, &quote, now_ms)?,
             Command::CompareQuotes { a, b } => {
                 self.plan_compare_quotes(state, shop, &a, &b, now_ms)?
             }
             Command::GetCapabilities => self.plan_capabilities(shop)?,
+            Command::Order(command) => {
+                self.plan_order(context, state, shop, command, now_ms, via_gateway)?
+            }
+            Command::Auth(command) => {
+                self.plan_auth(context, state, command, now_ms, via_gateway)?
+            }
             Command::Job(command) => {
                 if context.role != Role::Staff {
                     return Ok(Plan::new(job_commands::staff_only()));

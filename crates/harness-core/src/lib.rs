@@ -30,6 +30,7 @@
 
 pub mod artifact;
 pub mod assembly;
+pub mod auth;
 pub mod autonomy;
 pub mod build;
 pub mod canonical;
@@ -46,6 +47,7 @@ pub mod intake;
 pub mod job;
 pub mod ledger;
 pub mod lots;
+pub mod order;
 pub mod product;
 pub mod requirement;
 pub mod research;
@@ -68,6 +70,7 @@ pub use ids::{
     ProductId, RunId, SerialId, SetupId, StepId, StockId, StudyId, TenantId, ToolAssemblyId,
 };
 pub use ledger::LedgerCommand;
+pub use order::OrderCommand;
 pub use product::ProductCommand;
 pub use research::ResearchCommand;
 pub use result::ToolResult;

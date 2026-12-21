@@ -3,7 +3,11 @@ use std::sync::OnceLock;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use harness_core::hub::refusal as hub_refusal;
+use harness_core::order::{
+    DeliveryDetails, EvidenceLevel, HandoffContent, OrderCommand, OrderStatus,
+};
 use harness_core::requirement::{RequirementContent, Source};
+use harness_core::shop::ServiceTier;
 use harness_core::{
     ActorId, Command, Context, Digest, Error, Hub, PartId, Role, TenantId, ToolResult,
 };
@@ -44,6 +48,10 @@ impl Identity {
         &self.tenant
     }
 
+    pub fn actor(&self) -> &ActorId {
+        &self.actor
+    }
+
     pub fn role(&self) -> Role {
         self.role
     }
@@ -71,8 +79,60 @@ pub fn tools() -> Value {
     tools_for(Role::Customer)
 }
 
-/// The tools a role may use, in registry order. Nothing else is listed.
-pub fn tools_for(role: Role) -> Value {
+fn tool_annotations(tool: &Tool) -> Value {
+    let read_only = matches!(tool.action, ToolAction::Read(_))
+        || matches!(
+            tool.name,
+            "capabilities.get"
+                | "part.preflight"
+                | "geometry.summary"
+                | "quote.get"
+                | "quote.compare"
+                | "mandate.get"
+                | "order.get"
+                | "order.list"
+                | "handoff.list"
+                | "autonomy.show"
+                | "product.bom"
+                | "product.where_used"
+                | "product.impact"
+                | "product.export"
+                | "offer.show"
+                | "offer.list"
+                | "cost.roll_up"
+                | "build.as_built"
+                | "build.draft_procedure"
+                | "build.where_lot"
+                | "verification.matrix"
+                | "assumption.list"
+                | "design.show"
+                | "assembly.show"
+                | "study.show"
+                | "gate.check"
+                | "gate.show"
+        );
+    let idempotent = read_only
+        || matches!(
+            tool.name,
+            "file.attach"
+                | "order.intent"
+                | "order.confirm"
+                | "order.cancel"
+                | "handoff.request"
+                | "dfm.check"
+                | "requirements.check"
+                | "option.propose"
+        );
+    let destructive = matches!(tool.name, "order.cancel");
+    json!({
+        "readOnlyHint": read_only,
+        "idempotentHint": idempotent,
+        "destructiveHint": destructive,
+        "openWorldHint": false,
+    })
+}
+
+fn build_tools_json(role: Role) -> Value {
     Value::Array(
         visible(role)
             .map(|tool| {
@@ -80,10 +140,25 @@ pub fn tools_for(role: Role) -> Value {
                     "name": tool.name,
                     "description": tool.description,
                     "inputSchema": tool.schema,
+                    "annotations": tool_annotations(tool),
                 })
             })
             .collect(),
     )
+}
+
+/// The tools a role may use, in registry order, pre-cached for zero-rebuild reads.
+pub fn tools_for(role: Role) -> Value {
+    static CUSTOMER_TOOLS: OnceLock<Value> = OnceLock::new();
+    static STAFF_TOOLS: OnceLock<Value> = OnceLock::new();
+    match role {
+        Role::Customer => CUSTOMER_TOOLS
+            .get_or_init(|| build_tools_json(Role::Customer))
+            .clone(),
+        Role::Staff => STAFF_TOOLS
+            .get_or_init(|| build_tools_json(Role::Staff))
+            .clone(),
+    }
 }
 
 /// Every tool in the registry as (tool name, hub command name, staff only).
@@ -876,14 +951,117 @@ fn registry() -> &'static [Tool] {
                 },
             ),
             tool(
+                "part.preflight",
+                "preflight_part",
+                "Zero-commit in-memory CAD preflight: inspect STEP geometry, run DFM with 3D remediation (holes + thin walls/floors), and preview NZD prices and live queue-aware lead times for standard and expedite tiers without writing events.",
+                &[
+                    (
+                        "bytes_base64",
+                        json!({"type": "string", "contentEncoding": "base64"}),
+                        true,
+                    ),
+                    ("media_type", text(), false),
+                    ("material", text(), true),
+                    ("quantity", count(), true),
+                    ("unit", text(), false),
+                ],
+                |a, _| {
+                    let declared_unit = a
+                        .maybe_text("unit")?
+                        .map(|u| serde_json::from_value(Value::String(u.to_owned())))
+                        .transpose()
+                        .map_err(invalid)?;
+                    let quantity = a
+                        .quantity()?
+                        .ok_or_else(|| invalid("quantity is required"))?;
+                    Ok(Command::PreflightPart {
+                        bytes: a.bytes("bytes_base64")?,
+                        media_type: a.maybe_text("media_type")?.unwrap_or("model/step").to_owned(),
+                        material: a.text("material")?.to_owned(),
+                        quantity,
+                        declared_unit,
+                    })
+                },
+            ),
+            tool(
+                "quote.submit",
+                "submit_quote",
+                "Single-commit atomic CAD submission: creates the part (if new), attaches STEP geometry, records revision + inspection + DFM evidence, and issues a binding NZD quote with live lead time in one transaction. Writes nothing if blocked.",
+                &[
+                    ("part", name(), true),
+                    ("name", text(), false),
+                    (
+                        "bytes_base64",
+                        json!({"type": "string", "contentEncoding": "base64"}),
+                        true,
+                    ),
+                    ("media_type", text(), false),
+                    ("file_name", text(), false),
+                    ("material", text(), true),
+                    ("quantity", count(), true),
+                    ("unit", text(), false),
+                    (
+                        "service_tier",
+                        json!({"type": "string", "enum": ["standard", "expedite"]}),
+                        false,
+                    ),
+                ],
+                |a, _| {
+                    let declared_unit = a
+                        .maybe_text("unit")?
+                        .map(|u| serde_json::from_value(Value::String(u.to_owned())))
+                        .transpose()
+                        .map_err(invalid)?;
+                    let service_tier = a
+                        .maybe_text("service_tier")?
+                        .map(|t| match t {
+                            "standard" => Ok(ServiceTier::Standard),
+                            "expedite" => Ok(ServiceTier::Expedite),
+                            _ => Err(invalid("service_tier must be 'standard' or 'expedite'")),
+                        })
+                        .transpose()?;
+                    let quantity = a
+                        .quantity()?
+                        .ok_or_else(|| invalid("quantity is required"))?;
+                    Ok(Command::SubmitQuote {
+                        part: a.part()?,
+                        name: a.maybe_text("name")?.map(str::to_owned),
+                        bytes: a.bytes("bytes_base64")?,
+                        media_type: a.maybe_text("media_type")?.unwrap_or("model/step").to_owned(),
+                        file_name: a.maybe_text("file_name")?.map(str::to_owned),
+                        material: a.text("material")?.to_owned(),
+                        quantity,
+                        declared_unit,
+                        service_tier,
+                    })
+                },
+            ),
+            tool(
                 "quote.request",
                 "request_quote",
-                "Request a quote for a checked revision.",
-                &[("revision", digest(), true), ("quantity", count(), false)],
+                "Request a binding NZD price (ex GST and incl GST) and lead-time quote for a checked revision.",
+                &[
+                    ("revision", digest(), true),
+                    ("quantity", count(), false),
+                    (
+                        "service_tier",
+                        json!({"type": "string", "enum": ["standard", "expedite"]}),
+                        false,
+                    ),
+                ],
                 |a, _| {
+                    let service_tier = a
+                        .maybe_text("service_tier")?
+                        .map(|t| match t {
+                            "standard" => Ok(ServiceTier::Standard),
+                            "expedite" => Ok(ServiceTier::Expedite),
+                            _ => Err(invalid("service_tier must be 'standard' or 'expedite'")),
+                        })
+                        .transpose()?;
                     Ok(Command::RequestQuote {
                         revision: a.digest("revision")?,
                         quantity: a.quantity()?,
+                        service_tier,
                     })
                 },
             ),
@@ -896,7 +1074,7 @@ fn registry() -> &'static [Tool] {
             tool(
                 "quote.get",
                 "get_quote",
-                "Read a quote and its current validity status.",
+                "Read a quote, its lead time, and its current validity status.",
                 &[("quote", digest(), true)],
                 |a, _| {
                     Ok(Command::GetQuote {
@@ -914,6 +1092,186 @@ fn registry() -> &'static [Tool] {
                         a: a.digest("a")?,
                         b: a.digest("b")?,
                     })
+                },
+            ),
+            tool(
+                "mandate.get",
+                "order.mandate",
+                "Read the caller tenant's active autonomous spending mandate and ordering limits.",
+                &[],
+                |_, _| Ok(Command::Order(OrderCommand::GetMandate)),
+            ),
+            tool(
+                "order.intent",
+                "order.intent",
+                "Accept a valid quote as an idempotent ordering intent and check mandate coverage.",
+                &[
+                    ("quote", digest(), true),
+                    (
+                        "idempotency_key",
+                        json!({"type": "string", "minLength": 1, "maxLength": 128}),
+                        true,
+                    ),
+                    (
+                        "delivery",
+                        schema(&[
+                            ("recipient", text(), true),
+                            (
+                                "method",
+                                json!({"type": "string", "enum": ["courier", "pickup", "freight"]}),
+                                false,
+                            ),
+                            ("destination", text(), true),
+                            ("customer_reference", text(), false),
+                            ("notes", text(), false),
+                        ]),
+                        true,
+                    ),
+                    (
+                        "evidence_level",
+                        json!({
+                            "type": "string",
+                            "enum": ["finished_part_only", "inspection_report", "full_traceability"]
+                        }),
+                        false,
+                    ),
+                ],
+                |a, _| {
+                    let delivery: DeliveryDetails =
+                        serde_json::from_value(a.value("delivery")?.clone()).map_err(invalid)?;
+                    let evidence_level = a
+                        .maybe_text("evidence_level")?
+                        .map(EvidenceLevel::parse)
+                        .transpose()
+                        .map_err(invalid)?
+                        .unwrap_or_default();
+                    Ok(Command::Order(OrderCommand::RecordIntent {
+                        quote: a.digest("quote")?,
+                        idempotency_key: a.text("idempotency_key")?.to_owned(),
+                        delivery,
+                        evidence_level,
+                    }))
+                },
+            ),
+            tool(
+                "order.confirm",
+                "order.confirm",
+                "Confirm a recorded order intent (succeeds autonomously only when covered by an active spending mandate).",
+                &[("order", digest(), true)],
+                |a, _| {
+                    Ok(Command::Order(OrderCommand::Confirm {
+                        order: a.digest("order")?,
+                    }))
+                },
+            ),
+            tool(
+                "order.cancel",
+                "order.cancel",
+                "Cancel an order before production begins.",
+                &[("order", digest(), true), ("reason", text(), true)],
+                |a, _| {
+                    Ok(Command::Order(OrderCommand::Cancel {
+                        order: a.digest("order")?,
+                        reason: a.text("reason")?.to_owned(),
+                    }))
+                },
+            ),
+            tool(
+                "order.get",
+                "order.get",
+                "Read full order status, price, lead time, fulfillment milestones, shop hold notes and dispatch tracking.",
+                &[("order", digest(), true)],
+                |a, _| {
+                    Ok(Command::Order(OrderCommand::Get {
+                        order: a.digest("order")?,
+                    }))
+                },
+            ),
+            tool(
+                "order.list",
+                "order.list",
+                "List orders in the caller's tenant with optional part, status and updated_after_ms change cursor filters.",
+                &[
+                    ("part", name(), false),
+                    (
+                        "status",
+                        json!({
+                            "type": "string",
+                            "enum": [
+                                "intent_recorded", "confirmed", "scheduled",
+                                "in_production", "quality_check", "on_hold",
+                                "dispatched", "delivered", "cancelled"
+                            ]
+                        }),
+                        false,
+                    ),
+                    (
+                        "updated_after_ms",
+                        json!({"type": "integer", "minimum": 0}),
+                        false,
+                    ),
+                ],
+                |a, _| {
+                    let status = a
+                        .maybe_text("status")?
+                        .map(OrderStatus::parse)
+                        .transpose()
+                        .map_err(invalid)?;
+                    let updated_after_ms = a
+                        .0
+                        .get("updated_after_ms")
+                        .map(|v| {
+                            v.as_u64()
+                                .ok_or_else(|| invalid("updated_after_ms must be a non-negative integer"))
+                        })
+                        .transpose()?;
+                    Ok(Command::Order(OrderCommand::List {
+                        part: a.maybe_part()?,
+                        status,
+                        updated_after_ms,
+                    }))
+                },
+            ),
+            tool(
+                "handoff.request",
+                "handoff.request",
+                "Record a structured human handoff or approval escalation with linked part/revision/quote/order context.",
+                &[
+                    ("topic", text(), true),
+                    ("summary", text(), true),
+                    ("part", name(), false),
+                    ("revision", digest(), false),
+                    ("quote", digest(), false),
+                    ("order", digest(), false),
+                ],
+                |a, _| {
+                    let maybe_digest = |k: &str| -> ArgsResult<Option<Digest>> {
+                        a.maybe_text(k)?
+                            .map(Digest::parse)
+                            .transpose()
+                            .map_err(invalid)
+                    };
+                    Ok(Command::Order(OrderCommand::RequestHandoff {
+                        content: HandoffContent {
+                            topic: a.text("topic")?.to_owned(),
+                            summary: a.text("summary")?.to_owned(),
+                            part: a.maybe_part()?,
+                            revision: maybe_digest("revision")?,
+                            quote: maybe_digest("quote")?,
+                            order: maybe_digest("order")?,
+                        },
+                    }))
+                },
+            ),
+            tool(
+                "handoff.list",
+                "handoff.list",
+                "List recorded human handoff requests and their resolutions in the caller's tenant.",
+                &[("open_only", json!({"type": "boolean"}), false)],
+                |a, _| {
+                    Ok(Command::Order(OrderCommand::ListHandoffs {
+                        open_only: a.maybe_bool("open_only")?.unwrap_or(false),
+                    }))
                 },
             ),
         ];
