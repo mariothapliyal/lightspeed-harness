@@ -33,7 +33,12 @@ pub(super) struct RebuiltEdit {
     pub geometry: Vec<u8>,
 }
 
-type MatchedSubmission<'a> = (&'a Digest, &'a SubmissionRecord);
+#[derive(Clone, Copy)]
+struct MatchedSubmission<'a> {
+    id: &'a Digest,
+    record: &'a SubmissionRecord,
+    through_proposal: bool,
+}
 
 fn decimal(value: f64) -> Option<Decimal> {
     // `abs` turns -0.0 (which passes `>= 0.0`) into 0, which formats without
@@ -770,14 +775,16 @@ impl Hub {
                 design_source = json!({
                     "tree": tree_digest.as_str(),
                     "entry": manifest.entry,
-                    "submission": matched_submission.map(|(id, _)| id.as_str()),
-                    "parameters": matched_submission.map(|(_, rec)| &rec.content.parameters),
+                    "submission": matched_submission.map(|submission| submission.id.as_str()),
+                    "parameters": matched_submission
+                        .filter(|submission| !submission.through_proposal)
+                        .map(|submission| &submission.record.content.parameters),
                     "is_solidcraft_json": is_solidcraft,
                 });
             }
 
             body_names = extract_solidcraft_body_names(&design_json);
-            if let Some((_, record)) = matched_submission {
+            if let Some(MatchedSubmission { record, .. }) = matched_submission {
                 if body_names.is_empty() {
                     body_names = record.content.outputs.keys().cloned().collect();
                 }
@@ -812,7 +819,7 @@ impl Hub {
                     "thin_sections": report.primary.thin_sections,
                     "findings": report.primary.findings,
                 });
-            } else if let Some((_, record)) = matched_submission {
+            } else if let Some(MatchedSubmission { record, .. }) = matched_submission {
                 if let Some(measured) = record
                     .content
                     .outputs
@@ -1170,7 +1177,7 @@ impl Hub {
                 let name = built.keys().next().cloned().unwrap_or_default();
                 if rebuilt.is_some()
                     && matched_submission
-                        .and_then(|(_, record)| record.content.outputs.get(&name))
+                        .and_then(|submission| submission.record.content.outputs.get(&name))
                         .is_some_and(|output| output.part != part)
                 {
                     return Err(Error::invalid(
@@ -1184,7 +1191,7 @@ impl Hub {
             }
             None if rebuilt.is_some() => {
                 proposal_output.or_else(|| matched_submission
-                    .and_then(|(_, rec)| rec.content.outputs.iter()
+                    .and_then(|submission| submission.record.content.outputs.iter()
                         .find(|(_, out)| out.part == part).map(|(name, _)| name)))
                     .or_else(|| built.get_key_value(part.as_str()).map(|(name, _)| name))
                     .filter(|name| built.contains_key(*name))
@@ -1192,8 +1199,8 @@ impl Hub {
                     .ok_or_else(|| Error::invalid("design proposal", "the rebuild has multiple outputs and none can be identified as the part's body"))?
             }
             None => matched_submission
-                .and_then(|(_, rec)| {
-                    rec.content
+                .and_then(|submission| {
+                    submission.record.content
                         .outputs
                         .iter()
                         .find(|(name, out)| out.part == part && built.contains_key(*name))
@@ -1217,7 +1224,7 @@ impl Hub {
             let sibling_rev = (name != &primary_name)
                 .then(|| {
                     matched_submission
-                        .and_then(|(_, rec)| rec.content.outputs.get(name))
+                        .and_then(|submission| submission.record.content.outputs.get(name))
                         .and_then(|out| {
                             state
                                 .parts
@@ -1496,7 +1503,9 @@ fn find_submission_for_revision<'a>(
         }
         current = Some((parent_id, parent));
     }
+    let mut through_proposal = false;
     for candidate in candidate_revs {
+        through_proposal |= state.design_proposals.contains_key(candidate);
         let mut best: Option<(&Digest, &SubmissionRecord)> = None;
         for (sub_id, record) in &state.products.designs.submissions {
             if record
@@ -1513,8 +1522,12 @@ fn find_submission_for_revision<'a>(
                 }
             }
         }
-        if best.is_some() {
-            return best;
+        if let Some((id, record)) = best {
+            return Some(MatchedSubmission {
+                id,
+                record,
+                through_proposal,
+            });
         }
     }
     None
