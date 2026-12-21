@@ -169,14 +169,14 @@ private struct DesignWorkspace: View {
         }
     }
 
-    private func sendPrompt(_ goal: String, _ pinnedRevision: String, _ includeTarget: Bool, _ runner: DesignAgentRunner?) {
+    private func sendPrompt(_ draft: DesignAgentDraft, _ runner: DesignAgentRunner?) {
         run { session in
-            guard let draft = try await captureRequest(session: session, includeTarget: includeTarget),
-                  let pin = draft.pins.first(where: { $0.id == (pinnedRevision.isEmpty ? draft.preferred : pinnedRevision) }) else {
+            guard let captured = try await captureRequest(session: session, includeTarget: draft.includeTarget),
+                  let pin = captured.pins.first(where: { $0.id == (draft.revision.isEmpty ? captured.preferred : draft.revision) }) else {
                 throw HarnessError.message("The active design changed. Open or save the design and choose its revision again.")
             }
-            let target = pin.id == draft.preferred ? draft.target : nil
-            store.submitDesignAgent(.init(part: pin.part, revision: pin.id, goal: goal, target: target),
+            let target = pin.id == captured.preferred ? captured.target : nil
+            store.submitDesignAgent(.init(part: pin.part, revision: pin.id, goal: draft.goalText, target: target),
                                     worker: try bundledWorker(), runner: runner)
         }
     }

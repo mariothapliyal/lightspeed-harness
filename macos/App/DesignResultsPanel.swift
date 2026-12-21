@@ -8,7 +8,7 @@ struct DesignResultsPanel: View {
     let adopt: (DesignProposal) -> Void
     let decline: (DesignProposal) -> Void
     let agentPins: [DesignRequestDraft.Pin]
-    let sendPrompt: (String, String, Bool, DesignAgentRunner?) -> Void
+    let sendPrompt: (DesignAgentDraft, DesignAgentRunner?) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -97,18 +97,21 @@ struct DesignResultsPanel: View {
 private struct DesignAgentPromptBar: View {
     @EnvironmentObject private var store: WorkspaceStore
     @AppStorage(SettingsKey.designAgentCommand) private var command = ""
-    @State private var revision = ""
-    @State private var includeTarget = true
     let pins: [DesignRequestDraft.Pin]
     let actionsDisabled: Bool
-    let send: (String, String, Bool, DesignAgentRunner?) -> Void
+    let send: (DesignAgentDraft, DesignAgentRunner?) -> Void
 
     var body: some View {
+        let draft = store.designAgentDraft
+        let revisionAvailable = draft.revision.isEmpty || pins.contains { $0.id == draft.revision }
         VStack(alignment: .leading, spacing: 7) {
             if let pin = pins.first {
                 Text("Ask a design agent").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
-                if pins.count > 1 {
-                    Picker("Saved part", selection: $revision) {
+                if pins.count > 1 || !revisionAvailable {
+                    Picker("Saved part", selection: $store.designAgentDraft.revision) {
+                        if !revisionAvailable {
+                            Text("Previously selected revision is unavailable").tag(draft.revision)
+                        }
                         Text("Selected body, or \(pin.name)").tag("")
                         ForEach(pins) { pin in
                             Text("\(pin.name) · Rev \(pin.number)").tag(pin.id)
@@ -119,21 +122,21 @@ private struct DesignAgentPromptBar: View {
                     Text("\(pin.name) · Saved rev \(pin.number) · \(Format.short(pin.id))")
                         .font(Typeface.caption).foregroundStyle(Palette.secondary)
                 }
-                TextField("Describe what should change", text: $store.designAgentDraft, axis: .vertical)
+                TextField("Describe what should change", text: $store.designAgentDraft.goal, axis: .vertical)
                     .lineLimit(1...3).textFieldStyle(.plain).fieldStyle()
                     .accessibilityLabel("Design agent goal")
-                Toggle("Attach selection from saved geometry", isOn: $includeTarget)
+                Toggle("Attach selection from saved geometry", isOn: $store.designAgentDraft.includeTarget)
                     .font(Typeface.caption).controlSize(.small)
                 HStack(spacing: 8) {
-                    Button("Copy MCP prompt & setup") { send(goalText, revision, includeTarget, nil) }
+                    Button("Copy MCP prompt & setup") { send(draft, nil) }
                     if let runner = try? DesignAgentRunner(command) {
-                        Button("Run agent") { send(goalText, revision, includeTarget, runner) }
+                        Button("Run agent") { send(draft, runner) }
                             .buttonStyle(.borderedProminent)
                     }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(actionsDisabled || store.designAgentRunning || goalText.isEmpty)
+                .disabled(actionsDisabled || store.designAgentRunning || draft.goalText.isEmpty || !revisionAvailable)
             }
             if let status = store.designAgentStatus {
                 switch status {
@@ -157,10 +160,7 @@ private struct DesignAgentPromptBar: View {
             }
         }
         .padding(pins.isEmpty && store.designAgentStatus == nil ? 0 : 12)
-        .onChange(of: pins.map(\.id)) { _ in revision = "" }
     }
-
-    private var goalText: String { store.designAgentDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
 private struct DesignProposalCard: View {

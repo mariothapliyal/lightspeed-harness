@@ -170,13 +170,13 @@ struct HarnessSmokeTest {
     @MainActor static func designAgentDraftRules() {
         let store = WorkspaceStore()
         store.route = .design
-        let draft = "Thicken this wall to 2 mm"
+        let draft = DesignAgentDraft(goal: "Thicken this wall to 2 mm", revision: "chosen-revision", includeTarget: false)
         store.designAgentDraft = draft
         store.toggleDesignFullScreen()
         precondition(store.designFullScreen && store.designAgentDraft == draft)
         store.toggleDesignFullScreen()
         precondition(!store.designFullScreen && store.designAgentDraft == draft,
-                     "Leaving Design Full Screen must restore the unsent prompt")
+                     "Leaving Design Full Screen must restore the unsent prompt, part and selection choice")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.

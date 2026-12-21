@@ -145,7 +145,7 @@ final class WorkspaceStore: ObservableObject {
     private var designCursor = 0
     private var designLogInode: UInt64?
     @Published private(set) var designSyncError: String?
-    @Published var designAgentDraft = ""
+    @Published var designAgentDraft = DesignAgentDraft()
     @Published private var designAgentRunStatus: DesignAgentStatus?
     @Published private var designAgentRun: UUID?
     private var designAgentCancel: ProcessCancelToken?
@@ -363,7 +363,7 @@ final class WorkspaceStore: ObservableObject {
             designAgentRun = nil
             designAgentCancel = nil
             designAgentRunStatus = nil
-            designAgentDraft = ""
+            designAgentDraft = DesignAgentDraft()
             designEditor.reset()
             stopDesignWatch()
         }

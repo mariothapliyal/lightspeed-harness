@@ -379,6 +379,14 @@ struct DesignAgentRunner: Sendable {
     }
 }
 
+struct DesignAgentDraft: Equatable {
+    var goal = ""
+    var revision = ""
+    var includeTarget = true
+
+    var goalText: String { goal.trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
 struct DesignAgentPrompt: Sendable {
     let part: String
     let revision: String
