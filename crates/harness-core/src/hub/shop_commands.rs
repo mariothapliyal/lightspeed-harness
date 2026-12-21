@@ -463,7 +463,8 @@ impl Hub {
             return Ok(inspection_required());
         };
         let has_requirements = state.requirements_of(&content.part).next().is_some();
-        if has_requirements {
+        let has_req_check = state.latest_check(&revision, REQUIREMENTS_CHECK).is_some();
+        if has_requirements || has_req_check {
             let current_requirements = state
                 .latest_check(&revision, REQUIREMENTS_CHECK)
                 .filter(|evidence| evidence.passed)
