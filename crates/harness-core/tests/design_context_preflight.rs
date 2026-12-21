@@ -1332,6 +1332,120 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
 }
 
 #[test]
+fn part_feed_reports_assumptions_linked_to_an_ancestor_without_the_part() {
+    let (_root, hub, _) = setup_hub();
+    let revision = proposal_base(&hub);
+    let other = body_revision(
+        &ok(submit_solidcraft(
+            &hub,
+            "mario",
+            "other",
+            "other_body",
+            [40.0, 20.0, 5.0],
+            None,
+        )),
+        "other_body",
+    );
+    let assembly = ProductId::parse("assembly").unwrap();
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Create {
+            product: assembly.clone(),
+            name: "Assembly".into(),
+        },
+    ));
+    let revise = |parent, part_revision| {
+        digest(
+            &ok(product(
+                &hub,
+                "mario",
+                ProductCommand::Revise {
+                    product: assembly.clone(),
+                    parent,
+                    change: None,
+                    lines: serde_json::from_value(json!([{
+                        "designator": "P1", "item": {"part_revision": part_revision},
+                        "quantity": {"value": 1, "unit": "each"}, "route": "make"
+                    }]))
+                    .unwrap(),
+                },
+            )),
+            "product_revision",
+        )
+    };
+    let ancestor = revise(None, other);
+    revise(Some(ancestor.clone()), revision.clone());
+    let assumption = digest(
+        &ok(product(
+            &hub,
+            "mario",
+            ProductCommand::Verify(VerificationCommand::RecordAssumption {
+                content: AssumptionContent {
+                    product: assembly,
+                    question: "Does the assembly fit?".into(),
+                    assumed: "Yes".into(),
+                },
+                revisions: vec![],
+            }),
+        )),
+        "assumption",
+    );
+    let part = PartId::parse("plate").unwrap();
+    let read = |after_seq| {
+        ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Changes {
+                part: Some(part.clone()),
+                after_seq,
+            },
+        ))
+    };
+    let context = || {
+        ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Context {
+                part: part.clone(),
+                revision: Some(revision.clone()),
+            },
+        ))
+    };
+    let before = seq(&hub);
+    assert_eq!(context().metadata["outstanding_requests"], json!([]));
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Verify(VerificationCommand::RestOn {
+            assumption: assumption.clone(),
+            revision: ancestor.clone(),
+        }),
+    ));
+    assert_eq!(
+        context().metadata["outstanding_requests"][0]["assumption"],
+        assumption.as_str()
+    );
+    let page = read(before);
+    let changes = page.metadata["changes"].as_array().unwrap();
+    assert_eq!(
+        changes.len(),
+        1,
+        "expected the inherited request, got {changes:?}"
+    );
+    assert_eq!(changes[0]["seq"], seq(&hub));
+    assert_eq!(changes[0]["kind"], "design_request");
+    assert_eq!(
+        changes[0]["event"]["record"]["record"]["revision"],
+        ancestor.as_str()
+    );
+    assert_eq!(
+        read(page.metadata["next_seq"].as_u64().unwrap()).metadata["changes"],
+        json!([])
+    );
+}
+
+#[test]
 fn design_context_includes_nested_and_inherited_product_assumptions() {
     let (_root, hub, _calls) = setup_hub();
     let staff = actor("mario");

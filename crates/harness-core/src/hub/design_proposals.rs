@@ -382,10 +382,14 @@ fn design_change(
         EventKind::Product {
             record:
                 ProductEvent::Verification {
-                    record: VerificationEvent::AssumptionRestedOn { revision, .. },
+                    record:
+                        VerificationEvent::AssumptionRestedOn {
+                            assumption,
+                            revision,
+                        },
                 },
         } => part
-            .is_none_or(|part| product_revisions_use_part(state, std::iter::once(revision), part))
+            .is_none_or(|part| assumption_affects_part(state, assumption, Some(revision), part))
             .then_some("design_request"),
         EventKind::Product {
             record: ProductEvent::Verification { record },
@@ -399,15 +403,8 @@ fn design_change(
                 }
                 _ => return None,
             };
-            part.is_none_or(|part| {
-                state
-                    .products
-                    .verification
-                    .assumptions
-                    .get(assumption)
-                    .is_some_and(|record| product_revisions_use_part(state, &record.rests, part))
-            })
-            .then_some(kind)
+            part.is_none_or(|part| assumption_affects_part(state, assumption, None, part))
+                .then_some(kind)
         }
         _ => None,
     }
@@ -434,12 +431,41 @@ fn handoff_for_part(state: &TenantState, content: &HandoffContent, part: &PartId
             .is_some_and(|order| &order.content.part == part)
 }
 
-fn product_revisions_use_part<'a>(
+fn assumption_affects_part(
     state: &TenantState,
-    roots: impl IntoIterator<Item = &'a Digest>,
+    assumption: &Digest,
+    linked_revision: Option<&Digest>,
     part: &PartId,
 ) -> bool {
-    let mut pending: Vec<_> = roots.into_iter().collect();
+    let Some(record) = state.products.verification.assumptions.get(assumption) else {
+        return false;
+    };
+    let Some(product) = state.products.products.get(&record.content.product) else {
+        return false;
+    };
+    let mut affected: BTreeSet<_> = match linked_revision {
+        Some(revision) => BTreeSet::from([revision]),
+        None => record.rests.iter().collect(),
+    };
+    for id in &product.revisions {
+        if state
+            .products
+            .revisions
+            .get(id)
+            .and_then(|rev| rev.parent.as_ref())
+            .is_some_and(|parent| affected.contains(parent))
+        {
+            affected.insert(id);
+        }
+        if affected.contains(id) && product_revision_uses_part(state, id, part) {
+            return true;
+        }
+    }
+    false
+}
+
+fn product_revision_uses_part(state: &TenantState, root: &Digest, part: &PartId) -> bool {
+    let mut pending = vec![root];
     let mut visited = BTreeSet::new();
     while let Some(id) = pending.pop() {
         if !visited.insert(id) {
@@ -494,6 +520,13 @@ mod tests {
             "designator": "P1", "item": {"part_revision": revision},
             "quantity": {"value": 1, "unit": "each"}, "route": "make"
         });
+        state.products.products.insert(
+            crate::ids::ProductId::parse("assembly").unwrap(),
+            crate::product::Product {
+                name: "Assembly".to_owned(),
+                revisions: vec![including.clone(), excluding.clone()],
+            },
+        );
         for (id, parent, lines) in [
             (&including, None, vec![line]),
             (&excluding, Some(&including), vec![]),
