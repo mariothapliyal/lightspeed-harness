@@ -1061,7 +1061,6 @@ impl Hub {
                 name
             }
             None if built.len() == 1 => built.keys().next().cloned().unwrap_or_default(),
-            None if built.contains_key(part.as_str()) => part.as_str().to_owned(),
             None => matched_submission
                 .and_then(|(_, rec)| {
                     rec.content
@@ -1069,6 +1068,11 @@ impl Hub {
                         .iter()
                         .find(|(name, out)| out.part == part && built.contains_key(*name))
                         .map(|(name, _)| name.clone())
+                })
+                .or_else(|| {
+                    built
+                        .contains_key(part.as_str())
+                        .then(|| part.as_str().to_owned())
                 })
                 .or_else(|| built.keys().next().cloned())
                 .unwrap_or_default(),
