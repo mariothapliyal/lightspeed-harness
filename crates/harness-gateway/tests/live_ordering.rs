@@ -2317,22 +2317,22 @@ fn expired_trial_identities_are_pruned_without_shop_events() {
         audit,
         json!([
             {
-                "action": "issued", "at_ms": START_MS, "token_id": expired.token_id,
+                "action": "issued", "status": "committed", "at_ms": START_MS, "token_id": expired.token_id,
                 "tenant": expired.tenant, "actor": "trial-registrar",
                 "reason": "Proprietary trial self-registration"
             },
             {
-                "action": "issued", "at_ms": START_MS + ttl, "token_id": revoked.token_id,
+                "action": "issued", "status": "committed", "at_ms": START_MS + ttl, "token_id": revoked.token_id,
                 "tenant": revoked.tenant, "actor": "trial-registrar",
                 "reason": "Proprietary trial self-registration"
             },
             {
-                "action": "issued", "at_ms": START_MS + ttl, "token_id": live.token_id,
+                "action": "issued", "status": "committed", "at_ms": START_MS + ttl, "token_id": live.token_id,
                 "tenant": live.tenant, "actor": "trial-registrar",
                 "reason": "Proprietary trial self-registration"
             },
             {
-                "action": "revoked", "at_ms": START_MS + ttl, "token_id": revoked.token_id,
+                "action": "revoked", "status": "committed", "at_ms": START_MS + ttl, "token_id": revoked.token_id,
                 "tenant": revoked.tenant, "actor": "mario", "reason": "early revocation"
             }
         ])
