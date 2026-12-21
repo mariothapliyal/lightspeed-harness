@@ -1,7 +1,10 @@
 //! An append-only, hash-chained log per tenant.
 //!
 //! Each event names the digest of the one before it, so removing, reordering
-//! or editing an entry is detected when the log is read.
+//! or editing an entry is detected when the log is read. Each entry's digest
+//! is checked against its JSON as stored (see [`line`]).
+
+mod line;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -11,7 +14,6 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::canonical;
 use crate::error::{Error, Result};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId, RunId, StepId, TenantId};
@@ -24,6 +26,8 @@ use crate::research::ResearchEvent;
 use crate::revision::RevisionContent;
 use crate::shop::QuoteContent;
 use crate::tooling::ToolingEvent;
+
+pub use line::EVENT_FORMAT;
 
 /// Default maximum size of a single JSONL event line (256 KiB).
 pub const MAX_EVENT_LINE_BYTES: usize = 256 * 1024;
@@ -155,7 +159,8 @@ pub struct EventBody {
 pub struct Event {
     #[serde(flatten)]
     pub body: EventBody,
-    /// Digest of the canonical bytes of `body`.
+    /// Digest of the canonical JSON of the stored entry without its digest.
+    /// For an entry written in the current format, that is the digest of `body`.
     pub digest: Digest,
 }
 
@@ -163,6 +168,29 @@ pub struct Event {
 struct Head {
     seq: u64,
     digest: Digest,
+}
+
+/// Reads one line of the log, with its line break, as entry `seq` of
+/// `tenant` following `prev`. The error says what is wrong with it.
+fn parse_entry(
+    buf: &[u8],
+    seq: u64,
+    tenant: &TenantId,
+    prev: &Digest,
+) -> std::result::Result<Event, String> {
+    let text = std::str::from_utf8(buf).map_err(|error| error.to_string())?;
+    let text = text.trim_end_matches('\n').trim_end_matches('\r');
+    let event = line::decode(text.as_bytes())?;
+    if event.body.seq != seq {
+        return Err(format!("entry is numbered {}", event.body.seq));
+    }
+    if &event.body.tenant != tenant {
+        return Err(format!("entry belongs to tenant {}", event.body.tenant));
+    }
+    if &event.body.prev != prev {
+        return Err("entry does not follow the one before it".into());
+    }
+    Ok(event)
 }
 
 /// A tenant's cross-process write lock, released when dropped.
@@ -507,21 +535,10 @@ impl FsEventLog {
             if !buf.ends_with(b"\n") {
                 return Ok(None);
             }
-            let Ok(text) = std::str::from_utf8(&buf) else {
-                return Ok(None);
-            };
-            let line = text.trim_end_matches('\n').trim_end_matches('\r');
-            let Ok(event) = serde_json::from_str::<Event>(line) else {
-                return Ok(None);
-            };
             let expected_seq = known_seq + events.len() as u64 + 1;
-            if event.body.seq != expected_seq
-                || &event.body.tenant != tenant
-                || event.body.prev != prev
-                || canonical::digest(&event.body)? != event.digest
-            {
+            let Ok(event) = parse_entry(&buf, expected_seq, tenant, &prev) else {
                 return Ok(None);
-            }
+            };
             prev = event.digest.clone();
             events.push(event);
         }
@@ -584,25 +601,7 @@ impl FsEventLog {
             if !buf.ends_with(b"\n") {
                 return Err(damaged("the last entry is not complete".into()));
             }
-            let text = std::str::from_utf8(&buf).map_err(|error| damaged(error.to_string()))?;
-            let line = text.trim_end_matches('\n').trim_end_matches('\r');
-            let event: Event =
-                serde_json::from_str(line).map_err(|error| damaged(error.to_string()))?;
-            if event.body.seq != seq {
-                return Err(damaged(format!("entry is numbered {}", event.body.seq)));
-            }
-            if &event.body.tenant != tenant {
-                return Err(damaged(format!(
-                    "entry belongs to tenant {}",
-                    event.body.tenant
-                )));
-            }
-            if event.body.prev != prev {
-                return Err(damaged("entry does not follow the one before it".into()));
-            }
-            if canonical::digest(&event.body)? != event.digest {
-                return Err(damaged("entry content does not match its digest".into()));
-            }
+            let event = parse_entry(&buf, seq, tenant, &prev).map_err(damaged)?;
             prev = event.digest.clone();
             events.push(event);
         }
@@ -708,11 +707,8 @@ impl FsEventLog {
                 prev: head.digest,
                 run: run.cloned(),
             };
-            let event = Event {
-                digest: canonical::digest(&body)?,
-                body,
-            };
-            let mut line = serde_json::to_vec(&event)?;
+            let (digest, mut line) = line::encode(&body)?;
+            let event = Event { digest, body };
             line.push(b'\n');
             if line.len() > self.max_line_bytes {
                 return Err(Error::invalid(
@@ -843,6 +839,58 @@ mod tests {
             .map(str::to_owned)
             .collect();
         fs::write(&path, change(lines).join("\n") + "\n").unwrap();
+    }
+
+    /// An older writer's types had a field today's do not. Its entries hold
+    /// the field and a digest over it; they must still read, and the log
+    /// must still take new entries after them.
+    #[test]
+    fn an_entry_with_a_field_todays_type_does_not_have_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let mut last: serde_json::Value = serde_json::from_str(
+            fs::read_to_string(log.path(&tenant()))
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+        )
+        .unwrap();
+        let object = last.as_object_mut().unwrap();
+        object.remove("digest");
+        object["kind"]
+            .as_object_mut()
+            .unwrap()
+            .insert("finish".into(), "anodised".into());
+        let digest = crate::canonical::digest(&last).unwrap();
+        last["digest"] = digest.as_str().into();
+        rewrite(&log, |mut lines| {
+            lines[2] = last.to_string();
+            lines
+        });
+        fs::write(
+            log.head_path(&tenant()),
+            serde_json::to_vec(&Head {
+                seq: 3,
+                digest: digest.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let fresh = FsEventLog::new(dir.path());
+        let events = fresh.read(&tenant()).unwrap();
+        assert_eq!(events[2].digest, digest);
+        assert_eq!(events[2].body.kind, part_created("c"));
+        let actor = ActorId::parse("mario").unwrap();
+        let fourth = fresh
+            .append(&tenant(), &actor, 9, part_created("d"))
+            .unwrap();
+        assert_eq!(fourth.body.prev, digest);
+        assert_eq!(
+            FsEventLog::new(dir.path()).read(&tenant()).unwrap().len(),
+            4
+        );
     }
 
     #[test]
