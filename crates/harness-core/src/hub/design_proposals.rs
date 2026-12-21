@@ -1,0 +1,485 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{json, Map, Value};
+
+use super::design_commands::ShopRef;
+use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
+use crate::canonical;
+use crate::design::{PreflightInput, ProposalContent, ProposalInput, SourceTree};
+use crate::error::{Error, Result};
+use crate::event::EventKind;
+use crate::ids::{Digest, PartId};
+use crate::order::{HandoffContent, OrderEvent};
+use crate::product::{Item, ProductEvent};
+use crate::result::ToolResult;
+use crate::revision::RevisionContent;
+use crate::state::{statement, TenantState};
+use crate::verification::VerificationEvent;
+
+const PAGE_SIZE: usize = 100;
+
+fn stale(part: &PartId, base: &Digest, current: Option<&Digest>) -> Plan {
+    let label = current.map_or_else(|| "none".to_owned(), ToString::to_string);
+    Plan::new(
+        ToolResult::refusal(
+            format!("Refused: stale base revision for part {part}: expected {base}, current revision is {label}."),
+            "Open the current revision and reconcile the proposed edits. Nothing was changed.",
+        )
+        .meta("committed", false)
+        .meta("stale", true)
+        .meta("part", part.as_str())
+        .meta("base_revision", base.as_str())
+        .meta("current_revision", json!(current)),
+    )
+}
+
+fn quote_delta(base: &Map<String, Value>, proposed: &Value) -> Map<String, Value> {
+    base.iter()
+        .filter_map(|(tier, estimate)| {
+            let before = &estimate["price"]["total"];
+            let after = &proposed[tier]["price"]["total"];
+            let difference = |key: &str| after[key].as_i64()?.checked_sub(before[key].as_i64()?);
+            Some((
+                tier.clone(),
+                json!({
+                    "currency": "NZD",
+                    "ex_gst_cents": difference("ex_gst_cents")?,
+                    "incl_gst_cents": difference("incl_gst_cents")?,
+                }),
+            ))
+        })
+        .collect()
+}
+
+impl Hub {
+    pub(super) fn plan_design_propose(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        input: ProposalInput,
+        now_ms: u64,
+    ) -> Result<Plan> {
+        let ProposalInput {
+            part,
+            source,
+            base,
+            rationale,
+            predictions,
+        } = input;
+        let current = state
+            .parts
+            .get(&part)
+            .and_then(|part| part.revisions.last());
+        if current != Some(&base) {
+            return Ok(stale(&part, &base, current));
+        }
+        statement("proposal rationale", &rationale)?;
+        let base_revision = state
+            .revisions
+            .get(&base)
+            .ok_or_else(|| Error::not_found("base revision", &base))?;
+        let mut rebuilt = None;
+        let check = self.plan_design_preflight(
+            state,
+            shop,
+            PreflightInput {
+                files: source.files,
+                entry: source.entry,
+                base: base.clone(),
+                parameters: BTreeMap::new(),
+                output: None,
+                material: None,
+                quantity: None,
+                predictions: predictions.clone(),
+            },
+            now_ms,
+            Some(&mut rebuilt),
+        )?;
+        let Some(rebuilt) = rebuilt else {
+            return Ok(check);
+        };
+        let mut checked = check.result;
+        let outputs = checked
+            .metadata
+            .get("outputs")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                Error::invalid("design proposal", "the hub did not report rebuilt outputs")
+            })?;
+        let valid = outputs.values().all(|body| body["geometry_valid"] == true);
+        let predictions_verified = outputs.values().all(|body| {
+            body["prediction_findings"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        });
+        if !valid || !predictions_verified {
+            let mut refusal = ToolResult::refusal(
+                if !valid {
+                    "Refused: the proposed design has invalid or unmeasured geometry."
+                } else {
+                    "Refused: proposed design predictions disagree with the hub's measurements or could not be verified."
+                },
+                "Review the hub findings and correct the design or predictions. Nothing was changed.",
+            );
+            refusal.findings = checked.findings;
+            refusal.metadata = checked.metadata;
+            return Ok(Plan::new(
+                refusal.meta("predictions_verified", predictions_verified),
+            ));
+        }
+
+        let mut base_estimates = Map::new();
+        if let (Some((shop_tenant, shop_state)), Some(geometry)) =
+            (shop, base_revision.artifacts.get("geometry"))
+        {
+            let bytes = self.stored_report(context, state, geometry)?;
+            let info = state
+                .artifacts
+                .get(geometry)
+                .ok_or_else(|| Error::not_found("base geometry", geometry))?;
+            let outcome = self.preflight_step_geometry(
+                shop_tenant,
+                shop_state,
+                &bytes,
+                &info.media_type,
+                base_revision.material.as_deref(),
+                base_revision.quantity.unwrap_or(1),
+                base_revision.units.get("geometry").copied(),
+                now_ms,
+            )?;
+            base_estimates = outcome.estimates;
+        }
+        let primary = outputs
+            .get(&rebuilt.primary)
+            .ok_or_else(|| Error::not_found("rebuilt design output", &rebuilt.primary))?;
+        let delta = quote_delta(&base_estimates, &primary["estimates"]);
+        checked = checked
+            .meta("quote_delta", json!(delta))
+            .meta("base_estimates", json!(base_estimates))
+            .meta("predictions_verified", true);
+        if delta.is_empty() {
+            checked.findings.push(
+                "No comparable quote estimate is available for the base and proposal.".to_owned(),
+            );
+        }
+
+        let mut plan = Plan::new(checked);
+        let files = rebuilt
+            .files
+            .into_iter()
+            .map(|(name, bytes)| {
+                let digest = plan.add_artifact(state, bytes, "text/plain", &name);
+                (name, digest)
+            })
+            .collect();
+        let tree = canonical::to_bytes(&SourceTree {
+            entry: rebuilt.entry,
+            files,
+        })?;
+        let source = plan.add_artifact(state, tree, "application/json", "design-source.json");
+        let geometry = plan.add_artifact(
+            state,
+            rebuilt.geometry,
+            STEP_MEDIA_TYPE,
+            &format!("{}.step", rebuilt.primary),
+        );
+        let report = canonical::to_bytes(&json!({
+            "part": part,
+            "base": base,
+            "rationale": rationale,
+            "source": source,
+            "geometry": geometry,
+            "predictions": predictions,
+            "verification": plan.result.metadata,
+            "findings": plan.result.findings,
+        }))?;
+        let report = plan.add_artifact(
+            state,
+            report,
+            "application/json",
+            "design-verification.json",
+        );
+        let revision = RevisionContent {
+            part: part.clone(),
+            parent: Some(base.clone()),
+            artifacts: BTreeMap::from([
+                ("geometry".to_owned(), geometry),
+                ("design_source".to_owned(), source),
+                ("design_verification".to_owned(), report.clone()),
+            ]),
+            material: base_revision.material.clone(),
+            quantity: base_revision.quantity,
+            units: BTreeMap::new(),
+        };
+        let proposal = revision.id()?;
+        plan.result.summary = format!("Recorded design proposal {proposal} for part {part}. The current revision is unchanged.");
+        plan.result.next_actions = vec![
+            "Ask a named person to review the findings and adopt or decline the proposal."
+                .to_owned(),
+        ];
+        plan.result.artifacts.push(report.clone());
+        plan.result = plan
+            .result
+            .meta("committed", true)
+            .meta("proposal", proposal.as_str())
+            .meta("revision", proposal.as_str())
+            .meta("current_revision", base.as_str())
+            .meta("verification", report.as_str());
+        Ok(plan.event(EventKind::DesignProposed {
+            proposal,
+            content: ProposalContent {
+                revision,
+                output: rebuilt.primary,
+                rationale,
+            },
+        }))
+    }
+
+    pub(super) fn plan_design_adopt(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        proposal: Digest,
+    ) -> Result<Plan> {
+        state
+            .products
+            .sourcing
+            .require_approver(&context.actor, "adopt a design proposal")?;
+        let revision = &state.pending_proposal(&proposal)?.content.revision;
+        let base = revision
+            .parent
+            .as_ref()
+            .ok_or_else(|| Error::invalid("design proposal", "missing base revision"))?;
+        let current = state
+            .parts
+            .get(&revision.part)
+            .and_then(|part| part.revisions.last());
+        if current != Some(base) {
+            return Ok(stale(&revision.part, base, current));
+        }
+        for artifact in revision.artifacts.values() {
+            self.artifacts.verify(&context.tenant, artifact)?;
+        }
+        Ok(Plan::new(
+            ToolResult::success(format!(
+                "Adopted design proposal {proposal} as the current revision of {}.",
+                revision.part
+            ))
+            .meta("proposal", proposal.as_str())
+            .meta("part", revision.part.as_str())
+            .meta("current_revision", proposal.as_str()),
+        )
+        .event(EventKind::DesignAdopted { proposal }))
+    }
+
+    pub(super) fn plan_design_decline(
+        &self,
+        state: &TenantState,
+        proposal: Digest,
+        reason: Option<String>,
+    ) -> Result<Plan> {
+        let record = state.pending_proposal(&proposal)?;
+        Ok(Plan::new(
+            ToolResult::success(format!(
+                "Declined design proposal {proposal}. The current revision is unchanged."
+            ))
+            .meta("proposal", proposal.as_str())
+            .meta("part", record.content.revision.part.as_str()),
+        )
+        .event(EventKind::DesignDeclined { proposal, reason }))
+    }
+
+    pub(super) fn plan_design_changes(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        part: Option<&PartId>,
+        after_seq: u64,
+    ) -> Result<Plan> {
+        if after_seq > state.seq {
+            return Err(Error::invalid(
+                "design changes cursor",
+                "it is ahead of the tenant log",
+            ));
+        }
+        let mut cursor = after_seq;
+        let mut changes = Vec::new();
+        if after_seq < state.seq {
+            for event in self.log.read(&context.tenant)? {
+                let seq = event.body.seq;
+                if seq <= after_seq {
+                    continue;
+                }
+                if seq > state.seq {
+                    break;
+                }
+                cursor = seq;
+                if let Some(kind) = design_change(state, part, &event.body.kind) {
+                    changes.push(json!({
+                        "seq": seq,
+                        "at_ms": event.body.at_ms,
+                        "tenant": event.body.tenant,
+                        "actor": event.body.actor,
+                        "kind": kind,
+                        "event": event.body.kind,
+                    }));
+                    if changes.len() == PAGE_SIZE {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(Plan::new(
+            ToolResult::success(format!("Read {} design change(s).", changes.len()))
+                .meta("changes", json!(changes))
+                .meta("next_seq", cursor)
+                .meta("has_more", cursor < state.seq),
+        ))
+    }
+}
+
+fn design_change(
+    state: &TenantState,
+    part: Option<&PartId>,
+    event: &EventKind,
+) -> Option<&'static str> {
+    let matches_part = |p: &PartId| part.is_none_or(|target| target == p);
+    match event {
+        EventKind::RevisionCreated { content, .. } if matches_part(&content.part) => {
+            Some("revision")
+        }
+        EventKind::DesignProposed { content, .. } if matches_part(&content.revision.part) => {
+            Some("proposal")
+        }
+        EventKind::DesignAdopted { proposal } | EventKind::DesignDeclined { proposal, .. }
+            if state
+                .design_proposals
+                .get(proposal)
+                .is_some_and(|p| matches_part(&p.content.revision.part)) =>
+        {
+            Some(if matches!(event, EventKind::DesignAdopted { .. }) {
+                "adoption"
+            } else {
+                "decline"
+            })
+        }
+        EventKind::Order {
+            record: OrderEvent::HandoffRequested { content, .. },
+        } if part.is_none_or(|part| handoff_for_part(state, content, part)) => {
+            Some("design_request")
+        }
+        EventKind::Order {
+            record: OrderEvent::HandoffResolved { handoff, .. },
+        } if state
+            .orders
+            .handoffs
+            .get(handoff)
+            .is_some_and(|h| part.is_none_or(|part| handoff_for_part(state, &h.content, part))) =>
+        {
+            Some("design_request_resolved")
+        }
+        EventKind::Product {
+            record: ProductEvent::Verification { record },
+        } => {
+            let (assumption, kind) = match record {
+                VerificationEvent::AssumptionRecorded { assumption, .. }
+                | VerificationEvent::AssumptionRestedOn { assumption, .. } => {
+                    (assumption, "design_request")
+                }
+                VerificationEvent::AssumptionAnswered { assumption, .. } => {
+                    (assumption, "design_request_resolved")
+                }
+                _ => return None,
+            };
+            part.is_none_or(|part| {
+                state
+                    .products
+                    .verification
+                    .assumptions
+                    .get(assumption)
+                    .is_some_and(|record| product_revisions_use_part(state, &record.rests, part))
+            })
+            .then_some(kind)
+        }
+        _ => None,
+    }
+}
+
+fn handoff_for_part(state: &TenantState, content: &HandoffContent, part: &PartId) -> bool {
+    let revision_for_part = |revision: &Digest| {
+        state
+            .revisions
+            .get(revision)
+            .is_some_and(|revision| &revision.part == part)
+    };
+    content.part.as_ref() == Some(part)
+        || content.revision.as_ref().is_some_and(revision_for_part)
+        || content
+            .quote
+            .as_ref()
+            .and_then(|quote| state.quotes.get(quote))
+            .is_some_and(|quote| revision_for_part(&quote.revision))
+        || content
+            .order
+            .as_ref()
+            .and_then(|order| state.orders.orders.get(order))
+            .is_some_and(|order| &order.content.part == part)
+}
+
+fn product_revisions_use_part(
+    state: &TenantState,
+    roots: &BTreeSet<Digest>,
+    part: &PartId,
+) -> bool {
+    let mut pending: Vec<_> = roots.iter().collect();
+    let mut visited = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(revision) = state.products.revisions.get(id) {
+            for line in &revision.lines {
+                match &line.item {
+                    Item::PartRevision(id)
+                        if state
+                            .revisions
+                            .get(id)
+                            .is_some_and(|revision| &revision.part == part) =>
+                    {
+                        return true
+                    }
+                    Item::ProductRevision(id) => pending.push(id),
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_delta_matches_only_comparable_tiers_and_keeps_signed_totals() {
+        let base = Map::from_iter([
+            (
+                "standard".to_owned(),
+                json!({"price": {"total": {"ex_gst_cents": 1000, "incl_gst_cents": 1150}}}),
+            ),
+            (
+                "express".to_owned(),
+                json!({"price": {"total": {"ex_gst_cents": 2000, "incl_gst_cents": 2300}}}),
+            ),
+        ]);
+        let proposed = json!({"standard": {"price": {"total": {"ex_gst_cents": 900, "incl_gst_cents": 1035}}}});
+        assert_eq!(
+            json!(quote_delta(&base, &proposed)),
+            json!({
+                "standard": {"currency": "NZD", "ex_gst_cents": -100, "incl_gst_cents": -115}
+            })
+        );
+    }
+}

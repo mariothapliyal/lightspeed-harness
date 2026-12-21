@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::design::{ProposalDecision, ProposalRecord};
 use crate::error::{Error, Result};
 use crate::event::{Event, EventKind, RunLink};
 use crate::evidence::EvidenceContent;
@@ -131,6 +132,8 @@ pub struct TenantState {
     /// Hub-backed gateway credentials (stored in the shop tenant; hashes only).
     #[serde(default, skip_serializing_if = "crate::auth::AuthState::is_empty")]
     pub auth: crate::auth::AuthState,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub design_proposals: BTreeMap<Digest, ProposalRecord>,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -235,6 +238,9 @@ impl TenantState {
                 check_field_len("machine profile name", &content.profile_name)?;
             }
             EventKind::RequirementAdded { .. }
+            | EventKind::DesignProposed { .. }
+            | EventKind::DesignAdopted { .. }
+            | EventKind::DesignDeclined { .. }
             | EventKind::RequirementConfirmed { .. }
             | EventKind::QuestionRaised { .. }
             | EventKind::QuestionAnswered { .. }
@@ -290,6 +296,42 @@ impl TenantState {
             }
             EventKind::RevisionCreated { revision, content } => {
                 self.check_revision(revision, content)?;
+            }
+            EventKind::DesignProposed { proposal, content } => {
+                statement("proposal rationale", &content.rationale)?;
+                crate::design::check_output_name(&content.output)?;
+                self.check_revision(proposal, &content.revision)?;
+                self.check_proposal_base(&content.revision)?;
+                if let Some(base) = content
+                    .revision
+                    .parent
+                    .as_ref()
+                    .and_then(|id| self.revisions.get(id))
+                {
+                    if content.revision.material != base.material
+                        || content.revision.quantity != base.quantity
+                    {
+                        return Err(Error::invalid(
+                            "design proposal",
+                            "material and quantity must match its base",
+                        ));
+                    }
+                }
+                for role in ["geometry", "design_source", "design_verification"] {
+                    if !content.revision.artifacts.contains_key(role) {
+                        return Err(Error::invalid("proposal", format!("missing {role}")));
+                    }
+                }
+            }
+            EventKind::DesignAdopted { proposal } => {
+                let record = self.pending_proposal(proposal)?;
+                self.check_proposal_base(&record.content.revision)?;
+            }
+            EventKind::DesignDeclined { proposal, reason } => {
+                self.pending_proposal(proposal)?;
+                if let Some(reason) = reason {
+                    statement("decline reason", reason)?;
+                }
             }
             EventKind::RequirementAdded {
                 requirement,
@@ -593,6 +635,34 @@ impl TenantState {
         }
     }
 
+    pub(crate) fn pending_proposal(&self, proposal: &Digest) -> Result<&ProposalRecord> {
+        let record = self
+            .design_proposals
+            .get(proposal)
+            .ok_or_else(|| Error::not_found("design proposal", proposal))?;
+        if record.decision.is_some() {
+            return Err(Error::invalid(
+                "design proposal",
+                format!("{proposal} is already decided"),
+            ));
+        }
+        Ok(record)
+    }
+
+    fn check_proposal_base(&self, content: &RevisionContent) -> Result<()> {
+        let current = self
+            .parts
+            .get(&content.part)
+            .and_then(|part| part.revisions.last());
+        if current.is_none() || current != content.parent.as_ref() {
+            return Err(Error::invalid(
+                "design proposal",
+                "its base is not the current part revision",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn apply(&mut self, event: &Event) -> Result<()> {
         let body = &event.body;
         self.apply_entry(
@@ -615,6 +685,11 @@ impl TenantState {
         if let EventKind::Product { record } = kind {
             // Who signed it decides what an agent may do: design autonomy.
             self.products.check_actor(record, actor, self)?;
+        }
+        if matches!(kind, EventKind::DesignAdopted { .. }) {
+            self.products
+                .sourcing
+                .require_approver(actor, "adopt a design proposal")?;
         }
         if let EventKind::Job { record } = kind {
             // Accept, approve and qualify are a named person's acts.
@@ -694,6 +769,38 @@ impl TenantState {
                     part.revisions.push(revision.clone());
                 }
                 self.revisions.insert(revision.clone(), content.clone());
+            }
+            EventKind::DesignProposed { proposal, content } => {
+                self.revisions
+                    .insert(proposal.clone(), content.revision.clone());
+                self.design_proposals.insert(
+                    proposal.clone(),
+                    ProposalRecord {
+                        content: content.clone(),
+                        proposed_by: actor.clone(),
+                        proposed_at_ms: at_ms,
+                        decision: None,
+                    },
+                );
+            }
+            EventKind::DesignAdopted { proposal } => {
+                if let Some(record) = self.design_proposals.get_mut(proposal) {
+                    if let Some(part) = self.parts.get_mut(&record.content.revision.part) {
+                        part.revisions.push(proposal.clone());
+                    }
+                    record.decision = Some((ProposalDecision::Adopted, actor.clone(), at_ms));
+                }
+            }
+            EventKind::DesignDeclined { proposal, reason } => {
+                if let Some(record) = self.design_proposals.get_mut(proposal) {
+                    record.decision = Some((
+                        ProposalDecision::Declined {
+                            reason: reason.clone(),
+                        },
+                        actor.clone(),
+                        at_ms,
+                    ));
+                }
             }
             EventKind::RequirementAdded {
                 requirement,

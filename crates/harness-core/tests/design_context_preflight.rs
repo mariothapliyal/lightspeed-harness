@@ -4,12 +4,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 use harness_core::design::{
-    DesignCommand, DesignWorker, FileBytes, PreflightInput, RebuildInput, SourceInput, SubmitInput,
-    WorkerId,
+    DesignCommand, DesignWorker, FileBytes, Prediction, PreflightInput, ProposalInput,
+    ProposalSource, RebuildInput, SourceInput, SubmitInput, WorkerId,
 };
+use harness_core::event::{EventKind, FsEventLog};
 use harness_core::geometry::{GeometryInput, GeometryReport, GeometryWorker, Measurements};
 use harness_core::order::{HandoffContent, OrderCommand};
 use harness_core::product::{Line, ProductCommand};
@@ -17,8 +18,8 @@ use harness_core::requirement::{QuestionContent, Source};
 use harness_core::shop::{MachineProfile, PriceBook, ServiceTier};
 use harness_core::verification::{AssumptionContent, VerificationCommand};
 use harness_core::{
-    ActorId, Command, Context, Digest, Error, Hub, LengthUnit, PartId, ProductId, Role, TenantId,
-    ToolResult,
+    ActorId, Command, Context, Digest, Error, Hub, LengthUnit, PartId, ProductId, Role,
+    SourcingCommand, TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -184,6 +185,403 @@ fn solidcraft_doc(body_name: &str, size: [f64; 3]) -> Value {
             }
         ]
     })
+}
+
+fn design(hub: &Hub, who: &str, command: DesignCommand) -> ToolResult {
+    product(hub, who, ProductCommand::Design(command))
+}
+
+fn design_proposal(
+    base: &Digest,
+    width: f64,
+    predictions: BTreeMap<String, Prediction>,
+) -> DesignCommand {
+    let bytes = serde_json::to_vec(&solidcraft_doc("plate_body", [width, 60.0, 10.0])).unwrap();
+    DesignCommand::Propose(Box::new(ProposalInput {
+        part: PartId::parse("plate").unwrap(),
+        source: ProposalSource {
+            files: BTreeMap::from([("design.json".into(), FileBytes(bytes))]),
+            entry: "design.json".into(),
+        },
+        base: base.clone(),
+        rationale: "Review a wider mounting plate".into(),
+        predictions,
+    }))
+}
+
+fn proposal_base(hub: &Hub) -> Digest {
+    ok(product(hub, "mario", ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+        content: serde_json::from_value(json!({
+            "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"], "fx": {}
+        })).unwrap(),
+    })));
+    let base = ok(submit_solidcraft(
+        hub,
+        "mario",
+        "plate",
+        "plate_body",
+        [100.0, 60.0, 10.0],
+        None,
+    ));
+    Digest::parse(
+        base.metadata["outputs"]["plate_body"]["revision"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn proposal_lifecycle_verifies_predictions_estimates_and_same_millisecond_feed() {
+    let (root, hub, calls) = setup_hub();
+    let base = proposal_base(&hub);
+    let staff = actor("agent");
+    let part = PartId::parse("plate").unwrap();
+    let before = seq(&hub);
+    let false_prediction = serde_json::from_value(json!({
+        "plate_body": {"volume_mm3": "1", "bbox_mm": ["1", "60", "10"]}
+    }))
+    .unwrap();
+    let planted = design(
+        &hub,
+        "agent",
+        design_proposal(&base, 120.0, false_prediction),
+    );
+    refused(&planted, "predictions disagree");
+    assert!(planted
+        .findings
+        .iter()
+        .any(|f| f.contains("predicted volume")));
+    assert!(planted
+        .findings
+        .iter()
+        .any(|f| f.contains("predicted X size")));
+    assert_eq!(seq(&hub), before);
+    assert_eq!(planted.artifacts, vec![]);
+
+    let prediction = serde_json::from_value(json!({
+        "plate_body": {"volume_mm3": "72000", "bbox_mm": ["120", "60", "10"]}
+    }))
+    .unwrap();
+    let accepted = ok(design(
+        &hub,
+        "agent",
+        design_proposal(&base, 120.0, prediction),
+    ));
+    let proposal = digest(&accepted, "proposal");
+    assert_eq!(accepted.metadata["predictions_verified"], true);
+    let price = |key: &str, field: &str| {
+        accepted.metadata[key]["standard"]["price"]["total"][field]
+            .as_i64()
+            .unwrap()
+    };
+    for field in ["ex_gst_cents", "incl_gst_cents"] {
+        let delta = accepted.metadata["quote_delta"]["standard"][field]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            delta,
+            price("estimates", field) - price("base_estimates", field)
+        );
+        assert!(delta > 0);
+    }
+    let state = hub.state(&staff.tenant).unwrap();
+    assert_eq!(state.parts[&part].revisions, vec![base.clone()]);
+    assert_eq!(state.revisions[&proposal].parent.as_ref(), Some(&base));
+    let report = ok(design(
+        &hub,
+        "agent",
+        DesignCommand::Context {
+            part: part.clone(),
+            revision: Some(proposal.clone()),
+        },
+    ));
+    assert_eq!(report.metadata["is_current"], false);
+    assert_eq!(
+        report.metadata["proposal"]["verification"]["verification"]["predictions_verified"],
+        true
+    );
+
+    let blocked = ok(design(
+        &hub,
+        "agent",
+        design_proposal(&base, 900.0, BTreeMap::new()),
+    ));
+    let decline_id = digest(&blocked, "proposal");
+    assert_eq!(blocked.metadata["passed"], false);
+    assert!(!blocked.findings.is_empty());
+    assert_eq!(blocked.metadata["quote_delta"], json!({}));
+
+    ok(hub.execute(
+        &staff,
+        Command::Order(OrderCommand::RequestHandoff {
+            content: HandoffContent {
+                topic: "design_review".into(),
+                summary: "Check the hole spacing".into(),
+                part: None,
+                revision: Some(base.clone()),
+                quote: None,
+                order: None,
+            },
+        }),
+    ));
+    let adopt = DesignCommand::Adopt {
+        proposal: proposal.clone(),
+    };
+    let before_adopt = seq(&hub);
+    refused(
+        &design(&hub, "agent", adopt.clone()),
+        "not a declared approver",
+    );
+    let named = actor("mario");
+    refused(
+        &hub.execute_via_gateway(
+            &named,
+            Command::Product(ProductCommand::Design(adopt.clone())),
+        ),
+        "gateway",
+    );
+    assert_eq!(seq(&hub), before_adopt);
+    ok(design(&hub, "mario", adopt));
+    let calls_before = calls.load(Ordering::SeqCst);
+    refused(
+        &design(
+            &hub,
+            "agent",
+            design_proposal(&base, 140.0, BTreeMap::new()),
+        ),
+        "stale base revision",
+    );
+    assert_eq!(calls_before, calls.load(Ordering::SeqCst));
+    let stale = design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: decline_id.clone(),
+        },
+    );
+    refused(&stale, "stale base revision");
+    assert_eq!(stale.metadata["current_revision"], proposal.as_str());
+    let decline = DesignCommand::Decline {
+        proposal: decline_id.clone(),
+        reason: Some("Outside machine travel".into()),
+    };
+    ok(design(&hub, "agent", decline.clone()));
+    refused(&design(&hub, "mario", decline), "already decided");
+
+    ok(submit_solidcraft(
+        &hub,
+        "mario",
+        "other",
+        "other_body",
+        [40.0, 20.0, 5.0],
+        None,
+    ));
+    let feed = |after_seq| {
+        ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Changes {
+                part: Some(part.clone()),
+                after_seq,
+            },
+        ))
+    };
+    let page = feed(before);
+    let changes = page.metadata["changes"].as_array().unwrap();
+    let kinds = changes
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [
+            "proposal",
+            "proposal",
+            "design_request",
+            "adoption",
+            "decline"
+        ]
+    );
+    let positions = changes
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert!(positions.windows(2).all(|w| w[0] < w[1]));
+    assert!(changes.iter().all(|e| e["at_ms"] == changes[0]["at_ms"]));
+    assert_eq!(page.metadata["next_seq"], seq(&hub));
+    assert_eq!(
+        feed(positions[0]).metadata["changes"].as_array().unwrap(),
+        &changes[1..]
+    );
+    assert_eq!(feed(seq(&hub)).metadata["changes"], json!([]));
+    assert_eq!(feed(0).metadata["changes"][0]["kind"], "revision");
+
+    let replay = Hub::open(root.path()).verify(&staff.tenant).unwrap();
+    assert_eq!(replay, hub.state(&staff.tenant).unwrap());
+    assert_eq!(replay.parts[&part].revisions, vec![base, proposal]);
+    assert!(replay.design_proposals[&decline_id].decision.is_some());
+}
+
+#[test]
+fn adoption_and_human_save_cannot_both_advance_same_base_across_hubs() {
+    let (root, hub, _) = setup_hub();
+    let base = proposal_base(&hub);
+    let id = digest(
+        &ok(design(
+            &hub,
+            "agent",
+            design_proposal(&base, 120.0, BTreeMap::new()),
+        )),
+        "proposal",
+    );
+    let other_hub = Hub::open(root.path())
+        .with_design_worker(Box::new(SolidCraftStandIn {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .with_geometry(Box::new(StandInGeometry));
+    let barrier = Barrier::new(2);
+    let (adoption, human_save) = std::thread::scope(|scope| {
+        let adopter = scope.spawn(|| {
+            barrier.wait();
+            design(
+                &hub,
+                "mario",
+                DesignCommand::Adopt {
+                    proposal: id.clone(),
+                },
+            )
+        });
+        barrier.wait();
+        let save = submit_solidcraft(
+            &other_hub,
+            "mario",
+            "plate",
+            "plate_body",
+            [125.0, 60.0, 10.0],
+            Some(base.clone()),
+        );
+        (adopter.join().unwrap(), save)
+    });
+    assert_ne!(adoption.ok, human_save.ok, "{adoption:?} {human_save:?}");
+    refused(
+        if adoption.ok { &human_save } else { &adoption },
+        "stale base revision",
+    );
+    let tenant = actor("mario").tenant;
+    let state = hub.verify(&tenant).unwrap();
+    let part = PartId::parse("plate").unwrap();
+    assert_eq!(state.parts[&part].revisions.len(), 2);
+    assert_eq!(
+        state.parts[&part].revisions.last() == Some(&id),
+        adoption.ok
+    );
+}
+
+#[test]
+fn verify_refuses_hash_chained_adoption_signed_by_an_agent_or_using_a_stale_base() {
+    for signer in ["agent", "mario"] {
+        let (root, hub, _) = setup_hub();
+        let base = proposal_base(&hub);
+        let id = digest(
+            &ok(design(
+                &hub,
+                "agent",
+                design_proposal(&base, 120.0, BTreeMap::new()),
+            )),
+            "proposal",
+        );
+        if signer == "mario" {
+            ok(submit_solidcraft(
+                &hub,
+                signer,
+                "plate",
+                "plate_body",
+                [125.0, 60.0, 10.0],
+                Some(base),
+            ));
+        }
+        let who = actor(signer);
+        FsEventLog::new(root.path())
+            .append(
+                &who.tenant,
+                &who.actor,
+                START,
+                EventKind::DesignAdopted { proposal: id },
+            )
+            .unwrap();
+        let error = hub.verify(&who.tenant).unwrap_err().to_string();
+        let expected = if signer == "mario" {
+            "not the current part revision"
+        } else {
+            "not a declared approver"
+        };
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn changes_pages_without_skipping_events_and_keeps_tenants_separate() {
+    let (_root, hub, _) = setup_hub();
+    let mut base = proposal_base(&hub);
+    let start = seq(&hub);
+    let who = actor("mario");
+    let content = hub.state(&who.tenant).unwrap().revisions[&base].clone();
+    for quantity in 1..=103 {
+        base = digest(
+            &ok(hub.execute(
+                &who,
+                Command::CreateRevision {
+                    part: content.part.clone(),
+                    parent: Some(base),
+                    artifacts: content.artifacts.clone(),
+                    material: content.material.clone(),
+                    quantity: Some(quantity),
+                    units: content.units.clone(),
+                },
+            )),
+            "revision",
+        );
+    }
+    let read = |after_seq| {
+        ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Changes {
+                part: Some(content.part.clone()),
+                after_seq,
+            },
+        ))
+    };
+    let first = read(start);
+    assert_eq!(first.metadata["has_more"], true);
+    let page_one = first.metadata["changes"].as_array().unwrap();
+    assert_eq!(page_one.len(), 100);
+    let resume = first.metadata["next_seq"].as_u64().unwrap();
+    assert_eq!(page_one.last().unwrap()["seq"], resume);
+    let last = read(resume);
+    let page_two = last.metadata["changes"].as_array().unwrap();
+    assert_eq!(page_two.len(), 3);
+    assert_eq!(page_two[0]["seq"], resume + 1);
+    assert_eq!(last.metadata["has_more"], false);
+    assert_eq!(last.metadata["next_seq"], seq(&hub));
+    let cmd = Command::Product(ProductCommand::Design(DesignCommand::Changes {
+        part: None,
+        after_seq: 0,
+    }));
+    let other = Context {
+        tenant: TenantId::parse("other").unwrap(),
+        ..who.clone()
+    };
+    assert_eq!(
+        ok(hub.execute(&other, cmd.clone())).metadata["changes"],
+        json!([])
+    );
+    let customer = Context {
+        role: Role::Customer,
+        ..who
+    };
+    refused(&hub.execute(&customer, cmd), "staff only");
 }
 
 fn submit_solidcraft(

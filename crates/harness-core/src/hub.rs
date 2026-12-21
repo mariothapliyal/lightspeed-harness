@@ -46,6 +46,7 @@ use crate::verification::VerificationCommand;
 mod assembly_commands;
 mod auth_commands;
 mod design_commands;
+mod design_proposals;
 mod job_commands;
 mod job_editor;
 mod job_export;
@@ -328,6 +329,10 @@ impl Command {
         Self::Product(ProductCommand::Design(DesignCommand::Show { .. })) => "design.show",
         Self::Product(ProductCommand::Design(DesignCommand::Context { .. })) => "design.context",
         Self::Product(ProductCommand::Design(DesignCommand::Preflight(_))) => "design.preflight",
+        Self::Product(ProductCommand::Design(DesignCommand::Propose(_))) => "design.propose",
+        Self::Product(ProductCommand::Design(DesignCommand::Adopt { .. })) => "design.adopt",
+        Self::Product(ProductCommand::Design(DesignCommand::Decline { .. })) => "design.decline",
+        Self::Product(ProductCommand::Design(DesignCommand::Changes { .. })) => "design.changes",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::DefineInterface { .. })) => "interface.define",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. })) => "assembly.check",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::Show { .. })) => "assembly.show",
@@ -388,6 +393,7 @@ impl Command {
                 | Self::Product(
                     ProductCommand::Gate(GateCommand::Pass { .. })
                         | ProductCommand::Verify(VerificationCommand::RunChecks { .. })
+                        | ProductCommand::Design(DesignCommand::Propose(_))
                 )
         )
     }
@@ -438,6 +444,7 @@ impl Command {
                             DesignCommand::Show { .. }
                                 | DesignCommand::Context { .. }
                                 | DesignCommand::Preflight(_)
+                                | DesignCommand::Changes { .. }
                         )
                         | ProductCommand::Assembly(AssemblyCommand::Show { .. })
                         | ProductCommand::Study(StudyCommand::Show { .. })
@@ -1275,7 +1282,15 @@ impl Hub {
             Ok(())
         };
         for kind in &plan.kinds {
-            if let EventKind::RevisionCreated { content, .. } = kind {
+            if let EventKind::RevisionCreated { content, .. }
+            | EventKind::DesignProposed {
+                content:
+                    crate::design::ProposalContent {
+                        revision: content, ..
+                    },
+                ..
+            } = kind
+            {
                 // A revision may only name files that can still be read intact.
                 for artifact in content.artifacts.values() {
                     verify_existing(artifact)?;

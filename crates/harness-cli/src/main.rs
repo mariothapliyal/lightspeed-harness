@@ -21,8 +21,8 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::{AutonomyCommand, ClassContent, DesignLevel, Versions};
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::design::{
-    DesignCommand, FileBytes, Parameter, Prediction, PreflightInput, SourceInput, SubmitInput,
-    MAX_SOURCE_BYTES, MAX_SOURCE_FILES,
+    DesignCommand, FileBytes, Parameter, Prediction, PreflightInput, ProposalInput, ProposalSource,
+    SourceInput, SubmitInput, MAX_SOURCE_BYTES, MAX_SOURCE_FILES,
 };
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
@@ -973,6 +973,58 @@ enum Design {
         #[arg(long)]
         parameters: Option<PathBuf>,
     },
+    /// Rebuild and record a checked, non-current revision for review.
+    Propose {
+        part: String,
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        rationale: String,
+        /// Entry file when --source is a folder (defaults to design.json).
+        #[arg(long)]
+        entry: Option<String>,
+        /// Optional JSON file of predictions by output name.
+        #[arg(long)]
+        predictions: Option<PathBuf>,
+    },
+    /// Adopt a proposal as the named person if its base is still current.
+    Adopt { proposal: String },
+    /// Close a proposal without changing the current revision.
+    Decline {
+        proposal: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Read the tenant's design changes after the given sequence cursor.
+    Changes {
+        #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
+        after_seq: u64,
+    },
+}
+
+fn proposal_source(source: &Path, entry: Option<String>) -> Result<ProposalSource, Error> {
+    if source.is_dir() {
+        return Ok(ProposalSource {
+            files: source_files(source)?,
+            entry: entry.unwrap_or_else(|| "design.json".to_owned()),
+        });
+    }
+    let entry = entry.unwrap_or_else(|| {
+        source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("design.json")
+            .to_owned()
+    });
+    let bytes = std::fs::read(source)?;
+    Ok(ProposalSource {
+        files: BTreeMap::from([(entry.clone(), FileBytes(bytes))]),
+        entry,
+    })
 }
 
 /// The JSON a caller writes for `design submit`.
@@ -1151,23 +1203,7 @@ fn design(action: Design) -> Result<Request, Error> {
                 Some(path) => spec_file(&path)?,
                 None => BTreeMap::new(),
             };
-            let (files, entry) = if source.is_dir() {
-                let files = source_files(&source)?;
-                let entry = entry.unwrap_or_else(|| "design.json".to_owned());
-                (files, entry)
-            } else {
-                let bytes = std::fs::read(&source)?;
-                let name = entry.unwrap_or_else(|| {
-                    source
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("design.json")
-                        .to_owned()
-                });
-                let mut files = BTreeMap::new();
-                files.insert(name.clone(), FileBytes(bytes));
-                (files, name)
-            };
+            let ProposalSource { files, entry } = proposal_source(&source, entry)?;
             DesignCommand::Preflight(Box::new(PreflightInput {
                 files,
                 entry,
@@ -1179,6 +1215,35 @@ fn design(action: Design) -> Result<Request, Error> {
                 predictions: BTreeMap::new(),
             }))
         }
+        Design::Propose {
+            part,
+            source,
+            base,
+            rationale,
+            entry,
+            predictions,
+        } => DesignCommand::Propose(Box::new(ProposalInput {
+            part: PartId::parse(&part)?,
+            source: proposal_source(&source, entry)?,
+            base: Digest::parse(&base)?,
+            rationale,
+            predictions: predictions
+                .as_deref()
+                .map(spec_file)
+                .transpose()?
+                .unwrap_or_default(),
+        })),
+        Design::Adopt { proposal } => DesignCommand::Adopt {
+            proposal: Digest::parse(&proposal)?,
+        },
+        Design::Decline { proposal, reason } => DesignCommand::Decline {
+            proposal: Digest::parse(&proposal)?,
+            reason,
+        },
+        Design::Changes { part, after_seq } => DesignCommand::Changes {
+            part: part.as_deref().map(PartId::parse).transpose()?,
+            after_seq,
+        },
     };
     product_request(ProductCommand::Design(command))
 }
@@ -2427,6 +2492,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 ..
             }) | Action::Design(Design::Rebuild { .. })
                 | Action::Design(Design::Preflight { .. })
+                | Action::Design(Design::Propose { .. })
         );
     let uses_assembly_worker = serves
         || matches!(

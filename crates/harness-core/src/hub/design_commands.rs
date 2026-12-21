@@ -8,7 +8,7 @@ use serde_json::json;
 use super::shop_commands::{profile_required, quote_status, shop_required, StepPreflightOutcome};
 use super::{Context, Hub, InspectionReport, Plan, INSPECT_CHECK, STEP_MEDIA_TYPE};
 
-type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
+pub(super) type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 use crate::canonical;
 use crate::design::{
     check_output_name, check_parameters, check_source_path, DesignCommand, DesignEvent, Measured,
@@ -25,6 +25,13 @@ use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::shop::{DfmReport, DFM_CHECK};
 use crate::state::TenantState;
+
+pub(super) struct RebuiltEdit {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub entry: String,
+    pub primary: String,
+    pub geometry: Vec<u8>,
+}
 
 fn decimal(value: f64) -> Option<Decimal> {
     // `abs` turns -0.0 (which passes `>= 0.0`) into 0, which formats without
@@ -99,7 +106,17 @@ impl Hub {
                 self.plan_design_context(context, state, shop, &part, revision.as_ref(), now_ms)
             }
             DesignCommand::Preflight(input) => {
-                self.plan_design_preflight(state, shop, *input, now_ms)
+                self.plan_design_preflight(state, shop, *input, now_ms, None)
+            }
+            DesignCommand::Propose(input) => {
+                self.plan_design_propose(context, state, shop, *input, now_ms)
+            }
+            DesignCommand::Adopt { proposal } => self.plan_design_adopt(context, state, proposal),
+            DesignCommand::Decline { proposal, reason } => {
+                self.plan_design_decline(state, proposal, reason)
+            }
+            DesignCommand::Changes { part, after_seq } => {
+                self.plan_design_changes(context, state, part.as_ref(), after_seq)
             }
         }
     }
@@ -695,6 +712,7 @@ impl Hub {
         let mut dfm = serde_json::Value::Null;
         let mut dfm_findings: Vec<String> = Vec::new();
         let mut current_quote = serde_json::Value::Null;
+        let mut proposal = serde_json::Value::Null;
         let mut fieldcraft_results: Vec<serde_json::Value> = Vec::new();
         let mut material: Option<String> = None;
         let mut quantity: Option<u32> = None;
@@ -708,6 +726,19 @@ impl Hub {
             quantity = rev_content.quantity;
 
             let matched_submission = find_submission_for_revision(state, rev_id, rev_content);
+            if let Some(record) = state.design_proposals.get(rev_id) {
+                let report = rev_content
+                    .artifacts
+                    .get("design_verification")
+                    .ok_or_else(|| {
+                        Error::invalid("design proposal", "missing verification artifact")
+                    })?;
+                let verification: serde_json::Value =
+                    serde_json::from_slice(&self.stored_report(context, state, report)?)?;
+                output_name = Some(record.content.output.clone());
+                proposal =
+                    json!({ "record": record, "report": report, "verification": verification });
+            }
             if let Some(tree_digest) = rev_content.artifacts.get("design_source") {
                 let manifest: SourceTree =
                     serde_json::from_slice(&self.artifacts.get(&context.tenant, tree_digest)?)?;
@@ -951,15 +982,19 @@ impl Hub {
                 "Edit the SolidCraft design JSON (preserving CAD feature history) and test it with design.preflight before saving with design.submit.",
             );
         }
+        if !proposal.is_null() {
+            result = result.meta("proposal", proposal);
+        }
         Ok(Plan::new(result))
     }
 
-    fn plan_design_preflight(
+    pub(super) fn plan_design_preflight(
         &self,
         state: &TenantState,
         shop: ShopRef<'_>,
         input: PreflightInput,
         now_ms: u64,
+        rebuilt: Option<&mut Option<RebuiltEdit>>,
     ) -> Result<Plan> {
         let PreflightInput {
             files,
@@ -1059,7 +1094,7 @@ impl Hub {
             .into_iter()
             .map(|(path, file)| (path, file.0))
             .collect();
-        let built = worker.rebuild(&RebuildInput {
+        let mut built = worker.rebuild(&RebuildInput {
             files: &raw_files,
             entry: &entry,
             parameters: &parameters,
@@ -1079,6 +1114,17 @@ impl Hub {
             }
         }
         let matched_submission = find_submission_for_revision(state, &base, base_rev);
+        if rebuilt.is_some() {
+            if built.len() > MAX_OUTPUTS {
+                return Err(Error::invalid(
+                    "design proposal",
+                    format!("the rebuild exceeds {MAX_OUTPUTS} outputs"),
+                ));
+            }
+            for name in built.keys() {
+                check_output_name(name)?;
+            }
+        }
         let primary_name = match requested_output {
             Some(name) => {
                 if !built.contains_key(&name) {
@@ -1090,6 +1136,30 @@ impl Hub {
                 name
             }
             None if built.len() == 1 => built.keys().next().cloned().unwrap_or_default(),
+            None if rebuilt.is_some() => {
+                let mut ancestor = Some(&base);
+                let mut proposal_output = None;
+                while let Some(id) = ancestor {
+                    if let Some(record) = state.design_proposals.get(id) {
+                        proposal_output = Some(&record.content.output);
+                        break;
+                    }
+                    ancestor = state.revisions.get(id).and_then(|rev| {
+                        (rev.artifacts.get("design_source")
+                            == base_rev.artifacts.get("design_source"))
+                        .then_some(rev.parent.as_ref())
+                        .flatten()
+                    });
+                }
+                matched_submission
+                    .and_then(|(_, rec)| rec.content.outputs.iter()
+                        .find(|(_, out)| out.part == part).map(|(name, _)| name))
+                    .or(proposal_output)
+                    .or_else(|| built.get_key_value(part.as_str()).map(|(name, _)| name))
+                    .filter(|name| built.contains_key(*name))
+                    .cloned()
+                    .ok_or_else(|| Error::invalid("design proposal", "the rebuild has multiple outputs and none can be identified as the part's body"))?
+            }
             None => matched_submission
                 .and_then(|(_, rec)| {
                     rec.content
@@ -1204,6 +1274,18 @@ impl Hub {
                 primary_json = entry_json.clone();
             }
             outputs_json.insert(name.clone(), entry_json);
+        }
+
+        if let Some(rebuilt) = rebuilt {
+            let geometry = built
+                .remove(&primary_name)
+                .ok_or_else(|| Error::not_found("rebuilt design output", &primary_name))?;
+            *rebuilt = Some(RebuiltEdit {
+                files: raw_files,
+                entry,
+                primary: primary_name.clone(),
+                geometry,
+            });
         }
 
         let summary = if all_passed {

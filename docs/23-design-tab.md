@@ -1,6 +1,6 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Steps D1 through D4.1 built; remaining D4 planned
+status: Steps D1 through D4.2 built; remaining D4 planned
 last_updated_utc: "2026-12-21"
 ---
 
@@ -61,6 +61,14 @@ Staff agents working on a SolidCraft part over MCP (`lsh serve-mcp` / `POST /mcp
 - **Preserving CAD feature history:** the gateway's `fix_dfm_blockers` MCP prompt and `initialize.instructions` instruct agents editing SolidCraft parts to read `design.context`, edit the SolidCraft design JSON directly, iterate with `design.preflight`, and commit via `design.submit` with `base_revisions` instead of uploading bare STEP files.
 - **Staff-only gating:** `design.context` and `design.preflight` remain staff-only (hidden from customer tool listings, customer calls, and public `/v1/openapi.json`) until D4.5 worker sandboxing lands.
 
+### Checked proposals and change feed (D4.2)
+
+- **`design.propose`** takes `{part, source, base, rationale, predictions?}`. Source uses the same forms as preflight; predictions are keyed by rebuilt output name and may claim `volume_mm3` and/or `bbox_mm`. The hub refuses stale bases before rebuilding and refuses invalid geometry or predictions that differ from, or cannot be checked against, its own measurements. It records a non-current child for the specified part, its source and the verification report. A multi-body rebuild is inspected body by body, but the proposal only changes the named part; a rebuild with no identifiable body for that part is refused.
+- **Verification** reports DFM findings and estimates for the rebuilt bodies. The quote delta compares the named body's estimate against a fresh estimate for the base under the same shop declarations, material and quantity. Deltas are proposed minus base, in NZD cents ex GST and incl GST by comparable tier; a missing tier has no delta. DFM blockers are findings for review, not a release or a quote. Use `design.context` with the proposal digest as `revision` to read its stored report later.
+- **`design.adopt`** takes `{proposal}`. A named person in the tenant's sourcing policy runs `lsh design adopt <proposal>` on the hub. It makes the proposed child current only if its base is still current; otherwise it refuses without recording any change. REST and MCP expose the command but staff credentials cannot adopt. **`design.decline`** takes `{proposal, reason?}`; staff may close a pending proposal without changing the current revision. Decisions are terminal. Stale pending proposals can still be declined.
+- **`design.changes`** takes `{part?, after_seq}`. Start at `0`, then send `metadata.next_seq` unchanged as `after_seq` with the same tenant and part filter. Drain pages while `metadata.has_more` is true. Each entry carries the log sequence, actor, timestamp and event, covering part revisions, proposals, adoptions, declines and design requests (handoffs and product assumptions, including their resolutions). Sequence order does not depend on timestamps; unrelated events can advance the cursor even if a page has no matches.
+- All four commands are staff-only on REST and MCP and are available under `lsh design`. Proposal, adoption and decline events replay through `lsh verify`; no Mac UI change is part of this step.
+
 ## What stays out
 
 - **No network.** The web view loads only from the app bundle and blocks every other request. The release web build includes SolidCraft's optional anonymous usage statistics; with the network blocked nothing is sent. A build without the `usage-stats` feature is the cleaner answer and is a later choice.
@@ -80,7 +88,8 @@ SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interf
 | D3 | The results panel beside the editor | `macos/App/` | Built |
 | D4.0 | Refuse design saves based on stale part revisions | `design.submit`, CLI and gateway, Design tab | Built |
 | D4.1 | Read-only `design.context`, zero-commit `design.preflight`, and SolidCraft feature-history DFM-fix prompt/guidance (staff-only) | `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
-| Remaining D4 | Remaining collaborative Design tab and agent workflow steps (D4.2–D4.6) | Plan to follow | Not started |
+| D4.2 | Checked proposal revisions, person-only adoption, decline and sequence-based design change feed | `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
+| Remaining D4 | Remaining collaborative Design tab and agent workflow steps (D4.3–D4.6) | Plan to follow | Not started |
 
 D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and dark, with `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
 
