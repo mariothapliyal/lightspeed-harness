@@ -159,13 +159,23 @@ impl Hub {
         reason: String,
     ) -> Result<ToolResult> {
         statement("revocation reason", &reason)?;
-        if self.trial_tokens.revoke(
-            &context.tenant,
-            &token_id,
-            &context.actor,
-            &reason,
-            self.clock.now_ms(),
-        )? {
+        let is_shop_credential = {
+            let slot = self.slot(&context.tenant)?;
+            let mut cached = Self::lock(&slot)?;
+            self.loaded(&mut cached, &context.tenant)?
+                .auth
+                .tokens
+                .contains_key(&token_id)
+        };
+        if !is_shop_credential
+            && self.trial_tokens.revoke(
+                &context.tenant,
+                &token_id,
+                &context.actor,
+                &reason,
+                self.clock.now_ms(),
+            )?
+        {
             return Ok(revoked_result(&token_id, &reason));
         }
         self.run_planned(

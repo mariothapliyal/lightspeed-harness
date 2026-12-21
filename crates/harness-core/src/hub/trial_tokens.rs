@@ -303,29 +303,32 @@ impl TrialTokens {
     ) -> Result<bool> {
         let directory = self.directory(shop);
         let _lock = Self::lock(&directory)?;
-        let mut audit = Self::recover(&directory)?;
-        if let Some(record) = Self::records(&directory)?
+        let Some(record) = Self::records(&directory)?
             .into_iter()
             .find(|r| &r.token_id == id)
-        {
-            Self::begin_change(
-                &directory,
-                &mut audit,
-                AuditEntry {
-                    action: AuditAction::Revoked,
-                    status: AuditStatus::Pending,
-                    at_ms,
-                    token_id: record.token_id,
-                    tenant: record.tenant,
-                    actor: actor.clone(),
-                    reason: reason.to_owned(),
-                },
-            )?;
-            fs::remove_file(directory.join(record.token_hash.as_str()))?;
-            Self::finish_change(&directory, &mut audit)?;
+        else {
+            return Ok(false);
+        };
+        let mut audit = Self::recover(&directory)?;
+        if !directory.join(record.token_hash.as_str()).try_exists()? {
             return Ok(true);
         }
-        Ok(false)
+        Self::begin_change(
+            &directory,
+            &mut audit,
+            AuditEntry {
+                action: AuditAction::Revoked,
+                status: AuditStatus::Pending,
+                at_ms,
+                token_id: record.token_id,
+                tenant: record.tenant,
+                actor: actor.clone(),
+                reason: reason.to_owned(),
+            },
+        )?;
+        fs::remove_file(directory.join(record.token_hash.as_str()))?;
+        Self::finish_change(&directory, &mut audit)?;
+        Ok(true)
     }
 }
 

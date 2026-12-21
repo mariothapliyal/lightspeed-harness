@@ -2340,6 +2340,47 @@ fn expired_trial_identities_are_pruned_without_shop_events() {
 }
 
 #[test]
+fn permanent_revocation_does_not_depend_on_the_trial_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = setup_hub(dir.path(), Arc::new(AtomicU64::new(START_MS)));
+    let shop = staff("shop", "mario");
+    let trial = hub
+        .issue_trial_token(None, harness_core::auth::MIN_TRIAL_TTL_MS)
+        .unwrap();
+    let permanent = hub
+        .issue_gateway_token(
+            shop.actor.clone(),
+            tenant("customer"),
+            actor("agent"),
+            AuthRole::Customer,
+            None,
+            None,
+        )
+        .unwrap();
+    let audit = dir.path().join("shop/trial-tokens/audit.json");
+    std::fs::write(audit, b"not an audit log").unwrap();
+    let revoke = |token_id| {
+        hub.try_execute(
+            &shop,
+            Command::Auth(AuthCommand::RevokeToken {
+                token_id,
+                reason: "Operator revocation".to_owned(),
+            }),
+        )
+    };
+    assert!(revoke(permanent.token_id).unwrap().ok);
+    assert!(hub
+        .authenticate_token(&Digest::of(permanent.access_token.as_bytes()))
+        .unwrap()
+        .is_none());
+    assert!(revoke(trial.token_id).is_err());
+    assert!(matches!(
+        revoke(Digest::of(b"unknown credential fixture")),
+        Err(harness_core::Error::NotFound { .. })
+    ));
+}
+
+#[test]
 fn proprietary_trial_onboarding_and_live_token_revocation() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
