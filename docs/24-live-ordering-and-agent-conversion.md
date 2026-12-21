@@ -108,6 +108,9 @@ Both `lsh serve-mcp` (newline-delimited JSON-RPC over stdio) and `POST /mcp` on 
   - A connection stays open only when the request's body, if it has one, was read to its end. A route that does not read a body closes the connection after its answer, so bytes in that body are never read as a second request.
   - A request is refused with `400` and its connection closed when it gives both `Content-Length` and `Transfer-Encoding`, gives either one twice, gives a length that is not plain digits, or uses any transfer coding but `chunked` (and `chunked` only on HTTP/1.1). Every route checks this, public ones too.
   - `--max-workers <N>` (default 64), `--rate-limit-per-minute <N>` (per-token token bucket returning `429 Too Many Requests` + `Retry-After`)
+  - `--max-workers` is also the most connections open at once. One client address may hold at most `--max-connections-per-address <N>` of them (default 8; an IPv6 client is counted by its /64). A connection past either limit is answered `503` with `Retry-After: 1` and closed at once, so the accept loop never waits on it.
+  - A request's head must arrive within 5 seconds of the server starting to wait for it, and the whole request within 10 seconds. A kept-alive connection idle for 5 seconds is closed. A connection that sends no complete head in time is answered `408` and closed, and its place goes to the next one.
+  - `--trusted-proxy <IP>` (repeatable) names a reverse proxy in front of the server. Its connections carry many clients, so they count only towards `--max-workers`, not the per-address limit. The proxy should limit connections per client itself.
   - `--public-url <URL>` to advertise external HTTPS URLs behind a reverse proxy
   - `X-Request-Id` (echoed or generated), `X-Response-Time-Ms`, and optional `--access-log` (JSON lines on stderr, never logging bearer tokens)
 
@@ -121,11 +124,12 @@ lsh --root /var/lib/lightspeed/hub --shop shop serve-http \
   --credentials /etc/lightspeed/credentials.json \
   --public-url https://api.lightspeed.example \
   --max-workers 64 \
+  --trusted-proxy 127.0.0.1 \
   --rate-limit-per-minute 300 \
   --access-log
 ```
 
-Configure the reverse proxy to forward `Host`, `Authorization`, `Idempotency-Key`, `X-Request-Id`, and `Connection: keep-alive` to `http://127.0.0.1:8080`.
+Configure the reverse proxy to forward `Host`, `Authorization`, `Idempotency-Key`, `X-Request-Id`, and `Connection: keep-alive` to `http://127.0.0.1:8080`. Without `--trusted-proxy`, every connection from the proxy counts against one address, so at most 8 run at once. Let the proxy read each request in full before it forwards it (nginx does by default), so slow clients hold the proxy's connections, not the server's.
 
 ## Agent discoverability and conversion suite
 

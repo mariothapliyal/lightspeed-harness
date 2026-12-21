@@ -1,7 +1,7 @@
 ---
 title: "Harness: security, tenancy and observability"
 status: Current
-last_updated_utc: "2026-12-20"
+last_updated_utc: "2026-12-21"
 ---
 
 # Security, tenancy and observability
@@ -53,7 +53,7 @@ The gateway refuses every call by a staff token whose actor is a declared approv
 | A compromised worker | Workers have no device access and no store write access except through the hub |
 | A compromised adapter | Adapters hold no rules; the release gate and MHS ladder sit above them |
 | Supply chain | Dependencies pinned and licence-checked in CI; workers built reproducibly |
-| Abuse and cost attacks | Quotas and rate limits per account |
+| Abuse and cost attacks | Quotas and rate limits per account; on `lsh serve-http`, connection limits in all and per client address, and short deadlines for a request's head ([live ordering](24-live-ordering-and-agent-conversion.md#public-unauthenticated-discovery-and-http-production-features)) |
 | Tampering with records | Append-only log with hash chaining; artifacts addressed by hash |
 
 ## Export controls and sensitive work

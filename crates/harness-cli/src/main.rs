@@ -42,7 +42,8 @@ use harness_core::{
     Hub, Length, LengthUnit, PartId, PracticeId, ProductId, Role, StudyId, TenantId,
 };
 use harness_gateway::http::{
-    Credentials, HttpConfig, HttpServer, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_WORKERS,
+    Credentials, HttpConfig, HttpServer, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_CONNECTIONS_PER_ADDRESS, DEFAULT_MAX_WORKERS,
 };
 use harness_gateway::{mcp, Identity};
 use harness_geometry::LocalGeometryWorker;
@@ -272,9 +273,18 @@ enum Action {
         /// Maximum HTTP request body size, in bytes.
         #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
         max_body_bytes: u64,
-        /// Maximum concurrent HTTP worker threads.
+        /// Maximum concurrent HTTP worker threads, which is also the most
+        /// connections open at once; more are answered 503.
         #[arg(long, default_value_t = DEFAULT_MAX_WORKERS)]
         max_workers: usize,
+        /// Most connections one client address may hold open at once (an
+        /// IPv6 client is counted by its /64). A trusted proxy is not limited.
+        #[arg(long, default_value_t = DEFAULT_MAX_CONNECTIONS_PER_ADDRESS)]
+        max_connections_per_address: usize,
+        /// Address of a reverse proxy in front of the server (repeat for
+        /// more). Its connections are not limited per address.
+        #[arg(long = "trusted-proxy", value_name = "IP")]
+        trusted_proxies: Vec<std::net::IpAddr>,
         /// Optional per-token rate limit (requests per minute; omit for unlimited).
         #[arg(long)]
         rate_limit_per_minute: Option<u32>,
@@ -2530,6 +2540,8 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         credentials,
         max_body_bytes,
         max_workers,
+        max_connections_per_address,
+        trusted_proxies,
         rate_limit_per_minute,
         public_url,
         access_log,
@@ -2590,6 +2602,9 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             trial_registrations_per_minute: *trial_registrations_per_minute,
             trial_ttl_ms,
             allow_hub_tokens,
+            max_connections_per_address: *max_connections_per_address,
+            trusted_proxies: trusted_proxies.clone(),
+            ..HttpConfig::default()
         };
         let server = HttpServer::bind_with_config(bind, &hub, credentials, config)?;
         let address = server.local_addr()?;
