@@ -984,7 +984,7 @@ fn streamable_http_validates_origin_and_protocol_version_before_dispatch() {
         &hub,
         credentials,
         HttpConfig {
-            public_url: Some("https://api.lightspeed.example".to_owned()),
+            public_url: Some("https://api.lightspeed.example:443".to_owned()),
             ..HttpConfig::default()
         },
     )
@@ -999,6 +999,8 @@ fn streamable_http_validates_origin_and_protocol_version_before_dispatch() {
             200,
         ),
         (&[("Origin", &local)], 200),
+        (&[("Origin", "https://api.lightspeed.example:443")], 200),
+        (&[("Origin", "https://api.lightspeed.example:8443")], 403),
         (
             &[("Origin", "https://api.lightspeed.example.evil.test")],
             403,
@@ -1043,6 +1045,64 @@ fn streamable_http_validates_origin_and_protocol_version_before_dispatch() {
         assert_eq!(status, 405);
         assert_eq!(headers["allow"], "POST");
     });
+}
+
+#[test]
+fn streamable_http_only_normalizes_default_origin_ports() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    for (public, cases) in [
+        (
+            "http://api.lightspeed.example/gateway",
+            [
+                ("http://api.lightspeed.example:80", 200),
+                ("http://api.lightspeed.example:443", 403),
+                ("http://api.lightspeed.example:80/gateway", 403),
+            ],
+        ),
+        (
+            "https://api.lightspeed.example:8443/gateway",
+            [
+                ("https://api.lightspeed.example:8443", 200),
+                ("https://api.lightspeed.example", 403),
+                ("https://api.lightspeed.example:443", 403),
+            ],
+        ),
+    ] {
+        let creds =
+            Credentials::from_json(br#"{"token": {"tenant": "customer", "actor": "agent"}}"#)
+                .unwrap();
+        let server = HttpServer::bind_with_config(
+            "127.0.0.1:0",
+            &hub,
+            creds,
+            HttpConfig {
+                public_url: Some(public.to_owned()),
+                ..HttpConfig::default()
+            },
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in &cases {
+                    assert!(server.serve_next(Duration::from_secs(5)).unwrap());
+                }
+            });
+            let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+            for (origin, expected) in cases {
+                let (status, _, raw) = http_raw(
+                    addr,
+                    "POST",
+                    "/mcp",
+                    Some("token"),
+                    &[("Origin", origin)],
+                    Some(&ping),
+                );
+                assert_eq!(status, expected, "{public}: {origin}: {raw}");
+            }
+        });
+    }
 }
 
 #[test]

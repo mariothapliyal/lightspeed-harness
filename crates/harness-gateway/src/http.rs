@@ -30,6 +30,20 @@ const LINGER: Duration = Duration::from_millis(250);
 const LINGER_BYTES: usize = 1024 * 1024;
 const DEFAULT_TRIAL_REGISTRATIONS_PER_MINUTE: u32 = 30;
 
+fn mcp_origin_authority<'a>(scheme: &str, authority: &'a str) -> Option<&'a str> {
+    let default_port = match scheme {
+        "http" => ":80",
+        "https" => ":443",
+        _ => return None,
+    };
+    let authority = authority.strip_suffix(default_port).unwrap_or(authority);
+    (!authority.is_empty()
+        && authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')))
+    .then_some(authority)
+}
+
 /// Configuration for [`HttpServer`].
 #[derive(Clone, Debug)]
 pub struct HttpConfig {
@@ -941,6 +955,12 @@ impl<'a> HttpServer<'a> {
     }
 
     fn allowed_mcp_origin(&self, origin: &str) -> bool {
+        let Some((origin_scheme, origin_authority)) = origin.split_once("://") else {
+            return false;
+        };
+        let Some(origin_authority) = mcp_origin_authority(origin_scheme, origin_authority) else {
+            return false;
+        };
         if let Some((scheme, rest)) = self
             .config
             .public_url
@@ -948,20 +968,20 @@ impl<'a> HttpServer<'a> {
             .and_then(|url| url.split_once("://"))
         {
             let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            if matches!(scheme, "https" | "http")
-                && !authority.is_empty()
-                && authority.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
-                })
-                && origin == format!("{scheme}://{authority}")
+            if scheme == origin_scheme
+                && mcp_origin_authority(scheme, authority) == Some(origin_authority)
             {
                 return true;
             }
         }
         self.listener.local_addr().is_ok_and(|addr| {
-            addr.ip().is_loopback()
-                && (origin == format!("http://{addr}")
-                    || origin == format!("http://localhost:{}", addr.port()))
+            origin_scheme == "http"
+                && addr.ip().is_loopback()
+                && [&addr.to_string(), &format!("localhost:{}", addr.port())]
+                    .into_iter()
+                    .any(|authority| {
+                        mcp_origin_authority("http", authority) == Some(origin_authority)
+                    })
         })
     }
 
