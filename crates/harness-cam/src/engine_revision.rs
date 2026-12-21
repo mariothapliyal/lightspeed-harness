@@ -67,6 +67,13 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         8,
         "3cd599e74baee47d3f699d3b6e9947b817edd1fdd10410c0f8ac03efb7e30319",
     ),
+    // Compile refuses operations that use more than one tool when the
+    // dialect does not use tool length compensation: without G43 every tool
+    // after the first would cut off by the difference in gauge length.
+    (
+        9,
+        "ce7302e0d455a6085ee766e154a8f0ab8410890109ef8c6400198936f7d05426",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].

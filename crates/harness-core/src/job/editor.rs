@@ -1170,7 +1170,11 @@ fn setup_facts(value: &Value) -> Vec<Fact> {
             .unwrap_or(false);
         facts.push(fact(
             "Tool length compensation",
-            if comp { "Used" } else { "Not used" },
+            if comp {
+                "Used"
+            } else {
+                "Not used: the job may use one tool only"
+            },
         ));
     }
     facts

@@ -46,6 +46,8 @@ The right-hand column is closed by the device layer and by physical steps: probi
 
 The posted program can only shift the work zero. The ISO RS-274 post writes part coordinates under G54 to G59 and no rotation, tilted-plane or tool-centre-point command, so the reader reads X, Y and Z the same way. That reading is true only while the part's axes are the machine's axes. So compile refuses a work offset that turns the part (its X or Z direction away from the machine's), and the post and the reader each refuse a pose with a rotary away from 0. A dialect that declares how its controller applies rotation, with the post writing that command and the reader modelling it, is the way to lift this ([tool-centre-point mode](15-multi-axis-engine.md)).
 
+The plan places each tool's tip from that tool's declared gauge length. The controller does the same only with tool length compensation (G43 H with the tool number). So when the dialect does not use it, compile refuses a job whose operations use more than one tool, and names the tools. Without it, every tool after the first would cut off by the difference in gauge length. The editor shows this on the machine setup.
+
 Stated tolerance has a floor set by program decimal places, mesh error and stock cell size. The evidence bundle reports that floor.
 
 ## Engine

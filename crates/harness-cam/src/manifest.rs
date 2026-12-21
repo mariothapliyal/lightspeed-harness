@@ -415,6 +415,13 @@ pub enum CompileError {
     },
     #[error("operation {op_id:?} invalid: {reason}")]
     Operation { op_id: String, reason: String },
+    #[error(
+        "the operations use tools {tool_numbers:?} but the controller dialect does not use tool \
+         length compensation. Without G43 every tool after the first cuts at the first tool's \
+         length, off by the difference in gauge length. Turn on tool length compensation or use \
+         one tool"
+    )]
+    ToolsWithoutLengthCompensation { tool_numbers: Vec<u32> },
     #[error("cutting physics validation failed on operation {op_id:?}: {source}")]
     CuttingPhysics { op_id: String, source: CuttingError },
     #[error("canonical serialization failed: {0}")]
@@ -824,6 +831,7 @@ impl JobManifest {
             return Err(CompileError::NoOperations);
         }
         let mut op_ids = BTreeSet::new();
+        let mut used_tool_numbers = BTreeSet::new();
         for op in &self.operations {
             check_identifier("operation.id", &op.id)?;
             if !op_ids.insert(op.id.clone()) {
@@ -835,6 +843,7 @@ impl JobManifest {
                     tool_record_id: op.tool_record_id.clone(),
                 });
             };
+            used_tool_numbers.insert(tool.declaration.tool_number);
             validate_operation(
                 op,
                 tool,
@@ -848,6 +857,14 @@ impl JobManifest {
                         .into(),
                 });
             }
+        }
+        // The planner places every tool from its own declared gauge length.
+        // Without G43 the controller places every tool at the first tool's
+        // length, so a second tool would cut off by the difference.
+        if !self.dialect.use_tool_length_comp && used_tool_numbers.len() > 1 {
+            return Err(CompileError::ToolsWithoutLengthCompensation {
+                tool_numbers: used_tool_numbers.into_iter().collect(),
+            });
         }
 
         let canonical_bytes =

@@ -384,3 +384,38 @@ fn compiler_refuses_a_work_offset_that_turns_the_part_and_keeps_one_that_shifts_
     nearly.work_offset.x_axis = Vec3(1.0, 5e-7, 0.0);
     assert!(nearly.compile().is_ok());
 }
+
+#[test]
+fn compiler_refuses_two_tools_without_tool_length_compensation() {
+    // Two tools: the plan places each tip from that tool's own gauge
+    // length, which the controller only does with G43 H<n>.
+    let mut two_tools = sample_facing_manifest();
+    two_tools.tools.push(flat_endmill("tool-em6-3f", 2, 6.0));
+    let mut finish = two_tools.operations[0].clone();
+    finish.id = "op2-face-finish".into();
+    finish.tool_record_id = "tool-em6-3f".into();
+    two_tools.operations.push(finish);
+    assert!(two_tools.compile().is_ok());
+
+    let mut no_compensation = two_tools.clone();
+    no_compensation.dialect.use_tool_length_comp = false;
+    match no_compensation.compile() {
+        Err(error @ CompileError::ToolsWithoutLengthCompensation { .. }) => {
+            let text = error.to_string();
+            assert!(text.contains("[1, 2]"), "{text}");
+            assert!(text.contains("tool length compensation"), "{text}");
+        }
+        other => panic!("expected a refusal of two tools without G43, got {other:?}"),
+    }
+
+    // One tool used twice needs no compensation: its length is the one
+    // the controller was set with.
+    let mut one_tool = no_compensation.clone();
+    one_tool.operations[1].tool_record_id = "tool-em10-3f".into();
+    assert!(one_tool.compile().is_ok());
+
+    // A tool declared but never used is never loaded, so it does not count.
+    let mut unused = no_compensation;
+    unused.operations.truncate(1);
+    assert!(unused.compile().is_ok());
+}

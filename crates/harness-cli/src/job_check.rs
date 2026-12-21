@@ -79,7 +79,8 @@ fn place(error: &CompileError) -> ProblemPlace {
         | CompileError::SpindleLimits(_)
         | CompileError::AllowedContact(..)
         | CompileError::RotaryWorkpieceCount { .. }
-        | CompileError::MissingRotaryWorkpiece { .. } => ProblemPlace::Setup,
+        | CompileError::MissingRotaryWorkpiece { .. }
+        | CompileError::ToolsWithoutLengthCompensation { .. } => ProblemPlace::Setup,
         CompileError::Dialect(_)
         | CompileError::WorkOffset(_)
         | CompileError::RotatedWorkOffset { .. } => ProblemPlace::WorkOffset,
@@ -215,5 +216,17 @@ mod tests {
             Some("holes")
         );
         assert_eq!(operation_field("something else"), None);
+    }
+
+    #[test]
+    fn tools_without_length_compensation_are_placed_on_the_machine_setup() {
+        // Whether the controller uses G43 is part of the machine setup, so
+        // the editor shows the refusal there, not on an operation.
+        assert_eq!(
+            place(&CompileError::ToolsWithoutLengthCompensation {
+                tool_numbers: vec![1, 2],
+            }),
+            ProblemPlace::Setup
+        );
     }
 }
