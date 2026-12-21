@@ -234,7 +234,7 @@ fn design_context() -> Value {
     "design_json": nullable(object(json!({}))),
     "design_source": nullable(object(json!({"tree": digest(), "entry": text(), "submission": nullable(digest()),
         "parameters": nullable(parameters()), "is_solidcraft_json": flag()}))),
-    "body_names": array(design_output_name()), "output_name": nullable(design_output_name()),
+    "body_names": strings(), "output_name": nullable(design_output_name()),
     "sibling_outputs": map(object(json!({"part": name(), "revision": digest(), "current_revision": nullable(digest())}))),
     "measurements": nullable(object(json!({"recorded": flag(), "evidence": digest(), "valid": flag(),
         "measurements": measurements(), "features": features(), "thin_sections": thin_sections(),

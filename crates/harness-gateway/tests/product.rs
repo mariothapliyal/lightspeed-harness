@@ -1067,7 +1067,7 @@ impl harness_core::design::DesignWorker for GatewaySolidCraftWorker {
             .ok_or_else(|| harness_core::Error::invalid("solidcraft", "missing bodies"))?;
         let mut out = std::collections::BTreeMap::new();
         for body in bodies {
-            let name = body["name"].as_str().unwrap().to_owned();
+            let name = body["name"].as_str().unwrap().replace(' ', "_");
             let size = body["size"].clone();
             out.insert(name, serde_json::to_vec(&json!({ "size": size })).unwrap());
         }
@@ -1242,7 +1242,7 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         let doc_v2_edit = json!({
             "format": "solidcraft/1",
             "units": "mm",
-            "bodies": [{ "name": "Plate_2-A", "size": [125.0, 60.0, 10.0], "features": [{ "kind": "extrude" }] }]
+            "bodies": [{ "name": "Plate 2-A", "size": [125.0, 60.0, 10.0], "features": [{ "kind": "extrude" }] }]
         });
         let (status, pf) = request(
             address,
@@ -1313,6 +1313,16 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             assert_eq!(status, 200, "{result:#?}");
             result["result"]["structuredContent"].clone()
         };
+        let proposal_context = call_design(
+            "design.context",
+            json!({"part": "plate", "revision": proposal}),
+        );
+        assert_eq!(proposal_context["ok"], true, "{proposal_context:#?}");
+        assert_eq!(
+            proposal_context["metadata"]["body_names"],
+            json!(["Plate 2-A"])
+        );
+        assert_eq!(proposal_context["metadata"]["output_name"], "Plate_2-A");
         let declined = call_design(
             "design.decline",
             json!({"proposal": proposal, "reason": "Keep original"}),
@@ -1343,6 +1353,10 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         assert_eq!(
             schema_fields("design.propose")["primary_output"]["pattern"],
             "^[A-Za-z0-9_-]{1,64}$"
+        );
+        assert_eq!(
+            schema_fields("design.context")["body_names"]["items"],
+            json!({"type": "string"})
         );
         for (name, result) in [
             ("design.propose", &proposed),
