@@ -117,6 +117,7 @@ fn tool_annotations(tool: &Tool) -> Value {
         || matches!(
             tool.name,
             "file.attach"
+                | "quote.submit"
                 | "order.intent"
                 | "order.confirm"
                 | "order.cancel"
@@ -181,7 +182,10 @@ fn visible(role: Role) -> impl Iterator<Item = &'static Tool> {
 fn is_storage_error(error: &Error) -> bool {
     matches!(
         error,
-        Error::DamagedLog { .. } | Error::DamagedArtifact { .. } | Error::Io(_)
+        Error::DamagedLog { .. }
+            | Error::DamagedArtifact { .. }
+            | Error::Io(_)
+            | Error::ShopQueueProjection(_)
     )
 }
 
@@ -988,8 +992,9 @@ fn registry() -> &'static [Tool] {
             tool(
                 "quote.submit",
                 "submit_quote",
-                "Single-commit atomic CAD submission: creates the part (if new), attaches STEP geometry, records revision + inspection + DFM evidence, and issues a binding NZD quote with live lead time in one transaction. Writes nothing if blocked.",
+                "Single-commit atomic CAD submission. Retry the same tenant-local idempotency key and payload to recover the original quote; use a new key for a new submission. Writes nothing if blocked.",
                 &[
+                    ("idempotency_key", text(), true),
                     ("part", name(), true),
                     ("name", text(), false),
                     (
@@ -1026,6 +1031,7 @@ fn registry() -> &'static [Tool] {
                         .quantity()?
                         .ok_or_else(|| invalid("quantity is required"))?;
                     Ok(Command::SubmitQuote {
+                        idempotency_key: a.text("idempotency_key")?.to_owned(),
                         part: a.part()?,
                         name: a.maybe_text("name")?.map(str::to_owned),
                         bytes: a.bytes("bytes_base64")?,
@@ -1192,7 +1198,7 @@ fn registry() -> &'static [Tool] {
             tool(
                 "order.list",
                 "order.list",
-                "List orders in the caller's tenant with optional part, status and updated_after_ms change cursor filters.",
+                "List orders in the caller's tenant with optional part and status filters. Pass the opaque cursor from a previous response to poll for changes using the same filters.",
                 &[
                     ("part", name(), false),
                     (
@@ -1208,8 +1214,8 @@ fn registry() -> &'static [Tool] {
                         false,
                     ),
                     (
-                        "updated_after_ms",
-                        json!({"type": "integer", "minimum": 0}),
+                        "cursor",
+                        json!({"type": "string", "description": "Opaque metadata.cursor from the previous order.list response for this tenant."}),
                         false,
                     ),
                 ],
@@ -1219,18 +1225,10 @@ fn registry() -> &'static [Tool] {
                         .map(OrderStatus::parse)
                         .transpose()
                         .map_err(invalid)?;
-                    let updated_after_ms = a
-                        .0
-                        .get("updated_after_ms")
-                        .map(|v| {
-                            v.as_u64()
-                                .ok_or_else(|| invalid("updated_after_ms must be a non-negative integer"))
-                        })
-                        .transpose()?;
                     Ok(Command::Order(OrderCommand::List {
                         part: a.maybe_part()?,
                         status,
-                        updated_after_ms,
+                        cursor: a.maybe_text("cursor")?.map(str::to_owned),
                     }))
                 },
             ),

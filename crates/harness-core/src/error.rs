@@ -12,6 +12,8 @@ pub enum Error {
     DamagedArtifact { expected: Digest, actual: Digest },
     #[error("event log is damaged at entry {seq}: {reason}")]
     DamagedLog { seq: u64, reason: String },
+    #[error("the order was recorded, but the shop queue update could not be published")]
+    ShopQueueProjection(#[source] Box<Error>),
     #[error("storage failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("encoding failed: {0}")]

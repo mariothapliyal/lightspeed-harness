@@ -87,6 +87,12 @@ pub enum EventKind {
         quote: Digest,
         content: Box<QuoteContent>,
     },
+    QuoteSubmissionRecorded {
+        key: String,
+        request: Digest,
+        quote: Digest,
+        result: Box<crate::result::ToolResult>,
+    },
     /// A record of product development.
     Product {
         record: ProductEvent,
@@ -237,6 +243,24 @@ impl FsEventLog {
 
     fn head_path(&self, tenant: &TenantId) -> PathBuf {
         self.root.join(tenant.as_str()).join("events.head")
+    }
+
+    pub(crate) fn tenants(&self) -> Result<Vec<TenantId>> {
+        let mut tenants = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if let Some(tenant) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| TenantId::parse(name).ok())
+                {
+                    tenants.push(tenant);
+                }
+            }
+        }
+        tenants.sort();
+        Ok(tenants)
     }
 
     /// Takes the tenant's cross-process write lock, held until the returned guard is dropped.

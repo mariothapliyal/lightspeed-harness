@@ -32,6 +32,8 @@ Implemented in `crates/harness-core/src/hub/shop_commands.rs` (`Hub::plan_prefli
 
 ### `quote.submit` (`Command::SubmitQuote`)
 
+Supply a tenant-local `idempotency_key` (or the HTTP `Idempotency-Key` header). Retrying the same payload with that key returns the original quote without creating a revision, even if the quote has since become invalid; use `quote.get` for current validity. A different payload with the same key is refused.
+
 Implemented in `crates/harness-core/src/hub/shop_commands.rs` (`Hub::plan_submit_quote`):
 
 - Atomically creates the part (if new), attaches the STEP artifact, creates the next immutable revision (linking to the latest revision as `parent` if the part already exists), runs and records geometry inspection and DFM evidence, and records a binding NZD quote (`standard` or `expedite` tier) in **one single tenant commit** under the tenant lock.
@@ -101,7 +103,7 @@ When `order.confirm` commits an order into the shop tenant's production queue (`
 - A `ShopJobBrief` attached to `ShopQueueEntry` (suggested `JobId`, linked `setup_id`, exact stock envelope in micrometres `stock_um`, hole count, material, quantity, and digest of the stored draft JSON artifact).
 - A canonical `lightspeed-job-draft-1` JSON artifact (`crates/harness-core/src/job/editor.rs::Draft`) using the native job editor schema (`job_id`, `part`, `revision`, linked `setup` as `shop:<setup_id>`, matched `material` force record or `none`, and Z-aligned holes grouped by diameter and bottom Z into 2-column `[X, Y]` drill operations bounded by `MAX_DRAFT_ROWS`).
 
-Shop staff inspect the draft via `lsh order job-draft <order>` (`OrderCommand::JobDraft`). This command is strictly staff-only on the hub and never exposed on the customer or staff gateway.
+Shop staff inspect the draft via `lsh order job-draft <order> --customer <tenant>` (`OrderCommand::JobDraft`). The queue identifies orders by customer tenant and order digest; staff may omit the customer only if the digest is unambiguous. This command is strictly staff-only on the hub and never exposed on the customer or staff gateway.
 
 ## Verification
 

@@ -22,7 +22,7 @@ pub const AGENT_INSTRUCTIONS: &str = concat!(
     "   - If mandate_evaluation.covered is false: call handoff.request so an authorised person can review and confirm.\n",
     "Granular multi-revision workflow (part.create -> file.attach -> revision.create -> geometry.inspect -> dfm.check -> quote.request) also remains available whenever explicit requirements or multi-file cross-checks are needed.\n",
     "When editing SolidCraft parts with staff design tools, call design.context, edit the SolidCraft design JSON directly to preserve CAD feature history (instead of uploading bare STEP files), dry-run with design.preflight, and commit via design.submit with base_revisions.\n",
-    "Track production milestones and dispatch tracking via order.get or order.list (with updated_after_ms cursor)."
+    "Track production milestones and dispatch tracking via order.get or order.list (pass the previous response's metadata.cursor to poll for changes)."
 );
 
 /// Canonical step-by-step workflow DAG published in discovery manifests.
@@ -39,7 +39,7 @@ pub fn workflow_steps() -> Value {
 }
 
 /// Public read-only view of shop capabilities (profiles, tools, materials,
-/// lead-time schedule, and aggregated queue load). Never touches any customer tenant.
+/// lead-time schedule, and aggregated queue load). Never exposes customer records.
 pub fn public_capabilities(hub: &Hub) -> Result<Value, (u16, String)> {
     let Some(shop) = hub.shop() else {
         return Err((503, "No shop is configured on this server.".to_owned()));
@@ -58,7 +58,7 @@ pub fn public_capabilities(hub: &Hub) -> Result<Value, (u16, String)> {
     };
     let result = hub
         .try_execute(&ctx, Command::GetCapabilities)
-        .map_err(|e| (500, format!("Failed to read shop capabilities: {e}")))?;
+        .map_err(|_| (500, "Failed to read shop capabilities.".to_owned()))?;
     if !result.ok {
         return Err((503, result.summary));
     }
@@ -85,18 +85,16 @@ pub fn healthz() -> Value {
 /// Readiness probe (`GET /readyz`): verifies shop is configured with at least one
 /// machine profile and a price book. Returns `(http_status, body)`.
 pub fn readyz(hub: &Hub) -> (u16, Value) {
-    let Some(shop) = hub.shop() else {
-        return (
+    match hub.shop_queue_snapshot() {
+        Ok(None) => (
             503,
             json!({
                 "ready": false,
                 "reason": "No shop tenant configured.",
                 "shop_configured": false,
             }),
-        );
-    };
-    match hub.state(shop) {
-        Ok(state) => {
+        ),
+        Ok(Some(state)) => {
             let profiles = state.machine_profiles.len();
             let has_price_book = state.price_book.is_some();
             let ready = profiles > 0 && has_price_book;
@@ -110,18 +108,17 @@ pub fn readyz(hub: &Hub) -> (u16, Value) {
                     "price_book_declared": has_price_book,
                     "active_queued_orders": state
                         .orders
-                        .shop_queue
-                        .values()
+                        .queue_entries()
                         .filter(|e| e.status.occupies_queue())
                         .count(),
                 }),
             )
         }
-        Err(err) => (
+        Err(_) => (
             500,
             json!({
                 "ready": false,
-                "reason": format!("Shop state unreadable: {err}"),
+                "reason": "Shop state unreadable.",
             }),
         ),
     }
@@ -428,38 +425,51 @@ pub fn openapi_spec(public_url: Option<&str>, allow_trial_registration: bool) ->
                 continue;
             };
             let description = tool["description"].as_str().unwrap_or("");
-            let input_schema = tool["inputSchema"].clone();
+            let mut input_schema = tool["inputSchema"].clone();
+            let accepts_idempotency_header = matches!(name, "order.intent" | "quote.submit");
+            if accepts_idempotency_header {
+                if let Some(required) = input_schema["required"].as_array_mut() {
+                    required.retain(|field| field != "idempotency_key");
+                }
+            }
             let op_id = name.replace('.', "_");
-            paths.insert(
-                format!("/v1/tools/{name}"),
-                json!({
-                    "post": {
-                        "operationId": op_id,
-                        "summary": description,
-                        "requestBody": {
-                            "required": true,
+            let mut path = json!({
+                "post": {
+                    "operationId": op_id,
+                    "summary": description,
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": input_schema
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Structured ToolResult (check ok, summary, findings, next_actions, recovery_hint, metadata)",
                             "content": {
                                 "application/json": {
-                                    "schema": input_schema
+                                    "schema": { "$ref": "#/components/schemas/ToolResult" }
                                 }
                             }
                         },
-                        "responses": {
-                            "200": {
-                                "description": "Structured ToolResult (check ok, summary, findings, next_actions, recovery_hint, metadata)",
-                                "content": {
-                                    "application/json": {
-                                        "schema": { "$ref": "#/components/schemas/ToolResult" }
-                                    }
-                                }
-                            },
-                            "400": { "description": "Invalid arguments or JSON" },
-                            "401": { "description": "Authentication required" },
-                            "429": { "description": "Rate limit exceeded" }
-                        }
+                        "400": { "description": "Invalid arguments or JSON" },
+                        "401": { "description": "Authentication required" },
+                        "429": { "description": "Rate limit exceeded" }
                     }
-                }),
-            );
+                }
+            });
+            if accepts_idempotency_header {
+                path["post"]["parameters"] = json!([{
+                    "name": "Idempotency-Key",
+                    "in": "header",
+                    "required": false,
+                    "description": "Supply the key here or as idempotency_key in the request body. If both are present they must match. Duplicate headers are not allowed.",
+                    "schema": input_schema["properties"]["idempotency_key"]
+                }]);
+            }
+            paths.insert(format!("/v1/tools/{name}"), path);
         }
     }
 

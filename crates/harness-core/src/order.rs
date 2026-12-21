@@ -469,6 +469,8 @@ pub struct OrderConfirmation {
     pub via_mandate: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committed_ship_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_time: Option<LeadTimeEstimate>,
 }
 
 /// One append-only fulfillment milestone recorded by shop staff.
@@ -502,6 +504,8 @@ pub struct OrderRecord {
     pub created_by: ActorId,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub updated_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<OrderConfirmation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -634,6 +638,10 @@ pub enum OrderEvent {
         via_mandate: Option<Digest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         committed_ship_at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lead_time: Option<LeadTimeEstimate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_entry: Option<Box<ShopQueueEntry>>,
     },
     OrderCancelled {
         order: Digest,
@@ -665,6 +673,10 @@ pub enum OrderEvent {
     ShopQueueUpdated {
         order: Digest,
         status: OrderStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        customer: Option<TenantId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updated_at_ms: Option<u64>,
     },
     HandoffRequested {
         handoff: Digest,
@@ -697,11 +709,11 @@ pub enum OrderCommand {
     Cancel { order: Digest, reason: String },
     /// Read one order's full status, price, lead time, fulfillment history and tracking.
     Get { order: Digest },
-    /// List orders in this tenant with optional part, status, and `updated_after_ms` change cursor filters.
+    /// List orders in this tenant with optional part, status, and change cursor filters.
     List {
         part: Option<PartId>,
         status: Option<OrderStatus>,
-        updated_after_ms: Option<u64>,
+        cursor: Option<String>,
     },
     /// Staff advances a confirmed order through shop production milestones.
     Advance {
@@ -719,7 +731,10 @@ pub enum OrderCommand {
     ShopQueue,
     /// Staff reads the auto-drafted CAM job brief and `lightspeed-job-draft-1`
     /// artifact prepared for a confirmed order.
-    JobDraft { order: Digest },
+    JobDraft {
+        order: Digest,
+        customer: Option<TenantId>,
+    },
     /// Customer or agent records a structured human handoff / escalation request.
     RequestHandoff { content: HandoffContent },
     /// List recorded handoffs in this tenant.
@@ -776,7 +791,10 @@ pub struct OrderState {
     pub idempotency_keys: BTreeMap<String, Digest>,
     /// Active and historical production queue entries (populated in the shop tenant).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub shop_queue: BTreeMap<Digest, ShopQueueEntry>,
+    pub shop_queue: BTreeMap<TenantId, BTreeMap<Digest, ShopQueueEntry>>,
+    /// Immutable queue records committed with customer confirmation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub queue_intents: BTreeMap<Digest, ShopQueueEntry>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub handoffs: BTreeMap<Digest, HandoffRecord>,
 }
@@ -787,13 +805,13 @@ impl OrderState {
             && self.orders.is_empty()
             && self.idempotency_keys.is_empty()
             && self.shop_queue.is_empty()
+            && self.queue_intents.is_empty()
             && self.handoffs.is_empty()
     }
 
     /// Total committed machining load (in micro-minutes) currently occupying `profile_name`.
     pub fn active_queue_micro_minutes(&self, profile_name: &str) -> u64 {
-        self.shop_queue
-            .values()
+        self.queue_entries()
             .filter(|entry| entry.profile_name == profile_name && entry.status.occupies_queue())
             .fold(0_u64, |acc, entry| {
                 acc.saturating_add(entry.machining_micro_minutes_total)
@@ -803,7 +821,7 @@ impl OrderState {
     /// Active queue load summed by machine profile name (in micro-minutes).
     pub fn active_queue_by_profile(&self) -> BTreeMap<String, u64> {
         let mut by_profile = BTreeMap::new();
-        for entry in self.shop_queue.values() {
+        for entry in self.queue_entries() {
             if entry.status.occupies_queue() {
                 let slot = by_profile
                     .entry(entry.profile_name.clone())
@@ -812,6 +830,31 @@ impl OrderState {
             }
         }
         by_profile
+    }
+
+    pub fn queue_entries(&self) -> impl Iterator<Item = &ShopQueueEntry> {
+        self.shop_queue.values().flat_map(BTreeMap::values)
+    }
+
+    pub fn queue_entry(&self, customer: &TenantId, order: &Digest) -> Option<&ShopQueueEntry> {
+        self.shop_queue.get(customer)?.get(order)
+    }
+
+    fn queue_customer(&self, order: &Digest) -> Result<&TenantId> {
+        let mut matches = self
+            .shop_queue
+            .iter()
+            .filter(|(_, orders)| orders.contains_key(order));
+        let (customer, _) = matches
+            .next()
+            .ok_or_else(|| Error::not_found("shop queue entry", order))?;
+        if matches.next().is_some() {
+            return Err(Error::invalid(
+                "shop queue",
+                format!("order {order} requires a customer tenant"),
+            ));
+        }
+        Ok(customer)
     }
 
     pub fn check_limits(event: &OrderEvent) -> Result<()> {
@@ -950,15 +993,21 @@ impl OrderState {
             }
             OrderEvent::ShopQueueAdded { entry } => {
                 nonblank("profile name", &entry.profile_name)?;
-                if self.shop_queue.contains_key(&entry.order) {
+                if self.queue_entry(&entry.customer, &entry.order).is_some() {
                     return Err(Error::invalid(
                         "shop queue",
                         format!("order {} is already queued", entry.order),
                     ));
                 }
             }
-            OrderEvent::ShopQueueUpdated { order, .. } => {
-                if !self.shop_queue.contains_key(order) {
+            OrderEvent::ShopQueueUpdated {
+                order, customer, ..
+            } => {
+                let customer = match customer.as_ref() {
+                    Some(customer) => customer,
+                    None => self.queue_customer(order)?,
+                };
+                if self.queue_entry(customer, order).is_none() {
                     return Err(Error::not_found("shop queue entry", order));
                 }
             }
@@ -997,7 +1046,13 @@ impl OrderState {
         Ok(())
     }
 
-    pub fn apply(&mut self, event: &OrderEvent, actor: &ActorId, at_ms: u64) -> Result<()> {
+    pub fn apply(
+        &mut self,
+        event: &OrderEvent,
+        actor: &ActorId,
+        at_ms: u64,
+        seq: u64,
+    ) -> Result<()> {
         match event {
             OrderEvent::MandateDeclared { mandate, content } => {
                 self.mandate = Some(OrderMandateRecord {
@@ -1019,6 +1074,7 @@ impl OrderState {
                         created_by: actor.clone(),
                         created_at_ms: at_ms,
                         updated_at_ms: at_ms,
+                        updated_seq: seq,
                         confirmation: None,
                         cancellation_reason: None,
                         cancelled_by: None,
@@ -1030,22 +1086,31 @@ impl OrderState {
                 order,
                 via_mandate,
                 committed_ship_at_ms,
+                lead_time,
+                queue_entry,
             } => {
                 if let Some(record) = self.orders.get_mut(order) {
                     record.status = OrderStatus::Confirmed;
                     record.updated_at_ms = at_ms;
+                    record.updated_seq = seq;
                     record.confirmation = Some(OrderConfirmation {
                         confirmed_by: actor.clone(),
                         confirmed_at_ms: at_ms,
                         via_mandate: via_mandate.clone(),
                         committed_ship_at_ms: *committed_ship_at_ms,
+                        lead_time: lead_time.clone(),
                     });
+                }
+                if let Some(entry) = queue_entry {
+                    self.queue_intents
+                        .insert(order.clone(), entry.as_ref().clone());
                 }
             }
             OrderEvent::OrderCancelled { order, reason } => {
                 if let Some(record) = self.orders.get_mut(order) {
                     record.status = OrderStatus::Cancelled;
                     record.updated_at_ms = at_ms;
+                    record.updated_seq = seq;
                     record.cancellation_reason = Some(reason.clone());
                     record.cancelled_by = Some(actor.clone());
                 }
@@ -1064,6 +1129,7 @@ impl OrderState {
                 if let Some(record) = self.orders.get_mut(order) {
                     record.status = *status;
                     record.updated_at_ms = at_ms;
+                    record.updated_seq = seq;
                     record.fulfillment.push(FulfillmentUpdate {
                         status: *status,
                         by: actor.clone(),
@@ -1079,12 +1145,28 @@ impl OrderState {
                 }
             }
             OrderEvent::ShopQueueAdded { entry } => {
-                self.shop_queue.insert(entry.order.clone(), entry.clone());
+                self.shop_queue
+                    .entry(entry.customer.clone())
+                    .or_default()
+                    .insert(entry.order.clone(), entry.clone());
             }
-            OrderEvent::ShopQueueUpdated { order, status } => {
-                if let Some(entry) = self.shop_queue.get_mut(order) {
+            OrderEvent::ShopQueueUpdated {
+                order,
+                status,
+                customer,
+                updated_at_ms,
+            } => {
+                let customer = match customer {
+                    Some(customer) => customer.clone(),
+                    None => self.queue_customer(order)?.clone(),
+                };
+                if let Some(entry) = self
+                    .shop_queue
+                    .get_mut(&customer)
+                    .and_then(|queue| queue.get_mut(order))
+                {
                     entry.status = *status;
-                    entry.updated_at_ms = at_ms;
+                    entry.updated_at_ms = updated_at_ms.unwrap_or(at_ms);
                 }
             }
             OrderEvent::HandoffRequested { handoff, content } => {

@@ -55,7 +55,7 @@ The built transports share one `OnceLock`-cached tool registry (`crates/harness-
 | Understand | `geometry.inspect`, `geometry.summary`, `requirements.check`, `dfm.check` | Record or read inspection evidence; `dfm.check` attaches structured 3D `remediation` coordinates and exact fixes (holes + thin walls/floors) to blocking findings |
 | Optimise | `option.propose`, `quote.compare` | Estimate changes for blockers and compare quotes line by line |
 | Quote | `quote.request`, `quote.get` | Price the checked revision (`standard` or `expedite` tier) with live queue-aware lead times and NZD ex-GST / incl-GST breakdown |
-| Order | `order.intent`, `order.confirm`, `order.cancel`, `order.get`, `order.list` | Idempotent ordering intent (also accepts HTTP `Idempotency-Key` header), mandate-governed confirmation, pre-production cancel, fulfillment milestones, tracking, and `updated_after_ms` change cursor |
+| Order | `order.intent`, `order.confirm`, `order.cancel`, `order.get`, `order.list` | Idempotent ordering intent (also accepts HTTP `Idempotency-Key` header), mandate-governed confirmation, pre-production cancel, fulfillment milestones, tracking, and an opaque change cursor |
 | Handoff | `handoff.request`, `handoff.list` | Structured, append-only escalation to shop staff (e.g. when manual order approval is required or an order is `on_hold`) |
 | Read | `part.list`, `part.get`, `artifact.get`, `requirement.list`, `question.list`, `quote.list` | Read-only views of the caller's tenant; `artifact.get` returns files up to 4 MiB inline |
 

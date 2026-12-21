@@ -32,13 +32,13 @@ Ordering is implemented in `crates/harness-core/src/order.rs` and `crates/harnes
 ### Two-step idempotent ordering
 
 1. **`order.intent`**: binds to a currently `valid` quote digest, a caller-supplied `idempotency_key` (which on HTTP may also be sent via the `Idempotency-Key` header), `delivery` (`recipient`, `method`: `courier` / `pickup` / `freight`, `destination`, optional `customer_reference` and `notes`), and `evidence_level`. Re-submitting the same `idempotency_key` with matching parameters replays the recorded order without duplicating events; reusing a key with different quote/delivery/evidence parameters is refused. Returns a live `mandate_evaluation` showing whether autonomous confirmation is permitted or why manual approval is required.
-2. **`order.confirm`**: transitions `intent_recorded` → `confirmed` only if the bound quote is still `valid` and—on the gateway or for customer callers—the tenant's active mandate covers the order. On confirmation, the hub acquires both the customer tenant lock and the shop tenant lock in canonical tenant-ID order (`Hub::lock_pair`, preventing deadlocks) and appends a `ShopQueueAdded` entry to the shop tenant's log so subsequent quotes immediately see the committed spindle-hour backlog.
-3. **`order.cancel`**: cancels an order before production begins (`intent_recorded`, `confirmed`, `scheduled`, `on_hold`), updating the shop queue atomically so freed spindle capacity is immediately reflected in new quotes.
+2. **`order.confirm`**: transitions `intent_recorded` → `confirmed` only if the bound quote is still `valid`, the estimated ship date has not worsened, and—on the gateway or for customer callers—the tenant's active mandate covers the order. The hub holds both customer and shop tenant locks in canonical tenant-ID order, commits the confirmation, and projects the committed spindle-hour backlog into the shop queue.
+3. **`order.cancel`**: cancels a customer order before production begins (`intent_recorded`, `confirmed`, `scheduled`); authorised staff can also cancel an order that's on hold. The effective shop queue no longer counts the cancelled order.
 4. **Human handoff (`handoff.request`, `handoff.list`)**: when autonomous confirmation is not covered by a mandate, or when an order is placed `on_hold`, the agent records a structured, append-only handoff request referencing the part, revision, quote, or order. Shop staff resolve it on the hub with `lsh order resolve-handoff`.
 
 ### Real parts going out the door (fulfillment milestones)
 
-Shop staff advance confirmed orders on the hub using `lsh order advance <order> --status <stage>` through the state machine:
+Shop staff advance confirmed orders on the hub using `lsh order advance <order> --status <stage>` in the **customer tenant** shown by the shop queue, through the state machine:
 
 ```
 intent_recorded -> confirmed -> scheduled -> in_production -> quality_check -> dispatched -> delivered
@@ -46,10 +46,11 @@ intent_recorded -> confirmed -> scheduled -> in_production -> quality_check -> d
                                     +-> on_hold <----------------+
 ```
 
-- `dispatched` and `cancelled` atomically drain the order from the shop's active production queue.
+- `dispatched` and `cancelled` release active capacity. The customer's committed order is authoritative: the hub projects it under the shop lock, using an in-memory snapshot for public capacity reads and preflight. A failed shop write can be retried without confirming the order or applying the same milestone twice.
+- A confirmation retry returns the recorded confirmation and the order's current status, even after fulfillment advances.
 - Each milestone may record optional `job` (`JobId`), `release_result` digest, `carrier`, `tracking_number`, customer-visible `evidence_artifacts` digests, and—for `on_hold`—a structured `action_required` note surfaced in `order.get` findings.
 - Raw G-code and shop-internal CAM data are never exposed on customer order reads.
-- `order.list` supports `part`, `status`, and `updated_after_ms` change-cursor polling so external agents can track orders incrementally without webhooks or outbound SSRF surface.
+- `order.list` returns a tenant-local event checkpoint in `metadata.cursor`. Pass it as `cursor` with the same `part` and `status` filters to retrieve order changes since the previous poll, even if their wall-clock timestamps coincide or move backward. Omit the cursor for a fresh snapshot.
 
 ## Live queue-aware lead times
 
@@ -60,6 +61,8 @@ intent_recorded -> confirmed -> scheduled -> in_production -> quality_check -> d
 - `default_material_lead_days` and per-material `material_lead_days`
 - `queue_buffer_business_days`: scheduling buffer added when queue load is present
 - Optional `expedite: Option<ExpediteOption>` (`price_multiplier_basis_points`, `handling_business_days`, `queue_bypass_basis_points`)
+
+A quote estimates a ship date without reserving capacity. Confirmation recomputes the estimate using the current UTC day and live backlog under the shop lock. If the ship date would be later than on the intent, request a fresh quote and create a new intent before confirming.
 
 When `quote.request` runs (with `service_tier: "standard"` or `"expedite"`), the hub reads the shop tenant's live `active_queue_micro_minutes` for the chosen machine profile, computes total production days from `(effective_queue + job_spindle_time) / available_hours_per_business_day`, adds material and handling days, and advances over UTC weekdays in O(1) calendar math (`add_business_days_utc_ms`). The resulting `LeadTimeEstimate` (breakdown in business days, `queue_micro_minutes`, `job_micro_minutes`, `estimated_ship_at_ms`, and `service_tier`) is cryptographically bound into `QuoteContent`. All quote totals and breakdowns report NZD ex GST first with incl GST alongside.
 

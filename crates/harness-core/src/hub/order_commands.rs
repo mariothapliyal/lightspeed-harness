@@ -1,22 +1,31 @@
 use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::ops::Bound;
 
 use serde_json::json;
 
 use super::shop_commands::quote_status;
 use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK};
 use crate::error::{Error, Result};
-use crate::event::EventKind;
-use crate::ids::{Digest, JobId, TenantId};
+use crate::event::{EventKind, TenantLock};
+use crate::ids::{ActorId, Digest, JobId, TenantId};
 use crate::job::editor::{Draft, DraftItem, DRAFT_FORMAT, NEW_JOB_VALUES};
 use crate::order::{
-    evaluate_mandate, validate_idempotency_key, OrderCommand, OrderEvent, OrderIntentContent,
-    OrderRecord, OrderStatus, ShopJobBrief, ShopQueueEntry,
+    evaluate_mandate, validate_idempotency_key, OrderCommand, OrderConfirmation, OrderEvent,
+    OrderIntentContent, OrderRecord, OrderStatus, ShopJobBrief, ShopQueueEntry,
 };
 use crate::result::ToolResult;
-use crate::shop::{required_reach, MachineProfile, PartShape, PriceBook};
+use crate::shop::{
+    estimate_lead_time, required_reach, MachineProfile, PartShape, PriceBook, DAY_MS,
+};
 use crate::state::{statement, TenantState};
 
 type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
+
+pub(super) struct ReconciledShopQueue {
+    pub(super) state: TenantState,
+    complete: bool,
+}
 
 fn refused(summary: impl Into<String>, hint: &str) -> Plan {
     Plan::new(ToolResult::refusal(summary, hint))
@@ -160,8 +169,8 @@ impl Hub {
             .and_then(|profile| profile.setup_id);
 
         let stock_mm = shape.stock_mm(allowance);
-        let short_id: String = order.as_str().chars().take(12).collect();
-        let suggested_job_id = JobId::parse(&format!("order-{short_id}"))?;
+        let job_key = Digest::of(format!("{}/{order}", context.tenant).as_bytes());
+        let suggested_job_id = JobId::parse(&format!("order-{}", job_key.short()))?;
 
         let mut values: BTreeMap<String, String> = NEW_JOB_VALUES
             .iter()
@@ -274,34 +283,63 @@ impl Hub {
         command: OrderCommand,
         via_gateway: bool,
     ) -> Result<ToolResult> {
-        let syncs_shop = matches!(
-            command,
-            OrderCommand::Confirm { .. }
-                | OrderCommand::Cancel { .. }
-                | OrderCommand::Advance { .. }
-        );
-        if !syncs_shop || self.shop.is_none() {
-            return self.run_planned(context, super::Command::Order(command), via_gateway);
-        }
-        let Some(shop) = self.shop.as_ref() else {
+        let sync_order = match &command {
+            OrderCommand::Confirm { order }
+            | OrderCommand::Cancel { order, .. }
+            | OrderCommand::Advance { order, .. } => Some(order.clone()),
+            _ => None,
+        };
+        let local_shop_read = context.role == Role::Staff
+            && !via_gateway
+            && matches!(
+                command,
+                OrderCommand::ShopQueue | OrderCommand::JobDraft { .. }
+            );
+        let Some(shop) = self
+            .shop
+            .as_ref()
+            .or(local_shop_read.then_some(&context.tenant))
+        else {
             return self.run_planned(context, super::Command::Order(command), via_gateway);
         };
-        if shop == &context.tenant {
+        if !(sync_order.is_some() || local_shop_read && shop == &context.tenant) {
             return self.run_planned(context, super::Command::Order(command), via_gateway);
         }
 
-        // Acquire both tenant file locks in deterministic lexicographical order.
         let (customer_lock, shop_lock) = self.lock_pair(&context.tenant, shop)?;
-        let shop_snapshot = {
-            let shop_slot = self.slot(shop)?;
-            let mut cached = Self::lock(&shop_slot)?;
-            self.loaded(&mut cached, shop)?.clone()
-        };
+        let shop_writer = shop_lock.as_ref().unwrap_or(&customer_lock);
         let at_ms = self.clock.now_ms();
+        let shop_snapshot =
+            self.reconcile_shop_queue(shop, None, local_shop_read.then_some((shop_writer, at_ms)))?;
         let customer_slot = self.slot(&context.tenant)?;
-        let (result, queue_sync) = {
+        let result = {
             let mut cached = Self::lock(&customer_slot)?;
             let state = self.loaded(&mut cached, &context.tenant)?;
+            if !shop_snapshot.complete
+                && matches!(&command, OrderCommand::Confirm { order }
+                    if state.orders.orders.get(order).is_some_and(|record|
+                        record.status == OrderStatus::IntentRecorded))
+            {
+                return Ok(ToolResult::refusal(
+                    "Order cannot be confirmed because the shop backlog could not be verified.",
+                    "Have shop staff restore access to the order records, then retry order.confirm.",
+                ));
+            }
+            if shop == &context.tenant {
+                let plan = self.plan(
+                    context,
+                    state,
+                    Some((shop, &shop_snapshot.state)),
+                    super::Command::Order(command),
+                    at_ms,
+                    via_gateway,
+                )?;
+                return if plan.kinds.is_empty() {
+                    Ok(plan.result)
+                } else {
+                    self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan)
+                };
+            }
             if via_gateway
                 && context.role == Role::Staff
                 && state.products.sourcing.is_approver(&context.actor)
@@ -314,58 +352,233 @@ impl Hub {
             let (plan, queue_sync) = self.plan_order_with_sync(
                 context,
                 state,
-                Some((shop, &shop_snapshot)),
+                Some((shop, &shop_snapshot.state)),
                 command,
                 at_ms,
                 via_gateway,
             )?;
             if plan.kinds.is_empty() {
-                return Ok(plan.result);
+                plan.result
+            } else {
+                if let Some(ShopQueueSync::Add {
+                    draft_bytes: Some((_, bytes)),
+                    ..
+                }) = queue_sync
+                {
+                    // Stage the draft in shop storage before publishing its reference.
+                    // Only the later shop projection makes it a recorded artifact.
+                    self.artifacts.put(shop, &bytes)?;
+                }
+                self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan)?
             }
-            let result = self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan)?;
-            (result, queue_sync)
         };
-        // Synchronize the shop's production queue + auto-drafted job artifact while holding the shop lock.
-        if let (Some(sync), Some(shop_writer)) = (queue_sync, shop_lock.as_ref()) {
-            let shop_slot = self.slot(shop)?;
-            let mut cached = Self::lock(&shop_slot)?;
-            let shop_state = self.loaded(&mut cached, shop)?;
-            let mut shop_plan = Plan::new(ToolResult::success(""));
-            match sync {
-                ShopQueueSync::Add { entry, draft_bytes } => {
-                    if !shop_state.orders.shop_queue.contains_key(&entry.order) {
-                        if let Some((file_name, bytes)) = draft_bytes {
-                            let _ = shop_plan.add_artifact(
-                                shop_state,
-                                bytes,
-                                "application/json",
-                                &file_name,
-                            );
-                        }
-                        shop_plan = shop_plan.event(EventKind::Order {
-                            record: OrderEvent::ShopQueueAdded { entry: *entry },
-                        });
-                    }
-                }
-                ShopQueueSync::Update { order, status } => {
-                    if shop_state.orders.shop_queue.contains_key(&order) {
-                        shop_plan = shop_plan.event(EventKind::Order {
-                            record: OrderEvent::ShopQueueUpdated { order, status },
-                        });
-                    }
-                }
-            }
-            if !shop_plan.kinds.is_empty() {
-                let shop_ctx = Context {
-                    tenant: shop.clone(),
-                    actor: context.actor.clone(),
-                    role: Role::Staff,
-                    run: None,
-                };
-                let _ = self.commit_plan(&mut cached, &shop_ctx, shop_writer, at_ms, shop_plan)?;
-            }
+        if let Some(order) = sync_order.as_ref().filter(|_| result.ok) {
+            self.reconcile_shop_queue(
+                shop,
+                Some((&context.tenant, order)),
+                Some((shop_writer, at_ms)),
+            )
+            .map_err(|error| Error::ShopQueueProjection(Box::new(error)))?;
         }
         Ok(result)
+    }
+
+    /// Project the latest customer order states while holding the shop lock,
+    /// which also serializes customer order changes against this shop.
+    pub(super) fn reconcile_shop_queue(
+        &self,
+        shop: &TenantId,
+        target: Option<(&TenantId, &Digest)>,
+        publish: Option<(&TenantLock, u64)>,
+    ) -> Result<ReconciledShopQueue> {
+        let mut state = self.state(shop)?;
+        let mut complete = true;
+        let mut plan = Plan::new(ToolResult::success(""));
+        let actor = ActorId::parse("shop-queue-reconciler")?;
+        let customers = match target {
+            Some((tenant, _)) => vec![tenant.clone()],
+            None => self.log.tenants()?,
+        };
+        for tenant in customers {
+            let context = Context {
+                tenant: tenant.clone(),
+                actor: actor.clone(),
+                role: Role::Staff,
+                run: None,
+            };
+            let slot = self.slot(&tenant)?;
+            let mut cached = Self::lock(&slot)?;
+            let customer = match self.loaded(&mut cached, &tenant) {
+                Ok(state) => state,
+                Err(error) if target.is_none() && &tenant != shop => {
+                    let detail = match error {
+                        Error::Io(error) => format!("storage failed: {}", error.kind()),
+                        Error::DamagedLog { seq, .. } => {
+                            format!("damaged event log at entry {seq}")
+                        }
+                        _ => "could not replay customer events".to_owned(),
+                    };
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "{}",
+                        json!({
+                            "level": "warn",
+                            "event": "shop_queue_customer_load_failed",
+                            "shop": shop,
+                            "customer": tenant,
+                            "error": detail,
+                        })
+                    );
+                    complete = false;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let bound = target.map_or(Bound::Unbounded, |(_, order)| Bound::Included(order));
+            for (_, record) in customer.orders.orders.range::<Digest, _>((bound, bound)) {
+                let Some(confirmation) = record
+                    .confirmation
+                    .as_ref()
+                    .filter(|_| &record.content.shop == shop)
+                else {
+                    continue;
+                };
+                if let Some(entry) = state.orders.queue_entry(&tenant, &record.order) {
+                    if entry.status != record.status || entry.updated_at_ms != record.updated_at_ms
+                    {
+                        plan.kinds.push(EventKind::Order {
+                            record: OrderEvent::ShopQueueUpdated {
+                                order: record.order.clone(),
+                                status: record.status,
+                                customer: Some(tenant.clone()),
+                                updated_at_ms: Some(record.updated_at_ms),
+                            },
+                        });
+                    }
+                    continue;
+                }
+                let mut entry = if let Some(entry) =
+                    customer.orders.queue_intents.get(&record.order)
+                {
+                    let mut entry = entry.clone();
+                    if let Some(brief) = entry.job_brief.as_mut().filter(|_| publish.is_some()) {
+                        if let Some(digest) = &brief.draft_artifact {
+                            let bytes = match self.artifacts.get(shop, digest) {
+                                Ok(bytes) => Some(bytes),
+                                Err(Error::NotFound { .. } | Error::DamagedArtifact { .. }) => {
+                                    let (_, draft) = self.build_order_job_draft(
+                                        &context,
+                                        customer,
+                                        Some((shop, &state)),
+                                        &record.order,
+                                        record,
+                                    )?;
+                                    draft
+                                        .map(|(_, bytes)| bytes)
+                                        .filter(|bytes| &Digest::of(bytes) == digest)
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            if let Some(bytes) = bytes {
+                                plan.add_artifact(
+                                    &state,
+                                    bytes,
+                                    "application/json",
+                                    &format!("{}.draft.json", brief.suggested_job_id),
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    io::stderr().lock(),
+                                    "{}",
+                                    json!({
+                                        "level": "warn",
+                                        "event": "shop_queue_draft_unrecoverable",
+                                        "shop": shop,
+                                        "customer": tenant,
+                                        "order": record.order,
+                                    })
+                                );
+                                brief.draft_artifact = None;
+                            }
+                        }
+                    }
+                    entry
+                } else {
+                    // Legacy confirms have enough data to restore missing queue entries.
+                    let (brief, draft) = if publish.is_some() {
+                        self.build_order_job_draft(
+                            &context,
+                            customer,
+                            Some((shop, &state)),
+                            &record.order,
+                            record,
+                        )?
+                    } else {
+                        (None, None)
+                    };
+                    if let Some((name, bytes)) = draft {
+                        plan.add_artifact(&state, bytes, "application/json", &name);
+                    }
+                    Self::queue_entry(
+                        &tenant,
+                        record,
+                        confirmation.confirmed_at_ms,
+                        confirmation.committed_ship_at_ms,
+                        brief,
+                    )
+                };
+                entry.status = record.status;
+                entry.updated_at_ms = record.updated_at_ms;
+                plan.kinds.push(EventKind::Order {
+                    record: OrderEvent::ShopQueueAdded { entry },
+                });
+            }
+        }
+        if plan.kinds.is_empty() {
+            return Ok(ReconciledShopQueue { state, complete });
+        }
+        let Some((writer, at_ms)) = publish else {
+            for kind in &plan.kinds {
+                if let EventKind::Order { record } = kind {
+                    state.orders.apply(record, &actor, 0, state.seq)?;
+                }
+            }
+            return Ok(ReconciledShopQueue { state, complete });
+        };
+        let slot = self.slot(shop)?;
+        let mut cached = Self::lock(&slot)?;
+        let context = Context {
+            tenant: shop.clone(),
+            actor,
+            role: Role::Staff,
+            run: None,
+        };
+        self.commit_plan(&mut cached, &context, writer, at_ms, plan)?;
+        Ok(ReconciledShopQueue {
+            state: self.loaded(&mut cached, shop)?.clone(),
+            complete,
+        })
+    }
+
+    fn queue_entry(
+        tenant: &TenantId,
+        record: &OrderRecord,
+        now_ms: u64,
+        committed_ship_at_ms: Option<u64>,
+        job_brief: Option<ShopJobBrief>,
+    ) -> ShopQueueEntry {
+        ShopQueueEntry {
+            order: record.order.clone(),
+            customer: tenant.clone(),
+            profile_name: record.content.profile_name.clone(),
+            service_tier: record.service_tier(),
+            machining_micro_minutes_total: record.total_machining_micro_minutes(),
+            promised_ship_at_ms: committed_ship_at_ms,
+            status: OrderStatus::Confirmed,
+            queued_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            job_brief,
+        }
     }
 
     pub(super) fn plan_order(
@@ -384,7 +597,11 @@ impl Hub {
             if shop.is_some_and(|(shop_id, _)| shop_id == &context.tenant) {
                 match sync {
                     ShopQueueSync::Add { entry, draft_bytes } => {
-                        if !state.orders.shop_queue.contains_key(&entry.order) {
+                        if state
+                            .orders
+                            .queue_entry(&entry.customer, &entry.order)
+                            .is_none()
+                        {
                             if let Some((file_name, bytes)) = draft_bytes {
                                 let _ =
                                     plan.add_artifact(state, bytes, "application/json", &file_name);
@@ -395,9 +612,14 @@ impl Hub {
                         }
                     }
                     ShopQueueSync::Update { order, status } => {
-                        if state.orders.shop_queue.contains_key(&order) {
+                        if state.orders.queue_entry(&context.tenant, &order).is_some() {
                             plan = plan.event(EventKind::Order {
-                                record: OrderEvent::ShopQueueUpdated { order, status },
+                                record: OrderEvent::ShopQueueUpdated {
+                                    order,
+                                    status,
+                                    customer: Some(context.tenant.clone()),
+                                    updated_at_ms: None,
+                                },
                             });
                         }
                     }
@@ -628,13 +850,28 @@ impl Hub {
                     .orders
                     .get(&order)
                     .ok_or_else(|| Error::not_found("order", &order))?;
-                // Idempotent confirmation: if already confirmed (or beyond), return existing record.
-                if record.status == OrderStatus::Confirmed {
+                if let Some(confirmation) = &record.confirmation {
                     let result = order_detail_result(
                         format!("Order {order} is already confirmed."),
                         record,
                     )?
-                    .meta("idempotent_replay", true);
+                    .meta("idempotent_replay", true)
+                    .meta("confirmation", serde_json::to_value(confirmation)?)
+                    .meta(
+                        "via_mandate",
+                        confirmation.via_mandate.as_ref().map(Digest::as_str),
+                    )
+                    .meta("committed_ship_at_ms", confirmation.committed_ship_at_ms)
+                    .meta("price", serde_json::to_value(&record.content.price)?)
+                    .meta(
+                        "lead_time",
+                        serde_json::to_value(
+                            confirmation
+                                .lead_time
+                                .as_ref()
+                                .or(record.content.lead_time.as_ref()),
+                        )?,
+                    );
                     return Ok((Plan::new(result), None));
                 }
                 if record.status != OrderStatus::IntentRecorded {
@@ -693,11 +930,57 @@ impl Hub {
                     // Direct named-person confirmation via `lsh order confirm`.
                     None
                 };
-                let committed_ship_at_ms = record
-                    .content
+                let Some((shop_tenant, shop_state)) = shop else {
+                    return Err(Error::invalid(
+                        "shop",
+                        "a valid quote must have a current shop",
+                    ));
+                };
+                let book = self.price_book(shop_tenant, &quote_content.price_book)?;
+                let lead_time = book
                     .lead_time
                     .as_ref()
-                    .map(|lt| lt.estimated_ship_at_ms);
+                    .map(|schedule| {
+                        // Lead-time promises are UTC ship dates, not sub-day deadlines.
+                        // Compare days with the quote's original time of day so ordinary
+                        // network latency does not invalidate a same-day confirmation.
+                        let day_start = now_ms.max(quote_content.created_at_ms) / DAY_MS * DAY_MS;
+                        let date_basis = day_start
+                            .checked_add(quote_content.created_at_ms % DAY_MS)
+                            .ok_or_else(|| Error::invalid("lead time", "date is out of range"))?;
+                        estimate_lead_time(
+                            schedule,
+                            &record.content.material,
+                            shop_state
+                                .orders
+                                .active_queue_micro_minutes(&record.content.profile_name),
+                            record.content.price.machining_micro_minutes_per_part,
+                            record.content.quantity,
+                            record.service_tier(),
+                            date_basis,
+                        )
+                    })
+                    .transpose()?;
+                if let (Some(original), Some(current)) = (&record.content.lead_time, &lead_time) {
+                    if current.estimated_ship_at_ms > original.estimated_ship_at_ms {
+                        let result = ToolResult::refusal(
+                            format!("Cannot confirm order {order}: the estimated ship date is now later than the date accepted in the intent."),
+                            "Request a fresh quote and record a new order.intent with a new idempotency key before confirming.",
+                        )
+                        .meta("order", order.as_str())
+                        .meta("quoted_ship_at_ms", original.estimated_ship_at_ms)
+                        .meta("current_lead_time", serde_json::to_value(current)?);
+                        return Ok((Plan::new(result), None));
+                    }
+                }
+                let committed_ship_at_ms = lead_time.as_ref().map(|lt| lt.estimated_ship_at_ms);
+                let confirmation = OrderConfirmation {
+                    confirmed_by: context.actor.clone(),
+                    confirmed_at_ms: now_ms,
+                    via_mandate: via_mandate.clone(),
+                    committed_ship_at_ms,
+                    lead_time: lead_time.clone(),
+                };
                 let price_text = format_nzd(
                     record.content.price.total.ex_gst_cents,
                     record.content.price.total.incl_gst_cents,
@@ -709,33 +992,28 @@ impl Hub {
                 .meta("order", order.as_str())
                 .meta("status", OrderStatus::Confirmed.as_str())
                 .meta("idempotent_replay", false)
+                .meta("confirmation", serde_json::to_value(&confirmation)?)
                 .meta("via_mandate", via_mandate.as_ref().map(Digest::as_str))
                 .meta("committed_ship_at_ms", committed_ship_at_ms)
                 .meta("price", serde_json::to_value(&record.content.price)?)
-                .meta(
-                    "lead_time",
-                    serde_json::to_value(&record.content.lead_time)?,
-                )
+                .meta("lead_time", serde_json::to_value(&lead_time)?)
                 .next("Run order.get to track production milestones and dispatch tracking.");
                 let (job_brief, draft_bytes) =
                     self.build_order_job_draft(context, state, shop, &order, record)?;
-                let queue_entry = ShopQueueEntry {
-                    order: order.clone(),
-                    customer: context.tenant.clone(),
-                    profile_name: record.content.profile_name.clone(),
-                    service_tier: record.service_tier(),
-                    machining_micro_minutes_total: record.total_machining_micro_minutes(),
-                    promised_ship_at_ms: committed_ship_at_ms,
-                    status: OrderStatus::Confirmed,
-                    queued_at_ms: now_ms,
-                    updated_at_ms: now_ms,
+                let queue_entry = Self::queue_entry(
+                    &context.tenant,
+                    record,
+                    now_ms,
+                    committed_ship_at_ms,
                     job_brief,
-                };
+                );
                 let plan = Plan::new(result).event(EventKind::Order {
                     record: OrderEvent::OrderConfirmed {
                         order,
                         via_mandate,
                         committed_ship_at_ms,
+                        lead_time,
+                        queue_entry: Some(Box::new(queue_entry.clone())),
                     },
                 });
                 Ok((
@@ -830,8 +1108,25 @@ impl Hub {
             OrderCommand::List {
                 part,
                 status,
-                updated_after_ms,
+                cursor,
             } => {
+                let prefix = format!("order-v1:{}:", context.tenant);
+                let after_seq = match cursor {
+                    Some(cursor) => {
+                        let Some(seq) = cursor
+                            .strip_prefix(&prefix)
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .filter(|&n| n <= state.seq)
+                        else {
+                            return Ok((refused(
+                                "Invalid order list cursor for this tenant.",
+                                "Use the cursor returned by order.list or omit it to fetch a fresh snapshot.",
+                            ), None));
+                        };
+                        seq
+                    }
+                    None => 0,
+                };
                 let mut rows = Vec::new();
                 for record in state.orders.orders.values() {
                     if let Some(p) = &part {
@@ -844,15 +1139,14 @@ impl Hub {
                             continue;
                         }
                     }
-                    if let Some(cursor) = updated_after_ms {
-                        if record.updated_at_ms <= cursor {
-                            continue;
-                        }
+                    if record.updated_seq <= after_seq {
+                        continue;
                     }
                     rows.push(order_summary_json(record)?);
                 }
                 let result = ToolResult::success(format!("Found {} order(s).", rows.len()))
                     .meta("orders", rows)
+                    .meta("cursor", format!("{prefix}{}", state.seq))
                     .meta("as_of_ms", now_ms);
                 Ok((Plan::new(result), None))
             }
@@ -881,6 +1175,25 @@ impl Hub {
                     .orders
                     .get(&order)
                     .ok_or_else(|| Error::not_found("order", &order))?;
+                if record.status == status
+                    && record.fulfillment.last().is_some_and(|last| {
+                        last.status == status
+                            && last.note == note
+                            && last.job == job
+                            && last.release_result == release_result
+                            && last.carrier == carrier
+                            && last.tracking_number == tracking_number
+                            && last.evidence_artifacts == evidence_artifacts
+                            && last.action_required == action_required
+                    })
+                {
+                    let result = order_detail_result(
+                        format!("Order {order} is already {}.", status.as_str()),
+                        record,
+                    )?
+                    .meta("idempotent_replay", true);
+                    return Ok((Plan::new(result), None));
+                }
                 if !record.status.can_advance_to(status) {
                     return Ok((
                         refused(
@@ -941,8 +1254,7 @@ impl Hub {
                 }
                 let active_entries: Vec<&ShopQueueEntry> = state
                     .orders
-                    .shop_queue
-                    .values()
+                    .queue_entries()
                     .filter(|e| e.status.occupies_queue())
                     .collect();
                 let by_profile = state.orders.active_queue_by_profile();
@@ -959,20 +1271,33 @@ impl Hub {
                 .meta("entries", serde_json::to_value(&active_entries)?);
                 Ok((Plan::new(result), None))
             }
-            OrderCommand::JobDraft { order } => {
+            OrderCommand::JobDraft { order, customer } => {
                 if context.role != Role::Staff || via_gateway {
                     return Ok((
                         refused(
                             "Reading a shop CAM job draft is restricted to authorised staff on the hub.",
-                            "Ask shop staff to run lsh order job-draft <order> on the shop tenant.",
+                            "Ask shop staff to run lsh order job-draft <order> --customer <tenant> on the shop tenant.",
                         ),
                         None,
                     ));
                 }
-                let entry = state
-                    .orders
-                    .shop_queue
-                    .get(&order)
+                let entry =
+                    if let Some(customer) = customer {
+                        state.orders.queue_entry(&customer, &order)
+                    } else {
+                        let mut matches = state
+                            .orders
+                            .queue_entries()
+                            .filter(|entry| entry.order == order);
+                        let first = matches.next();
+                        if matches.next().is_some() {
+                            return Ok((refused(
+                            format!("Order {order} is queued for more than one customer tenant."),
+                            "Supply --customer with the tenant shown by lsh order queue.",
+                        ), None));
+                        }
+                        first
+                    }
                     .ok_or_else(|| Error::not_found("queued order", &order))?;
                 let Some(brief) = &entry.job_brief else {
                     return Ok((

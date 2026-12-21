@@ -1115,18 +1115,31 @@ impl<'a> HttpServer<'a> {
                 actor,
             );
         };
-        // Support HTTP `Idempotency-Key` header seamlessly on `order.intent`.
-        if name == "order.intent" {
-            if let Ok(Some(header_key)) = header(headers, "Idempotency-Key") {
+        if matches!(name, "order.intent" | "quote.submit") {
+            let header_key = match header(headers, "Idempotency-Key") {
+                Ok(key) => key,
+                Err(()) => {
+                    return (
+                        HttpResponse::from_tuple(refusal(
+                            400,
+                            "Duplicate or invalid Idempotency-Key header.",
+                            "Send at most one Idempotency-Key header.",
+                        )),
+                        tenant,
+                        actor,
+                    );
+                }
+            };
+            if let Some(header_key) = header_key {
                 if let Some(obj) = arguments.as_object_mut() {
-                    match obj.get("idempotency_key").and_then(Value::as_str) {
+                    match obj.get("idempotency_key") {
                         None => {
                             obj.insert(
                                 "idempotency_key".to_owned(),
                                 Value::String(header_key.to_owned()),
                             );
                         }
-                        Some(body_key) if body_key != header_key => {
+                        Some(body_key) if body_key.as_str() != Some(header_key) => {
                             return (
                                 HttpResponse::from_tuple(refusal(
                                     400,

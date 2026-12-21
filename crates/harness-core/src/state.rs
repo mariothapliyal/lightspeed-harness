@@ -116,6 +116,8 @@ pub struct TenantState {
     pub price_book: Option<Digest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub quotes: BTreeMap<Digest, QuoteContent>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quote_submissions: BTreeMap<String, (Digest, crate::result::ToolResult)>,
     /// Products and their revisions.
     #[serde(default, skip_serializing_if = "ProductState::is_empty")]
     pub products: ProductState,
@@ -233,6 +235,9 @@ impl TenantState {
             }
             EventKind::QuoteRecorded { content, .. } => {
                 check_field_len("machine profile name", &content.profile_name)?;
+            }
+            EventKind::QuoteSubmissionRecorded { key, .. } => {
+                crate::order::validate_idempotency_key(key)?;
             }
             EventKind::RequirementAdded { .. }
             | EventKind::RequirementConfirmed { .. }
@@ -442,6 +447,26 @@ impl TenantState {
                     ));
                 }
             }
+            EventKind::QuoteSubmissionRecorded {
+                key, quote, result, ..
+            } => {
+                if self.quote_submissions.contains_key(key) {
+                    return Err(Error::invalid("idempotency_key", "already recorded"));
+                }
+                if !self.quotes.contains_key(quote)
+                    || !result.ok
+                    || result
+                        .metadata
+                        .get("quote")
+                        .and_then(serde_json::Value::as_str)
+                        != Some(quote.as_str())
+                {
+                    return Err(Error::invalid(
+                        "quote submission",
+                        "does not identify a recorded quote",
+                    ));
+                }
+            }
             EventKind::Product { record } => self.products.check(record, self)?,
             EventKind::Tooling { record } => self.tooling.check(record, &self.tooling_env())?,
             EventKind::Job { record } => self.jobs.check(record, &self.job_env())?,
@@ -601,7 +626,22 @@ impl TenantState {
             body.at_ms,
             body.run.as_ref(),
             body.seq,
-        )
+        )?;
+        self.record_submission_event(event);
+        Ok(())
+    }
+
+    pub(crate) fn record_submission_event(&mut self, event: &Event) {
+        if let EventKind::QuoteSubmissionRecorded { key, .. } = &event.body.kind {
+            if let Some((_, result)) = self.quote_submissions.get_mut(key) {
+                result
+                    .metadata
+                    .insert("event_seq".to_owned(), event.body.seq.into());
+                result
+                    .metadata
+                    .insert("event_digest".to_owned(), event.digest.as_str().into());
+            }
+        }
     }
 
     pub(crate) fn apply_entry(
@@ -757,6 +797,15 @@ impl TenantState {
             EventKind::QuoteRecorded { quote, content } => {
                 self.quotes.insert(quote.clone(), content.as_ref().clone());
             }
+            EventKind::QuoteSubmissionRecorded {
+                key,
+                request,
+                result,
+                ..
+            } => {
+                self.quote_submissions
+                    .insert(key.clone(), (request.clone(), result.as_ref().clone()));
+            }
             EventKind::Product { record } => self.products.apply(record, actor, at_ms),
             EventKind::Tooling { record } => self.tooling.apply(record, actor, at_ms)?,
             EventKind::Job { record } => {
@@ -767,7 +816,7 @@ impl TenantState {
                 };
                 self.jobs.apply(record, &env, actor, at_ms)?;
             }
-            EventKind::Order { record } => self.orders.apply(record, actor, at_ms)?,
+            EventKind::Order { record } => self.orders.apply(record, actor, at_ms, seq)?,
             EventKind::Auth { record } => self.auth.apply(record, actor, at_ms)?,
         }
         Ok(())

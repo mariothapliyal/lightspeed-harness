@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use crate::ids::Digest;
 
 /// The one shape every command returns, for people and agents alike.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolResult {
     pub ok: bool,
     /// One or two sentences saying what happened.

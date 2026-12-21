@@ -8,7 +8,7 @@ use harness_core::order::{
     DeliveryDetails, DeliveryMethod, EvidenceLevel, HandoffContent, OrderCommand,
     OrderMandateContent, OrderStatus,
 };
-use harness_core::{Command, Digest, JobId, PartId};
+use harness_core::{Command, Digest, JobId, PartId, TenantId};
 
 use super::{read_bounded, Request, MAX_CONFIG_BYTES};
 
@@ -55,7 +55,7 @@ pub(super) enum Action {
         #[arg(long)]
         status: Option<String>,
         #[arg(long)]
-        updated_after_ms: Option<u64>,
+        cursor: Option<String>,
     },
     /// Advance a confirmed order through shop production milestones (staff only).
     Advance {
@@ -81,7 +81,12 @@ pub(super) enum Action {
     /// Inspect the shop's live production queue and committed backlog by profile (staff only).
     Queue,
     /// Read the auto-drafted CAM job brief and `lightspeed-job-draft-1` JSON for a confirmed order (staff only).
-    JobDraft { order: String },
+    JobDraft {
+        order: String,
+        /// Customer tenant, required if the order digest is shared.
+        #[arg(long)]
+        customer: Option<String>,
+    },
     /// Record a structured human handoff request.
     Handoff {
         #[arg(long)]
@@ -152,11 +157,11 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
         Action::List {
             part,
             status,
-            updated_after_ms,
+            cursor,
         } => OrderCommand::List {
             part: part.as_deref().map(PartId::parse).transpose()?,
             status: status.as_deref().map(OrderStatus::parse).transpose()?,
-            updated_after_ms,
+            cursor,
         },
         Action::Advance {
             order,
@@ -183,8 +188,9 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
             action_required,
         },
         Action::Queue => OrderCommand::ShopQueue,
-        Action::JobDraft { order } => OrderCommand::JobDraft {
+        Action::JobDraft { order, customer } => OrderCommand::JobDraft {
             order: Digest::parse(&order)?,
+            customer: customer.as_deref().map(TenantId::parse).transpose()?,
         },
         Action::Handoff {
             topic,
