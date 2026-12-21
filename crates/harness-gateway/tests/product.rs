@@ -99,6 +99,10 @@ const STAFF_TOOLS: &[&str] = &[
     "design.show",
     "design.context",
     "design.preflight",
+    "design.propose",
+    "design.adopt",
+    "design.decline",
+    "design.changes",
     "interface.define",
     "assembly.check",
     "assembly.show",
@@ -1267,6 +1271,56 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         assert_eq!(status, 200);
         assert_eq!(ctx_after["metadata"]["current_revision"], rev1);
 
+        declare_policy(&hub);
+        let (status, proposed) = request(
+            address,
+            "/v1/tools/design.propose",
+            Some("staff-token"),
+            Some(&json!({
+                "part": "plate", "source": doc_v2_edit, "base": rev1, "rationale": "Room for fastener",
+                "predictions": {"plate": {"bbox_mm": ["125", "60", "10"]}}
+            })),
+        );
+        assert_eq!(status, 200, "{proposed:#?}");
+        assert_eq!(proposed["ok"], true);
+        assert_eq!(proposed["metadata"]["current_revision"], rev1);
+        let proposal = &proposed["metadata"]["proposal"];
+        for token in ["staff-token", "approver-token"] {
+            let (_, adopt) = request(
+                address,
+                "/v1/tools/design.adopt",
+                Some(token),
+                Some(&json!({"proposal": proposal})),
+            );
+            assert_eq!(adopt["ok"], false, "{adopt:#?}");
+        }
+        let call_design = |name, arguments| {
+            let (status, result) = request(
+                address,
+                "/mcp",
+                Some("staff-token"),
+                Some(&json!({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}
+                })),
+            );
+            assert_eq!(status, 200, "{result:#?}");
+            result["result"]["structuredContent"].clone()
+        };
+        let declined = call_design(
+            "design.decline",
+            json!({"proposal": proposal, "reason": "Keep original"}),
+        );
+        assert_eq!(declined["ok"], true, "{declined:#?}");
+        let feed = call_design("design.changes", json!({"part": "plate", "after_seq": 0}));
+        let kinds = feed["metadata"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| change["kind"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["revision", "proposal", "decline"]);
+
         // 4. Verify MCP tools/list, tools/call, and fix_dfm_blockers prompt over Streamable HTTP /mcp.
         let (status, mcp_list) = request(
             address,
@@ -1276,7 +1330,7 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         );
         assert_eq!(status, 200);
         let mcp_tools = mcp_list["result"]["tools"].as_array().unwrap();
-        for tool_name in ["design.context", "design.preflight"] {
+        for tool_name in ["design.context", "design.preflight", "design.changes"] {
             let tool = mcp_tools
                 .iter()
                 .find(|t| t["name"] == tool_name)
@@ -1339,7 +1393,15 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         assert!(!cust_names.contains(&"design.context"));
         assert!(!cust_names.contains(&"design.preflight"));
 
-        for tool_name in ["design.context", "design.preflight"] {
+        for tool_name in [
+            "design.context",
+            "design.preflight",
+            "design.propose",
+            "design.adopt",
+            "design.decline",
+            "design.changes",
+        ] {
+            assert!(!cust_names.contains(&tool_name));
             let (status, _) = request(
                 address,
                 &format!("/v1/tools/{tool_name}"),
@@ -1354,6 +1416,14 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         let paths = openapi["paths"].as_object().unwrap();
         assert!(!paths.contains_key("/v1/tools/design.context"));
         assert!(!paths.contains_key("/v1/tools/design.preflight"));
+        for tool_name in [
+            "design.propose",
+            "design.adopt",
+            "design.decline",
+            "design.changes",
+        ] {
+            assert!(!paths.contains_key(&format!("/v1/tools/{tool_name}")));
+        }
 
         done.store(true, Ordering::Relaxed);
     });

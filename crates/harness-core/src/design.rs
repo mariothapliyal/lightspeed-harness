@@ -135,6 +135,47 @@ pub struct PreflightInput {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct ProposalSource {
+    pub files: BTreeMap<String, FileBytes>,
+    pub entry: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProposalInput {
+    pub part: PartId,
+    pub source: ProposalSource,
+    pub base: Digest,
+    pub rationale: String,
+    pub predictions: BTreeMap<String, Prediction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalContent {
+    pub revision: crate::revision::RevisionContent,
+    pub output: String,
+    pub rationale: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProposalDecision {
+    Adopted,
+    Declined {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalRecord {
+    pub content: ProposalContent,
+    pub proposed_by: ActorId,
+    pub proposed_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<(ProposalDecision, ActorId, u64)>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
 pub enum DesignCommand {
     Submit(Box<SubmitInput>),
@@ -156,6 +197,18 @@ pub enum DesignCommand {
     /// Rebuild, inspect, run DFM and price a design edit in memory against a base
     /// revision without writing to the event log.
     Preflight(Box<PreflightInput>),
+    Propose(Box<ProposalInput>),
+    Adopt {
+        proposal: Digest,
+    },
+    Decline {
+        proposal: Digest,
+        reason: Option<String>,
+    },
+    Changes {
+        part: Option<PartId>,
+        after_seq: u64,
+    },
 }
 
 /// The worker that rebuilt a submission.

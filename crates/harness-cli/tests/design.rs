@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use harness_core::{ActorId, Command as HubCommand, Context, Hub, Role, TenantId};
 use serde_json::{json, Value};
 
 struct Lsh {
@@ -106,6 +107,119 @@ impl Lsh {
             .to_string(),
         )
     }
+}
+
+#[test]
+fn lsh_proposes_declines_adopts_reads_changes_and_verifies_the_log() {
+    let lsh = Lsh::new();
+    let staff = Context {
+        tenant: TenantId::parse("lightspeed").unwrap(),
+        actor: ActorId::parse("mario").unwrap(),
+        role: Role::Staff,
+        run: None,
+    };
+    let hub = Hub::open(&lsh.root.path().join("data")).with_shop(staff.tenant.clone());
+    let profile = serde_json::from_value(json!({
+        "name": "mill",
+        "travel_mm": [762.0, 406.0, 508.0],
+        "tools": [{ "diameter_mm": 6.0, "reach_mm": 25.0 }],
+        "materials": ["6061-T6"]
+    }))
+    .unwrap();
+    assert!(
+        hub.execute(
+            &staff,
+            HubCommand::DeclareMachineProfile { content: profile }
+        )
+        .ok
+    );
+    let policy = lsh.write(
+        "policy.json",
+        &json!({
+            "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"], "fx": {}
+        })
+        .to_string(),
+    );
+    let (code, response) = lsh.run(None, &["offer", "policy", &policy]);
+    assert_eq!(code, 0, "{response:#}");
+    let exact = format!("plate={}", fixture().display());
+    let exact_spec = lsh.write(
+        "exact.json",
+        &json!({
+            "outputs": {"plate": "plate"}, "base_revisions": {"plate": null},
+            "materials": {"plate": "6061-T6"}
+        })
+        .to_string(),
+    );
+    let (code, first) = lsh.run(None, &["design", "submit", &exact_spec, "--exact", &exact]);
+    assert_eq!(code, 0, "{first:#}");
+    let base = first["metadata"]["outputs"]["plate"]["revision"]
+        .as_str()
+        .unwrap();
+    let source = lsh.write("src/main.py", "# proposal worker stand-in\n");
+    let worker = lsh.worker(
+        "none",
+        &format!("cp '{}' \"$1/out/plate.step\"\n", fixture().display()),
+    );
+    let predictions = lsh.write(
+        "predictions.json",
+        r#"{"plate":{"bbox_mm":["100","60","10"]}}"#,
+    );
+    let propose = |rationale| {
+        let (code, proposed) = lsh.run(
+            Some(&worker),
+            &[
+                "--shop",
+                "lightspeed",
+                "design",
+                "propose",
+                "plate",
+                "--source",
+                &source,
+                "--base",
+                base,
+                "--rationale",
+                rationale,
+                "--predictions",
+                &predictions,
+            ],
+        );
+        assert_eq!(code, 0, "{proposed:#}");
+        assert_eq!(proposed["metadata"]["current_revision"], base);
+        proposed["metadata"]["proposal"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let decline = propose("Alternative A");
+    let adopted = propose("Alternative B");
+    assert_ne!(decline, adopted);
+    let (code, response) = lsh.run(None, &["design", "decline", &decline]);
+    assert_eq!(code, 0, "{response:#}");
+    let (code, response) = lsh.run(None, &["design", "adopt", &adopted]);
+    assert_eq!(code, 0, "{response:#}");
+    assert_eq!(response["metadata"]["current_revision"], adopted);
+    let (code, response) = lsh.run(
+        None,
+        &["design", "changes", "--part", "plate", "--after-seq", "0"],
+    );
+    assert_eq!(code, 0, "{response:#}");
+    let kinds = response["metadata"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        ["revision", "proposal", "proposal", "decline", "adoption"]
+    );
+    let (code, response) = lsh.run(None, &["verify"]);
+    assert_eq!(code, 0, "{response:#}");
+    assert_eq!(
+        response["parts"]["plate"]["revisions"],
+        json!([base, adopted])
+    );
 }
 
 #[test]

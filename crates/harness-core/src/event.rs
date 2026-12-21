@@ -48,6 +48,18 @@ pub enum EventKind {
         revision: Digest,
         content: RevisionContent,
     },
+    DesignProposed {
+        proposal: Digest,
+        content: crate::design::ProposalContent,
+    },
+    DesignAdopted {
+        proposal: Digest,
+    },
+    DesignDeclined {
+        proposal: Digest,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     RequirementAdded {
         requirement: Digest,
         content: RequirementContent,
