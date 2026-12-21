@@ -102,6 +102,9 @@ const STAFF_TOOLS: &[&str] = &[
     "design.propose",
     "design.adopt",
     "design.decline",
+    "design.request",
+    "design.requests",
+    "design.resolve_request",
     "design.changes",
     "interface.define",
     "assembly.check",
@@ -605,8 +608,14 @@ fn every_staff_tool_refuses_missing_and_unknown_arguments_before_the_hub() {
     let identity = Identity::staff(tenant("lightspeed"), ActorId::parse("agent-1").unwrap());
     for name in STAFF_TOOLS {
         for arguments in [json!({}), json!({"bogus": 1})] {
-            // The one tool with no arguments has nothing to be missing.
+            // A tool with no required arguments has nothing to be missing.
             if *name == "autonomy.show" && arguments == json!({}) {
+                continue;
+            }
+            if *name == "design.requests" && arguments == json!({}) {
+                let listed = call(&hub, &identity, name, &arguments).unwrap();
+                assert!(listed.ok);
+                assert_eq!(listed.metadata["requests"], json!([]));
                 continue;
             }
             match call(&hub, &identity, name, &arguments) {
@@ -1150,6 +1159,40 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             .collect::<Vec<_>>();
         assert_eq!(kinds, ["revision", "proposal", "decline"]);
 
+        let (status, filed) = request(
+            address,
+            "/v1/tools/design.request",
+            Some("staff-token"),
+            Some(&json!({
+                "part": "plate", "revision": rev1, "goal": "Give the fastener clearance",
+                "target": {"kind": "face", "entity_id": "face-3", "point_mm": [20, 40, 10]}
+            })),
+        );
+        assert_eq!(status, 200, "{filed:#?}");
+        assert_eq!(filed["ok"], true, "{filed:#?}");
+        let request_id = &filed["metadata"]["request_id"];
+        let listed = call_design(
+            "design.requests",
+            json!({"part": "plate", "status": "open"}),
+        );
+        let record = &listed["metadata"]["requests"][0];
+        assert_eq!(&record["id"], request_id);
+        assert_eq!(record["target"]["entity_id"], "face-3");
+        let context = call_design("design.context", json!({"part": "plate"}));
+        assert_eq!(&context["metadata"]["design_requests"][0], record);
+        let closed = call_design(
+            "design.resolve_request",
+            json!({
+                "request_id": request_id, "status": "dismissed", "note": "No longer needed"
+            }),
+        );
+        assert_eq!(closed["ok"], true, "{closed:#?}");
+        let listed = call_design(
+            "design.requests",
+            json!({"part": "plate", "status": "open"}),
+        );
+        assert_eq!(listed["metadata"]["requests"], json!([]));
+
         // 4. Verify MCP tools/list, tools/call, and fix_dfm_blockers prompt over Streamable HTTP /mcp.
         let (status, mcp_list) = request(
             address,
@@ -1159,7 +1202,12 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         );
         assert_eq!(status, 200);
         let mcp_tools = mcp_list["result"]["tools"].as_array().unwrap();
-        for tool_name in ["design.context", "design.preflight", "design.changes"] {
+        for tool_name in [
+            "design.context",
+            "design.preflight",
+            "design.changes",
+            "design.requests",
+        ] {
             let tool = mcp_tools
                 .iter()
                 .find(|t| t["name"] == tool_name)
@@ -1228,6 +1276,9 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             "design.propose",
             "design.adopt",
             "design.decline",
+            "design.request",
+            "design.requests",
+            "design.resolve_request",
             "design.changes",
         ] {
             assert!(!cust_names.contains(&tool_name));
@@ -1249,6 +1300,9 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             "design.propose",
             "design.adopt",
             "design.decline",
+            "design.request",
+            "design.requests",
+            "design.resolve_request",
             "design.changes",
         ] {
             assert!(!paths.contains_key(&format!("/v1/tools/{tool_name}")));

@@ -1,7 +1,7 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Steps D1 through D4.3 built; remaining D4 planned
-last_updated_utc: "2026-12-21"
+status: Steps D1 through D4.4 built; D4.5 and D4.6 planned
+last_updated_utc: "2026-12-22"
 ---
 
 # Design tab: SolidCraft inside the Mac app
@@ -76,6 +76,13 @@ Staff agents working on a SolidCraft part over MCP (`lsh serve-mcp` / `POST /mcp
 - **Preview** opens the proposal in its own named SolidCraft tab. The original draft, its undo history and its harness revision links stay in their tab. Preview tabs cannot be saved to the harness; use **Open in Design → Harness revision** to reopen an adopted revision as an editable design with its recorded part and revision.
 - **Adopt** asks the hub to adopt as the app's named person without changing any open SolidCraft document. If there are unsaved edits, choose **Save draft first** and review again, or **Keep my draft** to cancel. Saving a draft on the same part may make the proposal stale; the hub always checks the base again. **Decline** closes the proposal without changing the current revision and may record a reason.
 
+### Face-targeted design requests (D4.4)
+
+- **Request agent fix** pins a plain-text goal to a saved part revision. To attach geometry, select a face, edge, body or point on the saved design before opening the form. The app reads SolidCraft's selection at that moment; clear the attachment in the form to file only the goal. Unsaved geometry and proposal previews cannot supply a target for a saved revision. The request does not edit the design or start an agent.
+- **Open requests** appears in the live Design results panel alongside Proposals. A person can dismiss a request there without changing the design. Reopening an adopted revision uses its stored proposal verification for measurements and DFM when no separate check evidence exists.
+- The staff-only REST/MCP tools are `design.request {part, revision, goal, target?}`, `design.requests {part?, status?}` and `design.resolve_request {request_id, status, note?, proposal?}`. They also have `lsh design request`, `requests` and `resolve-request` commands. Target fields are `kind` (`face`, `edge`, `body` or `point`), optional `entity_id` and `label`, and optional three-number `point_mm` and `normal` vectors. Targets are revision-specific hints, not enduring references across rebuilt geometry.
+- `design.propose` accepts an optional `request_id` on the same part and base. Adoption resolves the linked open request; declining the proposal dismisses it. Open requests appear in `design.context`, and filing and closing appear in `design.changes` as `design_request` and `design_request_resolved`. Requests replay through `lsh verify`. Customer agents cannot see or call the new tools; sandboxing is still D4.5.
+
 ## What stays out
 
 - **No network.** The web view loads only from the app bundle and blocks every other request. The release web build includes SolidCraft's optional anonymous usage statistics; with the network blocked nothing is sent. A build without the `usage-stats` feature is the cleaner answer and is a later choice.
@@ -97,7 +104,8 @@ SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interf
 | D4.1 | Read-only `design.context`, zero-commit `design.preflight`, and SolidCraft feature-history DFM-fix prompt/guidance (staff-only) | `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
 | D4.2 | Checked proposal revisions, person-only adoption, decline and sequence-based design change feed | `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
 | D4.3 | Live Mac proposal inbox, separate-document preview, person-controlled decisions and reopening adopted revisions | `macos/`, `harness-core`, tests | Built |
-| Remaining D4 | Remaining collaborative Design tab and agent workflow steps (D4.4–D4.6) | Plan to follow | Not started |
+| D4.4 | Revision-pinned design requests with optional selected geometry, a live Mac request inbox and checked results for reopened adoptions | `macos/`, `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
+| Remaining D4 | Remaining collaborative Design tab and agent workflow steps (D4.5–D4.6) | Plan to follow | Not started |
 
 D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and dark, with `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
 

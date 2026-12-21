@@ -47,6 +47,7 @@ mod assembly_commands;
 mod auth_commands;
 mod design_commands;
 mod design_proposals;
+mod design_requests;
 mod job_commands;
 mod job_editor;
 mod job_export;
@@ -334,6 +335,9 @@ impl Command {
         Self::Product(ProductCommand::Design(DesignCommand::Adopt { .. })) => "design.adopt",
         Self::Product(ProductCommand::Design(DesignCommand::Decline { .. })) => "design.decline",
         Self::Product(ProductCommand::Design(DesignCommand::Changes { .. })) => "design.changes",
+        Self::Product(ProductCommand::Design(DesignCommand::Request(_))) => "design.request",
+        Self::Product(ProductCommand::Design(DesignCommand::Requests { .. })) => "design.requests",
+        Self::Product(ProductCommand::Design(DesignCommand::ResolveRequest { .. })) => "design.resolve_request",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::DefineInterface { .. })) => "interface.define",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. })) => "assembly.check",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::Show { .. })) => "assembly.show",
@@ -456,6 +460,7 @@ impl Command {
                                 | DesignCommand::Context { .. }
                                 | DesignCommand::Preflight(_)
                                 | DesignCommand::Changes { .. }
+                                | DesignCommand::Requests { .. }
                         )
                         | ProductCommand::Assembly(AssemblyCommand::Show { .. })
                         | ProductCommand::Study(StudyCommand::Show { .. })

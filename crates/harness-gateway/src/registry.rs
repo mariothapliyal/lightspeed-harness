@@ -109,6 +109,7 @@ fn tool_annotations(tool: &Tool) -> Value {
                 | "design.context"
                 | "design.preflight"
                 | "design.changes"
+                | "design.requests"
                 | "assembly.show"
                 | "study.show"
                 | "gate.check"

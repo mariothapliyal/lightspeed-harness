@@ -320,6 +320,90 @@ struct DesignProposalVerification: Sendable, Equatable {
     }
 }
 
+struct DesignTarget: Codable, Sendable, Equatable {
+    enum Kind: String, Codable, Sendable { case face, edge, body, point }
+
+    let kind: Kind
+    let entityID: String?
+    let label: String?
+    let pointMM: [Double]?
+    let normal: [Double]?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, label, normal
+        case entityID = "entity_id"
+        case pointMM = "point_mm"
+    }
+
+    var summary: String {
+        let name = (entityID ?? label).map { " · \($0)" } ?? ""
+        let point = pointMM.map { " · (\($0.map(Inspection.formatMeasurement).joined(separator: ", "))) mm" } ?? ""
+        return kind.rawValue.capitalized + name + point
+    }
+}
+
+struct SolidCraftTarget: Sendable, Equatable {
+    let body: String?
+    let target: DesignTarget
+
+    init?(_ item: JSON) {
+        let kind: DesignTarget.Kind
+        switch item["kind"]?.string {
+        case "face": kind = .face
+        case "edge": kind = .edge
+        case "body": kind = .body
+        case "vertex", "sketch_point", "sketch_midpoint", "construction_point", "point_cloud_point": kind = .point
+        default: return nil
+        }
+        let name = item["name"]?.string
+        let pickedBody = item["body"]?.string ?? (kind == .body ? name : nil)
+        body = item["source_body"]?.string ?? pickedBody
+        let index = item["index"]?.int.map(String.init)
+        let identity = name ?? item["id"]?.string ?? item["id"]?.int.map(String.init)
+            ?? index.map { "\(kind.rawValue)[\($0)]" }
+        let entityID = kind == .body ? pickedBody : identity.map { id in
+            pickedBody.map { "\($0)/\(id)" } ?? id
+        }
+        let point = Self.vector(item["point"]) ?? Self.vector(item["position"])
+        guard entityID != nil || point != nil else { return nil }
+        target = DesignTarget(kind: kind, entityID: entityID, label: pickedBody ?? name, pointMM: point,
+                              normal: Self.vector(item["normal"]) ?? Self.vector(item["surface"]?["normal"]))
+    }
+
+    private static func vector(_ json: JSON?) -> [Double]? {
+        let coordinates = json?.array ?? ["x", "y", "z"].compactMap { json?[$0] }
+        let values = coordinates.compactMap(\.double)
+        return coordinates.count == 3 && values.count == 3 && values.allSatisfy(\.isFinite) ? values : nil
+    }
+}
+
+struct DesignRequestRecord: Codable, Identifiable, Sendable, Equatable {
+    enum Status: String, Codable, Sendable { case open, resolved, dismissed }
+
+    let id: String
+    let tenant: String
+    let part: String
+    let revision: String
+    let goal: String
+    let target: DesignTarget?
+    let author: String
+    let createdAt: Int
+    let status: Status
+    let resolutionNote: String?
+    let resolvedByProposal: String?
+    let closedBy: String?
+    let closedAt: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, tenant, part, revision, goal, target, author, status
+        case createdAt = "created_at_ms"
+        case resolutionNote = "resolution_note"
+        case resolvedByProposal = "resolved_by_proposal"
+        case closedBy = "closed_by"
+        case closedAt = "closed_at_ms"
+    }
+}
+
 struct DesignChangePage: Sendable, Equatable {
     let nextSeq: Int
     let hasMore: Bool
@@ -646,6 +730,8 @@ struct WorkspaceState: Sendable, Equatable {
     let revisions: [String: RevisionRecord]
     let designSources: [String: DesignSourceRecord]
     let openDesignProposals: [DesignProposal]
+    let designProposals: [String: DesignProposal]
+    let designRequests: [String: DesignRequestRecord]
     let artifacts: [String: ArtifactRecord]
     let evidence: [String: EvidenceRecord]
     let evidenceOrder: [String]
@@ -691,6 +777,11 @@ struct WorkspaceState: Sendable, Equatable {
             .compactMap { DesignProposal(id: $0.key, record: $0.value) }
             .sorted { $0.proposedAt == $1.proposedAt ? $0.id < $1.id : $0.proposedAt > $1.proposedAt }
         openDesignProposals = proposals.filter { $0.decision == nil }
+        designProposals = Dictionary(uniqueKeysWithValues: proposals.map { ($0.id, $0) })
+        designRequests = (json["design_requests"]?.object ?? [:]).compactMapValues { record in
+            guard let data = try? JSONEncoder().encode(record) else { return nil }
+            return try? JSONDecoder().decode(DesignRequestRecord.self, from: data)
+        }
         let adopted = Dictionary(uniqueKeysWithValues: proposals.filter { $0.decision == "adopted" }.map { ($0.id, $0) })
         // Part history orders adoptions even when their proposal timestamps tie.
         for part in (json["parts"]?.object ?? [:]).values {
@@ -779,6 +870,12 @@ struct WorkspaceState: Sendable, Equatable {
     }
 
     func part(_ id: String) -> PartRecord? { partsByID[id] }
+
+    func adoptedDesignVerification(for revision: String, report: (String) -> JSON?) -> DesignProposalVerification? {
+        guard let proposal = designProposals[revision], proposal.decision == "adopted",
+              let stored = report(proposal.verification) else { return nil }
+        return DesignProposalVerification(stored, output: proposal.output)
+    }
 
     func designRevisions(events: [LedgerEvent]) -> [DesignRevision] {
         var numbers: [String: Int] = [:]
