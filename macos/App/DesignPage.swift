@@ -177,7 +177,7 @@ private struct DesignWorkspace: View {
                let picked = selection["items"]?.array?.lazy.compactMap({ SolidCraftTarget($0) }).first,
                let after = try? await editor.request("document.revision"), after == before {
                 if let body = picked.body {
-                    if let matched = pins.first(where: { $0.body == DesignOutput.name(for: body) }) {
+                    if let matched = pins.first(where: { DesignOutput.name(for: $0.body) == DesignOutput.name(for: body) }) {
                         pin = matched
                         target = picked.target
                     }
