@@ -1132,9 +1132,11 @@ impl Hub {
         // tenant's cache is locked after it, so other tenants never wait on it.
         let writer = self.log.lock_tenant(&context.tenant)?;
         let at_ms = self.clock.now_ms();
-        if shop == Some(&context.tenant) && command.reads_queue() {
-            self.reconcile_shop_queue(&context.tenant, None, Some((&writer, at_ms)))?;
-        }
+        let shop_snapshot = if shop == Some(&context.tenant) && command.reads_queue() {
+            Some(self.reconcile_shop_queue(&context.tenant, None, None)?)
+        } else {
+            shop_snapshot
+        };
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state = self.loaded(&mut cached, &context.tenant)?;
@@ -1186,12 +1188,10 @@ impl Hub {
             }
 
             // Keep the shop locked through the append.
-            let (writer, shop_reader) = self.lock_pair(&context.tenant, shop)?;
+            let (writer, _shop_reader) = self.lock_pair(&context.tenant, shop)?;
             let shop_changed = {
-                let current = if let Some(shop_reader) =
-                    shop_reader.as_ref().filter(|_| command.reads_queue())
-                {
-                    self.reconcile_shop_queue(shop, None, Some((shop_reader, at_ms)))?
+                let current = if command.reads_queue() {
+                    self.reconcile_shop_queue(shop, None, None)?
                 } else {
                     self.state(shop)?
                 };

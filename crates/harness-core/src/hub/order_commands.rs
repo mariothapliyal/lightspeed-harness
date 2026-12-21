@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::ops::Bound;
 
 use serde_json::json;
 
@@ -277,12 +278,12 @@ impl Hub {
         command: OrderCommand,
         via_gateway: bool,
     ) -> Result<ToolResult> {
-        let syncs_shop = matches!(
-            command,
-            OrderCommand::Confirm { .. }
-                | OrderCommand::Cancel { .. }
-                | OrderCommand::Advance { .. }
-        );
+        let sync_order = match &command {
+            OrderCommand::Confirm { order }
+            | OrderCommand::Cancel { order, .. }
+            | OrderCommand::Advance { order, .. } => Some(order.clone()),
+            _ => None,
+        };
         let local_shop_read = context.role == Role::Staff
             && !via_gateway
             && matches!(
@@ -296,14 +297,15 @@ impl Hub {
         else {
             return self.run_planned(context, super::Command::Order(command), via_gateway);
         };
-        if !(syncs_shop || local_shop_read && shop == &context.tenant) {
+        if !(sync_order.is_some() || local_shop_read && shop == &context.tenant) {
             return self.run_planned(context, super::Command::Order(command), via_gateway);
         }
 
         let (customer_lock, shop_lock) = self.lock_pair(&context.tenant, shop)?;
         let shop_writer = shop_lock.as_ref().unwrap_or(&customer_lock);
         let at_ms = self.clock.now_ms();
-        let shop_snapshot = self.reconcile_shop_queue(shop, None, Some((shop_writer, at_ms)))?;
+        let shop_snapshot =
+            self.reconcile_shop_queue(shop, None, local_shop_read.then_some((shop_writer, at_ms)))?;
         let customer_slot = self.slot(&context.tenant)?;
         let result = {
             let mut cached = Self::lock(&customer_slot)?;
@@ -312,7 +314,7 @@ impl Hub {
                 let plan = self.plan(
                     context,
                     state,
-                    Some((shop, state)),
+                    Some((shop, &shop_snapshot)),
                     super::Command::Order(command),
                     at_ms,
                     via_gateway,
@@ -341,21 +343,28 @@ impl Hub {
                 via_gateway,
             )?;
             if plan.kinds.is_empty() {
-                return Ok(plan.result);
+                plan.result
+            } else {
+                if let Some(ShopQueueSync::Add {
+                    draft_bytes: Some((_, bytes)),
+                    ..
+                }) = queue_sync
+                {
+                    // Stage the draft in shop storage before publishing its reference.
+                    // Only the later shop projection makes it a recorded artifact.
+                    self.artifacts.put(shop, &bytes)?;
+                }
+                self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan)?
             }
-            if let Some(ShopQueueSync::Add {
-                draft_bytes: Some((_, bytes)),
-                ..
-            }) = queue_sync
-            {
-                // Stage the draft in shop storage before publishing its reference.
-                // Only the later shop projection makes it a recorded artifact.
-                self.artifacts.put(shop, &bytes)?;
-            }
-            self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan)?
         };
-        self.reconcile_shop_queue(shop, Some(&context.tenant), Some((shop_writer, at_ms)))
+        if let Some(order) = sync_order.as_ref().filter(|_| result.ok) {
+            self.reconcile_shop_queue(
+                shop,
+                Some((&context.tenant, order)),
+                Some((shop_writer, at_ms)),
+            )
             .map_err(|error| Error::ShopQueueProjection(Box::new(error)))?;
+        }
         Ok(result)
     }
 
@@ -364,14 +373,14 @@ impl Hub {
     pub(super) fn reconcile_shop_queue(
         &self,
         shop: &TenantId,
-        customer: Option<&TenantId>,
+        target: Option<(&TenantId, &Digest)>,
         publish: Option<(&TenantLock, u64)>,
     ) -> Result<TenantState> {
         let mut state = self.state(shop)?;
         let mut plan = Plan::new(ToolResult::success(""));
         let actor = ActorId::parse("shop-queue-reconciler")?;
-        let customers = match customer {
-            Some(tenant) => vec![tenant.clone()],
+        let customers = match target {
+            Some((tenant, _)) => vec![tenant.clone()],
             None => self.log.tenants()?,
         };
         for tenant in customers {
@@ -385,7 +394,7 @@ impl Hub {
             let mut cached = Self::lock(&slot)?;
             let customer = match self.loaded(&mut cached, &tenant) {
                 Ok(state) => state,
-                Err(error) if customer.is_none() && &tenant != shop => {
+                Err(error) if target.is_none() && &tenant != shop => {
                     let detail = match error {
                         Error::Io(error) => format!("storage failed: {}", error.kind()),
                         Error::DamagedLog { seq, .. } => {
@@ -408,7 +417,8 @@ impl Hub {
                 }
                 Err(error) => return Err(error),
             };
-            for record in customer.orders.orders.values() {
+            let bound = target.map_or(Bound::Unbounded, |(_, order)| Bound::Included(order));
+            for (_, record) in customer.orders.orders.range::<Digest, _>((bound, bound)) {
                 let Some(confirmation) = record
                     .confirmation
                     .as_ref()

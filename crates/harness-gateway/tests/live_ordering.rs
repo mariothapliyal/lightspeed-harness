@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use harness_core::auth::{AuthCommand, AuthRole};
+use harness_core::event::{EventKind, FsEventLog, MAX_EVENT_LINE_BYTES, MAX_EVENT_LOG_BYTES};
 use harness_core::order::{
     DeliveryDetails, DeliveryMethod, EvidenceLevel, OrderCommand, OrderMandateContent, OrderStatus,
 };
@@ -312,6 +313,128 @@ fn reopening_reconciles_queue_add_and_drain_after_shop_publish_failure() {
             .unwrap()
             .status,
         OrderStatus::Dispatched
+    );
+}
+
+#[test]
+fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+    let shop = tenant("shop");
+    let first = staff("first", "mario");
+    let pending = staff("pending", "mario");
+    let (_, first_order) = record_plate_intent(&hub, &first, 4, ServiceTier::Standard);
+    assert!(
+        hub.try_execute(
+            &first,
+            Command::Order(OrderCommand::Confirm {
+                order: first_order.clone(),
+            }),
+        )
+        .unwrap()
+        .ok
+    );
+    let (_, pending_order) = record_plate_intent(&hub, &pending, 4, ServiceTier::Standard);
+    drop(hub);
+
+    FsEventLog::new(dir.path())
+        .append_all(
+            &shop,
+            &actor("mario"),
+            START_MS,
+            None,
+            (0..MAX_EVENT_LOG_BYTES / MAX_EVENT_LINE_BYTES as u64)
+                .map(|i| EventKind::PartCreated {
+                    part: PartId::parse(&format!("filler-{i}")).unwrap(),
+                    name: "Filler".to_owned(),
+                })
+                .collect(),
+        )
+        .unwrap();
+    let log_path = dir.path().join("shop/events.jsonl");
+    let log = std::fs::read(&log_path).unwrap();
+    // Keep every event and digest intact; JSON whitespace consumes the available log space.
+    let mut remaining = MAX_EVENT_LOG_BYTES as usize - log.len() - 1100;
+    let padding = vec![b' '; MAX_EVENT_LINE_BYTES];
+    let mut out = BufWriter::new(std::fs::File::create(&log_path).unwrap());
+    for line in log.split_inclusive(|byte| *byte == b'\n') {
+        let pad = remaining.min(MAX_EVENT_LINE_BYTES - line.len());
+        out.write_all(&line[..line.len() - 1]).unwrap();
+        out.write_all(&padding[..pad]).unwrap();
+        out.write_all(b"\n").unwrap();
+        remaining -= pad;
+    }
+    out.flush().unwrap();
+    assert_eq!(remaining, 0);
+
+    let hub = reopen_hub(dir.path(), clock).with_geometry(Box::new(LocalGeometryWorker));
+    let error = hub
+        .try_execute(
+            &pending,
+            Command::Order(OrderCommand::Confirm {
+                order: pending_order.clone(),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            harness_core::Error::ShopQueueProjection(ref source)
+                if matches!(source.as_ref(), harness_core::Error::Invalid { what: "event log", .. })
+        ),
+        "{error:?}"
+    );
+    let quote = hub.try_execute(
+        &staff("new", "mario"),
+        quote_submission(4, ServiceTier::Standard),
+    );
+    let advance = hub.try_execute(&first, advance_order(&first_order, OrderStatus::Scheduled));
+    assert!(
+        quote.as_ref().is_ok_and(|result| result.ok)
+            && advance.as_ref().is_ok_and(|result| result.ok),
+        "quote: {quote:?}; advance: {advance:?}"
+    );
+    let first_state = hub.state(&first.tenant).unwrap();
+    let pending_state = hub.state(&pending.tenant).unwrap();
+    let load = first_state.orders.orders[&first_order].total_machining_micro_minutes()
+        + pending_state.orders.orders[&pending_order].total_machining_micro_minutes();
+    assert_eq!(
+        quote.unwrap().metadata["record"]["lead_time"]["queue_micro_minutes"],
+        load
+    );
+    let state = hub.state(&shop).unwrap();
+    assert!(state
+        .orders
+        .queue_entry(&pending.tenant, &pending_order)
+        .is_none());
+    assert_eq!(
+        state
+            .orders
+            .queue_entry(&first.tenant, &first_order)
+            .unwrap()
+            .status,
+        OrderStatus::Scheduled
+    );
+    assert!(
+        hub.try_execute(
+            &first,
+            Command::Order(OrderCommand::Cancel {
+                order: first_order.clone(),
+                reason: "Customer cancelled".to_owned(),
+            }),
+        )
+        .unwrap()
+        .ok
+    );
+    assert_eq!(
+        hub.state(&shop)
+            .unwrap()
+            .orders
+            .queue_entry(&first.tenant, &first_order)
+            .unwrap()
+            .status,
+        OrderStatus::Cancelled
     );
 }
 
