@@ -317,7 +317,7 @@ fn reopening_reconciles_queue_add_and_drain_after_shop_publish_failure() {
 }
 
 #[test]
-fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
+fn a_shop_log_past_the_old_size_limit_goes_on_in_a_new_segment() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
     let hub = setup_hub(dir.path(), Arc::clone(&clock));
@@ -368,23 +368,19 @@ fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
     out.flush().unwrap();
     assert_eq!(remaining, 0);
 
+    // The log once held at most this much in all. Now the shop's next
+    // entries begin a second segment.
     let hub = reopen_hub(dir.path(), clock).with_geometry(Box::new(LocalGeometryWorker));
-    let error = hub
+    let confirmed = hub
         .try_execute(
             &pending,
             Command::Order(OrderCommand::Confirm {
                 order: pending_order.clone(),
             }),
         )
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            harness_core::Error::ShopQueueProjection(ref source)
-                if matches!(source.as_ref(), harness_core::Error::Invalid { what: "event log", .. })
-        ),
-        "{error:?}"
-    );
+        .unwrap();
+    assert!(confirmed.ok, "{}", confirmed.summary);
+    assert_eq!(FsEventLog::new(dir.path()).segment_files(&shop).len(), 2);
     let quote = hub.try_execute(
         &staff("new", "mario"),
         quote_submission(4, ServiceTier::Standard),
@@ -407,7 +403,7 @@ fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
     assert!(state
         .orders
         .queue_entry(&pending.tenant, &pending_order)
-        .is_none());
+        .is_some());
     assert_eq!(
         state
             .orders

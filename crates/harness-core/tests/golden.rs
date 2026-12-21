@@ -9,10 +9,10 @@
 
 use std::path::{Path, PathBuf};
 
-use harness_core::event::FsEventLog;
+use harness_core::event::{FsEventLog, LogLimits};
 use harness_core::order::OrderStatus;
 use harness_core::state::TenantState;
-use harness_core::{Digest, Hub, TenantId};
+use harness_core::{ActorId, Command, Context, Digest, Hub, PartId, Role, TenantId};
 
 const ACME_HEAD: &str = "1f8d3f274c5369a59f76fd8fdbe8669fa789bd2aafba34368d6060547a63f3f0";
 const SHOP_HEAD: &str = "83012a6b21e34bac2b01d4bbd9fe5dc66c4e0d57fdb780565de52a58f5e9383d";
@@ -134,4 +134,48 @@ fn the_golden_workspace_verifies_and_is_left_byte_for_byte() {
     check_shop(&hub.verify(&tenant("shop")).unwrap());
     check_acme(&hub.state(&tenant("acme")).unwrap());
     assert_eq!(files(dir.path()), before);
+}
+
+/// A log written before segments is segment 0. Once it is past the segment
+/// size, new entries go on in a new segment and the old file is not touched.
+#[test]
+fn the_golden_log_goes_on_in_a_new_segment_and_still_verifies() {
+    let dir = golden_copy();
+    let acme = tenant("acme");
+    let first = std::fs::read(dir.path().join("acme/events.jsonl")).unwrap();
+    let hub = Hub::open(dir.path())
+        .with_shop(tenant("shop"))
+        .with_log_limits(LogLimits {
+            segment_bytes: 4096,
+            ..LogLimits::default()
+        });
+    let context = Context {
+        tenant: acme.clone(),
+        actor: ActorId::parse("mario").unwrap(),
+        role: Role::Staff,
+        run: None,
+    };
+    for part in ["bracket", "spacer"] {
+        let result = hub.execute(
+            &context,
+            Command::CreatePart {
+                part: PartId::parse(part).unwrap(),
+                name: part.to_owned(),
+            },
+        );
+        assert!(result.ok, "{}", result.summary);
+    }
+    assert_eq!(
+        std::fs::read(dir.path().join("acme/events.jsonl")).unwrap(),
+        first
+    );
+    let segments = FsEventLog::new(dir.path()).segment_files(&acme);
+    assert_eq!(segments.len(), 2, "{segments:?}");
+    let second = std::fs::read_to_string(&segments[1]).unwrap();
+    assert_eq!(second.lines().count(), 2);
+    // A hub with the default limits reads and verifies all of it.
+    let reopened = Hub::open(dir.path()).with_shop(tenant("shop"));
+    let state = reopened.verify(&acme).unwrap();
+    assert_eq!(state.seq, 69);
+    assert_eq!(state.parts.len(), 3);
 }

@@ -3,6 +3,14 @@
 //! Each event names the digest of the one before it, so removing, reordering
 //! or editing an entry is detected when the log is read. Each entry's digest
 //! is checked against its JSON as stored (see [`line`]).
+//!
+//! The log is kept in segments. Segment 0 is `events.jsonl`, the file a log
+//! written before segments has; segment `k` is `events.k.jsonl`. A writer
+//! begins the next segment when the batch it writes would take the current
+//! one past [`LogLimits::segment_bytes`]. A batch is never split. The first
+//! entry of a segment names the digest of the last entry of the one before,
+//! as every entry does, so the segments form one chain and a reader reads
+//! them in turn as one log.
 
 mod line;
 
@@ -31,9 +39,51 @@ pub use line::EVENT_FORMAT;
 
 /// Default maximum size of a single JSONL event line (256 KiB).
 pub const MAX_EVENT_LINE_BYTES: usize = 256 * 1024;
-/// Default maximum total size of a tenant's event log (64 MiB).
+/// Default largest segment a reader accepts (64 MiB). Before the log had
+/// segments this was the most a tenant's whole log could hold, so a log
+/// written then reads as one segment within it.
 pub const MAX_EVENT_LOG_BYTES: u64 = 64 * 1024 * 1024;
+/// Default size past which a writer begins a new segment (16 MiB).
+pub const SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_HEAD_BYTES: u64 = 4096;
+
+/// How large entries and segments of a log may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogLimits {
+    /// The largest entry, with its line break. A longer entry is refused on
+    /// write and taken as damage on read.
+    pub max_line_bytes: usize,
+    /// A writer begins a new segment when a batch would take the current one
+    /// past this. Held to at most `max_segment_bytes`.
+    pub segment_bytes: u64,
+    /// The largest segment a reader accepts. A batch too large for an empty
+    /// segment is refused. A reader with a lower limit than the writer had
+    /// takes the log as damaged, so lower it only for a new log.
+    pub max_segment_bytes: u64,
+}
+
+impl Default for LogLimits {
+    fn default() -> Self {
+        Self {
+            max_line_bytes: MAX_EVENT_LINE_BYTES,
+            segment_bytes: SEGMENT_BYTES,
+            max_segment_bytes: MAX_EVENT_LOG_BYTES,
+        }
+    }
+}
+
+/// Where the committed entries end: a segment and the byte offset in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LogPosition {
+    pub(crate) segment: u32,
+    pub(crate) offset: u64,
+}
+
+/// What a scan of the log found wrong: the entry's number and why.
+struct Damage {
+    seq: u64,
+    reason: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -215,35 +265,36 @@ fn parse_seq(bytes: &[u8]) -> Option<u64> {
 #[derive(Clone)]
 struct CachedHead {
     head: Head,
-    committed_len: u64,
+    end: LogPosition,
     head_bytes: Option<Vec<u8>>,
 }
 
-/// Outcome of reading new events since a previously known log offset and digest.
+/// Outcome of reading new events since a previously known log position and digest.
 pub(crate) enum TailRead {
     UpToDate,
     Delta {
         events: Vec<Event>,
-        committed_len: u64,
+        end: LogPosition,
         head_digest: Digest,
     },
     Full {
         events: Vec<Event>,
-        committed_len: u64,
+        end: LogPosition,
         head_digest: Digest,
     },
 }
 
 type TenantHeadSlot = Arc<Mutex<Option<CachedHead>>>;
 
-/// Stores each tenant's log as one JSON object per line in `<root>/<tenant>/events.jsonl`.
+/// Stores each tenant's log as one JSON object per line in
+/// `<root>/<tenant>/events.jsonl` and, once that grows past a segment, in
+/// `events.1.jsonl`, `events.2.jsonl` and so on.
 ///
 /// `<root>/<tenant>/events.head` records the newest entry, so a log that has
 /// lost entries from its end is detected too.
 pub struct FsEventLog {
     root: PathBuf,
-    max_line_bytes: usize,
-    max_log_bytes: u64,
+    limits: LogLimits,
     heads: Mutex<HashMap<TenantId, TenantHeadSlot>>,
     #[cfg(test)]
     fail_dir_sync: std::sync::atomic::AtomicBool,
@@ -251,22 +302,47 @@ pub struct FsEventLog {
 
 impl FsEventLog {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self::with_limits(root, MAX_EVENT_LINE_BYTES, MAX_EVENT_LOG_BYTES)
+        Self::with_settings(root, LogLimits::default())
     }
 
+    /// A log whose lines are at most `max_line_bytes` and whose segments are
+    /// at most `max_segment_bytes`, beginning a new segment at the default
+    /// size or at `max_segment_bytes` if that is smaller.
     pub fn with_limits(
         root: impl Into<PathBuf>,
         max_line_bytes: usize,
-        max_log_bytes: u64,
+        max_segment_bytes: u64,
     ) -> Self {
+        Self::with_settings(
+            root,
+            LogLimits {
+                max_line_bytes,
+                segment_bytes: SEGMENT_BYTES,
+                max_segment_bytes,
+            },
+        )
+    }
+
+    pub fn with_settings(root: impl Into<PathBuf>, limits: LogLimits) -> Self {
         Self {
             root: root.into(),
-            max_line_bytes,
-            max_log_bytes,
+            limits: LogLimits {
+                segment_bytes: limits.segment_bytes.min(limits.max_segment_bytes),
+                ..limits
+            },
             heads: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fail_dir_sync: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The limits this log reads and writes with.
+    pub fn limits(&self) -> LogLimits {
+        self.limits
+    }
+
+    pub(crate) fn root(&self) -> &std::path::Path {
+        &self.root
     }
 
     fn head_slot(&self, tenant: &TenantId) -> Result<TenantHeadSlot> {
@@ -277,8 +353,32 @@ impl FsEventLog {
         Ok(Arc::clone(map.entry(tenant.clone()).or_default()))
     }
 
-    fn path(&self, tenant: &TenantId) -> PathBuf {
-        self.root.join(tenant.as_str()).join("events.jsonl")
+    /// Segment 0 is `events.jsonl`, as before the log had segments.
+    fn segment_path(&self, tenant: &TenantId, segment: u32) -> PathBuf {
+        let dir = self.root.join(tenant.as_str());
+        if segment == 0 {
+            dir.join("events.jsonl")
+        } else {
+            dir.join(format!("events.{segment}.jsonl"))
+        }
+    }
+
+    /// The segment files of the tenant's log, in order, up to the first that
+    /// is missing. Some at the end may hold only entries never committed.
+    pub fn segment_files(&self, tenant: &TenantId) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut segment: u32 = 0;
+        loop {
+            let path = self.segment_path(tenant, segment);
+            if !path.exists() {
+                return files;
+            }
+            files.push(path);
+            match segment.checked_add(1) {
+                Some(next) => segment = next,
+                None => return files,
+            }
+        }
     }
 
     fn head_path(&self, tenant: &TenantId) -> PathBuf {
@@ -430,41 +530,44 @@ impl FsEventLog {
 
     /// Reads and verifies the whole log for a tenant.
     pub fn read(&self, tenant: &TenantId) -> Result<Vec<Event>> {
-        Ok(self.read_committed(tenant)?.0)
+        Ok(self.read_committed_with_offset(tenant)?.0)
     }
 
-    /// Reads and verifies the whole committed log, returning events, committed
-    /// byte length, and head digest.
+    /// Reads and verifies the whole committed log, returning events, where
+    /// the committed entries end, and the head digest.
     pub(crate) fn read_committed_with_offset(
         &self,
         tenant: &TenantId,
-    ) -> Result<(Vec<Event>, u64, Digest)> {
+    ) -> Result<(Vec<Event>, LogPosition, Digest)> {
         let head_bytes = self.head_bytes(tenant)?;
-        let (events, len) = self.read_against(tenant, head_bytes.as_deref())?;
+        let (events, end) = self.read_against(tenant, head_bytes.as_deref())?;
         let digest = events
             .last()
             .map_or_else(Digest::zero, |last| last.digest.clone());
-        Ok((events, len, digest))
+        Ok((events, end, digest))
     }
 
-    /// Reads only newly appended events after `(known_seq, known_digest, known_offset)`,
+    /// Reads only newly appended events after `(known_seq, known_digest, known_end)`,
     /// falling back to a full verified read if the log does not continue cleanly.
     pub(crate) fn read_tail_since(
         &self,
         tenant: &TenantId,
         known_seq: u64,
         known_digest: &Digest,
-        known_offset: u64,
+        known_end: LogPosition,
     ) -> Result<TailRead> {
         let head_bytes = self.head_bytes(tenant)?;
         let Some(ref raw_head) = head_bytes else {
-            if known_seq == 0 && known_offset == 0 && !self.path(tenant).exists() {
+            if known_seq == 0
+                && known_end == LogPosition::default()
+                && !self.segment_path(tenant, 0).exists()
+            {
                 return Ok(TailRead::UpToDate);
             }
-            let (events, committed_len, head_digest) = self.read_committed_with_offset(tenant)?;
+            let (events, end, head_digest) = self.read_committed_with_offset(tenant)?;
             return Ok(TailRead::Full {
                 events,
-                committed_len,
+                end,
                 head_digest,
             });
         };
@@ -473,24 +576,24 @@ impl FsEventLog {
             return Ok(TailRead::UpToDate);
         }
         if head.seq > known_seq {
-            if let Some((events, committed_len)) =
-                self.try_read_tail(tenant, &head, known_seq, known_digest, known_offset)?
+            if let Some((events, end)) =
+                self.try_read_tail(tenant, &head, known_seq, known_digest, known_end)?
             {
                 return Ok(TailRead::Delta {
                     events,
-                    committed_len,
+                    end,
                     head_digest: head.digest,
                 });
             }
         }
         // Fallback: full verified read against the head we already read.
-        let (events, committed_len) = self.read_against(tenant, head_bytes.as_deref())?;
+        let (events, end) = self.read_against(tenant, head_bytes.as_deref())?;
         let head_digest = events
             .last()
             .map_or_else(Digest::zero, |last| last.digest.clone());
         Ok(TailRead::Full {
             events,
-            committed_len,
+            end,
             head_digest,
         })
     }
@@ -501,112 +604,143 @@ impl FsEventLog {
         head: &Head,
         known_seq: u64,
         known_digest: &Digest,
-        known_offset: u64,
-    ) -> Result<Option<(Vec<Event>, u64)>> {
-        let mut file = match fs::File::open(self.path(tenant)) {
-            Ok(file) => file,
+        known_end: LogPosition,
+    ) -> Result<Option<(Vec<Event>, LogPosition)>> {
+        match fs::metadata(self.segment_path(tenant, known_end.segment)) {
+            Ok(meta) if meta.len() >= known_end.offset => {}
+            Ok(_) => return Ok(None),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
-        };
-        if file.metadata()?.len() < known_offset {
-            return Ok(None);
         }
-        file.seek(SeekFrom::Start(known_offset))?;
-        let mut reader = BufReader::new(file);
-        let target_count = (head.seq - known_seq) as usize;
-        let mut events = Vec::with_capacity(target_count.min(1024));
-        let mut prev = known_digest.clone();
-        let mut total_bytes = known_offset;
+        let want = head.seq - known_seq;
+        match self.scan(tenant, known_end, known_seq, known_digest, want)? {
+            Ok((events, end))
+                if events.len() as u64 == want
+                    && events.last().is_some_and(|last| last.digest == head.digest) =>
+            {
+                Ok(Some((events, end)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Reads up to `want` entries from `from` on, after entry `after_seq`
+    /// whose digest is `prev`, going on into later segments, and says where
+    /// the entries read end. Stops early at the end of the last segment.
+    fn scan(
+        &self,
+        tenant: &TenantId,
+        from: LogPosition,
+        after_seq: u64,
+        prev: &Digest,
+        want: u64,
+    ) -> Result<std::result::Result<(Vec<Event>, LogPosition), Damage>> {
+        let limits = self.limits;
+        let line_cap = (limits.max_line_bytes as u64).saturating_add(1);
+        let mut events: Vec<Event> = Vec::new();
+        let mut prev = prev.clone();
+        let mut end = from;
+        let mut at = from;
         let mut buf = Vec::new();
-        let line_cap = (self.max_line_bytes as u64).saturating_add(1);
-        while (events.len() as u64) < (head.seq - known_seq) {
-            buf.clear();
-            let read = (&mut reader).take(line_cap).read_until(b'\n', &mut buf)?;
-            if read == 0 {
-                return Ok(None);
-            }
-            if buf.len() > self.max_line_bytes {
-                return Ok(None);
-            }
-            total_bytes = total_bytes.saturating_add(buf.len() as u64);
-            if total_bytes > self.max_log_bytes {
-                return Ok(None);
-            }
-            if !buf.ends_with(b"\n") {
-                return Ok(None);
-            }
-            let expected_seq = known_seq + events.len() as u64 + 1;
-            let Ok(event) = parse_entry(&buf, expected_seq, tenant, &prev) else {
-                return Ok(None);
+        while (events.len() as u64) < want {
+            let file = match fs::File::open(self.segment_path(tenant, at.segment)) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
             };
-            prev = event.digest.clone();
-            events.push(event);
+            if file.metadata()?.len() < at.offset {
+                return Ok(Err(Damage {
+                    seq: after_seq + events.len() as u64 + 1,
+                    reason: format!("segment {} is shorter than its entries", at.segment),
+                }));
+            }
+            let mut reader = BufReader::new(file);
+            reader.seek(SeekFrom::Start(at.offset))?;
+            let mut segment_bytes = at.offset;
+            while (events.len() as u64) < want {
+                buf.clear();
+                let read = (&mut reader).take(line_cap).read_until(b'\n', &mut buf)?;
+                if read == 0 {
+                    break;
+                }
+                let seq = after_seq + events.len() as u64 + 1;
+                let damage = |reason: String| Ok(Err(Damage { seq, reason }));
+                if buf.len() > limits.max_line_bytes {
+                    return damage(format!(
+                        "entry exceeds maximum line size of {} bytes",
+                        limits.max_line_bytes
+                    ));
+                }
+                segment_bytes = segment_bytes.saturating_add(buf.len() as u64);
+                if segment_bytes > limits.max_segment_bytes {
+                    return damage(format!(
+                        "event log segment {} exceeds maximum size of {} bytes",
+                        at.segment, limits.max_segment_bytes
+                    ));
+                }
+                if !buf.ends_with(b"\n") {
+                    return damage("the last entry is not complete".into());
+                }
+                match parse_entry(&buf, seq, tenant, &prev) {
+                    Ok(event) => {
+                        prev = event.digest.clone();
+                        events.push(event);
+                    }
+                    Err(reason) => return damage(reason),
+                }
+            }
+            end = LogPosition {
+                segment: at.segment,
+                offset: segment_bytes,
+            };
+            if (events.len() as u64) >= want {
+                break;
+            }
+            let Some(next) = at.segment.checked_add(1) else {
+                break;
+            };
+            at = LogPosition {
+                segment: next,
+                offset: 0,
+            };
         }
-        if prev != head.digest {
-            return Ok(None);
-        }
-        Ok(Some((events, total_bytes)))
+        Ok(Ok((events, end)))
     }
 
-    /// Reads the entries the head record commits, and the log's length up to them.
-    /// Anything after them was being written when the writer stopped, so it never happened.
-    fn read_committed(&self, tenant: &TenantId) -> Result<(Vec<Event>, u64)> {
-        let (events, len, _) = self.read_committed_with_offset(tenant)?;
-        Ok((events, len))
-    }
-
-    /// Reads the log against a head record read before it.
-    fn read_against(&self, tenant: &TenantId, head: Option<&[u8]>) -> Result<(Vec<Event>, u64)> {
-        let file = match fs::File::open(self.path(tenant)) {
-            Ok(file) => file,
+    /// Reads the log against a head record read before it. Returns the
+    /// entries the head commits and where they end. Anything after them was
+    /// being written when a writer stopped, so it never happened.
+    fn read_against(
+        &self,
+        tenant: &TenantId,
+        head: Option<&[u8]>,
+    ) -> Result<(Vec<Event>, LogPosition)> {
+        match fs::metadata(self.segment_path(tenant, 0)) {
+            Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.check_head(&[], head)?;
-                return Ok((Vec::new(), 0));
+                return Ok((Vec::new(), LogPosition::default()));
             }
             Err(error) => return Err(error.into()),
-        };
+        }
         if head.is_none() && self.head_bytes(tenant)?.is_some() {
             // The first writer records an empty head before it opens the log, so this
             // log was begun after the head was read: nothing was committed then.
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), LogPosition::default()));
         }
         let committed = head.and_then(parse_seq).unwrap_or(u64::MAX);
-        let mut reader = BufReader::new(file);
-        let mut events = Vec::new();
-        let mut prev = Digest::zero();
-        let mut total_bytes: u64 = 0;
-        let mut buf = Vec::new();
-        let line_cap = (self.max_line_bytes as u64).saturating_add(1);
-        while (events.len() as u64) < committed {
-            buf.clear();
-            let read = (&mut reader).take(line_cap).read_until(b'\n', &mut buf)?;
-            if read == 0 {
-                break;
-            }
-            let seq = events.len() as u64 + 1;
-            let damaged = |reason: String| Error::DamagedLog { seq, reason };
-            if buf.len() > self.max_line_bytes {
-                return Err(damaged(format!(
-                    "entry exceeds maximum line size of {} bytes",
-                    self.max_line_bytes
-                )));
-            }
-            total_bytes = total_bytes.saturating_add(buf.len() as u64);
-            if total_bytes > self.max_log_bytes {
-                return Err(damaged(format!(
-                    "event log exceeds maximum size of {} bytes",
-                    self.max_log_bytes
-                )));
-            }
-            if !buf.ends_with(b"\n") {
-                return Err(damaged("the last entry is not complete".into()));
-            }
-            let event = parse_entry(&buf, seq, tenant, &prev).map_err(damaged)?;
-            prev = event.digest.clone();
-            events.push(event);
-        }
+        let (events, end) = match self.scan(
+            tenant,
+            LogPosition::default(),
+            0,
+            &Digest::zero(),
+            committed,
+        )? {
+            Ok(found) => found,
+            Err(Damage { seq, reason }) => return Err(Error::DamagedLog { seq, reason }),
+        };
         self.check_head(&events, head)?;
-        Ok((events, total_bytes))
+        Ok((events, end))
     }
 
     /// Appends one event and returns it once it is on disk.
@@ -639,8 +773,44 @@ impl FsEventLog {
             .0)
     }
 
+    /// Cuts what a writer that stopped part-way left after the committed
+    /// entries: bytes past `end` in its segment, and any later segment.
+    fn drop_uncommitted(&self, tenant: &TenantId, end: LogPosition) -> Result<()> {
+        match OpenOptions::new()
+            .write(true)
+            .open(self.segment_path(tenant, end.segment))
+        {
+            Ok(file) => {
+                if file.metadata()?.len() > end.offset {
+                    file.set_len(end.offset)?;
+                    file.sync_all()?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut later = end.segment.checked_add(1);
+        while let Some(segment) = later {
+            match fs::remove_file(self.segment_path(tenant, segment)) {
+                Ok(()) => later = segment.checked_add(1),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes back entries written at `at` for a batch that was not committed.
+    fn undo_write(&self, file: &fs::File, tenant: &TenantId, at: LogPosition) {
+        if at.offset == 0 && at.segment > 0 {
+            let _ = fs::remove_file(self.segment_path(tenant, at.segment));
+        } else {
+            let _ = file.set_len(at.offset).and_then(|()| file.sync_all());
+        }
+    }
+
     /// `append_all` for a caller that already holds the tenant's lock.
-    /// Returns the appended events and the new committed byte length of the log.
+    /// Returns the appended events and where the committed entries now end.
     pub(crate) fn append_all_locked(
         &self,
         lock: &TenantLock,
@@ -649,7 +819,7 @@ impl FsEventLog {
         base_seq: Option<u64>,
         run: Option<&RunLink>,
         kinds: Vec<EventKind>,
-    ) -> Result<(Vec<Event>, u64)> {
+    ) -> Result<(Vec<Event>, LogPosition)> {
         let tenant = &lock.tenant;
         if lock.dir != self.root.join(tenant.as_str()) {
             return Err(Error::invalid(
@@ -657,20 +827,21 @@ impl FsEventLog {
                 "the lock held was taken on a different log",
             ));
         }
+        let limits = self.limits;
         let slot = self.head_slot(tenant)?;
         let mut cached_head = slot
             .lock()
             .map_err(|_| Error::invalid("event log", "an earlier write failed part-way"))?;
-        let on_disk = fs::metadata(self.path(tenant)).map_or(0, |meta| meta.len());
         let current_head_bytes = self.head_bytes(tenant)?;
-        let (mut head, committed_len) = match cached_head.as_ref() {
-            Some(cached)
-                if cached.committed_len == on_disk && cached.head_bytes == current_head_bytes =>
-            {
-                (cached.head.clone(), cached.committed_len)
-            }
-            _ => {
-                let (events, len) = self.read_against(tenant, current_head_bytes.as_deref())?;
+        let cached = cached_head.as_ref().filter(|cached| {
+            let on_disk = fs::metadata(self.segment_path(tenant, cached.end.segment))
+                .map_or(0, |meta| meta.len());
+            cached.end.offset == on_disk && cached.head_bytes == current_head_bytes
+        });
+        let (mut head, committed) = match cached {
+            Some(cached) => (cached.head.clone(), cached.end),
+            None => {
+                let (events, end) = self.read_against(tenant, current_head_bytes.as_deref())?;
                 let head = match events.last() {
                     Some(last) => Head {
                         seq: last.body.seq,
@@ -684,7 +855,7 @@ impl FsEventLog {
                 // Not cached here: this call may still write nothing (an
                 // empty or refused append), and only a write of its own lets
                 // a later append trust the head without reading again.
-                (head, len)
+                (head, end)
             }
         };
         if base_seq.is_some_and(|base| base != head.seq) {
@@ -710,12 +881,12 @@ impl FsEventLog {
             let (digest, mut line) = line::encode(&body)?;
             let event = Event { digest, body };
             line.push(b'\n');
-            if line.len() > self.max_line_bytes {
+            if line.len() > limits.max_line_bytes {
                 return Err(Error::invalid(
                     "event",
                     format!(
                         "entry exceeds maximum line size of {} bytes",
-                        self.max_line_bytes
+                        limits.max_line_bytes
                     ),
                 ));
             }
@@ -727,12 +898,31 @@ impl FsEventLog {
             events.push(event);
         }
         if events.is_empty() {
-            return Ok((events, committed_len));
+            return Ok((events, committed));
         }
-        let path = self.path(tenant);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let batch = lines.len() as u64;
+        if batch > limits.max_segment_bytes {
+            return Err(Error::invalid(
+                "event log",
+                format!(
+                    "the entries take {batch} bytes, more than a segment's maximum size of {} bytes",
+                    limits.max_segment_bytes
+                ),
+            ));
         }
+        // A batch that would take the current segment past its size begins
+        // the next one, so a batch is never split across segments.
+        let rolls =
+            committed.offset > 0 && committed.offset.saturating_add(batch) > limits.segment_bytes;
+        let at = if rolls {
+            let segment = committed.segment.checked_add(1).ok_or_else(|| {
+                Error::invalid("event log", "it has as many segments as it can number")
+            })?;
+            LogPosition { segment, offset: 0 }
+        } else {
+            committed
+        };
+        fs::create_dir_all(self.root.join(tenant.as_str()))?;
         if head_seq_before == 0 && !self.head_path(tenant).exists() {
             // An empty head first, so entries a crash leaves behind are never taken as committed.
             self.write_head(
@@ -743,21 +933,19 @@ impl FsEventLog {
                 },
             )?;
         }
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        let length_before = committed_len;
-        if file.metadata()?.len() > length_before {
-            // Drop what a writer that stopped part-way left after the committed entries.
-            file.set_len(length_before)?;
-        }
-        if length_before.saturating_add(lines.len() as u64) > self.max_log_bytes {
-            return Err(Error::invalid(
-                "event log",
-                format!("exceeds maximum size of {} bytes", self.max_log_bytes),
-            ));
-        }
-        if let Err(error) = file.write_all(&lines).and_then(|()| file.sync_all()) {
+        // A reader reads a segment to its end before the next one, so nothing
+        // uncommitted may stay after the committed entries.
+        self.drop_uncommitted(tenant, committed)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.segment_path(tenant, at.segment))?;
+        let written = file.write_all(&lines).and_then(|()| file.sync_all());
+        // A new segment's file must be on disk before the head names its entries.
+        let written = written.and_then(|()| if rolls { self.sync_dir(tenant) } else { Ok(()) });
+        if let Err(error) = written {
             // Remove any partial entry so the earlier history stays readable.
-            let _ = file.set_len(length_before);
+            self.undo_write(&file, tenant, at);
             *cached_head = None;
             return Err(error.into());
         }
@@ -765,7 +953,7 @@ impl FsEventLog {
             Ok(bytes) => bytes,
             Err(error) => {
                 // The entries must not outlive a refused command, so take them back out.
-                let _ = file.set_len(length_before).and_then(|()| file.sync_all());
+                self.undo_write(&file, tenant, at);
                 *cached_head = None;
                 return Err(error);
             }
@@ -778,13 +966,16 @@ impl FsEventLog {
                 format!("the entries were recorded, but syncing the folder that holds them failed ({error})"),
             )));
         }
-        let committed_len = length_before + lines.len() as u64;
+        let end = LogPosition {
+            segment: at.segment,
+            offset: at.offset + batch,
+        };
         *cached_head = Some(CachedHead {
             head,
-            committed_len,
+            end,
             head_bytes: Some(published_bytes),
         });
-        Ok((events, committed_len))
+        Ok((events, end))
     }
 }
 
@@ -832,7 +1023,7 @@ mod tests {
     }
 
     fn rewrite(log: &FsEventLog, change: impl Fn(Vec<String>) -> Vec<String>) {
-        let path = log.path(&tenant());
+        let path = log.segment_path(&tenant(), 0);
         let lines = fs::read_to_string(&path)
             .unwrap()
             .lines()
@@ -849,7 +1040,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = log_with_three(dir.path());
         let mut last: serde_json::Value = serde_json::from_str(
-            fs::read_to_string(log.path(&tenant()))
+            fs::read_to_string(log.segment_path(&tenant(), 0))
                 .unwrap()
                 .lines()
                 .last()
@@ -916,12 +1107,15 @@ mod tests {
         log_with_three(dir.path());
         let actor = ActorId::parse("mario").unwrap();
         let same_size = |log: &FsEventLog, from: &str, to: &str| {
-            let before = fs::metadata(log.path(&tenant())).unwrap().len();
+            let before = fs::metadata(log.segment_path(&tenant(), 0)).unwrap().len();
             rewrite(log, |mut lines| {
                 lines[1] = lines[1].replace(from, to);
                 lines
             });
-            assert_eq!(fs::metadata(log.path(&tenant())).unwrap().len(), before);
+            assert_eq!(
+                fs::metadata(log.segment_path(&tenant(), 0)).unwrap().len(),
+                before
+            );
         };
 
         let reader = FsEventLog::new(dir.path());
@@ -983,7 +1177,7 @@ mod tests {
     fn a_last_entry_without_its_line_ending_is_detected() {
         let dir = tempfile::tempdir().unwrap();
         let log = log_with_three(dir.path());
-        let path = log.path(&tenant());
+        let path = log.segment_path(&tenant(), 0);
         let text = fs::read_to_string(&path).unwrap();
         fs::write(&path, text.trim_end()).unwrap();
         assert!(matches!(
@@ -1020,7 +1214,7 @@ mod tests {
         fs::write(log.head_path(&tenant()), &head_after_three).unwrap();
         let mut file = OpenOptions::new()
             .append(true)
-            .open(log.path(&tenant()))
+            .open(log.segment_path(&tenant(), 0))
             .unwrap();
         file.write_all(b"{\"digest\":\"torn").unwrap();
 
@@ -1031,7 +1225,7 @@ mod tests {
             .unwrap();
         assert_eq!(fourth.body.seq, 4);
         assert_eq!(fresh.read(&tenant()).unwrap().len(), 4);
-        let text = fs::read_to_string(fresh.path(&tenant())).unwrap();
+        let text = fs::read_to_string(fresh.segment_path(&tenant(), 0)).unwrap();
         assert_eq!(text.lines().count(), 4);
         assert!(!text.contains("torn"));
     }
@@ -1083,7 +1277,7 @@ mod tests {
         let log = log_with_three(dir.path());
         let (events, len) = log.read_against(&tenant(), None).unwrap();
         assert!(events.is_empty());
-        assert_eq!(len, 0);
+        assert_eq!(len, LogPosition::default());
         fs::remove_file(log.head_path(&tenant())).unwrap();
         assert!(log.read(&tenant()).is_err());
     }
@@ -1216,7 +1410,7 @@ mod tests {
     fn a_deleted_log_file_is_detected_when_head_exists() {
         let dir = tempfile::tempdir().unwrap();
         let log = log_with_three(dir.path());
-        fs::remove_file(log.path(&tenant())).unwrap();
+        fs::remove_file(log.segment_path(&tenant(), 0)).unwrap();
         assert!(matches!(
             log.read(&tenant()),
             Err(Error::DamagedLog { seq: 1, .. })
@@ -1256,7 +1450,7 @@ mod tests {
     }
 
     #[test]
-    fn append_refuses_writes_that_would_exceed_line_or_log_limits() {
+    fn append_refuses_a_long_line_or_a_batch_larger_than_a_segment() {
         let dir = tempfile::tempdir().unwrap();
         let actor = ActorId::parse("mario").unwrap();
 
@@ -1268,39 +1462,210 @@ mod tests {
         assert!(small_line.read(&tenant()).unwrap().is_empty());
 
         let log = log_with_three(dir.path());
-        let len_after_three = fs::metadata(log.path(&tenant())).unwrap().len();
-        let capped = FsEventLog::with_limits(dir.path(), MAX_EVENT_LINE_BYTES, len_after_three + 5);
+        let one_line = fs::metadata(log.segment_path(&tenant(), 0)).unwrap().len() / 3;
+        let narrow = FsEventLog::with_limits(dir.path(), MAX_EVENT_LINE_BYTES, one_line * 3 + 5);
         assert!(matches!(
-            capped.append(&tenant(), &actor, 4, part_created("d")),
-            Err(Error::Invalid { .. })
-        ));
-        assert_eq!(capped.read(&tenant()).unwrap().len(), 3);
-
-        let one_line = fs::metadata(log.path(&tenant())).unwrap().len() / 3;
-        let fits_one = FsEventLog::with_limits(
-            dir.path(),
-            MAX_EVENT_LINE_BYTES,
-            len_after_three + one_line + one_line / 2,
-        );
-        assert!(fits_one
-            .append(&tenant(), &actor, 4, part_created("d"))
-            .is_ok());
-        let fits_one_more = FsEventLog::with_limits(
-            dir.path(),
-            MAX_EVENT_LINE_BYTES,
-            fs::metadata(log.path(&tenant())).unwrap().len() + one_line + one_line / 2,
-        );
-        assert!(matches!(
-            fits_one_more.append_all(
+            narrow.append_all(
                 &tenant(),
                 &actor,
                 5,
                 None,
-                vec![part_created("e"), part_created("f")]
+                (0..4).map(|n| part_created(&format!("big-{n}"))).collect()
             ),
             Err(Error::Invalid { .. })
         ));
-        assert_eq!(fits_one_more.read(&tenant()).unwrap().len(), 4);
+        assert_eq!(narrow.read(&tenant()).unwrap().len(), 3);
+        assert_eq!(narrow.segment_files(&tenant()).len(), 1);
+    }
+
+    fn small_segments(dir: &std::path::Path, segment_bytes: u64) -> FsEventLog {
+        FsEventLog::with_settings(
+            dir,
+            LogLimits {
+                segment_bytes,
+                ..LogLimits::default()
+            },
+        )
+    }
+
+    /// A log that once filled its whole allowance goes on in new segments,
+    /// and every reader reads them as one chain.
+    #[test]
+    fn a_log_past_its_segment_size_goes_on_in_a_new_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        // Three entries written as before segments, in events.jsonl alone.
+        let log = log_with_three(dir.path());
+        let three = fs::metadata(log.segment_path(&tenant(), 0)).unwrap().len();
+        let one_line = three / 3;
+        let actor = ActorId::parse("mario").unwrap();
+        let small = small_segments(dir.path(), one_line * 2 + one_line / 2);
+        for n in 0..5 {
+            small
+                .append(&tenant(), &actor, 10 + n, part_created(&format!("p{n}")))
+                .unwrap();
+        }
+        // A batch is never split, even when it is larger than a segment.
+        small
+            .append_all(
+                &tenant(),
+                &actor,
+                20,
+                None,
+                (0..3).map(|n| part_created(&format!("q{n}"))).collect(),
+            )
+            .unwrap();
+        let files = small.segment_files(&tenant());
+        assert_eq!(files.len(), 5, "{files:?}");
+        assert_eq!(fs::metadata(&files[0]).unwrap().len(), three);
+        assert!(files[1].ends_with("events.1.jsonl"));
+        let per_segment: Vec<usize> = files
+            .iter()
+            .map(|file| fs::read_to_string(file).unwrap().lines().count())
+            .collect();
+        assert_eq!(per_segment, [3, 2, 2, 1, 3]);
+
+        // A reader with the default limits reads every segment in order, and
+        // each segment begins where the one before ended.
+        let events = FsEventLog::new(dir.path()).read(&tenant()).unwrap();
+        assert_eq!(events.len(), 11);
+        let mut seen = 0;
+        for (file, count) in files.iter().zip(&per_segment) {
+            let first: serde_json::Value =
+                serde_json::from_str(fs::read_to_string(file).unwrap().lines().next().unwrap())
+                    .unwrap();
+            let before = if seen == 0 {
+                Digest::zero()
+            } else {
+                events[seen - 1].digest.clone()
+            };
+            assert_eq!(first["prev"], before.as_str());
+            seen += count;
+        }
+        // A default writer goes on in the newest segment.
+        let next = FsEventLog::new(dir.path())
+            .append(&tenant(), &actor, 30, part_created("r"))
+            .unwrap();
+        assert_eq!(next.body.seq, 12);
+        assert_eq!(
+            fs::read_to_string(&files[4]).unwrap().lines().count(),
+            4,
+            "the newest segment takes the entry"
+        );
+    }
+
+    #[test]
+    fn a_reader_follows_new_entries_into_a_new_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let one_line = fs::metadata(log.segment_path(&tenant(), 0)).unwrap().len() / 3;
+        let writer = small_segments(dir.path(), one_line * 3 + one_line / 2);
+        let reader = FsEventLog::new(dir.path());
+        let (_, end, digest) = reader.read_committed_with_offset(&tenant()).unwrap();
+        let actor = ActorId::parse("mario").unwrap();
+        for n in 0..3 {
+            writer
+                .append(&tenant(), &actor, 10 + n, part_created(&format!("p{n}")))
+                .unwrap();
+        }
+        assert_eq!(writer.segment_files(&tenant()).len(), 2);
+        match reader.read_tail_since(&tenant(), 3, &digest, end).unwrap() {
+            TailRead::Delta { events, end, .. } => {
+                assert_eq!(events.len(), 3);
+                assert_eq!(events[0].body.seq, 4);
+                assert_eq!(end.segment, 1);
+                assert_eq!(
+                    end.offset,
+                    fs::metadata(writer.segment_path(&tenant(), 1))
+                        .unwrap()
+                        .len()
+                );
+            }
+            _ => panic!("expected the new entries alone"),
+        }
+    }
+
+    #[test]
+    fn a_missing_or_edited_segment_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let one_line = fs::metadata(log.segment_path(&tenant(), 0)).unwrap().len() / 3;
+        let small = small_segments(dir.path(), one_line * 3 + one_line / 2);
+        let actor = ActorId::parse("mario").unwrap();
+        for n in 0..4 {
+            small
+                .append(&tenant(), &actor, 10 + n, part_created(&format!("p{n}")))
+                .unwrap();
+        }
+        let files = small.segment_files(&tenant());
+        assert_eq!(files.len(), 3);
+        let middle = fs::read(&files[1]).unwrap();
+
+        // An entry edited in place.
+        let edited = String::from_utf8(middle.clone())
+            .unwrap()
+            .replacen("p0", "px", 2);
+        fs::write(&files[1], edited).unwrap();
+        assert!(matches!(
+            FsEventLog::new(dir.path()).read(&tenant()),
+            Err(Error::DamagedLog { seq: 4, .. })
+        ));
+
+        // A segment removed: the entries after it do not follow on.
+        fs::remove_file(&files[1]).unwrap();
+        assert!(matches!(
+            FsEventLog::new(dir.path()).read(&tenant()),
+            Err(Error::DamagedLog { seq: 4, .. })
+        ));
+
+        // The last segment removed: the head names entries that are missing.
+        fs::write(&files[1], &middle).unwrap();
+        fs::remove_file(&files[2]).unwrap();
+        assert!(matches!(
+            FsEventLog::new(dir.path()).read(&tenant()),
+            Err(Error::DamagedLog { seq: 7, .. })
+        ));
+    }
+
+    /// A writer that stopped after it began a segment, before the head named
+    /// its entries, left entries that never happened.
+    #[test]
+    fn a_segment_a_stopped_writer_began_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let one_line = fs::metadata(log.segment_path(&tenant(), 0)).unwrap().len() / 3;
+        let lines = fs::read(log.segment_path(&tenant(), 0)).unwrap();
+        // Uncommitted entries in a segment 1 and a segment 2.
+        fs::write(log.segment_path(&tenant(), 1), &lines).unwrap();
+        fs::write(log.segment_path(&tenant(), 2), &lines).unwrap();
+        assert_eq!(
+            FsEventLog::new(dir.path()).read(&tenant()).unwrap().len(),
+            3
+        );
+
+        // An entry that fits in segment 0 goes there, and the others go.
+        let actor = ActorId::parse("mario").unwrap();
+        let fresh = FsEventLog::new(dir.path());
+        fresh
+            .append(&tenant(), &actor, 4, part_created("d"))
+            .unwrap();
+        assert_eq!(fresh.segment_files(&tenant()).len(), 1);
+
+        // Left again, then overwritten by a writer that begins segment 1.
+        fs::write(log.segment_path(&tenant(), 1), &lines).unwrap();
+        let small = small_segments(dir.path(), one_line * 4 + one_line / 2);
+        small
+            .append(&tenant(), &actor, 5, part_created("e"))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(small.segment_path(&tenant(), 1))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        let events = FsEventLog::new(dir.path()).read(&tenant()).unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[4].body.prev, events[3].digest);
     }
 
     #[test]
@@ -1346,13 +1711,13 @@ mod tests {
         {
             TailRead::Delta {
                 events,
-                committed_len,
+                end,
                 head_digest,
             } => {
                 assert_eq!(events.len(), 2);
                 assert_eq!(events[0].body.seq, 4);
                 assert_eq!(events[1].body.seq, 5);
-                assert!(committed_len > offset);
+                assert!(end.segment == offset.segment && end.offset > offset.offset);
                 assert_eq!(head_digest, events[1].digest);
             }
             _ => panic!("expected incremental TailRead::Delta"),

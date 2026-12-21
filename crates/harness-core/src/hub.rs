@@ -19,7 +19,7 @@ use crate::build::BuildCommand;
 use crate::canonical;
 use crate::design::{DesignCommand, DesignWorker};
 use crate::error::{Error, Result};
-use crate::event::{EventKind, FsEventLog, RunLink, TailRead, TenantLock};
+use crate::event::{EventKind, FsEventLog, LogLimits, LogPosition, RunLink, TailRead, TenantLock};
 use crate::evidence::EvidenceContent;
 use crate::gate::GateCommand;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
@@ -769,7 +769,8 @@ impl Clock for SystemClock {
 
 struct CachedTenant {
     state: TenantState,
-    committed_len: u64,
+    /// Where the entries this state was built from end in the log.
+    end: LogPosition,
     head_digest: Digest,
 }
 
@@ -809,6 +810,12 @@ impl Hub {
             states: Mutex::new(HashMap::new()),
             job_versions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Sets how large log entries and log segments may be (see [`LogLimits`]).
+    pub fn with_log_limits(mut self, limits: LogLimits) -> Self {
+        self.log = FsEventLog::with_settings(self.log.root().to_path_buf(), limits);
+        self
     }
 
     /// Gives the hub a geometry worker for the inspect and render commands.
@@ -964,7 +971,7 @@ impl Hub {
         }
         let slot = self.slot(tenant)?;
         let mut cached = Self::lock(&slot)?;
-        let (events, committed_len, head_digest) = self.log.read_committed_with_offset(tenant)?;
+        let (events, end, head_digest) = self.log.read_committed_with_offset(tenant)?;
         let rebuilt = TenantState::replay(&events)?;
         for (digest, info) in &rebuilt.artifacts {
             let size = self.artifacts.verify(tenant, digest)?;
@@ -985,7 +992,7 @@ impl Hub {
         }
         *cached = Some(CachedTenant {
             state: rebuilt.clone(),
-            committed_len,
+            end,
             head_digest,
         });
         Ok(rebuilt)
@@ -1015,12 +1022,12 @@ impl Hub {
                 tenant,
                 entry.state.seq,
                 &entry.head_digest,
-                entry.committed_len,
+                entry.end,
             )? {
                 TailRead::UpToDate => {}
                 TailRead::Delta {
                     events,
-                    committed_len,
+                    end,
                     head_digest,
                 } => {
                     for event in &events {
@@ -1029,29 +1036,28 @@ impl Hub {
                             return Err(error);
                         }
                     }
-                    entry.committed_len = committed_len;
+                    entry.end = end;
                     entry.head_digest = head_digest;
                 }
                 TailRead::Full {
                     events,
-                    committed_len,
+                    end,
                     head_digest,
                 } => {
                     let state = TenantState::replay(&events)?;
                     *entry = CachedTenant {
                         state,
-                        committed_len,
+                        end,
                         head_digest,
                     };
                 }
             },
             None => {
-                let (events, committed_len, head_digest) =
-                    self.log.read_committed_with_offset(tenant)?;
+                let (events, end, head_digest) = self.log.read_committed_with_offset(tenant)?;
                 let state = TenantState::replay(&events)?;
                 *cached = Some(CachedTenant {
                     state,
-                    committed_len,
+                    end,
                     head_digest,
                 });
             }
@@ -1406,7 +1412,7 @@ impl Hub {
             context.run.as_ref(),
             plan.kinds,
         );
-        let (events, committed_len) = match appended {
+        let (events, end) = match appended {
             Ok(outcome) => outcome,
             Err(error) => {
                 // The entries may or may not be on disk, so reload before the next command.
@@ -1417,7 +1423,7 @@ impl Hub {
         // `trial` already validated and applied the exact sequence of events that were appended.
         if let Some(last) = events.last() {
             entry.head_digest = last.digest.clone();
-            entry.committed_len = committed_len;
+            entry.end = end;
         }
         entry.state = trial;
         for event in events {
