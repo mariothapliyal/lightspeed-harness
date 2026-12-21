@@ -1103,6 +1103,7 @@ fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
         );
     }
     // Declared under `read`, that folder is opened, and the program runs.
+    let spec = lsh.spec_with_base(&submitted["metadata"]["outputs"]["plate"]["revision"]);
     let declaration = lsh.write(
         "tool.json",
         &json!({
