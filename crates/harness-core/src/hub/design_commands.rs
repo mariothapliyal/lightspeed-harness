@@ -1189,12 +1189,20 @@ impl Hub {
                 let lt_note = days
                     .map(|d| format!(", est. {d} business day(s)"))
                     .unwrap_or_default();
-                format!(
-                    "Design preflight passed for {} output(s) against base {base}: est. NZD ${:.2} ex GST (NZD ${:.2} incl GST){lt_note}. Nothing was committed.",
-                    outputs_json.len(),
-                    ex as f64 / 100.0,
-                    inc as f64 / 100.0,
-                )
+                if outputs_json.len() == 1 {
+                    format!(
+                        "Design preflight passed for 1 output against base {base}: est. NZD ${:.2} ex GST (NZD ${:.2} incl GST){lt_note}. Nothing was committed.",
+                        ex as f64 / 100.0,
+                        inc as f64 / 100.0,
+                    )
+                } else {
+                    format!(
+                        "Design preflight passed for {} outputs against base {base} (primary output '{primary_name}': est. NZD ${:.2} ex GST / NZD ${:.2} incl GST{lt_note}; see outputs for per-body estimates). Nothing was committed.",
+                        outputs_json.len(),
+                        ex as f64 / 100.0,
+                        inc as f64 / 100.0,
+                    )
+                }
             } else {
                 format!(
                     "Design preflight passed for {} output(s) against base {base}. Nothing was committed.",
