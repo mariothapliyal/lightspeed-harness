@@ -956,6 +956,8 @@ struct DesignSpec {
     parameters: BTreeMap<String, Parameter>,
     /// Each output name and the part it is a revision of.
     outputs: BTreeMap<String, String>,
+    /// Expected part revision by output name; null means the part has no revisions.
+    base_revisions: BTreeMap<String, Option<Digest>>,
     /// The material of an output, by output name.
     #[serde(default)]
     materials: BTreeMap<String, String>,
@@ -1090,6 +1092,7 @@ fn design(action: Design) -> Result<Request, Error> {
                 source,
                 parameters: spec.parameters,
                 outputs,
+                base_revisions: spec.base_revisions,
                 materials: spec.materials,
                 predictions: spec.predictions,
                 claimed: claims,

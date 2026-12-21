@@ -1,7 +1,7 @@
 ---
 title: "Harness: product development"
 status: Steps 1 to 10, 3b and step 11 (gateway tools and Mac app Products screens) built and tested; steps 12 and 13 not started
-last_updated_utc: "2026-12-20"
+last_updated_utc: "2026-12-21"
 ---
 
 # Product development: spec and plan
@@ -780,6 +780,8 @@ Step 5 is in `crates/harness-core/src/design.rs` and `crates/harness-core/src/hu
 | `design.show` | `lsh design show <submission>` | The submission with its outputs, measurements, findings and rebuild checks |
 
 The spec file names `entry`, `parameters` (each with a value, a unit and an optional range), `outputs` (output name to part id) and `predictions` (volume and bounding box per output). `--claim <name>=<file>` sends the agent's own copy of an output; it must equal the rebuild or the submission is refused. Giving one output twice with `--exact` or `--claim`, or `entry` together with `--exact`, is refused. A source folder with a link in it, anything in it that is not a regular file (a pipe, a socket or a device), more than 64 files or more than 4 MiB is refused.
+
+Both the spec and the gateway's `design.submit` require `base_revisions`, with exactly one entry per output: the part revision the edits were based on, or `null` if the part has no revisions. For example, a first save can use `"outputs": {"plate": "plate"}, "base_revisions": {"plate": null}`. A stale base refuses the entire submission before the rebuild and identifies the current revision. Review that revision and reconcile changes before resubmitting. Use the output revisions in a successful reply as the bases for the next edit.
 
 What else the hub refuses on a submission, when planned and on replay: no outputs or more than 64; an output name outside `[A-Za-z0-9_-]{1,64}`; two outputs for one part; more than 64 parameters; a parameter unit over 256 bytes; parameters sent with exact geometry. When a geometry worker is configured, an output that is not STEP at all (no ISO-10303-21 header, or text the worker cannot parse) is refused and nothing is stored. STEP that the worker cannot read or measure is stored. A prediction that could not be compared (no geometry worker, the worker could not read or measure the output, the worker gave no measurement, or a figure cannot be held exactly) is stored with the finding `Output X: not measured (...)`, and `predictions_hold` is false. A rebuild checks every path of the stored source tree, its file count and its byte limit before anything reaches the worker. The build123d worker converts a parameter in `mm`, `cm`, `m` or `in` to millimetres and passes `deg` through; any other unit makes the worker stop before the script runs.
 

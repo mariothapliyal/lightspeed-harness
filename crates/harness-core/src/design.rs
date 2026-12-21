@@ -102,6 +102,8 @@ pub struct SubmitInput {
     pub parameters: BTreeMap<String, Parameter>,
     /// Each output the source produces, and the part it is a revision of.
     pub outputs: BTreeMap<String, PartId>,
+    /// The expected head of each output's part, or None for a part with no revisions.
+    pub base_revisions: BTreeMap<String, Option<Digest>>,
     /// The material of an output, where the design states one.
     pub materials: BTreeMap<String, String>,
     pub predictions: BTreeMap<String, Prediction>,
