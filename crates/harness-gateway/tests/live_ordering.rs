@@ -215,6 +215,21 @@ fn reopening_reconciles_queue_add_and_drain_after_shop_publish_failure() {
         .queue_entry(customer_id, &order)
         .is_none());
     let customer_seq = hub.state(customer_id).unwrap().seq;
+    let customer_state = hub.state(customer_id).unwrap();
+    let artifact = customer_state.orders.queue_intents[&order]
+        .job_brief
+        .as_ref()
+        .unwrap()
+        .draft_artifact
+        .as_ref()
+        .unwrap();
+    let staged_draft = dir.path().join(format!(
+        "shop/artifacts/{}/{}",
+        &artifact.as_str()[..2],
+        artifact
+    ));
+    let original_draft = std::fs::read(&staged_draft).unwrap();
+    std::fs::remove_file(&staged_draft).unwrap();
     drop(hub);
     std::fs::remove_dir(&obstructed_head).unwrap();
 
@@ -248,6 +263,7 @@ fn reopening_reconciles_queue_add_and_drain_after_shop_publish_failure() {
         )
         .unwrap();
     assert_eq!(draft.metadata["draft"]["format"], "lightspeed-job-draft-1");
+    assert_eq!(std::fs::read(staged_draft).unwrap(), original_draft);
     for status in [OrderStatus::Scheduled, OrderStatus::InProduction] {
         assert!(
             hub.try_execute(&customer, advance_order(&order, status))

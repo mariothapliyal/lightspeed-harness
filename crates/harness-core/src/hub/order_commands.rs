@@ -430,48 +430,76 @@ impl Hub {
                     }
                     continue;
                 }
-                let mut entry =
-                    if let Some(entry) = customer.orders.queue_intents.get(&record.order) {
-                        let entry = entry.clone();
-                        if let Some((brief, digest)) = entry
-                            .job_brief
-                            .as_ref()
-                            .and_then(|brief| Some((brief, brief.draft_artifact.as_ref()?)))
-                            .filter(|_| publish.is_some())
-                        {
-                            let bytes = self.artifacts.get(shop, digest)?;
-                            plan.add_artifact(
-                                &state,
-                                bytes,
-                                "application/json",
-                                &format!("{}.draft.json", brief.suggested_job_id),
-                            );
+                let mut entry = if let Some(entry) =
+                    customer.orders.queue_intents.get(&record.order)
+                {
+                    let mut entry = entry.clone();
+                    if let Some(brief) = entry.job_brief.as_mut().filter(|_| publish.is_some()) {
+                        if let Some(digest) = &brief.draft_artifact {
+                            let bytes = match self.artifacts.get(shop, digest) {
+                                Ok(bytes) => Some(bytes),
+                                Err(Error::NotFound { .. } | Error::DamagedArtifact { .. }) => {
+                                    let (_, draft) = self.build_order_job_draft(
+                                        &context,
+                                        customer,
+                                        Some((shop, &state)),
+                                        &record.order,
+                                        record,
+                                    )?;
+                                    draft
+                                        .map(|(_, bytes)| bytes)
+                                        .filter(|bytes| &Digest::of(bytes) == digest)
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            if let Some(bytes) = bytes {
+                                plan.add_artifact(
+                                    &state,
+                                    bytes,
+                                    "application/json",
+                                    &format!("{}.draft.json", brief.suggested_job_id),
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    io::stderr().lock(),
+                                    "{}",
+                                    json!({
+                                        "level": "warn",
+                                        "event": "shop_queue_draft_unrecoverable",
+                                        "shop": shop,
+                                        "customer": tenant,
+                                        "order": record.order,
+                                    })
+                                );
+                                brief.draft_artifact = None;
+                            }
                         }
-                        entry
-                    } else {
-                        // Legacy confirms have enough data to restore missing queue entries.
-                        let (brief, draft) = if publish.is_some() {
-                            self.build_order_job_draft(
-                                &context,
-                                customer,
-                                Some((shop, &state)),
-                                &record.order,
-                                record,
-                            )?
-                        } else {
-                            (None, None)
-                        };
-                        if let Some((name, bytes)) = draft {
-                            plan.add_artifact(&state, bytes, "application/json", &name);
-                        }
-                        Self::queue_entry(
-                            &tenant,
+                    }
+                    entry
+                } else {
+                    // Legacy confirms have enough data to restore missing queue entries.
+                    let (brief, draft) = if publish.is_some() {
+                        self.build_order_job_draft(
+                            &context,
+                            customer,
+                            Some((shop, &state)),
+                            &record.order,
                             record,
-                            confirmation.confirmed_at_ms,
-                            confirmation.committed_ship_at_ms,
-                            brief,
-                        )
+                        )?
+                    } else {
+                        (None, None)
                     };
+                    if let Some((name, bytes)) = draft {
+                        plan.add_artifact(&state, bytes, "application/json", &name);
+                    }
+                    Self::queue_entry(
+                        &tenant,
+                        record,
+                        confirmation.confirmed_at_ms,
+                        confirmation.committed_ship_at_ms,
+                        brief,
+                    )
+                };
                 entry.status = record.status;
                 entry.updated_at_ms = record.updated_at_ms;
                 plan.kinds.push(EventKind::Order {

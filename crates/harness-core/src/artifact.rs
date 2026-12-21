@@ -49,6 +49,24 @@ impl FsArtifactStore {
         let text = digest.as_str();
         self.dir(tenant).join(&text[..2]).join(text)
     }
+
+    fn sync_directories(&self, dest: &Path) -> Result<()> {
+        #[cfg(unix)]
+        for directory in dest.ancestors().skip(1) {
+            let path = if directory.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                directory
+            };
+            fs::File::open(path)?.sync_all()?;
+            if directory == self.root {
+                break;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = dest;
+        Ok(())
+    }
 }
 
 fn write_then_rename(temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
@@ -56,10 +74,6 @@ fn write_then_rename(temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(temp, dest)?;
-    #[cfg(unix)]
-    if let Some(parent) = dest.parent() {
-        fs::File::open(parent)?.sync_all()?;
-    }
     Ok(())
 }
 
@@ -75,6 +89,7 @@ impl ArtifactStore for FsArtifactStore {
         let dest = self.path(tenant, &digest);
         // An existing copy counts only if it is intact; a damaged one is replaced.
         if self.verify(tenant, &digest).is_ok() {
+            self.sync_directories(&dest)?;
             return Ok(digest);
         }
         if let Some(parent) = dest.parent() {
@@ -86,6 +101,7 @@ impl ArtifactStore for FsArtifactStore {
             let _ = fs::remove_file(&temp);
             return Err(error);
         }
+        self.sync_directories(&dest)?;
         Ok(digest)
     }
 
