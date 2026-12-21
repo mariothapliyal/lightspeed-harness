@@ -659,6 +659,13 @@ impl Hub {
                                 .quotes
                                 .get(quote_id)
                                 .is_some_and(|qc| revision_id.as_ref() == Some(&qc.revision))
+                        })
+                        || h.content.order.as_ref().is_some_and(|order_id| {
+                            state.orders.orders.get(order_id).is_some_and(|ord| {
+                                revision_id.as_ref().map_or(&ord.content.part == part, |rev| {
+                                    &ord.content.revision == rev
+                                })
+                            })
                         }))
             })
             .map(|(digest, h)| {
