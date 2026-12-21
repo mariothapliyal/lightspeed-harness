@@ -650,7 +650,6 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
                 "worker": nullable(worker()), "outputs": design_outputs(), "findings": strings()})),
             "by": name(), "at_ms": unsigned(), "rebuilds": rows(json!({"reproduced": flag(), "worker": worker(),
                 "by": name(), "at_ms": unsigned()}))}))}),
-        "design.adopt" => json!({}),
         "design.decline" => json!({"proposal": digest(), "part": name(), "request_id": digest()}),
         "design.request" => {
             json!({"request_id": digest(), "part": name(), "revision": digest(), "status": {"const": "open"}})

@@ -98,7 +98,6 @@ const STAFF_TOOLS: &[&str] = &[
     "design.submit",
     "design.rebuild",
     "design.show",
-    "design.adopt",
     "design.decline",
     "design.request",
     "design.requests",
@@ -484,11 +483,7 @@ fn mcp_reaches_the_hub_for_staff_and_hides_staff_tools_from_customers() {
         }
         if matches!(
             name,
-            "file.attach"
-                | "cost.estimate"
-                | "assumption.rest_on"
-                | "interface.define"
-                | "design.adopt"
+            "file.attach" | "cost.estimate" | "assumption.rest_on" | "interface.define"
         ) {
             assert_eq!(fields.len(), 2, "{name} only returns event fields");
         } else {
@@ -1304,14 +1299,41 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
         assert_eq!(proposed["metadata"]["primary_output"], "Plate_2-A");
         assert!(proposed["metadata"]["outputs"]["Plate_2-A"].is_object());
         let proposal = &proposed["metadata"]["proposal"];
-        for token in ["staff-token", "approver-token"] {
-            let (_, adopt) = request(
+        for token in ["staff-token", "approver-token", "buyer-token"] {
+            let (status, adopt) = request(
                 address,
                 "/v1/tools/design.adopt",
                 Some(token),
                 Some(&json!({"proposal": proposal})),
             );
+            assert_eq!(status, 404, "{adopt:#?}");
             assert_eq!(adopt["ok"], false, "{adopt:#?}");
+            assert_eq!(adopt["summary"], "Unknown tool.", "{adopt:#?}");
+
+            let (status, listed) = request(
+                address,
+                "/mcp",
+                Some(token),
+                Some(&rpc(1, "tools/list", json!({}))),
+            );
+            assert_eq!(status, 200, "{listed:#?}");
+            let tools = listed["result"]["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|tool| tool["name"] == "design.propose"));
+            assert!(tools.iter().all(|tool| tool["name"] != "design.adopt"));
+
+            let (status, called) = request(
+                address,
+                "/mcp",
+                Some(token),
+                Some(&rpc(
+                    2,
+                    "tools/call",
+                    json!({"name": "design.adopt", "arguments": {"proposal": proposal}}),
+                )),
+            );
+            assert_eq!(status, 200, "{called:#?}");
+            assert_eq!(called["error"]["code"], -32602, "{called:#?}");
+            assert_eq!(called["error"]["message"], "Unknown tool", "{called:#?}");
         }
         let call_design = |name, arguments| {
             let (status, result) = request(

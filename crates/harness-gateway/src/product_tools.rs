@@ -955,12 +955,6 @@ pub(crate) fn tools() -> Vec<Tool> {
             },
         ),
         staff(
-            "design.adopt",
-            "Adopt a proposal only as a named person on the hub via lsh; staff gateway credentials cannot adopt.",
-            &[("proposal", digest(), true)],
-            |a, _| design(DesignCommand::Adopt { proposal: a.digest("proposal")? }),
-        ),
-        staff(
             "design.decline",
             "Close a proposal with an optional reason without changing the current revision.",
             &[("proposal", digest(), true), ("reason", text(), false)],
