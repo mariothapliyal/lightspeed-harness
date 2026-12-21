@@ -278,17 +278,13 @@ with open('file', 'wb') as handle:
         pass
     else:
         sys.exit('file cap did not apply')
-if sys.platform.startswith('linux'):
+if sys.platform == 'linux':
     assert resource.getrlimit(resource.RLIMIT_AS) == (2**31, 2**31)
     try:
         with mmap.mmap(-1, 2**31 + 1):
             sys.exit('memory cap did not apply')
     except OSError:
         pass
-elif sys.platform == 'darwin':
-    assert os.environ['MallocNanoZone'] == '0'
-    cap = (34 if os.uname().machine == 'x86_64' else 8) << 30
-    assert resource.getrlimit(resource.RLIMIT_AS) == (cap, cap)
 """
                 # Python's -c comes before the CLI arguments expected by the adapter.
                 executable = work / "probe"

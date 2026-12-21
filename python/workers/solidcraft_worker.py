@@ -150,7 +150,7 @@ def read_json(path: pathlib.Path, limit: int):
 def limits() -> None:
     caps = [(resource.RLIMIT_CPU, 100), (resource.RLIMIT_FSIZE, MAX_OUTPUT_BYTES + 1024),
             (resource.RLIMIT_NOFILE, 128), (resource.RLIMIT_CORE, 0)]
-    if sys.platform != "darwin":
+    if sys.platform == "linux":
         caps.append((resource.RLIMIT_AS, 2 << 30))
     for limit, value in caps:
         _, hard = resource.getrlimit(limit)
@@ -181,12 +181,6 @@ def engine(binary: pathlib.Path, work: pathlib.Path, folder: pathlib.Path, *args
     env.update(PATH="/usr/bin:/bin", LANG="C")
     command = [str(binary), "--max-file-size", "64MiB", "--plugins-dir", str(work / "plugins"), *args,
                "--quiet", "--validation", "each_step"]
-    if sys.platform == "darwin":
-        env["MallocNanoZone"] = "0"
-        # Enter the limit from a fresh shell rather than from Python's forked address space.
-        cap = (34 if os.uname().machine == "x86_64" else 8) << 20
-        command = ["/bin/sh", "-c", 'ulimit -v "$1" || exit 1; shift; exec "$@"',
-                   "solidcraft-start", str(cap), *command]
     with tempfile.TemporaryFile(dir=scratch) as stderr:
         try:
             result = subprocess.run(
