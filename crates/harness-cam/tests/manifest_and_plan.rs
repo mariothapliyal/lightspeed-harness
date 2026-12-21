@@ -419,3 +419,126 @@ fn compiler_refuses_two_tools_without_tool_length_compensation() {
     unused.operations.truncate(1);
     assert!(unused.compile().is_ok());
 }
+
+/// The XY distance from `p` to the segment from `a` to `b`.
+fn distance_to_segment(p: (f64, f64), a: Vec3, b: Vec3) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length_sq = dx * dx + dy * dy;
+    let t = if length_sq > 0.0 {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p.0 - (a.0 + t * dx)).hypot(p.1 - (a.1 + t * dy))
+}
+
+/// The points of a 0.05 mm grid over `[min, max]` that are farther than
+/// `radius` from every feed move ending at `floor_z`: what a cutter of that
+/// floor radius would leave standing on that floor.
+fn uncut_points(
+    moves: &[(Vec3, Vec3)],
+    floor_z: f64,
+    radius: f64,
+    min: (f64, f64),
+    max: (f64, f64),
+) -> Vec<(f64, f64)> {
+    let floor: Vec<_> = moves
+        .iter()
+        .filter(|(_, end)| (end.2 - floor_z).abs() < 1e-9)
+        .collect();
+    let step = 0.05;
+    let nx = ((max.0 - min.0) / step).round() as usize;
+    let ny = ((max.1 - min.1) / step).round() as usize;
+    let mut uncut = Vec::new();
+    for i in 0..=nx {
+        for j in 0..=ny {
+            let p = (min.0 + i as f64 * step, min.1 + j as f64 * step);
+            if floor
+                .iter()
+                .all(|(a, b)| distance_to_segment(p, *a, *b) > radius)
+            {
+                uncut.push(p);
+            }
+        }
+    }
+    uncut
+}
+
+#[test]
+fn pocket_rings_above_the_stepover_cap_would_leave_pins_and_are_refused() {
+    // A 6 mm flat cutter (floor radius 3) in a pocket whose centre path is
+    // 20.4 x 14 mm around (20, 15): two square-cornered rings 5.1 mm apart,
+    // exactly 0.85 of the diameter.
+    let mut pocket = sample_facing_manifest();
+    pocket.tools.push(flat_endmill("tool-em6-3f", 2, 6.0));
+    pocket.operations[0].tool_record_id = "tool-em6-3f".into();
+    pocket.operations[0].strategy = Strategy3Axis::PocketRect {
+        min_xy_mm: [6.8, 5.0],
+        max_xy_mm: [33.2, 25.0],
+        bottom_z_mm: 11.0,
+        max_stepdown_mm: 1.0,
+        stepover_mm: 5.1,
+        radial_stock_to_leave_mm: 0.0,
+        axial_stock_to_leave_mm: 0.0,
+        direction: MillingDirection::Climb,
+    };
+    let compiled = pocket.compile().unwrap();
+    let plan = plan_job(&compiled).unwrap();
+    let feeds: Vec<(Vec3, Vec3)> = plan.operations[0]
+        .moves
+        .iter()
+        .filter(|m| m.kind == PlannedMoveKind::FeedCut)
+        .map(|m| (m.start_part_tip_mm, m.end_part_tip_mm))
+        .collect();
+    let (min, max) = ((9.8, 8.0), (30.2, 22.0));
+
+    // At the cap the 3 mm floor radius leaves nothing inside the outer ring.
+    // The worst point, on a corner diagonal, is 5.1 / (1 + sqrt 2) * sqrt 2
+    // = 2.987 mm from both rings.
+    assert!(uncut_points(&feeds, 11.0, 3.0, min, max).is_empty());
+
+    // The same rings are 0.9 of the diameter of a cutter of floor radius
+    // 5.1 / 1.8. That cutter leaves pins at the corners of the inner ring
+    // that no link crosses, as worked by hand: 0.75 of the radius out along
+    // the diagonal from the inner ring's top-right corner (25.1, 16.9).
+    let narrow = 5.1 / 1.8;
+    let pins = uncut_points(&feeds, 11.0, narrow, min, max);
+    assert!(!pins.is_empty());
+    let t = 0.75 * narrow;
+    let corner_point = (25.1 + t, 16.9 + t);
+    assert!(feeds
+        .iter()
+        .filter(|(_, end)| (end.2 - 11.0).abs() < 1e-9)
+        .all(|(a, b)| distance_to_segment(corner_point, *a, *b) > narrow));
+    assert!(pins
+        .iter()
+        .any(|p| (p.0 - corner_point.0).abs() < 0.1 && (p.1 - corner_point.1).abs() < 0.1));
+
+    // So compile refuses a stepover above 0.85 of the floor diameter, and
+    // says the largest it accepts.
+    let mut wide = pocket.clone();
+    if let Strategy3Axis::PocketRect { stepover_mm, .. } = &mut wide.operations[0].strategy {
+        *stepover_mm = 5.4;
+    }
+    match wide.compile() {
+        Err(CompileError::Operation { reason, .. }) => {
+            assert!(reason.contains("stepover_mm (5.4)"), "{reason}");
+            assert!(reason.contains("0.85"), "{reason}");
+            assert!(reason.contains("(6 mm)"), "{reason}");
+            assert!(reason.contains("use at most 5.1 mm"), "{reason}");
+        }
+        other => panic!("expected a refusal of the wide stepover, got {other:?}"),
+    }
+
+    // A cutter that may be up to 0.1 mm undersize is certain of a smaller
+    // floor, so its cap is lower: 0.85 x 5.8 = 4.93 mm.
+    let mut undersize = pocket;
+    undersize.tools[1].cutter_radial_tolerance_mm = [0.1, 0.0];
+    match undersize.compile() {
+        Err(CompileError::Operation { reason, .. }) => {
+            assert!(reason.contains("(5.8 mm)"), "{reason}");
+            assert!(reason.contains("use at most 4.93 mm"), "{reason}");
+        }
+        other => panic!("expected a refusal for the undersize cutter, got {other:?}"),
+    }
+}

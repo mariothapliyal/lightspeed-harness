@@ -21,7 +21,7 @@ const AXES: [&str; 3] = ["X", "Y", "Z"];
 const SAME_MM: f64 = 1e-9;
 
 /// A number as the sheet prints it: up to three decimals, no trailing zeros.
-fn num(value: f64) -> String {
+pub(crate) fn num(value: f64) -> String {
     let text = format!("{value:.3}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
     if text == "-0" {

@@ -48,6 +48,8 @@ The posted program can only shift the work zero. The ISO RS-274 post writes part
 
 The plan places each tool's tip from that tool's declared gauge length. The controller does the same only with tool length compensation (G43 H with the tool number). So when the dialect does not use it, compile refuses a job whose operations use more than one tool, and names the tools. Without it, every tool after the first would cut off by the difference in gauge length. The editor shows this on the machine setup.
 
+A rectangular pocket is cut in rings with square corners. Two rings a stepover apart leave a pin at a corner when a point there is farther than the cutter's floor radius from both. That happens once the stepover is above about 0.8536 of the floor diameter. So compile caps a pocket's stepover at 0.85 of the cutter's certain floor diameter: twice its radius at the tip less its undersize tolerance. The refusal gives the largest stepover it accepts. The leftover check cannot see such a pin: the target is a box, which says nothing about the inside of a pocket.
+
 Stated tolerance has a floor set by program decimal places, mesh error and stock cell size. The evidence bundle reports that floor.
 
 ## Engine

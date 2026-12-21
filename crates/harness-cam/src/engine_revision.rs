@@ -74,6 +74,14 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         9,
         "ce7302e0d455a6085ee766e154a8f0ab8410890109ef8c6400198936f7d05426",
     ),
+    // Compile caps a rectangular pocket's stepover at 0.85 of the cutter's
+    // certain floor diameter: the rings have square corners, and above about
+    // 0.8536 two rings leave an uncut pin at each corner no link crosses.
+    // Plans of jobs that compiled before are unchanged.
+    (
+        10,
+        "73f61bf7e8eb8670bafa773fbc7cc7faeb2f536b6e9cca2231232b148ea2c7f8",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].

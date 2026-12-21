@@ -484,6 +484,20 @@ pub(crate) fn check_identifier(field: &'static str, value: &str) -> Result<(), C
     Ok(())
 }
 
+/// The largest pocket stepover, as a fraction of the cutter's certain floor
+/// diameter. The pocket rings are rectangles with square corners. Two rings
+/// a stepover `s` apart leave a corner point uncut when it is farther than the
+/// floor radius `r` from both: from the inner ring's corner along the
+/// diagonal, a point at `t` is `t * sqrt(2)` from that corner and `s - t` from
+/// both sides of the outer ring. Such a point exists exactly when
+/// `s > r * (1 + 1 / sqrt(2))`, about `0.8536` of the diameter, so 0.85 leaves
+/// none.
+pub const POCKET_RING_STEPOVER_FRACTION: f64 = 0.85;
+
+/// Rounding room above the stepover cap: a nanometre, far inside the gap
+/// between 0.85 and 0.8536 of any real cutter's diameter.
+const POCKET_RING_STEPOVER_SLACK_MM: f64 = 1e-6;
+
 /// How far a unit axis may lean from a machine axis and still be that axis:
 /// 1e-6 of a radian, a micrometre across a metre of part.
 const MACHINE_AXIS_TOLERANCE: f64 = 1e-6;
@@ -1035,6 +1049,23 @@ fn validate_operation(
                     "pocket stepover_mm must be positive and strictly less than tool nominal_diameter_mm"
                         .into(),
                 ));
+            }
+            // The rings are rectangles with square corners, so material
+            // between two rings is cut only within the floor radius of
+            // either: see POCKET_RING_STEPOVER_FRACTION.
+            let floor_diameter =
+                2.0 * (tool.tip_radius_mm - tool.declaration.cutter_radial_tolerance_mm[0]);
+            let cap = POCKET_RING_STEPOVER_FRACTION * floor_diameter;
+            if *stepover_mm > cap + POCKET_RING_STEPOVER_SLACK_MM {
+                // Rounded down, so the number shown is always accepted.
+                let at_most = crate::sheet::num((cap * 1000.0).floor() / 1000.0);
+                return Err(bad(format!(
+                    "pocket stepover_mm ({}) is above {POCKET_RING_STEPOVER_FRACTION} times the \
+                     cutter's certain floor diameter ({} mm), so the square-cornered rings would \
+                     leave uncut pins at their corners; use at most {at_most} mm",
+                    crate::sheet::num(*stepover_mm),
+                    crate::sheet::num(floor_diameter),
+                )));
             }
         }
         Strategy3Axis::ContourRect {
