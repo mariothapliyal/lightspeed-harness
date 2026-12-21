@@ -1,7 +1,7 @@
 ---
 title: "Harness: open questions"
 status: Current
-last_updated_utc: "2026-12-20"
+last_updated_utc: "2026-12-21"
 ---
 
 # Open questions
@@ -58,7 +58,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 3ac | What should a joint do whose screw size has no listed clearance hole (M2, M2.5, M16)? ([limits of assembly](19-product-development.md#limits-of-assembly)) | Today the fastener check is uncertain. Fixer's recommendation: extend the table, or let the interface state its clearance diameter |
 | 3ad | Should an agreed interface that a later revision drops a line of still count against `interfaces_match`? ([limits of assembly](19-product-development.md#limits-of-assembly)) | Today it does not: the interface is left out of that revision's check (`interfaces_left_out`) and the requirement is judged on the interfaces that apply. The alternative is to make the requirement uncertain while any interface is left out |
 | 3ae | Should an interface first defined by an agent count toward a confirmed `interfaces_match`? ([limits of assembly](19-product-development.md#limits-of-assembly)) | Today it does, because a new interface is open to staff and nothing records that a named person agreed it. Fixer's recommendation: count only interfaces defined or confirmed by a named person |
-| 3af | Should the hub run a design or assembly worker while the tenant's locks are held? ([limits of design submissions](19-product-development.md#limits-of-design-submissions)) | Today it does, so a shop tenant that also holds products stalls customer commands while a worker runs. Fixer's recommendation: run the worker before taking the lock and check the sequence again at commit; otherwise the shop tenant must not hold products. A job run already works that way: it runs the engine with no lock held and checks again at commit ([jobs and setup sheets](21-jobs-and-setup-sheets.md#what-a-run-costs-and-where-it-waits)) |
+| 3af | Should the hub run a design or assembly worker while the tenant's locks are held? ([limits of design submissions](19-product-development.md#limits-of-design-submissions)) | Now built the recommended way, pending this decision: the hub plans on a copy with no lock held and commits only if the log has not moved, and only a third try, after the log moved twice, plans holding the file lock. Before, a shop tenant that also held products stalled customer commands while a worker ran. A job run already works that way: it runs the engine with no lock held and checks again at commit ([jobs and setup sheets](21-jobs-and-setup-sheets.md#what-a-run-costs-and-where-it-waits)) |
 | 3ag | May a finalist that rests on an assumption since answered differently still be chosen? ([limits of studies](19-product-development.md#limits-of-studies)) | Today yes. The review packet says so for that finalist under "What is not proven". Fixer's recommendation: refuse `study.choose` for it |
 | 3ah | Should a rejected offer, or an alternate that waits for a named approver, be allowed as the source of a build line? ([limits of builds](19-product-development.md#limits-of-builds)) | Today yes; the cost roll-up refuses both. Fixer's recommendation: refuse both as a source |
 | 3ai | Should a study's opener set its own budget? ([limits of studies](19-product-development.md#limits-of-studies)) | Today yes, and it may state no worker-time or model-spend limit. Fixer's recommendation: a person-declared budget ceiling per class at D2 |
