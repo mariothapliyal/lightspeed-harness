@@ -294,8 +294,9 @@ struct DesignProposalVerification: Sendable, Equatable {
         currentWarnings = body["findings"]?.strings ?? []
         if let previous = verification["base_dfm_findings"], previous.array != nil, body["findings"]?.array != nil {
             let before = Set(previous.strings), after = Set(currentWarnings)
-            cleared = before.subtracting(after).sorted()
-            added = after.subtracting(before).sorted()
+            let beforeKeys = Set(before.map(Self.findingKey)), afterKeys = Set(after.map(Self.findingKey))
+            cleared = before.filter { !afterKeys.contains(Self.findingKey($0)) }.sorted()
+            added = after.filter { !beforeKeys.contains(Self.findingKey($0)) }.sorted()
         } else {
             cleared = nil
             added = nil
@@ -309,6 +310,13 @@ struct DesignProposalVerification: Sendable, Equatable {
         predictionsVerified = verification["predictions_verified"]?.bool
         dfmPassed = body["passed"]?.bool
         sandboxed = verification["worker"]?["sandboxed"]?.bool
+    }
+
+    private static func findingKey(_ finding: String) -> String {
+        guard let required = finding.range(of: #"(?<=: Part \(including stock\) needs )[0-9]+\.[0-9]{3}(?= mm on [XYZ];)"#,
+                                           options: .regularExpression),
+              let axisEnd = finding[required.upperBound...].firstIndex(of: ";") else { return finding }
+        return String(finding[..<required.lowerBound]) + String(finding[required.upperBound...axisEnd])
     }
 }
 

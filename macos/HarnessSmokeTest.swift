@@ -410,6 +410,20 @@ struct HarnessSmokeTest {
         precondition(compared?.cleared == ["M: Old"] && compared?.added == ["M: New"])
         precondition(compared?.prices == [.init(id: "standard", exGST: -100, inclGST: -115)])
         precondition(compared?.base == nil && compared?.predictionsVerified == nil)
+        func travel(_ axis: String, _ required: String) -> String {
+            "mill-1: Part (including stock) needs \(required) mm on \(axis); Mill has 200.000 mm of travel. Reduce part \(axis) dimension to at most 198.000 mm (allowing 1.000 mm stock per side)."
+        }
+        let stillBlocked = travel("X", "220.000")
+        let removed = travel("Y", "250.000")
+        let introduced = travel("Z", "230.000")
+        let travelReport = JSON.object(["verification": .object([
+            "base_dfm_findings": .array([.string(travel("X", "240.000")), .string(removed)]),
+            "outputs": .object(["Plate": .object(["findings": .array([.string(stillBlocked), .string(introduced)])])])
+        ])])
+        let travelComparison = DesignProposalVerification(travelReport, output: "Plate")
+        precondition(travelComparison?.cleared == [removed] && travelComparison?.added == [introduced]
+                     && travelComparison?.currentWarnings == [stillBlocked, introduced],
+                     "Changing the required travel must not clear or add a blocker on the same axis")
 
         _ = try refusalInFull("An unnamed actor cannot adopt") { try agent.adoptDesignProposal(id) }
         _ = try client.declineDesignProposal(declined, reason: "Keep the longer plate")
