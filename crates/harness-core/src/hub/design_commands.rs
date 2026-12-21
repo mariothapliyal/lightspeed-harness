@@ -1135,7 +1135,22 @@ impl Hub {
                 }
                 name
             }
-            None if built.len() == 1 => built.keys().next().cloned().unwrap_or_default(),
+            None if built.len() == 1 => {
+                let name = built.keys().next().cloned().unwrap_or_default();
+                if rebuilt.is_some()
+                    && matched_submission
+                        .and_then(|(_, record)| record.content.outputs.get(&name))
+                        .is_some_and(|output| output.part != part)
+                {
+                    return Err(Error::invalid(
+                        "design proposal",
+                        format!(
+                            "the only rebuilt output {name} belongs to a sibling, not part {part}"
+                        ),
+                    ));
+                }
+                name
+            }
             None if rebuilt.is_some() => {
                 let mut ancestor = Some(&base);
                 let mut proposal_output = None;

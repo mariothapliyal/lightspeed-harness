@@ -209,6 +209,87 @@ fn design_proposal(
     }))
 }
 
+fn propose_bodies(hub: &Hub, base: &Digest, bodies: Value) -> ToolResult {
+    design(
+        hub,
+        "agent",
+        DesignCommand::Propose(Box::new(ProposalInput {
+            part: PartId::parse("plate").unwrap(),
+            source: ProposalSource {
+                files: BTreeMap::from([(
+                    "design.json".into(),
+                    FileBytes(
+                        serde_json::to_vec(&json!({"format": "solidcraft/1", "bodies": bodies}))
+                            .unwrap(),
+                    ),
+                )]),
+                entry: "design.json".into(),
+            },
+            base: base.clone(),
+            rationale: "Review updated bodies".into(),
+            predictions: BTreeMap::new(),
+        })),
+    )
+}
+
+fn submit_plate_and_pin(hub: &Hub) -> ToolResult {
+    let source = json!({"format":"solidcraft/1", "bodies":[
+        {"name":"plate_body","size":[100.0,60.0,10.0]},
+        {"name":"pin_body","size":[30.0,20.0,10.0]}
+    ]});
+    ok(design(
+        hub,
+        "mario",
+        DesignCommand::Submit(Box::new(SubmitInput {
+            source: SourceInput::Script {
+                files: BTreeMap::from([(
+                    "design.json".into(),
+                    FileBytes(serde_json::to_vec(&source).unwrap()),
+                )]),
+                entry: "design.json".into(),
+            },
+            parameters: BTreeMap::new(),
+            outputs: BTreeMap::from([
+                ("plate_body".into(), PartId::parse("plate").unwrap()),
+                ("pin_body".into(), PartId::parse("pin").unwrap()),
+            ]),
+            base_revisions: BTreeMap::from([
+                ("plate_body".into(), None),
+                ("pin_body".into(), None),
+            ]),
+            materials: BTreeMap::from([
+                ("plate_body".into(), "6061-T6".into()),
+                ("pin_body".into(), "titanium-unsupported".into()),
+            ]),
+            predictions: BTreeMap::new(),
+            claimed: BTreeMap::new(),
+        })),
+    ))
+}
+
+fn body_revision(submission: &ToolResult, body: &str) -> Digest {
+    Digest::parse(
+        submission.metadata["outputs"][body]["revision"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn proposal_cannot_replace_the_target_with_its_only_surviving_sibling() {
+    let (_root, hub, _) = setup_hub();
+    let base = body_revision(&submit_plate_and_pin(&hub), "plate_body");
+    let before = seq(&hub);
+    let result = propose_bodies(
+        &hub,
+        &base,
+        json!([{"name":"pin_body","size":[30.0,20.0,10.0]}]),
+    );
+    refused(&result, "belongs to a sibling");
+    assert_eq!(seq(&hub), before);
+}
+
 fn proposal_base(hub: &Hub) -> Digest {
     ok(product(hub, "mario", ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
         content: serde_json::from_value(json!({
