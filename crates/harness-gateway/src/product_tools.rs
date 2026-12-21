@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::AutonomyCommand;
 use harness_core::build::{BuildCommand, Status};
-use harness_core::design::{DesignCommand, FileBytes, SourceInput, SubmitInput};
+use harness_core::design::{DesignCommand, FileBytes, PreflightInput, SourceInput, SubmitInput};
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
 use harness_core::lots::UnitCommand;
@@ -202,6 +202,109 @@ fn submit(a: &Args<'_>) -> ArgsResult<Command> {
         materials: maybe(a, "materials")?.unwrap_or_default(),
         predictions: maybe(a, "predictions")?.unwrap_or_default(),
         claimed,
+    })))
+}
+
+fn preflight_source(source: &Value) -> ArgsResult<(BTreeMap<String, FileBytes>, String)> {
+    match source {
+        Value::String(text) => {
+            let mut map = BTreeMap::new();
+            map.insert("design.json".to_owned(), FileBytes(text.as_bytes().to_vec()));
+            Ok((map, "design.json".to_owned()))
+        }
+        Value::Object(obj) => {
+            if let Some(script_files_val) = obj.get("script_files") {
+                let files_obj = script_files_val.as_object().ok_or_else(|| {
+                    invalid("Argument \"source.script_files\" must be an object of base64 files")
+                })?;
+                let mut map = BTreeMap::new();
+                for (name, val) in files_obj {
+                    let text = val.as_str().ok_or_else(|| {
+                        invalid(format!(
+                            "Argument \"source.script_files\": {name:?} must be a base64 string"
+                        ))
+                    })?;
+                    map.insert(name.clone(), FileBytes(decode("source.script_files", text)?));
+                }
+                let entry = obj
+                    .get("entry")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("Argument \"source.entry\" is required with script_files"))?
+                    .to_owned();
+                return Ok((map, entry));
+            }
+            if let Some(files_val) = obj.get("files") {
+                let files_obj = files_val.as_object().ok_or_else(|| {
+                    invalid("Argument \"source.files\" must be an object mapping file paths to contents")
+                })?;
+                let base64_encoded = obj
+                    .get("encoding")
+                    .and_then(Value::as_str)
+                    .is_some_and(|enc| enc.eq_ignore_ascii_case("base64"));
+                let mut map = BTreeMap::new();
+                for (name, val) in files_obj {
+                    let bytes = match val {
+                        Value::String(text) if base64_encoded => decode("source.files", text)?,
+                        Value::String(text) => text.as_bytes().to_vec(),
+                        Value::Object(_) | Value::Array(_) => serde_json::to_vec(val)
+                            .map_err(|error| invalid(format!("Argument \"source.files\": {name:?}: {error}")))?,
+                        _ => {
+                            return Err(invalid(format!(
+                                "Argument \"source.files\": {name:?} must be a string or JSON object"
+                            )));
+                        }
+                    };
+                    map.insert(name.clone(), FileBytes(bytes));
+                }
+                let entry = match obj.get("entry") {
+                    Some(val) => val
+                        .as_str()
+                        .ok_or_else(|| invalid("Argument \"source.entry\" must be a string"))?
+                        .to_owned(),
+                    None if map.contains_key("design.json") => "design.json".to_owned(),
+                    None if map.len() == 1 => map.keys().next().cloned().unwrap_or_default(),
+                    None => {
+                        return Err(invalid(
+                            "Argument \"source.entry\" is required when source.files has multiple files",
+                        ));
+                    }
+                };
+                return Ok((map, entry));
+            }
+            // Otherwise treat the object directly as a SolidCraft design JSON document.
+            let bytes = serde_json::to_vec(source)
+                .map_err(|error| invalid(format!("Argument \"source\": {error}")))?;
+            let mut map = BTreeMap::new();
+            map.insert("design.json".to_owned(), FileBytes(bytes));
+            Ok((map, "design.json".to_owned()))
+        }
+        _ => Err(invalid(
+            "Argument \"source\" must be a SolidCraft design JSON object, UTF-8 string, or {files, entry} bundle",
+        )),
+    }
+}
+
+fn preflight(a: &Args<'_>) -> ArgsResult<Command> {
+    let (files, entry) = preflight_source(a.value("source")?)?;
+    let quantity = match a.0.get("quantity") {
+        Some(val) => Some(
+            val.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    invalid("Argument \"quantity\" must be an integer from 1 to 4294967295")
+                })?,
+        ),
+        None => None,
+    };
+    design(DesignCommand::Preflight(Box::new(PreflightInput {
+        files,
+        entry,
+        base: a.digest("base")?,
+        parameters: maybe(a, "parameters")?.unwrap_or_default(),
+        output: a.maybe_text("output")?.map(str::to_owned),
+        material: a.maybe_text("material")?.map(str::to_owned),
+        quantity,
+        predictions: maybe(a, "predictions")?.unwrap_or_default(),
     })))
 }
 
@@ -779,6 +882,44 @@ pub(crate) fn tools() -> Vec<Tool> {
                     submission: a.digest("submission")?,
                 })
             },
+        ),
+        staff(
+            "design.context",
+            "Read a part's design context: current revision, SolidCraft design JSON (when present), body names, measurements, DFM findings, open questions, current quote, simulated FieldCraft results, and outstanding requests.",
+            &[
+                ("part", name(), true),
+                ("revision", digest(), false),
+            ],
+            |a, _| {
+                design(DesignCommand::Context {
+                    part: id(a, "part", PartId::parse)?,
+                    revision: maybe_digest(a, "revision")?,
+                })
+            },
+        ),
+        staff(
+            "design.preflight",
+            "Dry-run a SolidCraft edit in memory against a base revision: validates base (refusing stale edits), rebuilds via the design worker, inspects geometry, runs DFM, and estimates price without writing a revision to the event log.",
+            &[
+                (
+                    "source",
+                    json!({
+                        "description": "SolidCraft design JSON object, UTF-8 JSON string, or source bundle ({files, entry} or {script_files, entry} with base64).",
+                        "anyOf": [
+                            {"type": "object"},
+                            {"type": "string"}
+                        ]
+                    }),
+                    true,
+                ),
+                ("base", digest(), true),
+                ("parameters", object("Parameters by name: value, unit, min, max"), false),
+                ("output", name(), false),
+                ("material", text(), false),
+                ("quantity", json!({"type": "integer", "minimum": 1}), false),
+                ("predictions", object("Predictions by output: volume_mm3, bbox_mm"), false),
+            ],
+            |a, _| preflight(a),
         ),
         staff(
             "interface.define",

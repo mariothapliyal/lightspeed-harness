@@ -21,6 +21,7 @@ pub const AGENT_INSTRUCTIONS: &str = concat!(
     "   - If mandate_evaluation.covered is true: call order.confirm to place and queue the order autonomously.\n",
     "   - If mandate_evaluation.covered is false: call handoff.request so an authorised person can review and confirm.\n",
     "Granular multi-revision workflow (part.create -> file.attach -> revision.create -> geometry.inspect -> dfm.check -> quote.request) also remains available whenever explicit requirements or multi-file cross-checks are needed.\n",
+    "When editing SolidCraft parts with staff design tools, call design.context, edit the SolidCraft design JSON directly to preserve CAD feature history (instead of uploading bare STEP files), dry-run with design.preflight, and commit via design.submit with base_revisions.\n",
     "Track production milestones and dispatch tracking via order.get or order.list (with updated_after_ms cursor)."
 );
 

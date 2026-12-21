@@ -5,21 +5,25 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 
-use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
+use super::shop_commands::{profile_required, quote_status, shop_required, StepPreflightOutcome};
+use super::{Context, Hub, InspectionReport, Plan, INSPECT_CHECK, STEP_MEDIA_TYPE};
+
+type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 use crate::canonical;
 use crate::design::{
     check_output_name, check_parameters, check_source_path, DesignCommand, DesignEvent, Measured,
-    Output, Prediction, RebuildInput, SourceInput, SourceKind, SourceTree, SubmissionContent,
-    SubmitInput, WorkerId, MAX_OUTPUTS, MAX_SOURCE_BYTES, MAX_SOURCE_FILES, PREDICTION_ABSOLUTE_MM,
-    PREDICTION_RELATIVE,
+    Output, Prediction, PreflightInput, RebuildInput, SourceInput, SourceKind, SourceTree,
+    SubmissionContent, SubmissionRecord, SubmitInput, WorkerId, MAX_OUTPUTS, MAX_SOURCE_BYTES,
+    MAX_SOURCE_FILES, PREDICTION_ABSOLUTE_MM, PREDICTION_RELATIVE,
 };
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::geometry::GeometryInput;
-use crate::ids::Digest;
-use crate::product::{Decimal, ProductEvent};
+use crate::ids::{Digest, PartId, TenantId};
+use crate::product::{Decimal, Item, ProductEvent};
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
+use crate::shop::{DfmReport, DFM_CHECK};
 use crate::state::TenantState;
 
 fn decimal(value: f64) -> Option<Decimal> {
@@ -71,7 +75,9 @@ impl Hub {
         &self,
         context: &Context,
         state: &TenantState,
+        shop: ShopRef<'_>,
         command: DesignCommand,
+        now_ms: u64,
     ) -> Result<Plan> {
         match command {
             DesignCommand::Submit(input) => self.plan_design_submit(state, *input),
@@ -88,6 +94,12 @@ impl Hub {
                     .meta("submission", submission.as_str())
                     .meta("record", serde_json::to_value(record)?),
                 ))
+            }
+            DesignCommand::Context { part, revision } => {
+                self.plan_design_context(context, state, shop, &part, revision.as_ref(), now_ms)
+            }
+            DesignCommand::Preflight(input) => {
+                self.plan_design_preflight(state, shop, *input, now_ms)
             }
         }
     }
@@ -583,6 +595,699 @@ impl Hub {
             },
         }))
     }
+
+    fn plan_design_context(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        part: &PartId,
+        requested_revision: Option<&Digest>,
+        now_ms: u64,
+    ) -> Result<Plan> {
+        let part_record = state
+            .parts
+            .get(part)
+            .ok_or_else(|| Error::not_found("part", part))?;
+        let current_revision = part_record.revisions.last().cloned();
+        let revision_id = match requested_revision {
+            Some(rev) => {
+                let rev_content = state
+                    .revisions
+                    .get(rev)
+                    .ok_or_else(|| Error::not_found("part revision", rev))?;
+                if &rev_content.part != part {
+                    return Err(Error::invalid(
+                        "revision",
+                        format!(
+                            "revision {rev} belongs to part {}, not {part}",
+                            rev_content.part
+                        ),
+                    ));
+                }
+                Some(rev.clone())
+            }
+            None => current_revision.clone(),
+        };
+        let is_current = revision_id.is_some() && revision_id == current_revision;
+
+        let open_questions: Vec<serde_json::Value> = state
+            .questions
+            .iter()
+            .filter(|(_, q)| &q.content.part == part && q.answer.is_none())
+            .map(|(digest, q)| {
+                json!({
+                    "question": digest.as_str(),
+                    "text": q.content.text,
+                    "source": q.content.source,
+                })
+            })
+            .collect();
+
+        let mut outstanding_requests: Vec<serde_json::Value> = state
+            .orders
+            .handoffs
+            .iter()
+            .filter(|(_, h)| {
+                h.resolved_at_ms.is_none()
+                    && (h.content.part.as_ref() == Some(part)
+                        || revision_id
+                            .as_ref()
+                            .is_some_and(|rev| h.content.revision.as_ref() == Some(rev))
+                        || h.content.quote.as_ref().is_some_and(|quote_id| {
+                            state
+                                .quotes
+                                .get(quote_id)
+                                .is_some_and(|qc| revision_id.as_ref() == Some(&qc.revision))
+                        }))
+            })
+            .map(|(digest, h)| {
+                json!({
+                    "kind": "handoff",
+                    "handoff": digest.as_str(),
+                    "topic": h.content.topic,
+                    "summary": h.content.summary,
+                    "part": h.content.part,
+                    "revision": h.content.revision,
+                    "quote": h.content.quote,
+                    "order": h.content.order,
+                    "created_by": h.created_by,
+                    "created_at_ms": h.created_at_ms,
+                })
+            })
+            .collect();
+
+        let mut design_json = serde_json::Value::Null;
+        let mut design_source = serde_json::Value::Null;
+        let mut body_names: Vec<String> = Vec::new();
+        let mut output_name: Option<String> = None;
+        let mut sibling_outputs = serde_json::Map::new();
+        let mut measurements = serde_json::Value::Null;
+        let mut dfm = serde_json::Value::Null;
+        let mut dfm_findings: Vec<String> = Vec::new();
+        let mut current_quote = serde_json::Value::Null;
+        let mut fieldcraft_results: Vec<serde_json::Value> = Vec::new();
+        let mut material: Option<String> = None;
+        let mut quantity: Option<u32> = None;
+
+        if let Some(rev_id) = &revision_id {
+            let rev_content = state
+                .revisions
+                .get(rev_id)
+                .ok_or_else(|| Error::not_found("part revision", rev_id))?;
+            material = rev_content.material.clone();
+            quantity = rev_content.quantity;
+
+            let matched_submission = find_submission_for_revision(state, rev_id, rev_content);
+            if let Some(tree_digest) = rev_content.artifacts.get("design_source") {
+                let manifest: SourceTree =
+                    serde_json::from_slice(&self.artifacts.get(&context.tenant, tree_digest)?)?;
+                let is_solidcraft = if let Some(entry_digest) = manifest.files.get(&manifest.entry)
+                {
+                    let bytes = self.artifacts.get(&context.tenant, entry_digest)?;
+                    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Ok(value) if is_solidcraft_design_json(&value) => {
+                            design_json = value;
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                design_source = json!({
+                    "tree": tree_digest.as_str(),
+                    "entry": manifest.entry,
+                    "submission": matched_submission.map(|(id, _)| id.as_str()),
+                    "parameters": matched_submission.map(|(_, rec)| &rec.content.parameters),
+                    "is_solidcraft_json": is_solidcraft,
+                });
+            }
+
+            if let Some((_, record)) = matched_submission {
+                body_names = record.content.outputs.keys().cloned().collect();
+                for (name, output) in &record.content.outputs {
+                    if &output.part == part {
+                        output_name = Some(name.clone());
+                    }
+                    let latest_for_sibling = state
+                        .parts
+                        .get(&output.part)
+                        .and_then(|p| p.revisions.last());
+                    sibling_outputs.insert(
+                        name.clone(),
+                        json!({
+                            "part": output.part.as_str(),
+                            "revision": output.revision.as_str(),
+                            "current_revision": latest_for_sibling.map(Digest::as_str),
+                        }),
+                    );
+                }
+            } else if !design_json.is_null() {
+                body_names = extract_solidcraft_body_names(&design_json);
+            }
+
+            if let Some((ev_id, ev)) = state.latest_check_with_id(rev_id, INSPECT_CHECK) {
+                let report: InspectionReport =
+                    serde_json::from_slice(&self.stored_report(context, state, &ev.report)?)?;
+                measurements = json!({
+                    "recorded": true,
+                    "evidence": ev_id.as_str(),
+                    "valid": report.primary.valid,
+                    "measurements": report.primary.measurements,
+                    "features": report.primary.features,
+                    "thin_sections": report.primary.thin_sections,
+                    "findings": report.primary.findings,
+                });
+            } else if let Some((_, record)) = matched_submission {
+                if let Some(measured) = record
+                    .content
+                    .outputs
+                    .values()
+                    .find(|o| &o.part == part)
+                    .and_then(|o| o.measured.as_ref())
+                {
+                    measurements = json!({
+                        "recorded": false,
+                        "submission_measured": measured,
+                    });
+                }
+            }
+
+            if let Some((ev_id, ev)) = state.latest_check_with_id(rev_id, DFM_CHECK) {
+                let report: DfmReport =
+                    serde_json::from_slice(&self.stored_report(context, state, &ev.report)?)?;
+                dfm_findings = ev.findings.clone();
+                dfm = json!({
+                    "recorded": true,
+                    "evidence": ev_id.as_str(),
+                    "passed": ev.passed,
+                    "findings": ev.findings,
+                    "profiles": report.profiles,
+                    "assumptions": report.assumptions,
+                });
+            }
+
+            // Pick the best quote for this revision (prefer valid > expired > void,
+            // then latest expiry).
+            let mut best_quote: Option<(&Digest, &crate::shop::QuoteContent, &'static str, u8)> =
+                None;
+            for (quote_id, quote_content) in &state.quotes {
+                if &quote_content.revision != rev_id {
+                    continue;
+                }
+                let status = if shop.is_some() {
+                    quote_status(state, shop, quote_content, now_ms)?
+                } else {
+                    "unknown"
+                };
+                let rank = match status {
+                    "valid" => 3,
+                    "expired" => 2,
+                    "unknown" => 1,
+                    _ => 0,
+                };
+                let better = best_quote.is_none_or(|(best_id, best_content, _, best_rank)| {
+                    (rank, quote_content.expires_at_ms, quote_id.as_str())
+                        > (best_rank, best_content.expires_at_ms, best_id.as_str())
+                });
+                if better {
+                    best_quote = Some((quote_id, quote_content, status, rank));
+                }
+            }
+            if let Some((quote_id, quote_content, status, _)) = best_quote {
+                current_quote = json!({
+                    "quote": quote_id.as_str(),
+                    "status": status,
+                    "record": quote_content,
+                });
+            }
+
+            fieldcraft_results = state
+                .products
+                .verification
+                .structural
+                .iter()
+                .filter(|record| &record.content.part_revision == rev_id)
+                .map(|record| {
+                    json!({
+                        "simulated": true,
+                        "advisory": true,
+                        "product_revision": record.content.product_revision.as_str(),
+                        "part_revision": record.content.part_revision.as_str(),
+                        "feature": record.content.feature,
+                        "report": record.content.report.as_str(),
+                        "engine": record.content.engine,
+                        "converged": record.content.converged,
+                        "failure": record.content.failure,
+                        "measurements": record.content.measurements,
+                        "recorded": record.recorded,
+                    })
+                })
+                .collect();
+
+            // Include open product assumptions resting on any product revision using this part revision.
+            let referencing_product_revs: BTreeSet<&Digest> = state
+                .products
+                .revisions
+                .iter()
+                .filter(|(_, pr)| {
+                    pr.lines
+                        .iter()
+                        .any(|line| line.item == Item::PartRevision(rev_id.clone()))
+                })
+                .map(|(pr_id, _)| pr_id)
+                .collect();
+            if !referencing_product_revs.is_empty() {
+                for (assumption_id, assumption) in &state.products.verification.assumptions {
+                    if assumption.is_open()
+                        && assumption
+                            .rests
+                            .iter()
+                            .any(|pr_id| referencing_product_revs.contains(pr_id))
+                    {
+                        outstanding_requests.push(json!({
+                            "kind": "assumption",
+                            "assumption": assumption_id.as_str(),
+                            "product": assumption.content.product.as_str(),
+                            "question": assumption.content.question,
+                            "assumed": assumption.content.assumed,
+                            "recorded": assumption.recorded,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let summary = match &revision_id {
+            Some(rev_id) => format!(
+                "Design context for part {part} (revision {rev_id}): {} body(s), {} DFM finding(s), {} open question(s), {} simulated FieldCraft result(s), {} outstanding request(s).",
+                body_names.len(),
+                dfm_findings.len(),
+                open_questions.len(),
+                fieldcraft_results.len(),
+                outstanding_requests.len(),
+            ),
+            None => format!(
+                "Design context for part {part}: no revisions recorded yet, {} open question(s), {} outstanding request(s).",
+                open_questions.len(),
+                outstanding_requests.len(),
+            ),
+        };
+        let mut result = ToolResult::success(summary)
+            .meta("part", part.as_str())
+            .meta("part_name", part_record.name.as_str())
+            .meta("current_revision", json!(current_revision))
+            .meta("revision", json!(revision_id))
+            .meta("is_current", is_current)
+            .meta("material", json!(material))
+            .meta("quantity", json!(quantity))
+            .meta("design_json", design_json.clone())
+            .meta("design_source", design_source)
+            .meta("body_names", json!(body_names))
+            .meta("output_name", json!(output_name))
+            .meta(
+                "sibling_outputs",
+                serde_json::Value::Object(sibling_outputs),
+            )
+            .meta("measurements", measurements)
+            .meta("dfm", dfm)
+            .meta("dfm_findings", json!(dfm_findings))
+            .meta("open_questions", json!(open_questions))
+            .meta("current_quote", current_quote)
+            .meta("fieldcraft_results", json!(fieldcraft_results))
+            .meta("outstanding_requests", json!(outstanding_requests));
+        if !design_json.is_null() {
+            result = result.next(
+                "Edit the SolidCraft design JSON (preserving CAD feature history) and test it with design.preflight before saving with design.submit.",
+            );
+        }
+        Ok(Plan::new(result))
+    }
+
+    fn plan_design_preflight(
+        &self,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        input: PreflightInput,
+        now_ms: u64,
+    ) -> Result<Plan> {
+        let PreflightInput {
+            files,
+            entry,
+            base,
+            parameters,
+            output: requested_output,
+            material: material_override,
+            quantity: quantity_override,
+            predictions,
+        } = input;
+
+        let Some(base_rev) = state.revisions.get(&base) else {
+            return Ok(Plan::new(
+                ToolResult::refusal(
+                    format!("Refused: base revision {base} was not found."),
+                    "Call design.context to read the part's current revision before preflighting. Nothing was changed.",
+                )
+                .meta("committed", false)
+                .meta("stale", true)
+                .meta("base_revision", base.as_str()),
+            ));
+        };
+        let part = base_rev.part.clone();
+        let current = state
+            .parts
+            .get(&part)
+            .and_then(|record| record.revisions.last());
+        if current != Some(&base) {
+            let current_label = current.map_or_else(|| "none".to_owned(), ToString::to_string);
+            return Ok(Plan::new(
+                ToolResult::refusal(
+                    format!(
+                        "Refused: stale base revision for part {part}: expected {base}, current revision is {current_label}."
+                    ),
+                    "Call design.context to inspect the current revision and reconcile your edits before preflighting again. Nothing was changed.",
+                )
+                .meta("committed", false)
+                .meta("stale", true)
+                .meta("part", part.as_str())
+                .meta("base_revision", base.as_str())
+                .meta("current_revision", json!(current)),
+            ));
+        }
+
+        check_parameters(&parameters)?;
+        let total: usize = files.values().map(|file| file.0.len()).sum();
+        if files.is_empty() || files.len() > MAX_SOURCE_FILES || total > MAX_SOURCE_BYTES {
+            return Err(Error::invalid(
+                "design source",
+                format!(
+                    "give 1 to {MAX_SOURCE_FILES} files of at most {MAX_SOURCE_BYTES} bytes in all"
+                ),
+            ));
+        }
+        for path in files.keys() {
+            check_source_path(path)?;
+        }
+        if !files.contains_key(&entry) {
+            return Err(Error::invalid(
+                "design source",
+                format!("the entry file {entry} is not among the source files"),
+            ));
+        }
+        if quantity_override == Some(0) {
+            return Ok(Plan::new(
+                ToolResult::refusal(
+                    "Design preflight requires a positive quantity.",
+                    "Supply a quantity of at least 1, or omit quantity to use the base revision's quantity.",
+                )
+                .meta("committed", false),
+            ));
+        }
+        if let Some(ref mat) = material_override {
+            if mat.trim().is_empty() {
+                return Ok(Plan::new(
+                    ToolResult::refusal(
+                        "Design preflight material cannot be blank.",
+                        "Supply a material supported by shop capabilities, or omit material to inherit from the base revision.",
+                    )
+                    .meta("committed", false),
+                ));
+            }
+        }
+        let Some((shop_tenant, shop_state)) = shop else {
+            return Ok(shop_required());
+        };
+        if shop_state.machine_profiles.is_empty() {
+            return Ok(profile_required());
+        }
+
+        let effective_material = material_override.or_else(|| base_rev.material.clone());
+        let effective_quantity = quantity_override.or(base_rev.quantity).unwrap_or(1);
+
+        let worker = self.design_worker()?;
+        let raw_files: BTreeMap<String, Vec<u8>> = files
+            .into_iter()
+            .map(|(path, file)| (path, file.0))
+            .collect();
+        let built = worker.rebuild(&RebuildInput {
+            files: &raw_files,
+            entry: &entry,
+            parameters: &parameters,
+        })?;
+        if built.is_empty() {
+            return Err(Error::invalid(
+                "design preflight",
+                "the design worker produced no outputs",
+            ));
+        }
+        for name in predictions.keys() {
+            if !built.contains_key(name) {
+                return Err(Error::invalid(
+                    "design preflight",
+                    format!("prediction names output {name}, which the rebuild did not produce"),
+                ));
+            }
+        }
+        let matched_submission = find_submission_for_revision(state, &base, base_rev);
+        let primary_name = match requested_output {
+            Some(name) => {
+                if !built.contains_key(&name) {
+                    return Err(Error::invalid(
+                        "design preflight",
+                        format!("requested output {name} was not produced by the rebuild"),
+                    ));
+                }
+                name
+            }
+            None if built.len() == 1 => built.keys().next().cloned().unwrap_or_default(),
+            None if built.contains_key(part.as_str()) => part.as_str().to_owned(),
+            None => matched_submission
+                .and_then(|(_, rec)| {
+                    rec.content
+                        .outputs
+                        .iter()
+                        .find(|(name, out)| out.part == part && built.contains_key(*name))
+                        .map(|(name, _)| name.clone())
+                })
+                .or_else(|| built.keys().next().cloned())
+                .unwrap_or_default(),
+        };
+
+        let mut all_passed = true;
+        let mut all_findings = Vec::new();
+        let mut outputs_json = serde_json::Map::new();
+        let mut primary_json = serde_json::Value::Null;
+
+        for (name, bytes) in &built {
+            let outcome = self.preflight_step_geometry(
+                shop_tenant,
+                shop_state,
+                bytes,
+                STEP_MEDIA_TYPE,
+                effective_material.as_deref(),
+                effective_quantity,
+                None,
+                now_ms,
+            )?;
+            let StepPreflightOutcome {
+                geometry_valid,
+                passed,
+                report,
+                capable_profiles,
+                profile_checks,
+                estimates,
+                findings,
+            } = outcome;
+            let mut prediction_findings = Vec::new();
+            if let Some(prediction) = predictions.get(name) {
+                let measured = report.measurements.as_ref().and_then(|m| {
+                    let size = |axis: usize| decimal(m.bbox_max_mm[axis] - m.bbox_min_mm[axis]);
+                    Some(Measured {
+                        volume_mm3: decimal(m.volume_mm3)?,
+                        bbox_mm: [size(0)?, size(1)?, size(2)?],
+                    })
+                });
+                match measured {
+                    Some(measured) => {
+                        prediction_findings.extend(compare(name, prediction, &measured));
+                    }
+                    None => {
+                        prediction_findings.push(format!(
+                            "Output {name}: prediction could not be compared because geometry had no measurements."
+                        ));
+                    }
+                }
+            }
+            all_passed &= geometry_valid && passed;
+            for f in &findings {
+                all_findings.push(format!("{name}: {f}"));
+            }
+            all_findings.extend(prediction_findings.iter().cloned());
+
+            let entry_json = json!({
+                "geometry_valid": geometry_valid,
+                "passed": passed,
+                "measurements": report.measurements,
+                "features": report.features,
+                "thin_sections": report.thin_sections,
+                "capable_profiles": capable_profiles,
+                "profiles": profile_checks,
+                "estimates": serde_json::Value::Object(estimates),
+                "findings": findings,
+                "prediction_findings": prediction_findings,
+            });
+            if name == &primary_name {
+                primary_json = entry_json.clone();
+            }
+            outputs_json.insert(name.clone(), entry_json);
+        }
+
+        let summary = if all_passed {
+            if let Some(std_est) = primary_json["estimates"].get("standard") {
+                let ex = std_est["price"]["total"]["ex_gst_cents"]
+                    .as_i64()
+                    .unwrap_or(0);
+                let inc = std_est["price"]["total"]["incl_gst_cents"]
+                    .as_i64()
+                    .unwrap_or(0);
+                let days = std_est["lead_time"]["total_business_days"].as_u64();
+                let lt_note = days
+                    .map(|d| format!(", est. {d} business day(s)"))
+                    .unwrap_or_default();
+                format!(
+                    "Design preflight passed for {} output(s) against base {base}: est. NZD ${:.2} ex GST (NZD ${:.2} incl GST){lt_note}. Nothing was committed.",
+                    outputs_json.len(),
+                    ex as f64 / 100.0,
+                    inc as f64 / 100.0,
+                )
+            } else {
+                format!(
+                    "Design preflight passed for {} output(s) against base {base}. Nothing was committed.",
+                    outputs_json.len(),
+                )
+            }
+        } else {
+            format!(
+                "Design preflight blocked for part {part} against base {base}: {} finding(s). Nothing was committed.",
+                all_findings.len(),
+            )
+        };
+
+        let mut result = ToolResult::success(summary)
+            .meta("committed", false)
+            .meta("passed", all_passed)
+            .meta("part", part.as_str())
+            .meta("base_revision", base.as_str())
+            .meta("primary_output", primary_name.as_str())
+            .meta("material", json!(effective_material))
+            .meta("quantity", effective_quantity)
+            .meta("worker", json!(worker.id()))
+            .meta("geometry_valid", primary_json["geometry_valid"].clone())
+            .meta("measurements", primary_json["measurements"].clone())
+            .meta("features", primary_json["features"].clone())
+            .meta("thin_sections", primary_json["thin_sections"].clone())
+            .meta("capable_profiles", primary_json["capable_profiles"].clone())
+            .meta("profiles", primary_json["profiles"].clone())
+            .meta("estimates", primary_json["estimates"].clone())
+            .meta("outputs", serde_json::Value::Object(outputs_json));
+        if !worker.id().sandboxed {
+            result.findings.push(
+                "The design worker ran without a sandbox. Do not run source you have not read."
+                    .to_owned(),
+            );
+        }
+        result.findings.extend(all_findings);
+        result = if all_passed {
+            result.next(
+                "Call design.submit with the edited SolidCraft source and base_revisions to record a new revision while preserving CAD feature history.",
+            )
+        } else {
+            result.next(
+                "Edit the SolidCraft design source to resolve each blocking finding (preserving CAD feature history instead of uploading bare STEP) and call design.preflight again.",
+            )
+        };
+        Ok(Plan::new(result))
+    }
+}
+
+/// Returns true when `value` is a SolidCraft design JSON document (`{"format": "solidcraft/N", ...}`).
+fn is_solidcraft_design_json(value: &serde_json::Value) -> bool {
+    let Some(format) = value
+        .as_object()
+        .and_then(|obj| obj.get("format"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    let Some(version) = format.strip_prefix("solidcraft/") else {
+        return false;
+    };
+    !version.is_empty() && version.len() <= 6 && version.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn extract_solidcraft_body_names(value: &serde_json::Value) -> Vec<String> {
+    value
+        .get("bodies")
+        .and_then(serde_json::Value::as_array)
+        .map(|bodies| {
+            bodies
+                .iter()
+                .filter_map(|body| body.get("name").and_then(serde_json::Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Finds the latest design submission that produced `rev_id` or an ancestor
+/// retaining the same `design_source` artifact for the same part.
+fn find_submission_for_revision<'a>(
+    state: &'a TenantState,
+    rev_id: &'a Digest,
+    rev_content: &'a RevisionContent,
+) -> Option<(&'a Digest, &'a SubmissionRecord)> {
+    let mut candidate_revs = Vec::new();
+    let tree = rev_content.artifacts.get("design_source");
+    let mut current = Some((rev_id, rev_content));
+    while let Some((id, content)) = current {
+        candidate_revs.push(id);
+        let Some(parent_id) = content.parent.as_ref() else {
+            break;
+        };
+        let Some(parent) = state.revisions.get(parent_id) else {
+            break;
+        };
+        if parent.part != rev_content.part
+            || tree.is_none()
+            || parent.artifacts.get("design_source") != tree
+        {
+            break;
+        }
+        current = Some((parent_id, parent));
+    }
+    for candidate in candidate_revs {
+        let mut best: Option<(&Digest, &SubmissionRecord)> = None;
+        for (sub_id, record) in &state.products.designs.submissions {
+            if record
+                .content
+                .outputs
+                .values()
+                .any(|output| &output.revision == candidate)
+            {
+                let better = best.is_none_or(|(best_id, best_rec)| {
+                    (record.at_ms, sub_id.as_str()) > (best_rec.at_ms, best_id.as_str())
+                });
+                if better {
+                    best = Some((sub_id, record));
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
 }
 
 #[cfg(test)]

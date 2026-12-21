@@ -106,6 +106,8 @@ fn tool_annotations(tool: &Tool) -> Value {
                 | "verification.matrix"
                 | "assumption.list"
                 | "design.show"
+                | "design.context"
+                | "design.preflight"
                 | "assembly.show"
                 | "study.show"
                 | "gate.check"
