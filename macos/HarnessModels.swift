@@ -669,10 +669,11 @@ struct WorkspaceState: Sendable, Equatable {
 
     private func retainsDesign(from original: String, through latest: RevisionRecord) -> Bool {
         guard let base = revisions[original] else { return false }
+        let designArtifacts = base.artifacts.filter { $0.key != "mesh" }
         var current = latest
         while current.id != original {
             guard designSources[current.id] == nil, current.part == base.part,
-                  current.artifacts == base.artifacts,
+                  current.artifacts.filter({ $0.key != "mesh" }) == designArtifacts,
                   let parent = current.parent, let revision = revisions[parent] else { return false }
             current = revision
         }

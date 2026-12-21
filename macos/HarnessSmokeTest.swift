@@ -437,23 +437,27 @@ struct HarnessSmokeTest {
         let multi = try client.submitDesign(multiBody, outputs: multiOutputs, baseRevisions: [:],
                                             materials: ["Cover": "6061-T6", "Spacer": "6061-T6"], worker: worker)
         let multiState = try WorkspaceState(json: client.state())
-        func reviseMaterial(_ body: String, to material: String?) throws -> String {
+        func crossCheckRevision(_ body: String, material: String?) throws -> String {
             guard let id = multi.metadata["outputs"]?[body]?["revision"]?.string,
                   let revision = multiState.revisions[id] else {
                 throw HarnessError.message("No revision for \(body).")
             }
-            return try client.createRevision(part: revision.part, artifacts: revision.artifacts,
-                                             parent: id, material: material)
+            var artifacts = revision.artifacts
+            artifacts["mesh"] = meshArtifacts["mesh"]
+            return try client.createRevision(part: revision.part, artifacts: artifacts,
+                                             parent: id, material: material, units: ["mesh": "mm"])
         }
-        let baseID = try reviseMaterial("Base", to: "6061-T6")
-        _ = try reviseMaterial("Cover", to: "7075-T6")
-        _ = try reviseMaterial("Spacer", to: nil)
+        let baseID = try crossCheckRevision("Base", material: "6061-T6")
+        let coverID = try crossCheckRevision("Cover", material: "7075-T6")
+        let spacerID = try crossCheckRevision("Spacer", material: nil)
         let multiRevisions = try WorkspaceState(json: client.state()).designRevisions(events: LedgerEvent.read(from: log))
         guard let base = multiRevisions.first(where: { $0.id == baseID }), case .design(let multiSource) = base.input else {
             throw HarnessError.message("A derived multi-body revision did not open its retained source.")
         }
         precondition(multiSource.materials == ["Base": "6061-T6", "Cover": "7075-T6"],
                      "Opening a derived revision must keep sibling materials, even when they were cleared")
+        precondition(multiSource.baseRevisions == ["Base": baseID, "Cover": coverID, "Spacer": spacerID],
+                     "Opening a cross-checked design must use the derived sibling bases")
         let reopenedMulti = try client.designSource(multiSource, worker: worker)
         let savedMulti = try client.submitDesign(reopenedMulti, outputs: multiSource.outputs,
                                                  baseRevisions: multiSource.baseRevisions,
