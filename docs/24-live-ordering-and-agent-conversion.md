@@ -1,7 +1,7 @@
 ---
 title: "Harness: live ordering, lead times and agent conversion"
 status: Current
-last_updated_utc: "2026-12-20"
+last_updated_utc: "2026-12-21"
 ---
 
 # Live ordering, lead times and agent conversion
@@ -105,6 +105,8 @@ Both `lsh serve-mcp` (newline-delimited JSON-RPC over stdio) and `POST /mcp` on 
   - `GET /v1/capabilities` (declared machine profiles, tools, materials, lead-time schedule, and active queue load)
 - **Performance and operational flags**:
   - HTTP/1.1 persistent keep-alive (up to 64 requests per connection when requested via `Connection: keep-alive`), `TCP_NODELAY`, and single-buffer header+body writes to eliminate TCP Delayed ACK stalls
+  - A connection stays open only when the request's body, if it has one, was read to its end. A route that does not read a body closes the connection after its answer, so bytes in that body are never read as a second request.
+  - A request is refused with `400` and its connection closed when it gives both `Content-Length` and `Transfer-Encoding`, gives either one twice, gives a length that is not plain digits, or uses any transfer coding but `chunked` (and `chunked` only on HTTP/1.1). Every route checks this, public ones too.
   - `--max-workers <N>` (default 64), `--rate-limit-per-minute <N>` (per-token token bucket returning `429 Too Many Requests` + `Retry-After`)
   - `--public-url <URL>` to advertise external HTTPS URLs behind a reverse proxy
   - `X-Request-Id` (echoed or generated), `X-Response-Time-Ms`, and optional `--access-log` (JSON lines on stderr, never logging bearer tokens)

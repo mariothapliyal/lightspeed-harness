@@ -402,6 +402,7 @@ impl<'a> HttpServer<'a> {
             stream,
             deadline,
             expired: false,
+            body_read: false,
         });
         let started = Instant::now();
         let outcome = self.read_request(&mut reader, false, false);
@@ -448,6 +449,7 @@ impl<'a> HttpServer<'a> {
             stream,
             deadline: Instant::now() + IO_TIMEOUT,
             expired: false,
+            body_read: false,
         });
         let mut served = 0_usize;
         let mut last_expired = false;
@@ -630,6 +632,24 @@ impl<'a> HttpServer<'a> {
             ));
         };
         let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
+        // The body's length must be read one way only. A request that names
+        // it two ways, or in a way this server does not read, is refused and
+        // its connection closed: a proxy in front may have read it the other
+        // way, and the rest of the stream can no longer be trusted.
+        let framing = match framing(request.headers) {
+            Ok(Framing::Chunked) if request.version != Some(1) => None,
+            Ok(framing) => Some(framing),
+            Err(()) => None,
+        };
+        let Some(framing) = framing else {
+            return Some(HandledRequest::anonymous(
+                request_id,
+                method,
+                path,
+                HttpResponse::from_tuple(bad_request()),
+            ));
+        };
+        reader.get_mut().body_read = false;
         let client_wants_keep_alive = header(request.headers, "Connection")
             .ok()
             .flatten()
@@ -640,8 +660,11 @@ impl<'a> HttpServer<'a> {
         let wants_keep_alive =
             allow_keep_alive && request.version == Some(1) && client_wants_keep_alive;
         let (mut response, tenant, actor) = self.route(reader, method, path, request.headers);
-        // Only keep the socket alive when the full request was cleanly handled without 4xx/5xx errors.
-        if wants_keep_alive && response.status < 400 && response.body_consumed {
+        // The socket stays open only for a request handled without an error
+        // whose body, if it had one, was read to its end. A body a route did
+        // not read is never parsed as the next request: the connection closes.
+        let body_done = framing == Framing::Empty || reader.get_ref().body_read;
+        if wants_keep_alive && response.status < 400 && body_done {
             response.keep_alive = true;
         }
         Some(HandledRequest {
@@ -674,24 +697,13 @@ impl<'a> HttpServer<'a> {
                 "Request body is too large.",
                 &format!("Send no more than {max_body_bytes} bytes of JSON."),
             ))
-            .unconsumed()
         };
-        let Ok(length) = header(headers, "Content-Length") else {
-            return Err(HttpResponse::from_tuple(bad_request()).unconsumed());
-        };
-        let Ok(transfer) = header(headers, "Transfer-Encoding") else {
-            return Err(HttpResponse::from_tuple(bad_request()).unconsumed());
-        };
-        let (length, chunked) = match (length, transfer) {
-            (None, None) => (0, false),
-            (Some(len), None) if !len.is_empty() && len.bytes().all(|b| b.is_ascii_digit()) => {
-                match len.parse::<u64>() {
-                    Ok(len) if len <= max_body_bytes => (len, false),
-                    _ => return Err(too_large()),
-                }
-            }
-            (None, Some(encoding)) if encoding.eq_ignore_ascii_case("chunked") => (0, true),
-            _ => return Err(HttpResponse::from_tuple(bad_request()).unconsumed()),
+        let (length, chunked) = match framing(headers) {
+            Ok(Framing::Empty) => (0, false),
+            Ok(Framing::Length(length)) if length <= max_body_bytes => (length, false),
+            Ok(Framing::Length(_)) => return Err(too_large()),
+            Ok(Framing::Chunked) => (0, true),
+            Err(()) => return Err(HttpResponse::from_tuple(bad_request())),
         };
         match header(headers, "Expect") {
             Ok(None) => {}
@@ -702,7 +714,7 @@ impl<'a> HttpServer<'a> {
                     .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                     .is_err()
                 {
-                    return Err(HttpResponse::from_tuple(bad_request()).unconsumed());
+                    return Err(HttpResponse::from_tuple(bad_request()));
                 }
             }
             _ => {
@@ -710,8 +722,7 @@ impl<'a> HttpServer<'a> {
                     417,
                     "Unsupported expectation.",
                     "Use Expect: 100-continue or omit the header.",
-                ))
-                .unconsumed());
+                )));
             }
         }
         let mut body = Vec::new();
@@ -721,9 +732,12 @@ impl<'a> HttpServer<'a> {
             read_bytes(reader, &mut body, length)
         };
         match read {
-            Ok(()) => Ok(body),
+            Ok(()) => {
+                reader.get_mut().body_read = true;
+                Ok(body)
+            }
             Err(BodyError::TooLarge) => Err(too_large()),
-            Err(BodyError::Invalid) => Err(HttpResponse::from_tuple(bad_request()).unconsumed()),
+            Err(BodyError::Invalid) => Err(HttpResponse::from_tuple(bad_request())),
         }
     }
 
@@ -809,8 +823,7 @@ impl<'a> HttpServer<'a> {
                             "POST",
                             "Dynamic client registration requires POST.",
                             "Send POST /oauth/register with an optional JSON body {\"client_name\": \"...\"}.",
-                        )
-                        .unconsumed(),
+                        ),
                     );
                 }
                 if !allow_trial {
@@ -819,8 +832,7 @@ impl<'a> HttpServer<'a> {
                             403,
                             "Dynamic trial registration is disabled on this server.",
                             "Request a bearer credential from shop staff, or launch serve-http with --allow-trial-registration.",
-                        ))
-                        .unconsumed(),
+                        )),
                     );
                 }
                 let global_bucket = Digest::of(b"oauth-trial-registration");
@@ -829,8 +841,7 @@ impl<'a> HttpServer<'a> {
                         429,
                         "Trial registration rate limit exceeded.",
                         &format!("Retry after {retry_after} second(s)."),
-                    ))
-                    .unconsumed();
+                    ));
                     resp.retry_after = Some(retry_after);
                     return Some(resp);
                 }
@@ -975,8 +986,7 @@ impl<'a> HttpServer<'a> {
                 "Supply a valid bearer token, or inspect public discovery at GET /.well-known/mcp.json."
             };
             return (
-                HttpResponse::from_tuple(refusal(401, "Authentication required.", hint))
-                    .unconsumed(),
+                HttpResponse::from_tuple(refusal(401, "Authentication required.", hint)),
                 None,
                 None,
             );
@@ -989,8 +999,7 @@ impl<'a> HttpServer<'a> {
                     429,
                     "Rate limit exceeded for this credential.",
                     &format!("Retry after {retry_after} second(s)."),
-                ))
-                .unconsumed();
+                ));
                 resp.retry_after = Some(retry_after);
                 return (resp, tenant, actor);
             }
@@ -1002,8 +1011,7 @@ impl<'a> HttpServer<'a> {
                         "POST",
                         "MCP Streamable HTTP requests require POST.",
                         "Send a POST /mcp JSON-RPC 2.0 request with Authorization: Bearer <token>.",
-                    )
-                    .unconsumed(),
+                    ),
                     tenant,
                     actor,
                 );
@@ -1050,8 +1058,7 @@ impl<'a> HttpServer<'a> {
                     "GET",
                     "Listing tools requires GET.",
                     "Send GET /v1/tools.",
-                )
-                .unconsumed(),
+                ),
                 tenant,
                 actor,
             );
@@ -1068,8 +1075,7 @@ impl<'a> HttpServer<'a> {
                         404,
                         "Route not found.",
                         "Use GET /.well-known/mcp.json, POST /v1/preflight, GET /v1/tools, POST /v1/tools/{name}, or POST /mcp.",
-                    ))
-                    .unconsumed(),
+                    )),
                     tenant,
                     actor,
                 );
@@ -1082,8 +1088,7 @@ impl<'a> HttpServer<'a> {
                     "POST",
                     "Tool calls require POST.",
                     "Send a POST request with a JSON object.",
-                )
-                .unconsumed(),
+                ),
                 tenant,
                 actor,
             );
@@ -1094,8 +1099,7 @@ impl<'a> HttpServer<'a> {
                     404,
                     "Unknown tool.",
                     "List the available tools with GET /v1/tools.",
-                ))
-                .unconsumed(),
+                )),
                 tenant,
                 actor,
             );
@@ -1212,7 +1216,6 @@ struct HttpResponse {
     retry_after: Option<u64>,
     mcp_protocol: bool,
     keep_alive: bool,
-    body_consumed: bool,
     body: ResponseBody,
 }
 
@@ -1224,7 +1227,6 @@ impl HttpResponse {
             retry_after: None,
             mcp_protocol: false,
             keep_alive: false,
-            body_consumed: true,
             body: ResponseBody::Json(body),
         }
     }
@@ -1236,7 +1238,6 @@ impl HttpResponse {
             retry_after: None,
             mcp_protocol: false,
             keep_alive: false,
-            body_consumed: true,
             body: ResponseBody::Text(text),
         }
     }
@@ -1248,18 +1249,12 @@ impl HttpResponse {
             retry_after: None,
             mcp_protocol: false,
             keep_alive: false,
-            body_consumed: true,
             body: ResponseBody::Empty,
         }
     }
 
     fn with_mcp_protocol(mut self) -> Self {
         self.mcp_protocol = true;
-        self
-    }
-
-    fn unconsumed(mut self) -> Self {
-        self.body_consumed = false;
         self
     }
 
@@ -1275,7 +1270,6 @@ impl HttpResponse {
             retry_after: None,
             mcp_protocol: false,
             keep_alive: false,
-            body_consumed: true,
             body: ResponseBody::Json(body),
         }
     }
@@ -1318,6 +1312,41 @@ struct RequestReader {
     stream: TcpStream,
     deadline: Instant,
     expired: bool,
+    /// Whether the current request's body has been read to its end.
+    body_read: bool,
+}
+
+/// How a request says the length of its body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    /// No body: neither header, or `Content-Length: 0`.
+    Empty,
+    Length(u64),
+    Chunked,
+}
+
+/// Reads the body framing from the headers. Refused (`Err`): both
+/// `Content-Length` and `Transfer-Encoding`, either header twice, a length
+/// that is not plain digits, and any transfer coding but `chunked` alone.
+fn framing(headers: &[httparse::Header<'_>]) -> Result<Framing, ()> {
+    match (
+        header(headers, "Content-Length")?,
+        header(headers, "Transfer-Encoding")?,
+    ) {
+        (None, None) => Ok(Framing::Empty),
+        (Some(length), None)
+            if !length.is_empty() && length.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            // All digits, so only a number too large for u64 fails: it is
+            // larger than any limit, and refused as too large if read.
+            match length.parse::<u64>().unwrap_or(u64::MAX) {
+                0 => Ok(Framing::Empty),
+                length => Ok(Framing::Length(length)),
+            }
+        }
+        (None, Some(coding)) if coding.eq_ignore_ascii_case("chunked") => Ok(Framing::Chunked),
+        _ => Err(()),
+    }
 }
 
 impl RequestReader {
@@ -1906,6 +1935,7 @@ mod tests {
             stream,
             deadline: Instant::now() + Duration::from_secs(2),
             expired: false,
+            body_read: false,
         });
         assert_eq!(reader.fill_buf().unwrap(), body);
         reader.get_mut().deadline = Instant::now();
@@ -2313,6 +2343,140 @@ mod tests {
                 .collect()
         });
         assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    /// Behind a proxy that keeps its connection to the server open, a body
+    /// the server ignores must never be read as the next request: a request
+    /// hidden in it would be answered as if the proxy had sent it.
+    #[test]
+    fn a_request_hidden_in_an_ignored_body_is_never_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        let hidden = format!(
+            "GET /v1/tools HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer token\r\n\r\n"
+        );
+        let chunked = format!("{:x}\r\n{hidden}\r\n0\r\n\r\n", hidden.len());
+        let attempts = [
+            format!("Content-Length: {}\r\n\r\n{hidden}", hidden.len()),
+            format!("Transfer-Encoding: chunked\r\n\r\n{chunked}"),
+        ];
+        let answers: Vec<String> = thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(server.listener.incoming().take(attempts.len()), MAX_WORKERS)
+                    .unwrap()
+            });
+            attempts
+                .iter()
+                .map(|rest| {
+                    send_raw(
+                        address,
+                        &format!(
+                            "GET /healthz HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\n{rest}"
+                        ),
+                    )
+                })
+                .collect()
+        });
+        for answer in answers {
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            assert!(answer.contains("Connection: close\r\n"), "{answer}");
+            assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{answer}");
+            assert!(!answer.contains("\"tools\""), "{answer}");
+        }
+    }
+
+    /// A request whose body length can be read two ways, or not at all, is
+    /// refused and its connection closed, on every route.
+    #[test]
+    fn ambiguous_body_framing_is_refused_and_the_connection_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        let framings = [
+            "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "Transfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
+            "Transfer-Encoding: gzip, chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "Transfer-Encoding: identity\r\n\r\n{}",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            "Content-Length: 2, 2\r\n\r\n{}",
+            "Content-Length: +2\r\n\r\n{}",
+            "Content-Length: \r\n\r\n{}",
+        ];
+        let routes = ["GET /healthz", "POST /v1/tools/capabilities.get"];
+        let answers: Vec<(String, String)> = thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(
+                        server
+                            .listener
+                            .incoming()
+                            .take(framings.len() * routes.len() + 1),
+                        MAX_WORKERS,
+                    )
+                    .unwrap()
+            });
+            let mut answers = Vec::new();
+            for route in routes {
+                for framing in framings {
+                    let raw = format!(
+                        "{route} HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\nAuthorization: Bearer token\r\n{framing}GET /healthz HTTP/1.1\r\nHost: {address}\r\n\r\n"
+                    );
+                    answers.push((format!("{route} {framing:?}"), send_raw(address, &raw)));
+                }
+            }
+            // An HTTP/1.0 request cannot be chunked.
+            answers.push((
+                "HTTP/1.0 chunked".to_owned(),
+                send_raw(
+                    address,
+                    "POST /v1/tools/capabilities.get HTTP/1.0\r\nAuthorization: Bearer token\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                ),
+            ));
+            answers
+        });
+        for (sent, answer) in answers {
+            assert!(
+                answer.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{sent}: {answer}"
+            );
+            assert!(answer.contains("Connection: close\r\n"), "{sent}: {answer}");
+            assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{sent}: {answer}");
+        }
+    }
+
+    /// A body read to its end still lets the connection serve the next request.
+    #[test]
+    fn a_body_read_to_its_end_keeps_the_connection_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        let answer = thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(server.listener.incoming().take(1), MAX_WORKERS)
+                    .unwrap()
+            });
+            send_raw(
+                address,
+                &format!(
+                    "POST /v1/tools/capabilities.get HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\nAuthorization: Bearer token\r\nContent-Length: 2\r\n\r\n{{}}\
+                     POST /v1/tools/capabilities.get HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\nAuthorization: Bearer token\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n\
+                     GET /healthz HTTP/1.1\r\nHost: {address}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+            )
+        });
+        assert_eq!(answer.matches("HTTP/1.1 200 OK\r\n").count(), 3, "{answer}");
+        assert_eq!(
+            answer.matches("Connection: keep-alive\r\n").count(),
+            2,
+            "{answer}"
+        );
     }
 
     #[test]
