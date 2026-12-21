@@ -880,6 +880,13 @@ struct HarnessSmokeTest {
         let geometry = try client.addArtifact(plate, mediaType: "model/step")
         let stepID = try client.createRevision(part: "step-plate", artifacts: ["geometry": geometry])
         let withStep = try WorkspaceState(json: client.state())
+        let stepOnly = try refusalInFull("The agent needs editable SolidCraft source, not just STEP") {
+            try client.prepareDesignAgent(.init(part: "step-plate", revision: stepID, goal: "Edit the plate", target: nil),
+                                          worker: worker)
+        }
+        precondition(stepOnly.summary.contains("no editable SolidCraft design"))
+        let afterStepOnly = try WorkspaceState(json: client.state())
+        precondition(afterStepOnly.seq == withStep.seq, "Refusing STEP-only source must not file a request")
         let newest = withStep.designRevisions(events: LedgerEvent.read(from: log)).first
         precondition(newest == DesignRevision(id: stepID, name: "STEP plate", number: 1, input: .step(geometry)))
         let imported = try client.designModel(geometry, worker: worker)

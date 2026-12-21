@@ -516,6 +516,11 @@ struct HarnessClient: Sendable {
                                        hint: "Open the current harness revision before asking an agent.",
                                        findings: [])
         }
+        guard context["design_json"]?.object != nil else {
+            throw HarnessError.refused(summary: "This revision has no editable SolidCraft design in the harness.",
+                                       hint: "Open and save an editable SolidCraft design before asking an agent.",
+                                       findings: [])
+        }
         if let parameters = context["design_source"]?["parameters"]?.object, !parameters.isEmpty {
             throw HarnessError.refused(summary: "This revision has saved parameter overrides.",
                                        hint: "Open it and save the editable SolidCraft design before asking an agent.",
