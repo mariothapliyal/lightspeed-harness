@@ -21,8 +21,8 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::{AutonomyCommand, ClassContent, DesignLevel, Versions};
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::design::{
-    DesignCommand, FileBytes, Parameter, Prediction, SourceInput, SubmitInput, MAX_SOURCE_BYTES,
-    MAX_SOURCE_FILES,
+    DesignCommand, FileBytes, Parameter, Prediction, PreflightInput, SourceInput, SubmitInput,
+    MAX_SOURCE_BYTES, MAX_SOURCE_FILES,
 };
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
@@ -943,6 +943,36 @@ enum Design {
     Rebuild { submission: String },
     /// Show a submission with its outputs, measurements and rebuild checks.
     Show { submission: String },
+    /// Read a part's design context (revision, SolidCraft JSON, bodies, measurements, DFM, questions, quote, FieldCraft, requests).
+    Context {
+        part: String,
+        #[arg(long)]
+        revision: Option<String>,
+    },
+    /// Dry-run a SolidCraft edit in memory against a base revision without committing any event.
+    Preflight {
+        /// A SolidCraft design JSON file or a folder of source files.
+        #[arg(long)]
+        source: PathBuf,
+        /// Expected current part revision digest; fails cleanly on stale base.
+        #[arg(long)]
+        base: String,
+        /// Entry file when --source is a folder (defaults to design.json).
+        #[arg(long)]
+        entry: Option<String>,
+        /// Primary output name when multi-body.
+        #[arg(long)]
+        output: Option<String>,
+        /// Material override for DFM and pricing.
+        #[arg(long)]
+        material: Option<String>,
+        /// Quantity override for pricing.
+        #[arg(long)]
+        quantity: Option<u32>,
+        /// Optional JSON file of parameter overrides (same map shape as design submit's `parameters`).
+        #[arg(long)]
+        parameters: Option<PathBuf>,
+    },
 }
 
 /// The JSON a caller writes for `design submit`.
@@ -1104,6 +1134,51 @@ fn design(action: Design) -> Result<Request, Error> {
         Design::Show { submission } => DesignCommand::Show {
             submission: Digest::parse(&submission)?,
         },
+        Design::Context { part, revision } => DesignCommand::Context {
+            part: PartId::parse(&part)?,
+            revision: revision.as_deref().map(Digest::parse).transpose()?,
+        },
+        Design::Preflight {
+            source,
+            base,
+            entry,
+            output,
+            material,
+            quantity,
+            parameters,
+        } => {
+            let parameters: BTreeMap<String, Parameter> = match parameters {
+                Some(path) => spec_file(&path)?,
+                None => BTreeMap::new(),
+            };
+            let (files, entry) = if source.is_dir() {
+                let files = source_files(&source)?;
+                let entry = entry.unwrap_or_else(|| "design.json".to_owned());
+                (files, entry)
+            } else {
+                let bytes = std::fs::read(&source)?;
+                let name = entry.unwrap_or_else(|| {
+                    source
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("design.json")
+                        .to_owned()
+                });
+                let mut files = BTreeMap::new();
+                files.insert(name.clone(), FileBytes(bytes));
+                (files, name)
+            };
+            DesignCommand::Preflight(Box::new(PreflightInput {
+                files,
+                entry,
+                base: Digest::parse(&base)?,
+                parameters,
+                output,
+                material,
+                quantity,
+                predictions: BTreeMap::new(),
+            }))
+        }
     };
     product_request(ProductCommand::Design(command))
 }
@@ -2351,6 +2426,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 source: Some(_),
                 ..
             }) | Action::Design(Design::Rebuild { .. })
+                | Action::Design(Design::Preflight { .. })
         );
     let uses_assembly_worker = serves
         || matches!(

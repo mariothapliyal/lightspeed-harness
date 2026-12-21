@@ -97,6 +97,8 @@ const STAFF_TOOLS: &[&str] = &[
     "design.submit",
     "design.rebuild",
     "design.show",
+    "design.context",
+    "design.preflight",
     "interface.define",
     "assembly.check",
     "assembly.show",
@@ -858,4 +860,330 @@ fn a_candidate_reports_the_spend_its_study_budgets() {
         let reached = call(&hub, &identity, "study.add_candidate", &arguments).unwrap();
         assert!(reached.summary.contains("not found"), "{reached:#?}");
     }
+}
+
+struct GatewaySolidCraftWorker;
+
+impl harness_core::design::DesignWorker for GatewaySolidCraftWorker {
+    fn id(&self) -> harness_core::design::WorkerId {
+        harness_core::design::WorkerId {
+            name: "solidcraft-gateway-test".into(),
+            version: "1".into(),
+            sandboxed: false,
+        }
+    }
+
+    fn rebuild(
+        &self,
+        input: &harness_core::design::RebuildInput<'_>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, harness_core::Error> {
+        let bytes = input
+            .files
+            .get(input.entry)
+            .ok_or_else(|| harness_core::Error::invalid("entry", "missing entry"))?;
+        let doc: Value = serde_json::from_slice(bytes)
+            .map_err(|e| harness_core::Error::invalid("solidcraft", e.to_string()))?;
+        let bodies = doc["bodies"]
+            .as_array()
+            .ok_or_else(|| harness_core::Error::invalid("solidcraft", "missing bodies"))?;
+        let mut out = std::collections::BTreeMap::new();
+        for body in bodies {
+            let name = body["name"].as_str().unwrap().to_owned();
+            let size = body["size"].clone();
+            out.insert(name, serde_json::to_vec(&json!({ "size": size })).unwrap());
+        }
+        Ok(out)
+    }
+}
+
+struct GatewayStandInGeometry;
+
+impl harness_core::geometry::GeometryWorker for GatewayStandInGeometry {
+    fn name(&self) -> &str {
+        "gateway-stand-in-geometry"
+    }
+
+    fn version(&self) -> &str {
+        "1"
+    }
+
+    fn inspect(
+        &self,
+        input: &harness_core::geometry::GeometryInput<'_>,
+    ) -> Result<harness_core::geometry::GeometryReport, harness_core::Error> {
+        let doc: Value = serde_json::from_slice(input.bytes)
+            .map_err(|e| harness_core::Error::invalid("geometry", e.to_string()))?;
+        let arr = doc["size"].as_array().unwrap();
+        let (x, y, z) = (
+            arr[0].as_f64().unwrap(),
+            arr[1].as_f64().unwrap(),
+            arr[2].as_f64().unwrap(),
+        );
+        Ok(harness_core::geometry::GeometryReport {
+            valid: true,
+            method: "stand-in".into(),
+            source_unit: harness_core::LengthUnit::Millimetre,
+            measurements: Some(harness_core::geometry::Measurements {
+                bbox_min_mm: [0.0, 0.0, 0.0],
+                bbox_max_mm: [x, y, z],
+                volume_mm3: x * y * z,
+                area_mm2: 2.0 * (x * y + y * z + x * z),
+            }),
+            features: Vec::new(),
+            thin_sections: Vec::new(),
+            findings: Vec::new(),
+        })
+    }
+
+    fn render(
+        &self,
+        _input: &harness_core::geometry::GeometryInput<'_>,
+    ) -> Result<Vec<u8>, harness_core::Error> {
+        Ok(b"<svg/>".to_vec())
+    }
+}
+
+#[test]
+fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = tenant("shop");
+    let hub = Hub::open(dir.path())
+        .with_shop(shop.clone())
+        .with_geometry(Box::new(GatewayStandInGeometry))
+        .with_design_worker(Box::new(GatewaySolidCraftWorker));
+
+    let shop_staff = Context {
+        tenant: shop,
+        actor: ActorId::parse("mario").unwrap(),
+        role: Role::Staff,
+        run: None,
+    };
+    let profile: harness_core::shop::MachineProfile = serde_json::from_value(json!({
+        "name": "haas-vf2",
+        "travel_mm": [762.0, 406.0, 508.0],
+        "tools": [{ "diameter_mm": 6.0, "reach_mm": 25.0 }],
+        "materials": ["6061-T6"]
+    }))
+    .unwrap();
+    assert!(
+        hub.execute(
+            &shop_staff,
+            Command::DeclareMachineProfile { content: profile }
+        )
+        .ok
+    );
+    let price_book: harness_core::shop::PriceBook = serde_json::from_value(json!({
+        "materials": {
+            "6061-T6": {
+                "density_kg_m3": 2700.0,
+                "price_per_kg_cents": 1000,
+                "removal_rate_mm3_min": 5000.0
+            }
+        },
+        "machine_rate_cents_per_hour": { "haas-vf2": 6000 },
+        "setup_cents": 2500,
+        "per_hole_minutes": 0.25,
+        "stock_allowance_mm_per_side": 1.0,
+        "gst_basis_points": 1500,
+        "validity_days": 14
+    }))
+    .unwrap();
+    assert!(
+        hub.execute(
+            &shop_staff,
+            Command::DeclarePriceBook {
+                content: price_book
+            }
+        )
+        .ok
+    );
+
+    let server = HttpServer::bind(
+        "127.0.0.1:0",
+        &hub,
+        Credentials::from_json(CREDENTIALS).unwrap(),
+    )
+    .unwrap();
+    let address = server.local_addr().unwrap();
+    let done = AtomicBool::new(false);
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                server.serve_next(Duration::from_millis(50)).unwrap();
+            }
+        });
+        let _stop = Stop(&done);
+
+        // 1. Submit a SolidCraft design over REST as staff.
+        let doc_v1 = json!({
+            "format": "solidcraft/1",
+            "units": "mm",
+            "bodies": [{ "name": "plate", "size": [100.0, 60.0, 10.0], "features": [{ "kind": "extrude" }] }]
+        });
+        let doc_v1_b64 = STANDARD.encode(serde_json::to_vec(&doc_v1).unwrap());
+        let (status, submitted) = request(
+            address,
+            "/v1/tools/design.submit",
+            Some("staff-token"),
+            Some(&json!({
+                "script_files": { "design.json": doc_v1_b64 },
+                "entry": "design.json",
+                "outputs": { "plate": "plate" },
+                "base_revisions": { "plate": null },
+                "materials": { "plate": "6061-T6" }
+            })),
+        );
+        assert_eq!(status, 200, "{submitted:#?}");
+        assert!(submitted["ok"].as_bool().unwrap(), "{submitted:#?}");
+        let rev1 = submitted["metadata"]["outputs"]["plate"]["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // 2. Call design.context over REST as staff.
+        let (status, ctx) = request(
+            address,
+            "/v1/tools/design.context",
+            Some("staff-token"),
+            Some(&json!({ "part": "plate" })),
+        );
+        assert_eq!(status, 200, "{ctx:#?}");
+        assert!(ctx["ok"].as_bool().unwrap(), "{ctx:#?}");
+        assert_eq!(ctx["metadata"]["current_revision"], rev1);
+        assert_eq!(ctx["metadata"]["design_json"]["format"], "solidcraft/1");
+        assert_eq!(ctx["metadata"]["body_names"], json!(["plate"]));
+
+        // 3. Call design.preflight over REST as staff passing SolidCraft JSON object directly as `source`.
+        let doc_v2_edit = json!({
+            "format": "solidcraft/1",
+            "units": "mm",
+            "bodies": [{ "name": "plate", "size": [125.0, 60.0, 10.0], "features": [{ "kind": "extrude" }] }]
+        });
+        let (status, pf) = request(
+            address,
+            "/v1/tools/design.preflight",
+            Some("staff-token"),
+            Some(&json!({
+                "source": doc_v2_edit,
+                "base": rev1,
+                "quantity": 3
+            })),
+        );
+        assert_eq!(status, 200, "{pf:#?}");
+        assert!(pf["ok"].as_bool().unwrap(), "{pf:#?}");
+        assert_eq!(pf["metadata"]["committed"], false);
+        assert_eq!(pf["metadata"]["passed"], true);
+        assert!(
+            pf["metadata"]["estimates"]["standard"]["price"]["total"]["ex_gst_cents"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+
+        // Verify design.context still reports rev1 (preflight wrote zero revisions).
+        let (status, ctx_after) = request(
+            address,
+            "/v1/tools/design.context",
+            Some("staff-token"),
+            Some(&json!({ "part": "plate" })),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(ctx_after["metadata"]["current_revision"], rev1);
+
+        // 4. Verify MCP tools/list, tools/call, and fix_dfm_blockers prompt over Streamable HTTP /mcp.
+        let (status, mcp_list) = request(
+            address,
+            "/mcp",
+            Some("staff-token"),
+            Some(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} })),
+        );
+        assert_eq!(status, 200);
+        let mcp_tools = mcp_list["result"]["tools"].as_array().unwrap();
+        for tool_name in ["design.context", "design.preflight"] {
+            let tool = mcp_tools
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .unwrap_or_else(|| panic!("missing {tool_name} in staff MCP tools/list"));
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        }
+
+        let (status, mcp_call) = request(
+            address,
+            "/mcp",
+            Some("staff-token"),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "design.preflight",
+                    "arguments": { "source": doc_v2_edit, "base": rev1 }
+                }
+            })),
+        );
+        assert_eq!(status, 200, "{mcp_call:#?}");
+        assert_eq!(mcp_call["result"]["structuredContent"]["ok"], true);
+        assert_eq!(
+            mcp_call["result"]["structuredContent"]["metadata"]["committed"],
+            false
+        );
+
+        let (status, mcp_prompt) = request(
+            address,
+            "/mcp",
+            Some("staff-token"),
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "prompts/get",
+                "params": { "name": "fix_dfm_blockers", "arguments": { "revision": rev1, "part": "plate" } }
+            })),
+        );
+        assert_eq!(status, 200, "{mcp_prompt:#?}");
+        let prompt_text = mcp_prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(prompt_text.contains("SolidCraft"), "{prompt_text}");
+        assert!(prompt_text.contains("feature history"), "{prompt_text}");
+        assert!(prompt_text.contains("design.context"), "{prompt_text}");
+        assert!(prompt_text.contains("design.preflight"), "{prompt_text}");
+        assert!(prompt_text.contains("design.submit"), "{prompt_text}");
+
+        // 5. Staff-only gating: customer token cannot list or call design.context / design.preflight,
+        //    and public OpenAPI does not expose them.
+        let (status, cust_tools) = request(address, "/v1/tools", Some("buyer-token"), None);
+        assert_eq!(status, 200);
+        let cust_names: Vec<&str> = cust_tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(!cust_names.contains(&"design.context"));
+        assert!(!cust_names.contains(&"design.preflight"));
+
+        for tool_name in ["design.context", "design.preflight"] {
+            let (status, _) = request(
+                address,
+                &format!("/v1/tools/{tool_name}"),
+                Some("buyer-token"),
+                Some(&json!({})),
+            );
+            assert_eq!(status, 404, "customer must not reach {tool_name}");
+        }
+
+        let (status, openapi) = request(address, "/v1/openapi.json", None, None);
+        assert_eq!(status, 200);
+        let paths = openapi["paths"].as_object().unwrap();
+        assert!(!paths.contains_key("/v1/tools/design.context"));
+        assert!(!paths.contains_key("/v1/tools/design.preflight"));
+
+        done.store(true, Ordering::Relaxed);
+    });
 }

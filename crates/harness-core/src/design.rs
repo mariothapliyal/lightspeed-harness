@@ -112,6 +112,29 @@ pub struct SubmitInput {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct PreflightInput {
+    /// Source files by relative path (e.g. `design.json` holding SolidCraft design JSON).
+    pub files: BTreeMap<String, FileBytes>,
+    /// The entry file inside `files` that the design worker runs.
+    pub entry: String,
+    /// Expected current revision of the target part. Checked before rebuilding.
+    pub base: Digest,
+    /// Optional parameter overrides applied by the design worker.
+    pub parameters: BTreeMap<String, Parameter>,
+    /// Optional output name to treat as the primary body when the source builds multiple bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Optional material override for DFM and pricing (defaults to the base revision's material).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// Optional quantity override for pricing (defaults to the base revision's quantity or 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<u32>,
+    /// Optional per-output geometry predictions to compare against rebuilt measurements.
+    pub predictions: BTreeMap<String, Prediction>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
 pub enum DesignCommand {
     Submit(Box<SubmitInput>),
@@ -122,6 +145,17 @@ pub enum DesignCommand {
     Show {
         submission: Digest,
     },
+    /// Read a part's current design context: revision, SolidCraft JSON, bodies,
+    /// measurements, DFM findings, open questions, current quote, simulated
+    /// FieldCraft results, and outstanding requests.
+    Context {
+        part: PartId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<Digest>,
+    },
+    /// Rebuild, inspect, run DFM and price a design edit in memory against a base
+    /// revision without writing to the event log.
+    Preflight(Box<PreflightInput>),
 }
 
 /// The worker that rebuilt a submission.

@@ -164,9 +164,10 @@ fn prompts_list() -> Value {
             },
             {
                 "name": "fix_dfm_blockers",
-                "description": "Diagnose failing DFM findings on a revision using structured 3D remediation coordinates and option.propose, then submit a fixed revision.",
+                "description": "Diagnose failing DFM findings on a revision using structured 3D remediation coordinates and option.propose, preserving SolidCraft CAD feature history when present instead of uploading bare STEP.",
                 "arguments": [
-                    {"name": "revision", "description": "64-hex revision digest with failing DFM", "required": true}
+                    {"name": "revision", "description": "64-hex revision digest with failing DFM", "required": true},
+                    {"name": "part", "description": "Optional part id to inspect SolidCraft design context", "required": false}
                 ]
             }
         ]
@@ -207,15 +208,21 @@ fn get_prompt(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, Stri
                 .get("revision")
                 .and_then(Value::as_str)
                 .ok_or_else(|| (-32602, "Prompt argument 'revision' is required".to_owned()))?;
+            let part_hint = args
+                .get("part")
+                .and_then(Value::as_str)
+                .map(|part| format!(" (part {part})"))
+                .unwrap_or_default();
             let text = format!(
-                "Revision {revision} has blocking DFM findings. Follow these exact steps:\n\
+                "Revision {revision}{part_hint} has blocking DFM findings. Follow these exact steps:\n\
                  1. Run dfm.check on revision {revision} and inspect every finding's remediation (axis_origin_mm, measured_mm, limit_mm, fixes).\n\
                  2. Run option.propose on revision {revision} to compare cost/lead-time trade-offs.\n\
-                 3. Update the CAD STEP geometry or material to resolve all blocking findings while preserving function.\n\
-                 4. Upload the new STEP file with file.attach, call revision.create with parent={revision}, and re-run geometry.inspect, requirements.check, and dfm.check until passed=true."
+                 3. Check whether the part has SolidCraft design JSON (when staff design tools are available, call design.context on the part):\n\
+                    - If SolidCraft design JSON is present: edit the SolidCraft design JSON directly so you preserve SolidCraft CAD feature history (sketches, extrudes, holes, fillets) instead of uploading a bare STEP file. Test each edit in memory with design.preflight (source + base={revision}) until passed=true, then commit via design.submit with base_revisions.\n\
+                    - Only if the part has no SolidCraft design source (bare STEP upload) or staff design tools are unavailable: update the STEP geometry or material, upload the new STEP file with file.attach, call revision.create with parent={revision}, and re-run geometry.inspect, requirements.check, and dfm.check until passed=true."
             );
             Ok(json!({
-                "description": "Diagnose and remediate blocking DFM findings in one revision.",
+                "description": "Diagnose and remediate blocking DFM findings while preserving SolidCraft CAD feature history when present.",
                 "messages": [{"role": "user", "content": {"type": "text", "text": text}}]
             }))
         }

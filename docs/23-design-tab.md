@@ -1,6 +1,6 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Steps D1 through D4.0 built; remaining D4 planned
+status: Steps D1 through D4.1 built; remaining D4 planned
 last_updated_utc: "2026-12-21"
 ---
 
@@ -52,6 +52,15 @@ The geometry that counts is the hub's rebuild, never what the editor drew (princ
 
 A read-only panel beside the editor shows each body's exact part revision from the last successful save or open. It shows the hub's submission measurements and findings, any recorded inspection and DFM findings, PMI and open questions, and the quote and its status. It also shows the recorded gate level of product revisions that use the part and any FieldCraft structural results recorded for it, marked simulated and advisory. A standalone FieldCraft DFM run does not record a result in the hub. Each section links to the matching Part or Product revision. No checks run in the tab, and missing results are shown as such. Changing workspace clears the panel.
 
+### Agent design context and dry-run preflight (D4.1)
+
+Staff agents working on a SolidCraft part over MCP (`lsh serve-mcp` / `POST /mcp`), REST (`POST /v1/tools/{name}`), or CLI (`lsh design ...`) can inspect the full part context and dry-run edits without committing revisions:
+
+- **`design.context`** (`lsh design context <part> [--revision <digest>]`): read-only staff tool returning the part's current revision, stored SolidCraft design JSON (when present), body names, recorded measurements, DFM findings, open questions, current quote, simulated FieldCraft results (marked `simulated: true`, `advisory: true`), and outstanding requests (unresolved handoffs and open product assumptions).
+- **`design.preflight`** (`lsh design preflight --source <file-or-dir> --base <digest>`): read-only staff tool taking `{source, base}` (plus optional `parameters`, `output`, `material`, `quantity`, `predictions`). It validates `base` against the part's current revision first and refuses stale bases cleanly before running the design worker. On a current base, it rebuilds the SolidCraft edit in memory, runs geometry inspection, DFM checks, and multi-tier NZD ex-GST / incl-GST price and lead-time estimation, writing zero events to the log.
+- **Preserving CAD feature history:** the gateway's `fix_dfm_blockers` MCP prompt and `initialize.instructions` instruct agents editing SolidCraft parts to read `design.context`, edit the SolidCraft design JSON directly, iterate with `design.preflight`, and commit via `design.submit` with `base_revisions` instead of uploading bare STEP files.
+- **Staff-only gating:** `design.context` and `design.preflight` remain staff-only (hidden from customer tool listings, customer calls, and public `/v1/openapi.json`) until D4.5 worker sandboxing lands.
+
 ## What stays out
 
 - **No network.** The web view loads only from the app bundle and blocks every other request. The release web build includes SolidCraft's optional anonymous usage statistics; with the network blocked nothing is sent. A build without the `usage-stats` feature is the cleaner answer and is a later choice.
@@ -70,7 +79,8 @@ SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interf
 | D2 | Bundle the pinned web build and CLI in the app; the Design tab with New, Open from a revision and Save to harness | `scripts/build_mac_app.sh`, `macos/App/DesignPage.swift`, `macos/Harness.swift` | Built |
 | D3 | The results panel beside the editor | `macos/App/` | Built |
 | D4.0 | Refuse design saves based on stale part revisions | `design.submit`, CLI and gateway, Design tab | Built |
-| Remaining D4 | Agents working on the same design: SolidCraft's agent chat or MCP with the hub's design tools | Plan to follow | Not started |
+| D4.1 | Read-only `design.context`, zero-commit `design.preflight`, and SolidCraft feature-history DFM-fix prompt/guidance (staff-only) | `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
+| Remaining D4 | Remaining collaborative Design tab and agent workflow steps (D4.2–D4.6) | Plan to follow | Not started |
 
 D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and dark, with `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
 
