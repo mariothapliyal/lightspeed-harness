@@ -302,6 +302,92 @@ fn declare_approver(hub: &Hub) {
 }
 
 #[test]
+fn context_does_not_inherit_overrides_through_a_proposal_with_the_same_source() {
+    let (_root, hub, _) = setup_hub();
+    declare_approver(&hub);
+    let part = PartId::parse("plate").unwrap();
+    let output = "plate_body";
+    let source = solidcraft_doc(output, [100.0, 60.0, 10.0]);
+    let overrides = json!({"wall": {"value": "20", "unit": "mm"}});
+    let submission = ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Submit(Box::new(SubmitInput {
+            source: SourceInput::Script {
+                files: BTreeMap::from([(
+                    "design.json".into(),
+                    FileBytes(serde_json::to_vec(&source).unwrap()),
+                )]),
+                entry: "design.json".into(),
+            },
+            parameters: serde_json::from_value(overrides.clone()).unwrap(),
+            outputs: BTreeMap::from([(output.into(), part.clone())]),
+            base_revisions: BTreeMap::from([(output.into(), None)]),
+            materials: BTreeMap::from([(output.into(), "6061-T6".into())]),
+            predictions: BTreeMap::new(),
+            claimed: BTreeMap::new(),
+        })),
+    ));
+    let base = body_revision(&submission, output);
+    let context = |revision| {
+        ok(design(
+            &hub,
+            "mario",
+            DesignCommand::Context {
+                part: part.clone(),
+                revision,
+            },
+        ))
+        .metadata
+    };
+    let base_context = context(Some(base.clone()));
+    assert_eq!(base_context["design_source"]["parameters"], overrides);
+    let proposal = digest(
+        &ok(design(
+            &hub,
+            "agent",
+            design_proposal(&base, 100.0, BTreeMap::new()),
+        )),
+        "proposal",
+    );
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: proposal.clone(),
+        },
+    ));
+
+    let adopted = context(None);
+    assert_eq!(adopted["revision"], proposal.as_str());
+    assert_eq!(
+        adopted["design_source"]["tree"],
+        base_context["design_source"]["tree"]
+    );
+    assert_eq!(adopted["design_source"]["parameters"], Value::Null);
+    assert_eq!(adopted["design_json"], source);
+
+    let staff = actor("mario");
+    let revision = hub.state(&staff.tenant).unwrap().revisions[&proposal].clone();
+    ok(hub.execute(
+        &staff,
+        Command::CreateRevision {
+            part: revision.part,
+            parent: Some(proposal),
+            artifacts: revision.artifacts,
+            material: revision.material,
+            quantity: Some(2),
+            units: revision.units,
+        },
+    ));
+    assert_eq!(context(None)["design_source"]["parameters"], Value::Null);
+    assert_eq!(
+        context(Some(base))["design_source"]["parameters"],
+        overrides
+    );
+}
+
+#[test]
 fn follow_up_proposal_uses_current_sibling_inputs_after_adopting_a_new_source_tree() {
     let (_root, hub, _) = setup_hub();
     declare_approver(&hub);

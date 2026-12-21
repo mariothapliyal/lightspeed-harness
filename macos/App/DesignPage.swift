@@ -147,7 +147,7 @@ private struct DesignWorkspace: View {
                                    preview: preview, adopt: adopt, decline: { proposal in
                                        declineReason = ""
                                        declining = proposal
-                                   })
+                                   }, agentPins: requestPins, sendPrompt: sendPrompt)
                     .frame(width: 328)
             }
         }
@@ -165,29 +165,49 @@ private struct DesignWorkspace: View {
 
     private func startRequest() {
         run { session in
-            try await editor.refreshDocument()
-            guard let document = editor.active?.activeID, let first = requestPins.first,
-                  let record = editor.record(for: document), editor.session == session else { return }
-            let pins = requestPins
-            var pin = first
-            var target: DesignTarget?
-            if let before = try? await editor.request("document.revision"),
-               before["document_id"]?.string == document, before["revision"]?.int == record.editorRevision,
-               let selection = try? await editor.request("engine.execute", ["command": "selection.get"]),
-               let picked = selection["items"]?.array?.lazy.compactMap({ SolidCraftTarget($0) }).first,
-               let after = try? await editor.request("document.revision"), after == before {
-                if let body = picked.body {
-                    if let matched = pins.first(where: { DesignOutput.name(for: $0.body) == DesignOutput.name(for: body) }) {
-                        pin = matched
-                        target = picked.target
-                    }
-                } else {
-                    target = picked.target
-                }
-            }
-            guard editor.session == session else { return }
-            requestDraft = .init(pins: pins, preferred: pin.id, target: target)
+            requestDraft = try await captureRequest(session: session)
         }
+    }
+
+    private func sendPrompt(_ draft: DesignAgentDraft, _ runner: DesignAgentRunner?) {
+        run { session in
+            guard let captured = try await captureRequest(session: session, includeTarget: draft.includeTarget),
+                  let pin = captured.pins.first(where: { $0.id == (draft.revision.isEmpty ? captured.preferred : draft.revision) }) else {
+                throw HarnessError.message("The active design changed. Open or save the design and choose its revision again.")
+            }
+            let target = pin.id == captured.preferred ? captured.target : nil
+            store.submitDesignAgent(.init(part: pin.part, revision: pin.id, goal: draft.goalText, target: target),
+                                    worker: try bundledWorker(), runner: runner)
+        }
+    }
+
+    private func captureRequest(session: UUID, includeTarget: Bool = true) async throws -> DesignRequestDraft? {
+        try await editor.refreshDocument()
+        let pins = requestPins
+        guard let document = editor.active?.activeID, let first = pins.first,
+              let record = editor.record(for: document), editor.session == session else { return nil }
+        var pin = first
+        var target: DesignTarget?
+        if let before = try? await editor.request("document.revision"),
+           before["document_id"]?.string == document, before["revision"]?.int == record.editorRevision,
+           let selection = try? await editor.request("engine.execute", ["command": "selection.get"]),
+           let picked = selection["items"]?.array?.lazy.compactMap({ SolidCraftTarget($0) }).first,
+           let after = try? await editor.request("document.revision"), after == before {
+            if let body = picked.body {
+                if let matched = pins.first(where: { DesignOutput.name(for: $0.body) == DesignOutput.name(for: body) }) {
+                    pin = matched
+                    if includeTarget { target = picked.target }
+                }
+            } else if includeTarget {
+                target = picked.target
+            }
+        }
+        guard editor.session == session else { return nil }
+        let after = try await editor.request("document.revision")
+        guard editor.session == session, after["document_id"]?.string == document,
+              editor.record(for: document)?.editorRevision == record.editorRevision else { return nil }
+        if after["revision"]?.int != record.editorRevision { target = nil }
+        return .init(pins: pins, preferred: pin.id, target: target)
     }
 
     private func chooseModel() {
@@ -370,7 +390,7 @@ private struct DesignWorkspace: View {
     }
 }
 
-private struct DesignRequestDraft: Identifiable {
+struct DesignRequestDraft: Identifiable {
     struct Pin: Identifiable {
         let id: String
         let part: String

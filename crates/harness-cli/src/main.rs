@@ -260,6 +260,13 @@ enum Action {
         /// Serve as Lightspeed staff, which adds the product development tools.
         #[arg(long)]
         staff: bool,
+        /// Restrict staff MCP to the Design tools for this part, revision and request.
+        #[arg(long, requires_all = ["staff", "design_revision", "design_request"])]
+        design_part: Option<String>,
+        #[arg(long, requires = "design_part")]
+        design_revision: Option<String>,
+        #[arg(long, requires = "design_part")]
+        design_request: Option<String>,
     },
     /// Serve tools and MCP Streamable HTTP over HTTP; keep it on loopback or behind a TLS proxy.
     ServeHttp {
@@ -2693,7 +2700,13 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         )
         .map(Some);
     }
-    if let Action::ServeMcp { staff } = cli.action {
+    if let Action::ServeMcp {
+        staff,
+        ref design_part,
+        ref design_revision,
+        ref design_request,
+    } = cli.action
+    {
         if hub.shop() == Some(&tenant) {
             return Err(Error::invalid(
                 "tenant",
@@ -2708,7 +2721,24 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         } else {
             Identity::new(tenant, actor)
         };
-        mcp::serve(&hub, &identity, io::stdin().lock(), io::stdout().lock())?;
+        if let (Some(part), Some(revision), Some(request)) =
+            (design_part, design_revision, design_request)
+        {
+            let scope = mcp::DesignScope {
+                part: PartId::parse(part)?,
+                revision: Digest::parse(revision)?,
+                request: Digest::parse(request)?,
+            };
+            mcp::serve_design(
+                &hub,
+                &identity,
+                &scope,
+                io::stdin().lock(),
+                io::stdout().lock(),
+            )?;
+        } else {
+            mcp::serve(&hub, &identity, io::stdin().lock(), io::stdout().lock())?;
+        }
         return Ok(None);
     }
     let context = Context {
