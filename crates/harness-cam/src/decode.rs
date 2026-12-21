@@ -43,6 +43,13 @@ pub enum DecodeError {
     },
     #[error("line {line}: {reason}")]
     TurnedFrame { line: usize, reason: String },
+    #[error(
+        "line {line}: {word} comes before a retract to the safe machine Z (G53 G00 Z): the tool \
+         would stop, change or end wherever it stands"
+    )]
+    MissingRetract { line: usize, word: &'static str },
+    #[error("line {line}: {reason}")]
+    Retract { line: usize, reason: String },
     #[error("G-code program ended without M30 or M02")]
     MissingProgramEnd,
     #[error("decoded G-code contains zero motion moves")]
@@ -68,6 +75,13 @@ pub struct DecodedMove {
     pub start_joints: JointPose,
     pub end_joints: JointPose,
     pub duration_s: f64,
+    /// A `G53 G00 Z` retract to the safe machine Z: only the Z axis moves.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub machine_retract: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl DecodedMove {
@@ -340,6 +354,12 @@ fn decode_iso_rs274(
     let mut spindle = SpindleState::Stopped;
     let mut active_feed_mm_min: Option<f64> = None;
     let mut program_ended = false;
+    // Whether the last motion was the retract to the safe machine Z, which
+    // a spindle stop, a tool length cancel, a tool change and the end need.
+    let mut retracted = false;
+    let safe_z = compiled.safe_retract_machine_z_mm();
+    let safe_z_tol = 0.5 * 10_f64.powi(-i32::from(dialect.linear_decimals)) + 1e-9;
+    let z_index = compiled.safe_retract_z_index();
 
     let mut current_tip_and_joints: Option<(Vec3, JointPose)> = None;
     let mut segments: Vec<DecodedToolSegment> = Vec::new();
@@ -421,6 +441,7 @@ fn decode_iso_rs274(
         let mut block_tool_change = false;
         let mut block_spindle_cmd: Option<bool> = None; // Some(true)=M03, Some(false)=M05
         let mut block_end_cmd = false;
+        let mut block_machine_coords = false; // G53, this block only
 
         let mut x_val: Option<f64> = None;
         let mut y_val: Option<f64> = None;
@@ -494,6 +515,15 @@ fn decode_iso_rs274(
                                             .into(),
                                 });
                             }
+                        }
+                        53 => {
+                            if block_machine_coords {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "G53 twice on one block".into(),
+                                });
+                            }
+                            block_machine_coords = true;
                         }
                         80 => canned_cycle_off = true,
                         90 => {
@@ -665,6 +695,30 @@ fn decode_iso_rs274(
             }
         }
 
+        // A spindle stop, a tool length cancel, a tool change and the program
+        // end each need the retract to the safe machine Z just before them.
+        let needs_retract = if block_tool_change {
+            Some("M06")
+        } else if block_end_cmd {
+            Some("the program end")
+        } else if block_spindle_cmd == Some(false) {
+            Some("M05")
+        } else if block_tlc_group == Some(false)
+            && matches!(tool_length_comp, ToolLengthComp::Active { .. })
+        {
+            Some("G49")
+        } else {
+            None
+        };
+        if let (Some(word), false) = (needs_retract, retracted) {
+            return Err(DecodeError::MissingRetract {
+                line: line_no,
+                word,
+            });
+        }
+
+        let block_sets_wcs = block_wcs_group.is_some();
+
         // Apply modal updates in standard RS-274 execution order.
         if let Some(d) = block_distance_group {
             distance_mode = Some(d);
@@ -759,7 +813,110 @@ fn decode_iso_rs274(
             }
         }
 
-        if has_coords {
+        if block_machine_coords {
+            // Only the retract is read: G53 G00 Z at the declared safe
+            // machine Z, alone on its block. G53 holds for this block only.
+            let refuse = |reason: &str| DecodeError::Retract {
+                line: line_no,
+                reason: reason.to_owned(),
+            };
+            if block_motion_group != Some(MotionMode::Rapid) {
+                return Err(refuse("G53 is read only with G00 on the same block"));
+            }
+            if x_val.is_some()
+                || y_val.is_some()
+                || rot_vals.iter().any(Option::is_some)
+                || block_tool_change
+                || block_end_cmd
+                || block_spindle_cmd.is_some()
+                || block_tlc_group.is_some()
+                || block_t_word.is_some()
+                || block_s_word.is_some()
+                || block_f_word.is_some()
+                || block_sets_wcs
+            {
+                return Err(refuse(
+                    "G53 G00 is read only as the retract, with a Z word and nothing else",
+                ));
+            }
+            let Some(z) = z_val else {
+                return Err(refuse("G53 G00 without a Z word"));
+            };
+            if !metric_units || distance_mode != Some(DistanceMode::Absolute) {
+                return Err(refuse("G53 needs G21 and G90 in force"));
+            }
+            if (z - safe_z).abs() > safe_z_tol {
+                return Err(DecodeError::Retract {
+                    line: line_no,
+                    reason: format!(
+                        "G53 G00 Z{z} is not the declared safe machine Z {safe_z}, the only \
+                         machine position this program may command"
+                    ),
+                });
+            }
+            if let (Some((prev_tip, prev_joints)), Some(tool_no)) =
+                (&current_tip_and_joints, active_tool)
+            {
+                let tool = compiled
+                    .tool_by_number(tool_no)
+                    .ok_or(DecodeError::UnknownTool {
+                        line: line_no,
+                        tool_number: tool_no,
+                    })?;
+                let mut end = prev_joints.clone();
+                end.linear_mm[z_index] = z;
+                let kinematics = |source: MotionSolveError| DecodeError::Kinematics {
+                    line: line_no,
+                    source,
+                };
+                let end_tip = compiled
+                    .machine()
+                    .forward(&end, &tool.assembly, &manifest.work_offset)
+                    .map_err(|source| kinematics(MotionSolveError::Kinematics(source)))?
+                    .tip_mm;
+                if joints_differ(prev_joints, &end) {
+                    let duration_s = compute_move_duration_s(
+                        compiled.machine(),
+                        &tool.assembly,
+                        &manifest.work_offset,
+                        prev_joints,
+                        &end,
+                        MotionMode::Rapid,
+                        None,
+                    )
+                    .map_err(kinematics)?;
+                    let spindle_rpm = match spindle {
+                        SpindleState::Cw { rpm } => rpm,
+                        SpindleState::Stopped => 0.0,
+                    };
+                    let seg = segments.last_mut().ok_or_else(|| DecodeError::ModalState {
+                        line: line_no,
+                        reason: "internal decoder error: missing active tool segment".into(),
+                    })?;
+                    seg.moves.push(DecodedMove {
+                        global_index: global_move_index,
+                        source_line: line_no,
+                        tool_number: tool_no,
+                        spindle_rpm,
+                        is_rapid: true,
+                        feed_mm_min: None,
+                        start_part_tip_mm: *prev_tip,
+                        end_part_tip_mm: end_tip,
+                        start_joints: prev_joints.clone(),
+                        end_joints: end.clone(),
+                        duration_s,
+                        machine_retract: true,
+                    });
+                    global_move_index += 1;
+                }
+                current_tip_and_joints = Some((end_tip, end));
+            }
+            // From an unknown position (the program start, or straight after a
+            // tool change) the retract is read but makes no move: where it
+            // starts is not known.
+            retracted = true;
+        } else if has_coords {
+            retracted = false;
             if block_end_cmd {
                 return Err(DecodeError::ModalState {
                     line: line_no,
@@ -988,6 +1145,7 @@ fn decode_iso_rs274(
                             start_joints: prev_joints.clone(),
                             end_joints: solved.joints.clone(),
                             duration_s,
+                            machine_retract: false,
                         });
                         global_move_index += 1;
                     }
@@ -1085,6 +1243,12 @@ pub fn compare_decoded_to_plan(
             mismatches.push(format!(
                 "move {idx} ({op_id}): planned T{p_tool} vs decoded T{} (line {})",
                 d_mv.tool_number, d_mv.source_line
+            ));
+        }
+        if p_mv.machine_retract != d_mv.machine_retract {
+            mismatches.push(format!(
+                "move {idx} ({op_id}): planned machine retract {} vs decoded {} (line {})",
+                p_mv.machine_retract, d_mv.machine_retract, d_mv.source_line
             ));
         }
         let expect_rapid = p_mv.kind == PlannedMoveKind::RapidTraverse;

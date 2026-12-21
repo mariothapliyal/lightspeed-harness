@@ -82,6 +82,16 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         10,
         "73f61bf7e8eb8670bafa773fbc7cc7faeb2f536b6e9cca2231232b148ea2c7f8",
     ),
+    // The dialect declares a safe retract machine Z, with no default. The
+    // plan ends each operation before a tool change or the program end with
+    // a retract to it, the post writes it as G53 G00 Z, the reader refuses a
+    // spindle stop, a tool length cancel, a tool change or the end without
+    // it, and the stock and collision checks follow it. Jobs whose dialect
+    // has no safe retract height are refused at compile.
+    (
+        11,
+        "8753ab9a06e9a2205971ddb12f52e22a0e2da6fc3f9db87de431467c6ca8f3f1",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].

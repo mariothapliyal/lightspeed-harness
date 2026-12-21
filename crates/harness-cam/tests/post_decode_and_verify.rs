@@ -232,8 +232,9 @@ fn independent_decoder_rejects_unsafe_modal_states_and_catches_coordinate_tamper
     let stage5 = verify_plan(&compiled, &plan).unwrap();
     let posted = post_program(&compiled, &plan).unwrap();
 
-    // 1. G01 cut while spindle is stopped (M05 inserted before G01)
-    let stopped_spindle = posted.text.replacen("G01 ", "M05\nG01 ", 1);
+    // 1. G01 cut while spindle is stopped (M05 for M03 at the tool change,
+    // where the spindle is still retracted, so M05 itself is allowed)
+    let stopped_spindle = posted.text.replacen("M03", "M05", 1);
     assert!(matches!(
         decode_program(&compiled, &stopped_spindle),
         Err(DecodeError::ModalState { reason, .. }) if reason.contains("spindle stopped")
@@ -364,6 +365,7 @@ fn round_bar_stock_contour_boss_and_incremental_g91_concatenated_gcode_decode_an
 %\n\
 N10 G90G21G17G94G40G49G80\n\
 N20 G54\n\
+N25 G53G00Z118.0000\n\
 N30 T1\n\
 N40 M06\n\
 N50 G43H1\n\
@@ -372,12 +374,13 @@ N70 G00X0.0000Y0.0000Z35.0000\n\
 N80 G91G00Z-15.0000\n\
 N90 G01X10.0000Y5.0000F600.0\n\
 N100 G90G00X0.0000Y0.0000Z35.0000\n\
+N105 G53G00Z118.0000\n\
 N110 M05\n\
 N120 G49\n\
 N130 M30\n\
 %\n";
     let decoded = decode_program(&artifacts.compiled, hand_iso).unwrap();
-    assert_eq!(decoded.total_moves, 3);
+    assert_eq!(decoded.total_moves, 4);
     assert_eq!(
         decoded.segments[0].moves[0].end_part_tip_mm,
         Vec3(0.0, 0.0, 20.0)
@@ -390,6 +393,12 @@ N130 M30\n\
         decoded.segments[0].moves[2].end_part_tip_mm,
         Vec3(0.0, 0.0, 35.0)
     );
+    // The retract: machine Z 118 puts the tip of a 50 mm tool under a gauge
+    // line at machine Z 90 at part Z 90 - 50 + 118 = 158.
+    let retract = &decoded.segments[0].moves[3];
+    assert!(retract.machine_retract && retract.is_rapid);
+    assert_eq!(retract.end_part_tip_mm, Vec3(0.0, 0.0, 158.0));
+    assert_eq!(retract.end_joints.linear_mm[2], 118.0);
 }
 
 #[test]
@@ -521,4 +530,185 @@ fn a_rotary_away_from_zero_is_refused_by_the_post_and_by_the_independent_reader(
         }
         other => panic!("expected a turned-frame refusal, got {other:?}"),
     }
+}
+
+/// The sample face job, then two bores with a second tool.
+fn two_tool_manifest() -> harness_cam::JobManifest {
+    let mut manifest = sample_facing_manifest();
+    manifest.tools.push(flat_endmill("tool-em6-3f", 2, 6.0));
+    manifest.target.inner = [Vec3(0.0, 0.0, 0.0), Vec3(40.0, 30.0, 5.8)];
+    let mut drill = manifest.operations[0].clone();
+    drill.id = "op2-drill-bores".into();
+    drill.tool_record_id = "tool-em6-3f".into();
+    drill.cutting.spindle_rpm = 8000.0;
+    drill.cutting.feed_mm_min = 600.0;
+    drill.cutting.plunge_feed_mm_min = 180.0;
+    drill.heights.top_z_mm = 10.0;
+    drill.heights.retract_z_mm = 12.5;
+    drill.strategy = Strategy3Axis::Drill {
+        holes_xy_mm: vec![[12.0, 15.0], [28.0, 15.0]],
+        bottom_z_mm: 6.0,
+        peck_depth_mm: Some(2.0),
+        retract: DrillRetract::Rapid,
+    };
+    manifest.operations.push(drill);
+    manifest
+}
+
+/// The program's lines that are not comments, trimmed.
+fn blocks(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('('))
+        .collect()
+}
+
+#[test]
+fn the_spindle_retracts_to_the_safe_machine_z_before_every_stop_change_and_end() {
+    let artifacts = execute_cam_stages(&two_tool_manifest()).unwrap();
+    assert!(
+        artifacts.decode_agreement.matched,
+        "{:?}",
+        artifacts.decode_agreement
+    );
+    assert!(
+        artifacts.stage8.agreed_with_stage5,
+        "{:?}",
+        artifacts.stage8
+    );
+    let lines = blocks(&artifacts.posted.text);
+    let retract = "G53 G00 Z118.0000";
+
+    // At the start, before the first tool change, from wherever the spindle is.
+    let first_change = lines.iter().position(|l| *l == "T1 M06").unwrap();
+    assert_eq!(lines[first_change - 1], retract);
+    // Before the change to tool 2: retract, stop, cancel, change.
+    let second_change = lines.iter().position(|l| *l == "T2 M06").unwrap();
+    assert_eq!(
+        lines[second_change - 3..second_change],
+        [retract, "M05", "G49"]
+    );
+    // Before the end, the same.
+    let end = lines.iter().position(|l| *l == "M30").unwrap();
+    assert_eq!(lines[end - 3..end], [retract, "M05", "G49"]);
+    assert_eq!(lines.iter().filter(|l| **l == retract).count(), 3);
+
+    // The plan holds the two retracts with a known start, each the last move
+    // of the last operation of its tool: machine Z alone goes from home to 118.
+    for op in &artifacts.plan.operations {
+        let last = op.moves.last().unwrap();
+        assert!(last.machine_retract, "{}", op.operation_id);
+        assert_eq!(last.end_joints.linear_mm[2], 118.0);
+        assert_eq!(last.end_joints.linear_mm[0], last.start_joints.linear_mm[0]);
+        assert_eq!(last.end_joints.linear_mm[1], last.start_joints.linear_mm[1]);
+        assert!(last.end_joints.linear_mm[2] > last.start_joints.linear_mm[2]);
+        assert_eq!(
+            op.moves.iter().filter(|m| m.machine_retract).count(),
+            1,
+            "{}",
+            op.operation_id
+        );
+    }
+    // The reader reads them back as retracts, at the same places.
+    let decoded: Vec<_> = artifacts
+        .decoded
+        .segments
+        .iter()
+        .map(|s| s.moves.last().unwrap().machine_retract)
+        .collect();
+    assert_eq!(decoded, [true, true]);
+}
+
+#[test]
+fn the_reader_refuses_a_stop_change_or_end_without_the_retract_and_any_other_machine_move() {
+    let manifest = two_tool_manifest();
+    let artifacts = execute_cam_stages(&manifest).unwrap();
+    let text = &artifacts.posted.text;
+    let compiled = &artifacts.compiled;
+    let lines: Vec<&str> = text.lines().collect();
+    let retract = "G53 G00 Z118.0000";
+    let positions: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| **l == retract)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(positions.len(), 3);
+
+    // Each retract taken out on its own: the next word is refused.
+    for (at, word) in positions.iter().zip(["M06", "M05", "M05"]) {
+        let mut cut = lines.clone();
+        cut.remove(*at);
+        let tampered = cut.join("\n") + "\n";
+        match decode_program(compiled, &tampered) {
+            Err(DecodeError::MissingRetract { word: found, .. }) => assert_eq!(found, word),
+            other => panic!("expected a missing retract before {word}, got {other:?}"),
+        }
+    }
+    // A G49 that cancels compensation needs it too.
+    let cancel_first = text.replacen(
+        &format!("{retract}\n(OP: op2-drill-bores)\nM05\nG49\n"),
+        &format!("G49\n{retract}\n(OP: op2-drill-bores)\nM05\n"),
+        1,
+    );
+    assert_ne!(&cancel_first, text);
+    assert!(matches!(
+        decode_program(compiled, &cancel_first),
+        Err(DecodeError::MissingRetract { word: "G49", .. })
+    ));
+    // A machine move to anywhere but the declared height, or with any other
+    // axis, is not read.
+    for (from, to, says) in [
+        (
+            retract,
+            "G53 G00 Z100.0000",
+            "not the declared safe machine Z",
+        ),
+        (
+            retract,
+            "G53 G00 X0.0000 Z118.0000",
+            "with a Z word and nothing else",
+        ),
+        (retract, "G53 G01 Z118.0000 F500.0", "only with G00"),
+    ] {
+        match decode_program(compiled, &text.replacen(from, to, 1)) {
+            Err(DecodeError::Retract { reason, .. }) => assert!(reason.contains(says), "{reason}"),
+            other => panic!("expected {to:?} refused, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn stock_and_collision_checks_follow_the_retract_up_to_the_safe_machine_z() {
+    // A bar across the machine above the work, part Z 130 to 140 over home:
+    // clear of the tool at home (its nose reaches part Z 105) and of every
+    // cut, but in the way of the retract to machine Z 118 (tip at part Z 158).
+    let mut manifest = sample_facing_manifest();
+    manifest.fixtures.push(FixtureDeclaration {
+        record_id: "overhead-bar".into(),
+        frame: DeclaredBodyFrame::Part,
+        min_mm: Vec3(-30.0, -30.0, 130.0),
+        max_mm: Vec3(30.0, 30.0, 140.0),
+        allow_stock_contact: false,
+    });
+    let artifacts = execute_cam_stages(&manifest).unwrap();
+    let retract_index = artifacts.plan.operations[0].moves.len() - 1;
+    assert!(artifacts.plan.operations[0].moves[retract_index].machine_retract);
+    for (stage, findings) in [
+        ("stage 5", &artifacts.stage5.findings),
+        ("stage 8", &artifacts.stage8.findings),
+    ] {
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.code == FindingCode::FixtureCollision
+                    && f.move_index == Some(retract_index)),
+            "{stage}: {findings:?}"
+        );
+    }
+    assert!(
+        artifacts.stage8.agreed_with_stage5,
+        "{:?}",
+        artifacts.stage8
+    );
 }

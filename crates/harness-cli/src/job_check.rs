@@ -80,7 +80,8 @@ fn place(error: &CompileError) -> ProblemPlace {
         | CompileError::AllowedContact(..)
         | CompileError::RotaryWorkpieceCount { .. }
         | CompileError::MissingRotaryWorkpiece { .. }
-        | CompileError::ToolsWithoutLengthCompensation { .. } => ProblemPlace::Setup,
+        | CompileError::ToolsWithoutLengthCompensation { .. }
+        | CompileError::SafeRetract(_) => ProblemPlace::Setup,
         CompileError::Dialect(_)
         | CompileError::WorkOffset(_)
         | CompileError::RotatedWorkOffset { .. } => ProblemPlace::WorkOffset,
@@ -128,6 +129,9 @@ fn plan_place(error: &PlanError) -> ProblemPlace {
             id: op_id.clone(),
             field: None,
         },
+        // The home position is the job's, and the safe height the setup's:
+        // the job's own value is the one to look at first.
+        PlanError::RetractNotAboveHome { .. } => ProblemPlace::Home,
         PlanError::Canonical(_) => ProblemPlace::Job,
     }
 }
@@ -216,6 +220,23 @@ mod tests {
             Some("holes")
         );
         assert_eq!(operation_field("something else"), None);
+    }
+
+    #[test]
+    fn a_safe_retract_refusal_is_placed_on_the_setup_and_one_below_home_on_home() {
+        assert_eq!(
+            place(&CompileError::SafeRetract("no height".into())),
+            ProblemPlace::Setup
+        );
+        assert_eq!(
+            plan_place(&PlanError::RetractNotAboveHome {
+                op_id: "op1".into(),
+                tool_number: 1,
+                home_machine_z_mm: -5.0,
+                safe_machine_z_mm: -10.0,
+            }),
+            ProblemPlace::Home
+        );
     }
 
     #[test]

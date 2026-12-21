@@ -180,11 +180,20 @@ fn all_four_three_axis_strategies_separate_rapids_and_compute_cutting_physics() 
 
     // Every rapid traverse in every strategy must either stay purely in an XY safe plane
     // (Z >= clearance_z_mm, delta_z == 0) or move purely along Z (delta_x == 0, delta_y == 0).
-    for (op_plan, op_decl) in planned.operations.iter().zip(&manifest.operations) {
+    // Every operation returns home; only the last, before the program end,
+    // then retracts to the safe machine Z, since all four share one tool.
+    for (at, (op_plan, op_decl)) in planned
+        .operations
+        .iter()
+        .zip(&manifest.operations)
+        .enumerate()
+    {
         let first = op_plan.moves.first().unwrap();
-        let last = op_plan.moves.last().unwrap();
+        let last = op_plan.moves.iter().rfind(|m| !m.machine_retract).unwrap();
         assert_eq!(first.start_part_tip_mm, manifest.home_position_part_mm);
         assert_eq!(last.end_part_tip_mm, manifest.home_position_part_mm);
+        let retracts = op_plan.moves.iter().filter(|m| m.machine_retract).count();
+        assert_eq!(retracts, usize::from(at == 3), "{}", op_plan.operation_id);
 
         for mv in &op_plan.moves {
             if mv.kind == PlannedMoveKind::RapidTraverse {
@@ -541,4 +550,59 @@ fn pocket_rings_above_the_stepover_cap_would_leave_pins_and_are_refused() {
         }
         other => panic!("expected a refusal for the undersize cutter, got {other:?}"),
     }
+}
+
+#[test]
+fn compile_and_plan_refuse_a_safe_retract_height_that_cannot_lift_the_tool() {
+    let refusal = |manifest: &JobManifest| match manifest.compile() {
+        Err(CompileError::SafeRetract(reason)) => reason,
+        other => panic!("expected a safe retract refusal, got {other:?}"),
+    };
+
+    // A manifest written before the field reads, so its job can be shown,
+    // and compile refuses it: there is no default height.
+    let mut value = serde_json::to_value(sample_facing_manifest()).unwrap();
+    value["dialect"]
+        .as_object_mut()
+        .unwrap()
+        .remove("safe_retract_machine_z_mm");
+    let old: JobManifest = serde_json::from_value(value).unwrap();
+    assert!(refusal(&old).contains("declares no safe_retract_machine_z_mm"));
+
+    // Outside the Z travel inside its margin (-118 to 118), or finer than
+    // the program's four decimals.
+    let mut high = sample_facing_manifest();
+    high.dialect.safe_retract_machine_z_mm = Some(119.0);
+    assert!(refusal(&high).contains("-118 to 118 mm"));
+    let mut fine = sample_facing_manifest();
+    fine.dialect.safe_retract_machine_z_mm = Some(117.00001);
+    assert!(refusal(&fine).contains("more than the 4 linear decimals"));
+
+    // A Z axis that moves the tool down, or no Z axis at all, cannot be
+    // lifted with G53 Z.
+    let mut down = sample_facing_manifest();
+    down.machine_profile.linear[2].direction = Vec3(0.0, 0.0, -1.0);
+    assert!(refusal(&down).contains("not +Z (0, 0, 1)"));
+    let mut unnamed = sample_facing_manifest();
+    unnamed.machine_profile.linear[2].name = "W".into();
+    assert!(refusal(&unnamed).contains("no linear axis named Z"));
+
+    // At home the 50 mm tool puts machine Z at 35 + 50 - 90 = -5. A safe
+    // height at or below it would not lift the tool, so planning refuses.
+    for safe in [-5.0, -10.0] {
+        let mut low = sample_facing_manifest();
+        low.dialect.safe_retract_machine_z_mm = Some(safe);
+        let compiled = low.compile().unwrap();
+        match plan_job(&compiled) {
+            Err(error @ harness_cam::PlanError::RetractNotAboveHome { .. }) => {
+                let text = error.to_string();
+                assert!(text.contains("machine Z at -5 mm"), "{text}");
+                assert!(text.contains(&format!("machine Z {safe} mm")), "{text}");
+            }
+            other => panic!("expected a retract below home refusal, got {other:?}"),
+        }
+    }
+    let mut lifted = sample_facing_manifest();
+    lifted.dialect.safe_retract_machine_z_mm = Some(-4.0);
+    assert!(plan_job(&lifted.compile().unwrap()).is_ok());
 }

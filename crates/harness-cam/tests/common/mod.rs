@@ -151,6 +151,8 @@ pub fn sample_facing_manifest() -> JobManifest {
             feed_decimals: 1,
             spindle_decimals: 0,
             use_tool_length_comp: true,
+            // The top of the Z travel inside its 2 mm margin.
+            safe_retract_machine_z_mm: Some(118.0),
         },
         work_offset: WorkOffset::identity(),
         stock: StockDeclaration {

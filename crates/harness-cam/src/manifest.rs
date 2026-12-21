@@ -12,8 +12,8 @@ use harness_cutting::{CuttingError, MaterialToolSection};
 use harness_kinematics::{
     stock::{CylinderExtent, Stock, StockError, TargetRefinement},
     verify::BodyFrame,
-    Cutter, Machine, MachineProfile, ProfileError, ToolAssembly, ToolError, ToolSegment,
-    ToolSettings, Vec3, WorkOffset, WorkOffsetError, Workpiece,
+    Cutter, LinearAxis, Machine, MachineProfile, ProfileError, Side, ToolAssembly, ToolError,
+    ToolSegment, ToolSettings, Travel, Vec3, WorkOffset, WorkOffsetError, Workpiece,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -40,7 +40,7 @@ pub enum DialectFamily {
 }
 
 /// Controller and postprocessor declaration. No dialect behavior is assumed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerDialect {
     pub dialect_id: String,
@@ -53,6 +53,14 @@ pub struct ControllerDialect {
     pub feed_decimals: u8,
     pub spindle_decimals: u8,
     pub use_tool_length_comp: bool,
+    /// The machine position of the Z axis, as the controller reads it and as
+    /// the machine profile's travel is given, that the post retracts the
+    /// spindle to with `G53 G00 Z` before a spindle stop, a tool length
+    /// cancel, a tool change and the program end. It has no default: a
+    /// manifest without it parses, so its job can be read, and compile
+    /// refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_retract_machine_z_mm: Option<f64>,
 }
 
 /// Declared spindle capability envelope for the machine profile.
@@ -382,6 +390,8 @@ pub enum CompileError {
     SpindleLimits(&'static str),
     #[error("invalid controller dialect: {0}")]
     Dialect(&'static str),
+    #[error("invalid safe retract height: {0}")]
+    SafeRetract(String),
     #[error("invalid tool {record_id:?}: {reason}")]
     Tool { record_id: String, reason: String },
     #[error("duplicate tool record_id or tool_number: {0}")]
@@ -432,6 +442,8 @@ pub enum CompileError {
 #[derive(Debug, Clone)]
 pub struct CompiledManifest {
     manifest: JobManifest,
+    safe_retract_z_index: usize,
+    safe_retract_machine_z_mm: f64,
     canonical_bytes: Vec<u8>,
     manifest_digest: Digest,
     machine_profile_digest: Digest,
@@ -497,6 +509,71 @@ pub const POCKET_RING_STEPOVER_FRACTION: f64 = 0.85;
 /// Rounding room above the stepover cap: a nanometre, far inside the gap
 /// between 0.85 and 0.8536 of any real cutter's diameter.
 const POCKET_RING_STEPOVER_SLACK_MM: f64 = 1e-6;
+
+/// The direction the tool moves relative to the work when a linear axis
+/// moves positive: its own direction on the head, the reverse on the table.
+pub(crate) fn tool_relative_direction(axis: &LinearAxis) -> Vec3 {
+    match axis.side {
+        Side::Head => axis.direction,
+        Side::Table => axis.direction * -1.0,
+    }
+}
+
+/// A travel inset by its margin: the positions a program may command.
+pub(crate) fn effective_travel(travel: Travel) -> (f64, f64) {
+    (travel.min + travel.margin, travel.max - travel.margin)
+}
+
+/// The place of the linear axis named `Z` in the profile and the dialect's
+/// safe retract height, after checking that
+/// the dialect's safe retract height is one the post can write and the
+/// reader can read: declared, finite, exact at the linear decimals, and a
+/// position the Z axis may reach, where Z moves the tool along +Z, away from
+/// the work, so `G53 G00 Z` raises the tool and moves nothing else.
+pub(crate) fn check_safe_retract(
+    profile: &MachineProfile,
+    dialect: &ControllerDialect,
+) -> Result<(usize, f64), CompileError> {
+    let refuse = |reason: String| Err(CompileError::SafeRetract(reason));
+    let Some(z_mm) = dialect.safe_retract_machine_z_mm else {
+        return refuse(
+            "the controller dialect declares no safe_retract_machine_z_mm. The post retracts the \
+             spindle with G53 G00 Z to this machine Z position before a spindle stop, a tool \
+             length cancel, a tool change and the program end, and there is no default for it"
+                .into(),
+        );
+    };
+    let Some(index) = profile.linear.iter().position(|axis| axis.name == "Z") else {
+        return refuse("the machine profile has no linear axis named Z for G53 Z to move".into());
+    };
+    let axis = &profile.linear[index];
+    let up = tool_relative_direction(axis);
+    if (up.0.abs() > 1e-9) || (up.1.abs() > 1e-9) || (up.2 - 1.0).abs() > 1e-9 {
+        return refuse(format!(
+            "linear axis Z moves the tool along {up:?} relative to the work, not +Z (0, 0, 1), so \
+             G53 G00 Z would not lift the tool straight up"
+        ));
+    }
+    if !z_mm.is_finite() {
+        return refuse("safe_retract_machine_z_mm must be finite".into());
+    }
+    let scale = 10_f64.powi(i32::from(dialect.linear_decimals));
+    if (z_mm * scale - (z_mm * scale).round()).abs() > 1e-6 {
+        return refuse(format!(
+            "safe_retract_machine_z_mm ({z_mm}) has more than the {} linear decimals the post \
+             writes",
+            dialect.linear_decimals
+        ));
+    }
+    let (low, high) = effective_travel(axis.travel_mm);
+    if z_mm < low || z_mm > high {
+        return refuse(format!(
+            "safe_retract_machine_z_mm ({z_mm}) is outside the Z travel inside its margin, {low} \
+             to {high} mm"
+        ));
+    }
+    Ok((index, z_mm))
+}
 
 /// How far a unit axis may lean from a machine axis and still be that axis:
 /// 1e-6 of a radian, a micrometre across a metre of part.
@@ -615,6 +692,8 @@ impl JobManifest {
                 "spindle_decimals must be between 0 and 2",
             ));
         }
+        let (safe_retract_z_index, safe_retract_machine_z_mm) =
+            check_safe_retract(&self.machine_profile, &self.dialect)?;
 
         // Stock and target validation (proves representability and containment without allocating cells)
         validate_verification_grids(&self.stock, &self.target)?;
@@ -891,6 +970,8 @@ impl JobManifest {
 
         Ok(CompiledManifest {
             manifest: self.clone(),
+            safe_retract_z_index,
+            safe_retract_machine_z_mm,
             canonical_bytes,
             manifest_digest,
             machine_profile_digest,
@@ -1312,6 +1393,17 @@ impl CompiledManifest {
 
     pub fn fixtures_digest(&self) -> &Digest {
         &self.fixtures_digest
+    }
+
+    /// The place of the linear axis named Z, the one `G53 G00 Z` moves.
+    pub fn safe_retract_z_index(&self) -> usize {
+        self.safe_retract_z_index
+    }
+
+    /// The dialect's safe retract height, a machine Z position, as compile
+    /// checked it.
+    pub fn safe_retract_machine_z_mm(&self) -> f64 {
+        self.safe_retract_machine_z_mm
     }
 
     pub fn machine(&self) -> &Machine {

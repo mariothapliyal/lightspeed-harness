@@ -147,7 +147,17 @@ pub struct SetupDialect {
     pub feed_decimals: u8,
     pub spindle_decimals: u8,
     pub use_tool_length_comp: bool,
+    /// The machine Z position, in the frame of the travel, that the post
+    /// retracts the spindle to with `G53 G00 Z` before a spindle stop, a tool
+    /// length cancel, a tool change and the program end. Every setup declared
+    /// now has it; one declared before it was asked for has none, still
+    /// replays, and its jobs are refused at compile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_retract_machine_z_mm: Option<Number>,
 }
+
+/// The safe retract height's key in the setup form.
+const SAFE_Z_KEY: &str = "safe_retract_z";
 
 /// A machine setup in full, as a job file carries it, apart from the work
 /// coordinate. The profile is kept as the JSON the digest is taken over, so
@@ -752,6 +762,7 @@ pub fn ranges(spec: &SetupSpec) -> Vec<SetupProblem> {
             ));
         }
     }
+    out.extend(safe_retract_range(spec));
     if let Some(note) = &spec.note {
         if note.trim().is_empty() || note.len() > MAX_STATEMENT_LEN {
             out.push(problem(
@@ -762,6 +773,41 @@ pub fn ranges(spec: &SetupSpec) -> Vec<SetupProblem> {
         }
     }
     out
+}
+
+/// The safe retract height on write: given, inside the Z travel less its
+/// margin, and written exactly at the linear decimals, as compile needs it.
+fn safe_retract_range(spec: &SetupSpec) -> Vec<SetupProblem> {
+    let on_field = |text: String| vec![problem("controller", Some(SAFE_Z_KEY), text)];
+    let Some(z) = spec.dialect.safe_retract_machine_z_mm.map(Number::get) else {
+        return on_field("The safe retract height is required.".to_owned());
+    };
+    let Some(travel) = spec.axes().get(2).map(|axis| &axis["travel_mm"]) else {
+        return Vec::new();
+    };
+    let (Some(min), Some(max), Some(margin)) = (
+        num(travel.get("min")),
+        num(travel.get("max")),
+        num(travel.get("margin")),
+    ) else {
+        return Vec::new();
+    };
+    let (low, high) = (min + margin, max - margin);
+    if z < low || z > high {
+        return on_field(format!(
+            "The safe retract height must be inside the Z travel less its margin, {} to {} mm.",
+            word(low),
+            word(high)
+        ));
+    }
+    let decimals = spec.dialect.linear_decimals;
+    let scale = 10_f64.powi(i32::from(decimals));
+    if (z * scale - (z * scale).round()).abs() > 1e-6 {
+        return on_field(format!(
+            "The safe retract height must have at most {decimals} decimals, the linear decimals."
+        ));
+    }
+    Vec::new()
 }
 
 /// The rules a setup is declared under, in order: the structure, then the
@@ -1138,6 +1184,21 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
         );
     }
     let raw = |key: &str| entered(&draft.values, key);
+    // The top of the Z travel inside its margin: the highest the program may
+    // send the spindle, so the safest retract height there is.
+    let typed = |key: &str| raw(key).and_then(|text| text.trim().parse::<f64>().ok());
+    if let Some(max) = typed("z_max") {
+        let margin = typed("z_margin").unwrap_or(0.0);
+        if (max - margin).is_finite() {
+            fills.insert(
+                SAFE_Z_KEY.to_owned(),
+                (
+                    word(max - margin),
+                    "The top of the Z travel inside its margin".to_owned(),
+                ),
+            );
+        }
+    }
     let machine_typed = raw("machine").map(str::to_owned);
     let machine_known = machine_typed
         .as_ref()
@@ -1452,6 +1513,7 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
     let linear_decimals = reader.integer("linear_decimals", "Linear decimals", 0, 255);
     let feed_decimals = reader.integer("feed_decimals", "Feed decimals", 0, 255);
     let spindle_decimals = reader.integer("spindle_decimals", "Spindle decimals", 0, 255);
+    let safe_z = reader.number(SAFE_Z_KEY, "Safe retract height");
     let controller_ok = reader.ok;
     controller_section.fields = vec![
         filled(
@@ -1469,6 +1531,11 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
             "spindle_decimals",
         )
         .help("0 to 2 digits after the point for spindle speeds."),
+        filled(
+            Field::number(SAFE_Z_KEY, "Safe retract height (machine Z)", "mm"),
+            SAFE_Z_KEY,
+        )
+        .help("A machine Z position, in the same frame as the travel, inside the Z travel less its margin. Before every spindle stop, tool change and the program end the post lifts the spindle straight up to it with G53 G00 Z. It must clear every fixture and the work at any X and Y, and be above the home position of every job."),
     ];
 
     // The setup, when every field reads.
@@ -1529,8 +1596,14 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
             Some(gauge),
             (Some(min_rpm), Some(max_rpm), Some(max_power_kw), Some(max_torque_nm)),
             (Some(linear_decimals), Some(feed_decimals), Some(spindle_decimals)),
-        ) = (linear.len(), gauge, limits, decimals)
-        {
+            Some(safe_z),
+        ) = (
+            linear.len(),
+            gauge,
+            limits,
+            decimals,
+            safe_z.and_then(number_of),
+        ) {
             let spec = SetupSpec {
                 template: template.id.to_owned(),
                 template_version: template.version,
@@ -1558,6 +1631,7 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
                     feed_decimals,
                     spindle_decimals,
                     use_tool_length_comp: template.use_tool_length_comp,
+                    safe_retract_machine_z_mm: Some(safe_z),
                 },
                 spindle_nose_mm: nose.clone(),
                 note: note.clone(),
@@ -1689,6 +1763,9 @@ pub fn draft_from(env: &SetupEnv, from: &SetupId) -> Result<SetupDraft> {
         "spindle_decimals",
         spec.dialect.spindle_decimals.to_string(),
     );
+    if let Some(z) = spec.dialect.safe_retract_machine_z_mm {
+        put(SAFE_Z_KEY, word(z.get()));
+    }
     draft.nose = spec
         .spindle_nose_mm
         .iter()
@@ -1796,6 +1873,13 @@ pub(super) fn facts(spec: &SetupSpec) -> Vec<Fact> {
                 "Used"
             } else {
                 "Not used"
+            },
+        ),
+        fact(
+            "Safe retract height",
+            match d.safe_retract_machine_z_mm {
+                Some(z) => format!("machine Z {} mm (G53 G00 Z)", word(z.get())),
+                None => "Not declared: this setup was declared before it was asked for, so its jobs are refused at compile. Declare a new setup with it.".to_owned(),
             },
         ),
     ]

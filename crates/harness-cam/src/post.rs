@@ -35,6 +35,17 @@ pub enum PostError {
         axis: char,
         angle_deg: f64,
     },
+    #[error(
+        "operation {op_id:?} is followed by {next} but its plan does not end with the retract to \
+         the safe machine Z, so the spindle would stop and the tool change or end would start \
+         wherever the tool is"
+    )]
+    MissingRetract { op_id: String, next: String },
+    #[error(
+        "operation {op_id:?} move {move_index} is a retract to the safe machine Z that does not \
+         end the operation before a tool change or the program end"
+    )]
+    MisplacedRetract { op_id: String, move_index: usize },
 }
 
 /// Refuses a pose whose rotaries do not post as zero. With every rotary at
@@ -153,6 +164,18 @@ fn post_iso_rs274(
     );
     let _ = writeln!(out, "G90 G21 G17 G94 G40 G49 G80");
     let _ = writeln!(out, "{}", dialect.work_coordinate_code);
+    // The retract: G53 is one block only, so G90, the work coordinate and
+    // the tool length compensation in force are left as they are. It is
+    // written before the first tool change too, from wherever the spindle
+    // stands when the program starts.
+    let retract_line = format!(
+        "G53 G00 Z{}",
+        format_fixed(
+            compiled.safe_retract_machine_z_mm(),
+            dialect.linear_decimals
+        )
+    );
+    let _ = writeln!(out, "{retract_line}");
 
     let mut active_tool: Option<u32> = None;
     let mut active_rpm_word: Option<String> = None;
@@ -188,7 +211,36 @@ fn post_iso_rs274(
 
     let home = manifest.home_position_part_mm;
 
-    for op in &plan.operations {
+    for (at, op) in plan.operations.iter().enumerate() {
+        // The plan must end this operation with the retract exactly when a
+        // tool change or the program end follows it.
+        let next = match plan.operations.get(at + 1) {
+            None => Some("the program end".to_owned()),
+            Some(following) if following.tool_number != op.tool_number => {
+                Some(format!("a change to tool {}", following.tool_number))
+            }
+            Some(_) => None,
+        };
+        let ends_with_retract = op.moves.last().is_some_and(|mv| mv.machine_retract);
+        if let (Some(next), false) = (&next, ends_with_retract) {
+            return Err(PostError::MissingRetract {
+                op_id: op.operation_id.clone(),
+                next: next.clone(),
+            });
+        }
+        let last_index = op.moves.len().saturating_sub(1);
+        if let Some(misplaced) = op
+            .moves
+            .iter()
+            .enumerate()
+            .find(|(i, mv)| mv.machine_retract && (next.is_none() || *i != last_index))
+        {
+            return Err(PostError::MisplacedRetract {
+                op_id: op.operation_id.clone(),
+                move_index: misplaced.1.index,
+            });
+        }
+
         let _ = writeln!(out, "(OP: {})", sanitize_comment_token(&op.operation_id));
         let rpm_str = format_fixed(op.spindle_rpm, dialect.spindle_decimals);
 
@@ -230,6 +282,12 @@ fn post_iso_rs274(
         }
 
         for mv in &op.moves {
+            if mv.machine_retract {
+                // Only Z moves; the plan holds every other axis.
+                let _ = writeln!(out, "{retract_line}");
+                has_last_coords = false;
+                continue;
+            }
             require_rotaries_at_zero(
                 &rotary_letters,
                 &mv.end_joints.rotary_deg,
