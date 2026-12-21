@@ -886,7 +886,7 @@ fn a_forged_candidate_is_refused_on_replay() {
 
     // The same evaluation and its result, inside the study's time: replays.
     replay(START, true, honest_evaluation.clone()).unwrap();
-    // A note is held to the same rules as a line note, on replay too.
+    // A note's text rules are checked when it is written, not on replay.
     let with_note = |note: &str| {
         TenantState::replay(&forged(
             dir.path(),
@@ -913,8 +913,8 @@ fn a_forged_candidate_is_refused_on_replay() {
         .map(|_| ())
     };
     with_note("Lighter plate.").unwrap();
-    refused_with(with_note("   "), "candidate note");
-    refused_with(with_note(&"x".repeat(300)), "candidate note");
+    with_note("   ").unwrap();
+    with_note(&"x".repeat(300)).unwrap();
     // After the study's time.
     refused_with(
         replay(START + 61 * 60_000, true, honest_evaluation.clone()),

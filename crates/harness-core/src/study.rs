@@ -443,8 +443,7 @@ impl StudyState {
                     ));
                 }
                 products.product(&content.product)?;
-                if content.question.trim().is_empty() || content.question.len() > MAX_STATEMENT_LEN
-                {
+                if crate::rules::bad_text(&content.question, MAX_STATEMENT_LEN) {
                     return Err(Error::invalid("study question", "it is empty or too long"));
                 }
                 let names: BTreeSet<String> = content
@@ -453,7 +452,7 @@ impl StudyState {
                     .map(|spec| spec.kind.name())
                     .collect();
                 if content.measures.is_empty()
-                    || content.measures.len() > MAX_MEASURES
+                    || crate::rules::over(content.measures.len(), MAX_MEASURES)
                     || names.len() != content.measures.len()
                 {
                     return Err(Error::invalid(
@@ -473,7 +472,7 @@ impl StudyState {
                 }
                 let budget = &content.budget;
                 if budget.max_candidates == 0
-                    || budget.max_candidates > MAX_CANDIDATES
+                    || crate::rules::over(budget.max_candidates as usize, MAX_CANDIDATES as usize)
                     || budget.wall_minutes == 0
                 {
                     return Err(Error::invalid(

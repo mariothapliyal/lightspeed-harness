@@ -329,7 +329,9 @@ impl DesignState {
                     ));
                 }
                 // The same rules planning applies before the worker runs.
-                if content.outputs.is_empty() || content.outputs.len() > MAX_OUTPUTS {
+                if content.outputs.is_empty()
+                    || crate::rules::over(content.outputs.len(), MAX_OUTPUTS)
+                {
                     return Err(Error::invalid(
                         "design submission",
                         format!("declare 1 to {MAX_OUTPUTS} outputs"),
@@ -485,7 +487,7 @@ pub fn check_output_name(name: &str) -> Result<()> {
 }
 
 pub fn check_parameters(parameters: &BTreeMap<String, Parameter>) -> Result<()> {
-    if parameters.len() > MAX_PARAMETERS {
+    if crate::rules::over(parameters.len(), MAX_PARAMETERS) {
         return Err(Error::invalid(
             "design submission",
             format!("give at most {MAX_PARAMETERS} parameters"),
@@ -498,7 +500,7 @@ pub fn check_parameters(parameters: &BTreeMap<String, Parameter>) -> Result<()> 
                 format!("{name:?} is not 1 to 64 letters, digits, '_' and '-'"),
             )
         })?;
-        if parameter.unit.len() > MAX_FIELD_LEN {
+        if crate::rules::over(parameter.unit.len(), MAX_FIELD_LEN) {
             return Err(Error::invalid(
                 "parameter",
                 format!("the unit of {name} is longer than {MAX_FIELD_LEN} bytes"),

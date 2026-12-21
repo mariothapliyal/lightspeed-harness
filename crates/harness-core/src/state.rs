@@ -24,8 +24,12 @@ pub const MAX_FIELD_LEN: usize = 256;
 /// Maximum number of artifact entries attached to a single revision.
 pub const MAX_REVISION_ARTIFACTS: usize = 64;
 
-/// Refuses text that is blank or longer than `max` bytes.
+/// Refuses text that is blank or longer than `max` bytes. A text rule is
+/// checked when a command arrives, not on replay (see [`crate::rules`]).
 pub(crate) fn check_text(what: &'static str, value: &str, max: usize) -> Result<()> {
+    if !crate::rules::admitting() {
+        return Ok(());
+    }
     if value.trim().is_empty() {
         return Err(Error::invalid(what, "it is empty"));
     }
@@ -52,7 +56,7 @@ pub(crate) fn statement(what: &'static str, value: &str) -> Result<()> {
 }
 
 fn check_field_len(what: &'static str, value: &str) -> Result<()> {
-    if value.len() > MAX_FIELD_LEN {
+    if crate::rules::over(value.len(), MAX_FIELD_LEN) {
         return Err(Error::invalid(
             what,
             format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
@@ -195,6 +199,8 @@ impl TenantState {
         }
     }
 
+    /// The state the events leave, read back from the log: held to the
+    /// rules of replay, not those of a new command (see [`crate::rules`]).
     pub fn replay(events: &[Event]) -> Result<Self> {
         let mut state = Self::default();
         for event in events {
@@ -270,7 +276,8 @@ impl TenantState {
     }
 
     /// Checks that `kind` is allowed in this state. Used before an event is
-    /// written and again when it is replayed, so both follow the same rules.
+    /// written and again when it is replayed. On replay, size and text limits
+    /// are not checked again (see [`crate::rules`]); everything else is.
     pub fn check(&self, kind: &EventKind) -> Result<()> {
         match kind {
             EventKind::PartCreated { part, name } => {
@@ -688,15 +695,18 @@ impl TenantState {
         Ok(())
     }
 
+    /// Applies an event read back from the log, under the rules of replay.
     pub fn apply(&mut self, event: &Event) -> Result<()> {
         let body = &event.body;
-        self.apply_entry(
-            &body.kind,
-            &body.actor,
-            body.at_ms,
-            body.run.as_ref(),
-            body.seq,
-        )?;
+        crate::rules::under(crate::rules::Rules::Replay, || {
+            self.apply_entry(
+                &body.kind,
+                &body.actor,
+                body.at_ms,
+                body.run.as_ref(),
+                body.seq,
+            )
+        })?;
         self.record_submission_event(event);
         Ok(())
     }
