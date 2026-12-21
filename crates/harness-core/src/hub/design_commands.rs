@@ -853,8 +853,9 @@ impl Hub {
                 })
                 .collect();
 
-            // Include open product assumptions resting on any product revision using this part revision.
-            let referencing_product_revs: BTreeSet<&Digest> = state
+            // Include open product assumptions resting on any product revision using this part
+            // revision directly, through nested sub-assemblies, or inherited along product lineage.
+            let mut referencing_product_revs: BTreeSet<&Digest> = state
                 .products
                 .revisions
                 .iter()
@@ -865,22 +866,41 @@ impl Hub {
                 })
                 .map(|(pr_id, _)| pr_id)
                 .collect();
+            loop {
+                let mut added = false;
+                for (pr_id, pr) in &state.products.revisions {
+                    if referencing_product_revs.contains(pr_id) {
+                        continue;
+                    }
+                    let uses_child = pr.lines.iter().any(|line| {
+                        matches!(
+                            &line.item,
+                            Item::ProductRevision(child) if referencing_product_revs.contains(child)
+                        )
+                    });
+                    if uses_child {
+                        referencing_product_revs.insert(pr_id);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
             if !referencing_product_revs.is_empty() {
-                for (assumption_id, assumption) in &state.products.verification.assumptions {
-                    if assumption.is_open()
-                        && assumption
-                            .rests
-                            .iter()
-                            .any(|pr_id| referencing_product_revs.contains(pr_id))
-                    {
-                        outstanding_requests.push(json!({
-                            "kind": "assumption",
-                            "assumption": assumption_id.as_str(),
-                            "product": assumption.content.product.as_str(),
-                            "question": assumption.content.question,
-                            "assumed": assumption.content.assumed,
-                            "recorded": assumption.recorded,
-                        }));
+                let mut seen_assumptions: BTreeSet<&Digest> = BTreeSet::new();
+                for pr_id in &referencing_product_revs {
+                    for (assumption_id, assumption) in state.products.assumptions_under(pr_id) {
+                        if assumption.is_open() && seen_assumptions.insert(assumption_id) {
+                            outstanding_requests.push(json!({
+                                "kind": "assumption",
+                                "assumption": assumption_id.as_str(),
+                                "product": assumption.content.product.as_str(),
+                                "question": assumption.content.question,
+                                "assumed": assumption.content.assumed,
+                                "recorded": assumption.recorded,
+                            }));
+                        }
                     }
                 }
             }
