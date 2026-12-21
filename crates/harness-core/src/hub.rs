@@ -54,6 +54,7 @@ mod job_record_commands;
 mod job_setup;
 mod order_commands;
 mod shop_commands;
+mod shop_index;
 
 /// The media type the hub stores STEP geometry under.
 const STEP_MEDIA_TYPE: &str = "model/step";

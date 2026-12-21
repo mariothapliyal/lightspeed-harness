@@ -5,6 +5,7 @@ use std::ops::Bound;
 use serde_json::json;
 
 use super::shop_commands::quote_status;
+use super::shop_index::{KeptCustomer, ShopQueueCache};
 use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK};
 use crate::error::{Error, Result};
 use crate::event::{EventKind, TenantLock};
@@ -385,6 +386,10 @@ impl Hub {
 
     /// Project the latest customer order states while holding the shop lock,
     /// which also serializes customer order changes against this shop.
+    ///
+    /// A customer whose log has not changed since its orders were last kept
+    /// (see [`ShopQueueCache`]), and whose orders the queue already shows, is
+    /// not read again.
     pub(super) fn reconcile_shop_queue(
         &self,
         shop: &TenantId,
@@ -395,11 +400,28 @@ impl Hub {
         let mut complete = true;
         let mut plan = Plan::new(ToolResult::success(""));
         let actor = ActorId::parse("shop-queue-reconciler")?;
+        let mut kept = ShopQueueCache::load(self.log.root(), shop);
+        let mut kept_changed = false;
         let customers = match target {
             Some((tenant, _)) => vec![tenant.clone()],
-            None => self.log.tenants()?,
+            None => {
+                let tenants = self.log.tenants()?;
+                kept_changed |= kept.retain(&tenants);
+                tenants
+            }
         };
         for tenant in customers {
+            if target.is_none() {
+                let unchanged = kept.customer(&tenant).is_some_and(|customer| {
+                    self.log
+                        .committed_head(&tenant)
+                        .is_ok_and(|head| customer.is_at(head.as_ref()))
+                        && customer.is_shown_in(&tenant, &state.orders)
+                });
+                if unchanged {
+                    continue;
+                }
+            }
             let context = Context {
                 tenant: tenant.clone(),
                 actor: actor.clone(),
@@ -408,8 +430,22 @@ impl Hub {
             };
             let slot = self.slot(&tenant)?;
             let mut cached = Self::lock(&slot)?;
-            let customer = match self.loaded(&mut cached, &tenant) {
-                Ok(state) => state,
+            let loaded = self.loaded(&mut cached, &tenant).map(|_| ());
+            let customer = match loaded.and_then(|()| {
+                cached
+                    .as_ref()
+                    .ok_or_else(|| Error::not_found("tenant", &tenant))
+            }) {
+                Ok(entry) => {
+                    let read = KeptCustomer::of(
+                        shop,
+                        entry.state.seq,
+                        entry.head_digest.clone(),
+                        &entry.state,
+                    );
+                    kept_changed |= kept.keep(&tenant, read);
+                    &entry.state
+                }
                 Err(error) if target.is_none() && &tenant != shop => {
                     let detail = match error {
                         Error::Io(error) => format!("storage failed: {}", error.kind()),
@@ -533,6 +569,9 @@ impl Hub {
                     record: OrderEvent::ShopQueueAdded { entry },
                 });
             }
+        }
+        if kept_changed {
+            kept.store(self.log.root(), shop);
         }
         if plan.kinds.is_empty() {
             return Ok(ReconciledShopQueue { state, complete });

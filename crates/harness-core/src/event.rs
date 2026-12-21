@@ -528,6 +528,16 @@ impl FsEventLog {
         Ok(Some(Self::parse_head_bytes(&bytes, 1)?.seq))
     }
 
+    /// The newest committed entry's number and digest, `Ok(None)` when no
+    /// head exists yet. Reads only the head record, not the log.
+    pub(crate) fn committed_head(&self, tenant: &TenantId) -> Result<Option<(u64, Digest)>> {
+        let Some(bytes) = self.head_bytes(tenant)? else {
+            return Ok(None);
+        };
+        let head = Self::parse_head_bytes(&bytes, 1)?;
+        Ok(Some((head.seq, head.digest)))
+    }
+
     /// Reads and verifies the whole log for a tenant.
     pub fn read(&self, tenant: &TenantId) -> Result<Vec<Event>> {
         Ok(self.read_committed_with_offset(tenant)?.0)
