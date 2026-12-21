@@ -14,6 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use harness_core::artifact::{ArtifactStore, FsArtifactStore};
 use harness_core::auth::{AuthCommand, AuthRole};
 use harness_core::event::{EventKind, FsEventLog, MAX_EVENT_LINE_BYTES, MAX_EVENT_LOG_BYTES};
 use harness_core::order::{
@@ -433,6 +434,98 @@ fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
             .unwrap()
             .orders
             .queue_entry(&first.tenant, &first_order)
+            .unwrap()
+            .status,
+        OrderStatus::Cancelled
+    );
+}
+
+#[test]
+fn queue_backfills_cam_imports_only_for_open_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+    let open = staff("open", "mario");
+    let closed = staff("closed", "mario");
+    let shop = staff("shop", "mario");
+    let obstruction = dir.path().join("shop/events.head.tmp");
+    std::fs::create_dir(&obstruction).unwrap();
+    let mut entries = Vec::new();
+    for customer in [&open, &closed] {
+        let (_, order) = record_plate_intent(&hub, customer, 4, ServiceTier::Standard);
+        assert!(matches!(
+            hub.try_execute(
+                customer,
+                Command::Order(OrderCommand::Confirm {
+                    order: order.clone()
+                })
+            ),
+            Err(harness_core::Error::ShopQueueProjection(_))
+        ));
+        let state = hub.state(&customer.tenant).unwrap();
+        entries.push(state.orders.queue_intents[&order].clone());
+    }
+    let closed_order = entries[1].order.clone();
+    assert!(matches!(
+        hub.try_execute(
+            &closed,
+            Command::Order(OrderCommand::Cancel {
+                order: closed_order.clone(),
+                reason: "No longer needed".to_owned(),
+            })
+        ),
+        Err(harness_core::Error::ShopQueueProjection(_))
+    ));
+    assert_eq!(
+        hub.state(&closed.tenant).unwrap().orders.orders[&closed_order].status,
+        OrderStatus::Cancelled
+    );
+    drop(hub);
+    std::fs::remove_dir(&obstruction).unwrap();
+    FsEventLog::new(dir.path())
+        .append_all(
+            &shop.tenant,
+            &shop.actor,
+            START_MS,
+            None,
+            entries
+                .iter()
+                .cloned()
+                .map(|entry| EventKind::Order {
+                    record: harness_core::order::OrderEvent::ShopQueueAdded { entry },
+                })
+                .collect(),
+        )
+        .unwrap();
+
+    let hub = reopen_hub(dir.path(), clock);
+    let queue = hub
+        .try_execute(&shop, Command::Order(OrderCommand::ShopQueue))
+        .unwrap();
+    assert_eq!(queue.metadata["active_count"], 1);
+    let shop_state = hub.state(&shop.tenant).unwrap();
+    let artifacts = FsArtifactStore::new(dir.path());
+    for (entry, should_import) in entries.iter().zip([true, false]) {
+        let artifact = entry
+            .job_brief
+            .as_ref()
+            .unwrap()
+            .draft_artifact
+            .as_ref()
+            .unwrap();
+        let draft: Value =
+            serde_json::from_slice(&artifacts.get(&shop.tenant, artifact).unwrap()).unwrap();
+        let revision = Digest::parse(draft["values"]["revision"].as_str().unwrap()).unwrap();
+        assert_eq!(shop_state.revisions.contains_key(&revision), should_import);
+        if should_import {
+            let geometry = &shop_state.revisions[&revision].artifacts["geometry"];
+            assert_eq!(hub.artifact(&shop.tenant, geometry).unwrap(), PLATE);
+        }
+    }
+    assert_eq!(
+        shop_state
+            .orders
+            .queue_entry(&closed.tenant, &closed_order)
             .unwrap()
             .status,
         OrderStatus::Cancelled

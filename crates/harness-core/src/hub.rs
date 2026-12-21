@@ -638,6 +638,7 @@ struct Plan {
     kinds: Vec<EventKind>,
     /// Artifact bytes to store before the events are appended.
     store: Vec<Vec<u8>>,
+    copy_artifacts: Vec<(TenantId, Digest)>,
     result: ToolResult,
 }
 
@@ -646,6 +647,7 @@ impl Plan {
         Self {
             kinds: Vec::new(),
             store: Vec::new(),
+            copy_artifacts: Vec::new(),
             result,
         }
     }
@@ -1346,6 +1348,10 @@ impl Hub {
             let digest = self.artifacts.put(&context.tenant, bytes)?;
             just_stored.insert(digest);
         }
+        for (source, digest) in &plan.copy_artifacts {
+            self.artifacts.copy(source, &context.tenant, digest)?;
+            just_stored.insert(digest.clone());
+        }
         let verify_existing = |artifact: &Digest| -> Result<()> {
             if !just_stored.contains(artifact) {
                 self.artifacts.verify(&context.tenant, artifact)?;
@@ -1504,6 +1510,7 @@ impl Hub {
                                 },
                             }],
                             store: vec![bytes],
+                            copy_artifacts: Vec::new(),
                             result: ToolResult::success(format!(
                                 "Referenced stored artifact {digest}."
                             ))
@@ -1532,6 +1539,7 @@ impl Hub {
                         name,
                     }],
                     store: vec![bytes],
+                    copy_artifacts: Vec::new(),
                     result,
                 }
             }

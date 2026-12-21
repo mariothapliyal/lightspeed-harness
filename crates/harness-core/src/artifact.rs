@@ -1,7 +1,7 @@
 //! Immutable files stored once under the SHA-256 of their bytes.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,6 +19,8 @@ pub trait ArtifactStore: Send + Sync {
     /// Checks that the stored artifact still hashes to `digest` and returns its size in bytes.
     fn verify(&self, tenant: &TenantId, digest: &Digest) -> Result<u64>;
     fn contains(&self, tenant: &TenantId, digest: &Digest) -> Result<bool>;
+    /// Materializes a verified artifact in another tenant without buffering it.
+    fn copy(&self, source: &TenantId, target: &TenantId, digest: &Digest) -> Result<()>;
 }
 
 /// Stores artifacts as files under `<root>/<tenant>/artifacts/<first two hex>/<digest>`.
@@ -67,6 +69,48 @@ impl FsArtifactStore {
         let _ = dest;
         Ok(())
     }
+
+    fn copy_file(&self, source: &TenantId, target: &TenantId, digest: &Digest) -> Result<()> {
+        let dest = self.path(target, digest);
+        if self.verify(target, digest).is_ok() {
+            return self.sync_directories(&dest);
+        }
+        let file = match fs::File::open(self.path(source, digest)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::not_found("artifact", digest));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let unique = self.counter.fetch_add(1, Ordering::Relaxed);
+        let temp = dest.with_extension(format!("tmp-{}-{unique}", std::process::id()));
+        let copied = (|| {
+            let mut output = fs::File::create(&temp)?;
+            io::copy(
+                &mut file.take(self.max_bytes.saturating_add(1)),
+                &mut output,
+            )?;
+            let (actual, _) =
+                Digest::of_reader(&mut fs::File::open(&temp)?, self.max_bytes, "artifact")?;
+            if &actual != digest {
+                return Err(Error::DamagedArtifact {
+                    expected: digest.clone(),
+                    actual,
+                });
+            }
+            output.sync_all()?;
+            fs::rename(&temp, &dest)?;
+            Ok(())
+        })();
+        if let Err(error) = copied {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        self.sync_directories(&dest)
+    }
 }
 
 fn write_then_rename(temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
@@ -78,6 +122,10 @@ fn write_then_rename(temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl ArtifactStore for FsArtifactStore {
+    fn copy(&self, source: &TenantId, target: &TenantId, digest: &Digest) -> Result<()> {
+        self.copy_file(source, target, digest)
+    }
+
     fn put(&self, tenant: &TenantId, bytes: &[u8]) -> Result<Digest> {
         if bytes.len() as u64 > self.max_bytes {
             return Err(Error::invalid(
@@ -232,5 +280,22 @@ mod tests {
             store.verify(&tenant("acme"), &digest),
             Err(Error::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn copying_artifacts_does_not_publish_damaged_or_oversized_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsArtifactStore::with_max_bytes(dir.path(), 8);
+        let source = tenant("source");
+        let target = tenant("target");
+        let digest = store.put(&source, b"original").unwrap();
+        for bytes in [b"changed".as_slice(), b"oversized".as_slice()] {
+            fs::write(store.path(&source, &digest), bytes).unwrap();
+            assert!(store.copy(&source, &target, &digest).is_err());
+            assert!(!store.contains(&target, &digest).unwrap());
+        }
+        store.put(&source, b"original").unwrap();
+        store.copy(&source, &target, &digest).unwrap();
+        assert_eq!(store.get(&target, &digest).unwrap(), b"original");
     }
 }

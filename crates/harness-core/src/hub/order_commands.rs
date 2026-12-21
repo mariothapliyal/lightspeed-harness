@@ -156,17 +156,24 @@ impl Hub {
         }
         let source_part = &customer_state.revisions[source].part;
         for digest in content.artifacts.values() {
+            if shop_state.artifacts.contains_key(digest)
+                || plan.kinds.iter().any(|kind| {
+                    matches!(kind, EventKind::ArtifactAdded { artifact, .. } if artifact == digest)
+                })
+            {
+                continue;
+            }
             let info = customer_state
                 .artifacts
                 .get(digest)
                 .ok_or_else(|| Error::not_found("ordered artifact", digest))?;
-            let bytes = self.artifacts.get(customer, digest)?;
-            plan.add_artifact(
-                shop_state,
-                bytes,
-                &info.media_type,
-                info.name.as_deref().unwrap_or(digest.as_str()),
-            );
+            plan.kinds.push(EventKind::ArtifactAdded {
+                artifact: digest.clone(),
+                size: info.size,
+                media_type: info.media_type.clone(),
+                name: Some(info.name.clone().unwrap_or_else(|| digest.to_string())),
+            });
+            plan.copy_artifacts.push((customer.clone(), digest.clone()));
         }
         plan.kinds.push(EventKind::PartCreated {
             part: content.part.clone(),
@@ -509,6 +516,7 @@ impl Hub {
                 };
                 if let Some(entry) = state.orders.queue_entry(&tenant, &record.order) {
                     if &tenant != shop
+                        && record.status.occupies_queue()
                         && publish.is_some()
                         && entry
                             .job_brief
@@ -609,6 +617,7 @@ impl Hub {
                 entry.status = record.status;
                 entry.updated_at_ms = record.updated_at_ms;
                 if &tenant != shop
+                    && record.status.occupies_queue()
                     && publish.is_some()
                     && entry
                         .job_brief
