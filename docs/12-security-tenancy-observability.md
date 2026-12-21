@@ -1,7 +1,7 @@
 ---
 title: "Harness: security, tenancy and observability"
 status: Current
-last_updated_utc: "2026-12-20"
+last_updated_utc: "2026-12-21"
 ---
 
 # Security, tenancy and observability
@@ -36,6 +36,8 @@ The gateway (`crates/harness-gateway`) runs each call with the tenant, actor and
 | Staff | A static or hub-backed HTTP token with `"role": "staff"`, or `lsh serve-mcp --staff` | The customer tools and the product development tools an agent may use ([step 11's gateway tools](19-product-development.md#built-so-far)) |
 
 A credentials file with any other role, or any other set of keys, is refused at start-up. Hub-backed credentials persist token hashes and metadata, never raw bearer secrets. Staff-issued credentials use the shop tenant's append-only log; new trial credentials use a separate bounded store. Both support expiry and immediate zero-restart revocation (`lsh auth revoke`), and neither can be issued for the shop tenant itself ([3-turn preflight, onboarding and physics quotes](25-preflight-onboarding-and-physics-quotes.md)). A customer token does not see the staff tools; calling one gets the answer an unknown tool gets.
+
+The trial store keeps its own audit file, `<hub-root>/<shop>/trial-tokens/audit.json`, outside the shop event log. It retains the last 1,000 trial issuance and revocation entries, each with the action, timestamp, token ID, trial tenant, acting identity, and reason. It contains no bearer secrets or token hashes.
 
 What a staff token cannot do is listed in the [left-out table](19-product-development.md#built-so-far) under step 11's gateway tools: declaring the sourcing policy, every decision the hub keeps for a named approver, and every change to design autonomy. It can read the levels with `autonomy.show`. It also cannot declare shop machine profiles or price books, confirm part requirements, declare customer spending mandates (`order.declare_mandate`), advance shop production milestones (`order.advance`), read the cross-tenant shop queue (`order.queue`), inspect auto-drafted shop CAM job briefs (`order.job_draft`), issue/revoke/list gateway credentials (`auth.issue_token`, `auth.revoke_token`, `auth.list_tokens`), or resolve handoffs (`handoff.resolve`).
 

@@ -2261,11 +2261,28 @@ fn expired_trial_identities_are_pruned_without_shop_events() {
     assert!(!record.exists());
     let live = reopened.issue_trial_token(None, ttl).unwrap();
     let shop = staff("shop", "mario");
+    let obstruction = store.join("audit.pending.json");
+    std::fs::create_dir(&obstruction).unwrap();
+    assert!(reopened.issue_trial_token(None, ttl).is_err());
+    assert!(reopened
+        .try_execute(
+            &shop,
+            Command::Auth(AuthCommand::RevokeToken {
+                token_id: revoked.token_id.clone(),
+                reason: "early revocation".to_owned(),
+            }),
+        )
+        .is_err());
+    assert!(hub
+        .authenticate_token(&Digest::of(revoked.access_token.as_bytes()))
+        .unwrap()
+        .is_some());
+    std::fs::remove_dir(&obstruction).unwrap();
     let result = reopened
         .try_execute(
             &shop,
             Command::Auth(AuthCommand::RevokeToken {
-                token_id: revoked.token_id,
+                token_id: revoked.token_id.clone(),
                 reason: "early revocation".to_owned(),
             }),
         )
@@ -2294,6 +2311,32 @@ fn expired_trial_identities_are_pruned_without_shop_events() {
         live.token_id.as_str()
     );
     assert_eq!(hub.state(&shop_id).unwrap().seq, shop_seq);
+    let audit: Value =
+        serde_json::from_slice(&std::fs::read(store.join("audit.json")).unwrap()).unwrap();
+    assert_eq!(
+        audit,
+        json!([
+            {
+                "action": "issued", "at_ms": START_MS, "token_id": expired.token_id,
+                "tenant": expired.tenant, "actor": "trial-registrar",
+                "reason": "Proprietary trial self-registration"
+            },
+            {
+                "action": "issued", "at_ms": START_MS + ttl, "token_id": revoked.token_id,
+                "tenant": revoked.tenant, "actor": "trial-registrar",
+                "reason": "Proprietary trial self-registration"
+            },
+            {
+                "action": "issued", "at_ms": START_MS + ttl, "token_id": live.token_id,
+                "tenant": live.tenant, "actor": "trial-registrar",
+                "reason": "Proprietary trial self-registration"
+            },
+            {
+                "action": "revoked", "at_ms": START_MS + ttl, "token_id": revoked.token_id,
+                "tenant": revoked.tenant, "actor": "mario", "reason": "early revocation"
+            }
+        ])
+    );
 }
 
 #[test]

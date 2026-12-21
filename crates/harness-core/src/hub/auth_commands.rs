@@ -159,7 +159,13 @@ impl Hub {
         reason: String,
     ) -> Result<ToolResult> {
         statement("revocation reason", &reason)?;
-        if self.trial_tokens.revoke(&context.tenant, &token_id)? {
+        if self.trial_tokens.revoke(
+            &context.tenant,
+            &token_id,
+            &context.actor,
+            &reason,
+            self.clock.now_ms(),
+        )? {
             return Ok(revoked_result(&token_id, &reason));
         }
         self.run_planned(
