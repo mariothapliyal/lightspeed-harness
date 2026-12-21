@@ -25,6 +25,7 @@ use harness_core::shop::{
 };
 use harness_core::{ActorId, Command, Context, Digest, Hub, PartId, Role, SetupId, TenantId};
 use harness_gateway::http::{Credentials, HttpConfig, HttpServer};
+use harness_gateway::{call, CallError, Identity};
 use harness_geometry::LocalGeometryWorker;
 use serde_json::{json, Value};
 
@@ -833,6 +834,125 @@ fn rest_quote_submit_rejects_ambiguous_idempotency_headers_before_committing() {
 }
 
 #[test]
+fn advertised_order_and_revision_constraints_reject_invalid_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    let identity = Identity::new(tenant("customer"), ActorId::parse("agent").unwrap());
+    let digest = Digest::of(b"example");
+    let cases = [
+        (
+            "order.intent",
+            json!({"quote": digest, "idempotency_key": "has spaces",
+            "delivery": {"recipient": "A", "destination": "B"}}),
+            "idempotency_key",
+        ),
+        (
+            "order.intent",
+            json!({"quote": digest, "idempotency_key": "valid-key",
+            "delivery": {"recipient": "A", "destination": "é".repeat(257)}}),
+            "delivery destination",
+        ),
+        (
+            "order.cancel",
+            json!({"order": digest, "reason": "  "}),
+            "reason",
+        ),
+        (
+            "handoff.request",
+            json!({"topic": "CAM", "summary": "  "}),
+            "summary",
+        ),
+        (
+            "revision.create",
+            json!({"part": "example", "artifacts": {}}),
+            "artifacts",
+        ),
+    ];
+    for (tool, arguments, expected) in cases {
+        assert!(
+            matches!(
+                call(&hub, &identity, tool, &arguments),
+                Err(CallError::InvalidArguments(message)) if message.contains(expected)
+            ),
+            "{tool}: {arguments}"
+        );
+    }
+    assert_eq!(hub.state(&tenant("customer")).unwrap().seq, 0);
+}
+
+#[test]
+fn streamable_http_validates_origin_and_protocol_version_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    let credentials =
+        Credentials::from_json(br#"{"token": {"tenant": "customer", "actor": "agent"}}"#).unwrap();
+    let server = HttpServer::bind_with_config(
+        "127.0.0.1:0",
+        &hub,
+        credentials,
+        HttpConfig {
+            public_url: Some("https://api.lightspeed.example".to_owned()),
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let external = "https://api.lightspeed.example";
+    let local = format!("http://{addr}");
+    let cases: &[(&[(&str, &str)], u16)] = &[
+        (&[], 200),
+        (
+            &[("Origin", external), ("mcp-protocol-version", "2025-06-18")],
+            200,
+        ),
+        (&[("Origin", &local)], 200),
+        (
+            &[("Origin", "https://api.lightspeed.example.evil.test")],
+            403,
+        ),
+        (&[("Origin", "http://api.lightspeed.example")], 403),
+        (&[("Origin", "null")], 403),
+        (&[("Origin", external), ("origin", external)], 403),
+        (&[("MCP-Protocol-Version", "2025-11-25")], 400),
+        (&[("MCP-Protocol-Version", "")], 400),
+        (&[("MCP-Protocol-Version", "2025-06-18, 2025-06-18")], 400),
+        (
+            &[
+                ("MCP-Protocol-Version", "2025-06-18"),
+                ("mcp-protocol-version", "2025-06-18"),
+            ],
+            400,
+        ),
+    ];
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..cases.len() + 2 {
+                assert!(server.serve_next(Duration::from_secs(5)).unwrap());
+            }
+        });
+        let ping = json!({"jsonrpc": "2.0", "id": 17, "method": "ping"});
+        for (headers, expected) in cases {
+            let (status, response_headers, raw) =
+                http_raw(addr, "POST", "/mcp", Some("token"), headers, Some(&ping));
+            assert_eq!(status, *expected, "{headers:?}: {raw}");
+            let body: Value = serde_json::from_str(&raw).unwrap();
+            if status == 200 {
+                assert_eq!(response_headers["mcp-protocol-version"], "2025-06-18");
+                assert_eq!(body, json!({"jsonrpc": "2.0", "id": 17, "result": {}}));
+            } else {
+                assert!(body.get("jsonrpc").is_none(), "{body}");
+            }
+        }
+        let (status, headers, _) = http_raw(addr, "POST", "/mcp", None, &[], Some(&ping));
+        assert_eq!(status, 401);
+        assert_eq!(headers["www-authenticate"], "Bearer");
+        let (status, headers, _) = http_raw(addr, "GET", "/mcp", Some("token"), &[], None);
+        assert_eq!(status, 405);
+        assert_eq!(headers["allow"], "POST");
+    });
+}
+
+#[test]
 fn public_discovery_mcp_streamable_http_keep_alive_and_rate_limiting_work_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
@@ -854,7 +974,7 @@ fn public_discovery_mcp_streamable_http_keep_alive_and_rate_limiting_work_end_to
     thread::scope(|scope| {
         // Serve 8 connections (first connection uses HTTP/1.1 keep-alive for 4 requests).
         let bg = scope.spawn(|| {
-            for _ in 0..8 {
+            for _ in 0..9 {
                 assert!(server.serve_next(Duration::from_secs(5)).unwrap());
             }
         });
@@ -921,6 +1041,17 @@ fn public_discovery_mcp_streamable_http_keep_alive_and_rate_limiting_work_end_to
             "string"
         );
         assert!(openapi["paths"]["/mcp"].is_object());
+        assert!(openapi["paths"]["/v1/tokens/trial"].is_null());
+        assert!(openapi["paths"]["/.well-known/oauth-protected-resource"].is_null());
+        let output_schema = |name: &str| {
+            &openapi["paths"][format!("/v1/tools/{name}")]["post"]["responses"]["200"]["content"]
+                ["application/json"]["schema"]
+        };
+        assert_eq!(
+            openapi["paths"]["/v1/preflight"]["post"]["responses"]["200"]["content"]
+                ["application/json"]["schema"],
+            *output_schema("part.preflight")
+        );
 
         let (st, hdrs, body) = http_raw(addr, "GET", "/llms.txt", None, &[], None);
         assert_eq!(st, 200);
@@ -973,7 +1104,7 @@ fn public_discovery_mcp_streamable_http_keep_alive_and_rate_limiting_work_end_to
             "POST",
             "/mcp",
             Some("pro-tok"),
-            &[],
+            &[("MCP-Protocol-Version", "2025-06-18")],
             Some(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
         );
         assert_eq!(st, 202);
@@ -981,6 +1112,59 @@ fn public_discovery_mcp_streamable_http_keep_alive_and_rate_limiting_work_end_to
         assert_eq!(
             hdrs.get("mcp-protocol-version").map(String::as_str),
             Some("2025-06-18")
+        );
+
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/mcp",
+            Some("pro-tok"),
+            &[("MCP-Protocol-Version", "2025-06-18")],
+            Some(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})),
+        );
+        assert_eq!(st, 200);
+        let listed: Value = serde_json::from_str(&raw).unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        for tool in tools {
+            assert_eq!(
+                &tool["outputSchema"],
+                output_schema(tool["name"].as_str().unwrap())
+            );
+        }
+        let metadata = |name: &str| &output_schema(name)["properties"]["metadata"]["properties"];
+        assert_eq!(
+            metadata("quote.submit")["idempotent_replay"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            metadata("order.confirm")["mandate_evaluation"]["properties"]["covered"]["type"],
+            "boolean"
+        );
+        assert_eq!(metadata("order.get")["status"]["enum"][5], "on_hold");
+        assert_eq!(
+            metadata("order.list")["orders"]["items"]["properties"]["tracking"]["anyOf"][0]
+                ["properties"]["tracking_number"]["type"],
+            "string"
+        );
+        assert_eq!(
+            metadata("part.preflight").pointer("/profiles/additionalProperties/properties/findings/items/properties/remediation/properties/axis_origin_mm/minItems"),
+            Some(&json!(3))
+        );
+        assert_eq!(
+            request_schema("quote.submit")["properties"]["idempotency_key"]["pattern"],
+            "^[!-~]+$"
+        );
+        assert_eq!(
+            request_schema("part.preflight")["properties"]["unit"]["enum"]
+                .as_array()
+                .unwrap()
+                .len(),
+            6
+        );
+        assert_eq!(
+            request_schema("order.intent")["properties"]["delivery"]["properties"]["destination"]
+                ["maxLength"],
+            512
         );
 
         bg.join().unwrap();
@@ -1804,7 +1988,32 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
         assert_eq!(draft_res.metadata["job_brief"]["hole_count"], 1);
         let draft_val = &draft_res.metadata["draft"];
         assert_eq!(draft_val["format"], "lightspeed-job-draft-1");
-        assert_eq!(draft_val["values"]["part"], "fast-bracket");
+        assert_eq!(draft_res.metadata["job_brief"]["part"], "fast-bracket");
+        let shop_part = PartId::parse(draft_val["values"]["part"].as_str().unwrap()).unwrap();
+        let shop_revision =
+            Digest::parse(draft_val["values"]["revision"].as_str().unwrap()).unwrap();
+        let source_revision = Digest::parse(
+            draft_res.metadata["job_brief"]["revision"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let source = hub.state(&tenant("pro")).unwrap().revisions[&source_revision].clone();
+        let shop_state = hub.state(&tenant("shop")).unwrap();
+        assert_ne!(shop_part, source.part);
+        assert_eq!(
+            shop_state.parts[&shop_part].revisions.as_slice(),
+            std::slice::from_ref(&shop_revision)
+        );
+        let mut snapshot = shop_state.revisions[&shop_revision].clone();
+        assert_eq!(
+            hub.artifact(&tenant("shop"), &snapshot.artifacts["geometry"])
+                .unwrap(),
+            PLATE
+        );
+        snapshot.part = source.part.clone();
+        snapshot.parent = source.parent.clone();
+        assert_eq!(snapshot, source);
         assert!(draft_val["values"]["job_id"]
             .as_str()
             .unwrap()
@@ -1830,12 +2039,76 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
 }
 
 #[test]
-fn zero_friction_oauth_trial_onboarding_and_live_token_revocation() {
+fn expired_trial_identities_are_pruned_without_shop_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+    let shop_id = tenant("shop");
+    let shop_seq = hub.state(&shop_id).unwrap().seq;
+    let ttl = harness_core::auth::MIN_TRIAL_TTL_MS;
+    let expired = hub.issue_trial_token(None, ttl).unwrap();
+    let expired_hash = Digest::of(expired.access_token.as_bytes());
+    let store = dir.path().join("shop/trial-tokens");
+    let record = store.join(expired_hash.as_str());
+    assert!(record.is_file());
+    let reopened = reopen_hub(dir.path(), Arc::clone(&clock));
+    assert!(reopened
+        .authenticate_token(&expired_hash)
+        .unwrap()
+        .is_some());
+    clock.store(START_MS + ttl, Ordering::Relaxed);
+    assert!(reopened
+        .authenticate_token(&expired_hash)
+        .unwrap()
+        .is_none());
+    let revoked = reopened
+        .issue_trial_token(Some("next trial".to_owned()), ttl)
+        .unwrap();
+    assert!(!record.exists());
+    let live = reopened.issue_trial_token(None, ttl).unwrap();
+    let shop = staff("shop", "mario");
+    let result = reopened
+        .try_execute(
+            &shop,
+            Command::Auth(AuthCommand::RevokeToken {
+                token_id: revoked.token_id,
+                reason: "early revocation".to_owned(),
+            }),
+        )
+        .unwrap();
+    assert!(result.ok, "{result:#?}");
+    assert!(hub
+        .authenticate_token(&Digest::of(revoked.access_token.as_bytes()))
+        .unwrap()
+        .is_none());
+    assert!(hub
+        .authenticate_token(&Digest::of(live.access_token.as_bytes()))
+        .unwrap()
+        .is_some());
+    let list = hub
+        .try_execute(
+            &shop,
+            Command::Auth(AuthCommand::ListTokens {
+                tenant: None,
+                active_only: false,
+            }),
+        )
+        .unwrap();
+    assert_eq!(list.metadata["tokens"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        list.metadata["tokens"][0]["token_id"],
+        live.token_id.as_str()
+    );
+    assert_eq!(hub.state(&shop_id).unwrap().seq, shop_seq);
+}
+
+#[test]
+fn proprietary_trial_onboarding_and_live_token_revocation() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
     let hub = setup_hub(dir.path(), Arc::clone(&clock));
 
-    // A. Verify /oauth/register returns 403 Forbidden when allow_trial_registration is false!
+    // A. Verify /v1/tokens/trial returns 403 Forbidden when disabled.
     {
         let disabled_srv = HttpServer::bind_with_config(
             "127.0.0.1:0",
@@ -1855,7 +2128,7 @@ fn zero_friction_oauth_trial_onboarding_and_live_token_revocation() {
             let (st, _, raw) = http_raw(
                 d_addr,
                 "POST",
-                "/oauth/register",
+                "/v1/tokens/trial",
                 None,
                 &[],
                 Some(&json!({"client_name": "Blocked Client"})),
@@ -1865,7 +2138,7 @@ fn zero_friction_oauth_trial_onboarding_and_live_token_revocation() {
         });
     }
 
-    // A2. Verify /oauth/register enforces 4 KiB body cap (413), returns 400 on bad client_name, and clamps expires_in.
+    // A2. Verify the trial endpoint enforces its 4 KiB body cap, validates names and clamps TTL.
     {
         let clamp_srv = HttpServer::bind_with_config(
             "127.0.0.1:0",
@@ -1889,7 +2162,7 @@ fn zero_friction_oauth_trial_onboarding_and_live_token_revocation() {
             let (st_big, _, _) = http_raw(
                 c_addr,
                 "POST",
-                "/oauth/register",
+                "/v1/tokens/trial",
                 None,
                 &[],
                 Some(&json!({"client_name": "x".repeat(5000)})),
@@ -1899,7 +2172,7 @@ fn zero_friction_oauth_trial_onboarding_and_live_token_revocation() {
             let (st_bad, _, _) = http_raw(
                 c_addr,
                 "POST",
-                "/oauth/register",
+                "/v1/tokens/trial",
                 None,
                 &[],
                 Some(&json!({"client_name": "bad\ncontrol"})),
@@ -1909,7 +2182,7 @@ fn zero_friction_oauth_trial_onboarding_and_live_token_revocation() {
             let (st_clamped, _, raw_clamped) = http_raw(
                 c_addr,
                 "POST",
-                "/oauth/register",
+                "/v1/tokens/trial",
                 None,
                 &[],
                 Some(&json!({"client_name": "Clamped Client"})),
@@ -1941,53 +2214,40 @@ fn zero_friction_oauth_trial_onboarding_and_live_token_revocation() {
 
     thread::scope(|scope| {
         let bg = scope.spawn(|| {
-            for _ in 0..13 {
+            for _ in 0..15 {
                 assert!(server.serve_next(Duration::from_secs(5)).unwrap());
             }
         });
 
-        // 1. RFC 9728 + RFC 8414 discovery endpoints require no auth.
-        let (st, _, raw) = http_raw(
-            addr,
-            "GET",
-            "/.well-known/oauth-protected-resource",
-            None,
-            &[],
-            None,
-        );
+        // 1. Public discovery advertises only proprietary trial onboarding.
+        let (st, _, raw) = http_raw(addr, "GET", "/.well-known/mcp.json", None, &[], None);
         assert_eq!(st, 200);
-        let prm: Value = serde_json::from_str(&raw).unwrap();
+        let manifest: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(
-            prm["registration_endpoint"],
-            "https://api.lightspeed.example/oauth/register"
+            manifest["authentication"]["proprietary_trial_token_endpoint"],
+            "https://api.lightspeed.example/v1/tokens/trial"
         );
+        assert!(manifest["authentication"]["oauth_protected_resource"].is_null());
 
-        let (st, _, raw) = http_raw(
-            addr,
-            "GET",
-            "/.well-known/oauth-authorization-server",
-            None,
-            &[],
-            None,
-        );
-        assert_eq!(st, 200);
-        let asm: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(
-            asm["registration_endpoint"],
-            "https://api.lightspeed.example/oauth/register"
-        );
-        assert_eq!(asm["trial_registration_enabled"], true);
+        for (method, path) in [
+            ("GET", "/.well-known/oauth-protected-resource"),
+            ("GET", "/.well-known/oauth-authorization-server"),
+            ("POST", "/oauth/register"),
+        ] {
+            assert_eq!(http_raw(addr, method, path, None, &[], None).0, 404);
+        }
 
-        // 2. Self-onboard via POST /oauth/register -> 201 Created, isolated trial-* tenant, $0 mandate.
-        let (st, _, raw) = http_raw(
+        // 2. Self-onboard to an isolated trial-* tenant with a $0 mandate.
+        let (st, headers, raw) = http_raw(
             addr,
             "POST",
-            "/oauth/register",
+            "/v1/tokens/trial",
             None,
             &[],
             Some(&json!({"client_name": "Fresh Open-Internet Agent"})),
         );
         assert_eq!(st, 201, "{raw}");
+        assert_eq!(headers["cache-control"], "no-store");
         let reg: Value = serde_json::from_str(&raw).unwrap();
         let trial_token = reg["access_token"].as_str().unwrap().to_owned();
         let trial_tenant = reg["tenant"].as_str().unwrap().to_owned();

@@ -8,13 +8,14 @@ use super::shop_commands::quote_status;
 use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK};
 use crate::error::{Error, Result};
 use crate::event::{EventKind, TenantLock};
-use crate::ids::{ActorId, Digest, JobId, TenantId};
+use crate::ids::{ActorId, Digest, JobId, PartId, TenantId};
 use crate::job::editor::{Draft, DraftItem, DRAFT_FORMAT, NEW_JOB_VALUES};
 use crate::order::{
     evaluate_mandate, validate_idempotency_key, OrderCommand, OrderConfirmation, OrderEvent,
     OrderIntentContent, OrderRecord, OrderStatus, ShopJobBrief, ShopQueueEntry,
 };
 use crate::result::ToolResult;
+use crate::revision::RevisionContent;
 use crate::shop::{
     estimate_lead_time, required_reach, MachineProfile, PartShape, PriceBook, DAY_MS,
 };
@@ -116,7 +117,66 @@ fn mm_to_um(mm: f64) -> u64 {
     }
 }
 
+fn shop_part_id(customer: &TenantId, source: &Digest) -> Result<PartId> {
+    PartId::parse(Digest::of(format!("order-cam-part/{customer}/{source}").as_bytes()).as_str())
+}
+
+fn shop_revision(
+    customer: &TenantId,
+    source: &Digest,
+    state: &TenantState,
+) -> Result<RevisionContent> {
+    let mut content = state
+        .revisions
+        .get(source)
+        .ok_or_else(|| Error::not_found("ordered revision", source))?
+        .clone();
+    content.part = shop_part_id(customer, source)?;
+    content.parent = None;
+    Ok(content)
+}
+
 impl Hub {
+    fn plan_order_cam_import(
+        &self,
+        shop_state: &TenantState,
+        plan: &mut Plan,
+        customer: &TenantId,
+        source: &Digest,
+        customer_state: &TenantState,
+    ) -> Result<()> {
+        let content = shop_revision(customer, source, customer_state)?;
+        let revision = content.id()?;
+        if shop_state.revisions.contains_key(&revision)
+            || plan.kinds.iter().any(|kind| {
+                matches!(kind, EventKind::RevisionCreated { revision: id, .. } if id == &revision)
+            })
+        {
+            return Ok(());
+        }
+        let source_part = &customer_state.revisions[source].part;
+        for digest in content.artifacts.values() {
+            let info = customer_state
+                .artifacts
+                .get(digest)
+                .ok_or_else(|| Error::not_found("ordered artifact", digest))?;
+            let bytes = self.artifacts.get(customer, digest)?;
+            plan.add_artifact(
+                shop_state,
+                bytes,
+                &info.media_type,
+                info.name.as_deref().unwrap_or(digest.as_str()),
+            );
+        }
+        plan.kinds.push(EventKind::PartCreated {
+            part: content.part.clone(),
+            name: format!("Order CAM: {customer}/{source_part}"),
+        });
+        plan.kinds
+            .push(EventKind::RevisionCreated { revision, content });
+        Ok(())
+    }
+
     /// Builds a deterministic shop-floor CAM brief (`ShopJobBrief`) and a
     /// pre-populated `lightspeed-job-draft-1` JSON payload from the confirmed
     /// order's inspected geometry and the shop's selected machine profile.
@@ -177,11 +237,15 @@ impl Hub {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         values.insert("job_id".to_owned(), suggested_job_id.as_str().to_owned());
-        values.insert("part".to_owned(), record.content.part.as_str().to_owned());
-        values.insert(
-            "revision".to_owned(),
-            record.content.revision.as_str().to_owned(),
-        );
+        let (part, revision) = if shop_tenant == &context.tenant {
+            (record.content.part.clone(), record.content.revision.clone())
+        } else {
+            let snapshot = shop_revision(&context.tenant, &record.content.revision, state)?;
+            let revision = snapshot.id()?;
+            (snapshot.part, revision)
+        };
+        values.insert("part".to_owned(), part.as_str().to_owned());
+        values.insert("revision".to_owned(), revision.as_str().to_owned());
         if let Some(sid) = &setup_id {
             values.insert("setup".to_owned(), format!("shop:{}", sid.as_str()));
         }
@@ -444,6 +508,21 @@ impl Hub {
                     continue;
                 };
                 if let Some(entry) = state.orders.queue_entry(&tenant, &record.order) {
+                    if &tenant != shop
+                        && publish.is_some()
+                        && entry
+                            .job_brief
+                            .as_ref()
+                            .is_some_and(|brief| brief.draft_artifact.is_some())
+                    {
+                        self.plan_order_cam_import(
+                            &state,
+                            &mut plan,
+                            &tenant,
+                            &record.content.revision,
+                            customer,
+                        )?;
+                    }
                     if entry.status != record.status || entry.updated_at_ms != record.updated_at_ms
                     {
                         plan.kinds.push(EventKind::Order {
@@ -529,6 +608,21 @@ impl Hub {
                 };
                 entry.status = record.status;
                 entry.updated_at_ms = record.updated_at_ms;
+                if &tenant != shop
+                    && publish.is_some()
+                    && entry
+                        .job_brief
+                        .as_ref()
+                        .is_some_and(|brief| brief.draft_artifact.is_some())
+                {
+                    self.plan_order_cam_import(
+                        &state,
+                        &mut plan,
+                        &tenant,
+                        &record.content.revision,
+                        customer,
+                    )?;
+                }
                 plan.kinds.push(EventKind::Order {
                     record: OrderEvent::ShopQueueAdded { entry },
                 });
@@ -1311,7 +1405,25 @@ impl Hub {
                 let draft_json = match &brief.draft_artifact {
                     Some(digest) => {
                         let bytes = self.artifacts.get(&context.tenant, digest)?;
-                        Some(serde_json::from_slice::<serde_json::Value>(&bytes)?)
+                        let mut draft: Draft = serde_json::from_slice(&bytes)?;
+                        if entry.customer != context.tenant
+                            && draft
+                                .values
+                                .get("revision")
+                                .is_some_and(|rev| rev == brief.revision.as_str())
+                        {
+                            let part = shop_part_id(&entry.customer, &brief.revision)?;
+                            let revision = state
+                                .parts
+                                .get(&part)
+                                .and_then(|part| part.revisions.first())
+                                .ok_or_else(|| Error::not_found("shop CAM snapshot", &part))?;
+                            draft.values.insert("part".to_owned(), part.to_string());
+                            draft
+                                .values
+                                .insert("revision".to_owned(), revision.to_string());
+                        }
+                        Some(serde_json::to_value(draft)?)
                     }
                     None => None,
                 };

@@ -42,10 +42,10 @@ pub struct HttpConfig {
     pub public_url: Option<String>,
     /// Emit structured JSON access logs (without tokens) to stderr.
     pub access_log: bool,
-    /// Allow unauthenticated MCP OAuth 2.1 Dynamic Client Registration
-    /// (`POST /oauth/register`) minting isolated `$0`-mandate trial tokens.
+    /// Allow proprietary trial onboarding (`POST /v1/tokens/trial`) minting
+    /// isolated `$0`-mandate trial tokens.
     pub allow_trial_registration: bool,
-    /// Rate limit for `POST /oauth/register` across all callers (default 30/min).
+    /// Rate limit for `POST /v1/tokens/trial` across all callers (default 30/min).
     pub trial_registrations_per_minute: u32,
     /// Expiration TTL for self-registered trial tokens in milliseconds.
     pub trial_ttl_ms: u64,
@@ -774,41 +774,24 @@ impl<'a> HttpServer<'a> {
                     ))
                 }
             }
-            "/.well-known/oauth-protected-resource" => {
-                if method == "GET" {
-                    Some(HttpResponse::new(
-                        200,
-                        discovery::oauth_protected_resource(public_url, allow_trial),
-                    ))
-                } else {
-                    Some(HttpResponse::method_not_allowed(
-                        "GET",
-                        "OAuth protected resource metadata requires GET.",
-                        "Send GET /.well-known/oauth-protected-resource.",
-                    ))
-                }
-            }
-            "/.well-known/oauth-authorization-server" => {
-                if method == "GET" {
-                    Some(HttpResponse::new(
-                        200,
-                        discovery::oauth_authorization_server(public_url, allow_trial),
-                    ))
-                } else {
-                    Some(HttpResponse::method_not_allowed(
-                        "GET",
-                        "OAuth authorization server metadata requires GET.",
-                        "Send GET /.well-known/oauth-authorization-server.",
-                    ))
-                }
-            }
-            "/oauth/register" | "/v1/tokens/trial" => {
+            "/.well-known/oauth-protected-resource"
+            | "/.well-known/oauth-protected-resource/mcp"
+            | "/.well-known/oauth-authorization-server"
+            | "/oauth/register" => Some(
+                HttpResponse::from_tuple(refusal(
+                    404,
+                    "OAuth is not provided by this server.",
+                    "See GET /.well-known/mcp.json for bearer credential options.",
+                ))
+                .unconsumed(),
+            ),
+            "/v1/tokens/trial" => {
                 if method != "POST" {
                     return Some(
                         HttpResponse::method_not_allowed(
                             "POST",
-                            "Dynamic client registration requires POST.",
-                            "Send POST /oauth/register with an optional JSON body {\"client_name\": \"...\"}.",
+                            "Trial token issuance requires POST.",
+                            "Send POST /v1/tokens/trial with an optional JSON body {\"client_name\": \"...\"}.",
                         )
                         .unconsumed(),
                     );
@@ -817,13 +800,13 @@ impl<'a> HttpServer<'a> {
                     return Some(
                         HttpResponse::from_tuple(refusal(
                             403,
-                            "Dynamic trial registration is disabled on this server.",
+                            "Trial token issuance is disabled on this server.",
                             "Request a bearer credential from shop staff, or launch serve-http with --allow-trial-registration.",
                         ))
                         .unconsumed(),
                     );
                 }
-                let global_bucket = Digest::of(b"oauth-trial-registration");
+                let global_bucket = Digest::of(b"trial-token-issuance");
                 if let Err(retry_after) = self.trial_limiter.allow(&global_bucket) {
                     let mut resp = HttpResponse::from_tuple(refusal(
                         429,
@@ -885,7 +868,7 @@ impl<'a> HttpServer<'a> {
                     Ok(issued) => Some(HttpResponse::new(
                         201,
                         json!({
-                            "client_id": issued.token_id,
+                            "token_id": issued.token_id,
                             "access_token": issued.access_token,
                             "token_type": "Bearer",
                             "expires_in": effective_ttl_ms / 1000,
@@ -894,7 +877,6 @@ impl<'a> HttpServer<'a> {
                             "actor": issued.actor,
                             "trial": true,
                             "mandate_limit_ex_gst_cents": 0,
-                            "scope": "preflight quote order:intent",
                             "next_steps": [
                                 "Use Authorization: Bearer <access_token> on POST /mcp, POST /v1/preflight, or POST /v1/tools/{name}.",
                                 "This isolated trial tenant defaults to $0 autonomous spend: you can preflight, quote, and record order.intent immediately, then call handoff.request for human confirmation."
@@ -958,6 +940,31 @@ impl<'a> HttpServer<'a> {
         }
     }
 
+    fn allowed_mcp_origin(&self, origin: &str) -> bool {
+        if let Some((scheme, rest)) = self
+            .config
+            .public_url
+            .as_deref()
+            .and_then(|url| url.split_once("://"))
+        {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            if matches!(scheme, "https" | "http")
+                && !authority.is_empty()
+                && authority.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+                })
+                && origin == format!("{scheme}://{authority}")
+            {
+                return true;
+            }
+        }
+        self.listener.local_addr().is_ok_and(|addr| {
+            addr.ip().is_loopback()
+                && (origin == format!("http://{addr}")
+                    || origin == format!("http://localhost:{}", addr.port()))
+        })
+    }
+
     fn route(
         &self,
         reader: &mut BufReader<RequestReader>,
@@ -965,12 +972,44 @@ impl<'a> HttpServer<'a> {
         path: &str,
         headers: &[httparse::Header<'_>],
     ) -> (HttpResponse, Option<String>, Option<String>) {
+        if path == "/mcp" {
+            let origin = header(headers, "Origin");
+            if !matches!(origin, Ok(None))
+                && !origin.is_ok_and(|origin| origin.is_some_and(|o| self.allowed_mcp_origin(o)))
+            {
+                return (
+                    HttpResponse::from_tuple(refusal(
+                        403,
+                        "MCP request Origin is not allowed.",
+                        "Omit Origin for non-browser clients or use the server's allowed origin.",
+                    ))
+                    .unconsumed(),
+                    None,
+                    None,
+                );
+            }
+            if !matches!(
+                header(headers, "MCP-Protocol-Version"),
+                Ok(None | Some(mcp::PROTOCOL_VERSION))
+            ) {
+                return (
+                    HttpResponse::from_tuple(refusal(
+                        400,
+                        "Invalid or unsupported MCP-Protocol-Version header.",
+                        "Send one MCP-Protocol-Version: 2025-06-18 header after initialization.",
+                    ))
+                    .unconsumed(),
+                    None,
+                    None,
+                );
+            }
+        }
         if let Some(public_resp) = self.route_public(reader, method, path, headers) {
             return (public_resp, None, None);
         }
         let Some((token_digest, identity)) = self.authenticate(headers) else {
             let hint = if self.config.allow_trial_registration {
-                "Supply a valid bearer token, call POST /oauth/register for an instant trial token, or inspect GET /.well-known/mcp.json."
+                "Supply a valid bearer token, call POST /v1/tokens/trial for a proprietary trial token, or inspect GET /.well-known/mcp.json."
             } else {
                 "Supply a valid bearer token, or inspect public discovery at GET /.well-known/mcp.json."
             };

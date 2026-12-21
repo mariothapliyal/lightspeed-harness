@@ -53,6 +53,7 @@ mod job_record_commands;
 mod job_setup;
 mod order_commands;
 mod shop_commands;
+mod trial_tokens;
 
 /// The media type the hub stores STEP geometry under.
 const STEP_MEDIA_TYPE: &str = "model/step";
@@ -769,6 +770,7 @@ struct CachedTenant {
 pub struct Hub {
     artifacts: Box<dyn ArtifactStore>,
     log: FsEventLog,
+    trial_tokens: trial_tokens::TrialTokens,
     clock: Box<dyn Clock>,
     geometry: Option<Box<dyn GeometryWorker>>,
     design: Option<Box<dyn DesignWorker>>,
@@ -792,6 +794,7 @@ impl Hub {
         Self {
             artifacts: Box::new(FsArtifactStore::new(root)),
             log: FsEventLog::new(root),
+            trial_tokens: trial_tokens::TrialTokens::new(root),
             clock,
             geometry: None,
             design: None,
@@ -1079,6 +1082,13 @@ impl Hub {
                 self.job_export(context, cam, result, via_gateway)
             }
             Command::Order(command) => self.run_order_command(context, command, via_gateway),
+            Command::Auth(AuthCommand::RevokeToken { token_id, reason })
+                if !via_gateway
+                    && context.role == Role::Staff
+                    && self.shop.as_ref() == Some(&context.tenant) =>
+            {
+                self.revoke_gateway_token(context, token_id, reason)
+            }
             command => self.run_planned(context, command, via_gateway),
         }
     }

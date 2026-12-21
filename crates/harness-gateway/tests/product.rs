@@ -468,9 +468,70 @@ fn mcp_reaches_the_hub_for_staff_and_hides_staff_tools_from_customers() {
         ],
     );
     assert_eq!(responses[0]["result"]["tools"], tools_for(Role::Staff));
-    for response in &responses[1..] {
-        assert_eq!(response["result"]["isError"], false, "{response:#}");
+    let listed_tools = responses[0]["result"]["tools"].as_array().unwrap();
+    for tool in listed_tools {
+        let name = tool["name"].as_str().unwrap();
+        let metadata = &tool["outputSchema"]["properties"]["metadata"];
+        let fields = metadata["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("missing metadata schema for {name}"));
+        if STAFF_TOOLS.contains(&name) {
+            assert_eq!(metadata["additionalProperties"], false, "{name}");
+        }
+        if matches!(
+            name,
+            "file.attach" | "cost.estimate" | "assumption.rest_on" | "interface.define"
+        ) {
+            assert_eq!(fields.len(), 2, "{name} only returns event fields");
+        } else {
+            assert!(
+                fields.keys().any(|key| !key.starts_with("event_")),
+                "{name} lacks output fields"
+            );
+        }
     }
+    let schema_for = |name| {
+        &listed_tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["outputSchema"]["properties"]["metadata"]["properties"]
+    };
+    for (name, response) in ["product.create", "assumption.list"]
+        .into_iter()
+        .zip(&responses[1..])
+    {
+        assert_eq!(response["result"]["isError"], false, "{response:#}");
+        let value = response["result"]["structuredContent"]["metadata"]
+            .as_object()
+            .unwrap();
+        for (key, value) in value {
+            let field = &schema_for(name)[key];
+            assert_eq!(
+                field["type"],
+                match value {
+                    Value::String(_) => "string",
+                    Value::Number(_) => "integer",
+                    Value::Array(_) => "array",
+                    _ => panic!("unexpected field {key}: {value}"),
+                },
+                "{name}.{key}"
+            );
+        }
+    }
+    assert_eq!(
+        schema_for("assumption.list")["assumptions"]["items"]["properties"]["record"]["properties"]
+            ["content"]["properties"]["assumed"]["type"],
+        "string"
+    );
+    assert_eq!(
+        schema_for("build.where_lot")["uses"]["items"]["properties"]["deliveries"]["items"]
+            ["properties"]["quantity"]["type"],
+        "string"
+    );
+    assert_eq!(
+        schema_for("gate.check")["missing"]["items"]["properties"]["acceptable"]["type"],
+        "boolean"
+    );
     assert!(hub.state(&tenant("lightspeed")).unwrap().seq >= 1);
 
     let customer = Identity::new(tenant("lightspeed"), actor);
