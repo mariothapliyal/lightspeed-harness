@@ -441,17 +441,18 @@ fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
 }
 
 #[test]
-fn queue_backfills_cam_imports_only_for_open_orders() {
+fn queue_backfills_open_cam_snapshots_and_draft_reads_backfill_only_the_requested_order() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
     let hub = setup_hub(dir.path(), Arc::clone(&clock));
     let open = staff("open", "mario");
     let closed = staff("closed", "mario");
+    let other_closed = staff("other-closed", "mario");
     let shop = staff("shop", "mario");
     let obstruction = dir.path().join("shop/events.head.tmp");
     std::fs::create_dir(&obstruction).unwrap();
     let mut entries = Vec::new();
-    for customer in [&open, &closed] {
+    for customer in [&open, &closed, &other_closed] {
         let (_, order) = record_plate_intent(&hub, customer, 4, ServiceTier::Standard);
         assert!(matches!(
             hub.try_execute(
@@ -466,16 +467,31 @@ fn queue_backfills_cam_imports_only_for_open_orders() {
         entries.push(state.orders.queue_intents[&order].clone());
     }
     let closed_order = entries[1].order.clone();
-    assert!(matches!(
-        hub.try_execute(
-            &closed,
-            Command::Order(OrderCommand::Cancel {
-                order: closed_order.clone(),
-                reason: "No longer needed".to_owned(),
-            })
-        ),
-        Err(harness_core::Error::ShopQueueProjection(_))
-    ));
+    let artifacts = FsArtifactStore::new(dir.path());
+    for (customer, entry) in [&closed, &other_closed].into_iter().zip(&mut entries[1..]) {
+        assert!(matches!(
+            hub.try_execute(
+                customer,
+                Command::Order(OrderCommand::Cancel {
+                    order: entry.order.clone(),
+                    reason: "No longer needed".to_owned(),
+                })
+            ),
+            Err(harness_core::Error::ShopQueueProjection(_))
+        ));
+        let brief = entry.job_brief.as_mut().unwrap();
+        let bytes = artifacts
+            .get(&shop.tenant, brief.draft_artifact.as_ref().unwrap())
+            .unwrap();
+        let mut draft: Value = serde_json::from_slice(&bytes).unwrap();
+        draft["values"]["part"] = json!(brief.part);
+        draft["values"]["revision"] = json!(brief.revision);
+        brief.draft_artifact = Some(
+            artifacts
+                .put(&shop.tenant, &serde_json::to_vec(&draft).unwrap())
+                .unwrap(),
+        );
+    }
     assert_eq!(
         hub.state(&closed.tenant).unwrap().orders.orders[&closed_order].status,
         OrderStatus::Cancelled
@@ -504,24 +520,19 @@ fn queue_backfills_cam_imports_only_for_open_orders() {
         .unwrap();
     assert_eq!(queue.metadata["active_count"], 1);
     let shop_state = hub.state(&shop.tenant).unwrap();
-    let artifacts = FsArtifactStore::new(dir.path());
-    for (entry, should_import) in entries.iter().zip([true, false]) {
-        let artifact = entry
-            .job_brief
-            .as_ref()
-            .unwrap()
-            .draft_artifact
-            .as_ref()
-            .unwrap();
-        let draft: Value =
-            serde_json::from_slice(&artifacts.get(&shop.tenant, artifact).unwrap()).unwrap();
-        let revision = Digest::parse(draft["values"]["revision"].as_str().unwrap()).unwrap();
-        assert_eq!(shop_state.revisions.contains_key(&revision), should_import);
-        if should_import {
-            let geometry = &shop_state.revisions[&revision].artifacts["geometry"];
-            assert_eq!(hub.artifact(&shop.tenant, geometry).unwrap(), PLATE);
-        }
-    }
+    let open_draft = entries[0]
+        .job_brief
+        .as_ref()
+        .unwrap()
+        .draft_artifact
+        .as_ref()
+        .unwrap();
+    let draft: Value =
+        serde_json::from_slice(&artifacts.get(&shop.tenant, open_draft).unwrap()).unwrap();
+    let revision = Digest::parse(draft["values"]["revision"].as_str().unwrap()).unwrap();
+    assert_eq!(shop_state.revisions.len(), 1);
+    let geometry = &shop_state.revisions[&revision].artifacts["geometry"];
+    assert_eq!(hub.artifact(&shop.tenant, geometry).unwrap(), PLATE);
     assert_eq!(
         shop_state
             .orders
@@ -530,6 +541,36 @@ fn queue_backfills_cam_imports_only_for_open_orders() {
             .status,
         OrderStatus::Cancelled
     );
+    let request = Command::Order(OrderCommand::JobDraft {
+        order: closed_order,
+        customer: Some(closed.tenant.clone()),
+    });
+    let result = hub.try_execute(&shop, request.clone()).unwrap();
+    assert!(result.ok, "{result:#?}");
+    let values = &result.metadata["draft"]["values"];
+    let part = PartId::parse(values["part"].as_str().unwrap()).unwrap();
+    let revision = Digest::parse(values["revision"].as_str().unwrap()).unwrap();
+    let source = &entries[1].job_brief.as_ref().unwrap().revision;
+    assert_ne!(&revision, source);
+    let customer_state = hub.state(&closed.tenant).unwrap();
+    let shop_state = hub.state(&shop.tenant).unwrap();
+    assert_eq!(shop_state.revisions.len(), 2);
+    let imported = &shop_state.revisions[&revision];
+    assert_eq!(imported.part, part);
+    assert_eq!(
+        imported.artifacts,
+        customer_state.revisions[source].artifacts
+    );
+    assert_eq!(
+        hub.artifact(&shop.tenant, &imported.artifacts["geometry"])
+            .unwrap(),
+        PLATE
+    );
+    assert_eq!(
+        hub.try_execute(&shop, request).unwrap().metadata,
+        result.metadata
+    );
+    assert_eq!(hub.state(&shop.tenant).unwrap().seq, shop_state.seq);
 }
 
 #[test]

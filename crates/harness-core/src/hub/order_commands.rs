@@ -28,6 +28,42 @@ pub(super) struct ReconciledShopQueue {
     complete: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum QueueCamImport {
+    Open,
+    Skip,
+    Requested,
+}
+
+impl QueueCamImport {
+    fn includes(self, status: OrderStatus) -> bool {
+        match self {
+            Self::Open => status.occupies_queue(),
+            Self::Skip => false,
+            Self::Requested => true,
+        }
+    }
+}
+
+fn find_job_draft_entry<'a>(
+    state: &'a TenantState,
+    order: &Digest,
+    customer: Option<&TenantId>,
+) -> std::result::Result<Option<&'a ShopQueueEntry>, ()> {
+    if let Some(customer) = customer {
+        return Ok(state.orders.queue_entry(customer, order));
+    }
+    let mut matches = state
+        .orders
+        .queue_entries()
+        .filter(|entry| &entry.order == order);
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(());
+    }
+    Ok(first)
+}
+
 fn refused(summary: impl Into<String>, hint: &str) -> Plan {
     Plan::new(ToolResult::refusal(summary, hint))
 }
@@ -380,8 +416,37 @@ impl Hub {
         let (customer_lock, shop_lock) = self.lock_pair(&context.tenant, shop)?;
         let shop_writer = shop_lock.as_ref().unwrap_or(&customer_lock);
         let at_ms = self.clock.now_ms();
-        let shop_snapshot =
-            self.reconcile_shop_queue(shop, None, local_shop_read.then_some((shop_writer, at_ms)))?;
+        let cam_import = if matches!(command, OrderCommand::JobDraft { .. }) {
+            QueueCamImport::Skip
+        } else {
+            QueueCamImport::Open
+        };
+        let mut shop_snapshot = self.reconcile_shop_queue(
+            shop,
+            None,
+            local_shop_read.then_some((shop_writer, at_ms, cam_import)),
+        )?;
+        if let OrderCommand::JobDraft { order, customer } = &command {
+            if let Ok(Some(entry)) =
+                find_job_draft_entry(&shop_snapshot.state, order, customer.as_ref())
+            {
+                if let Some(brief) = &entry.job_brief {
+                    if &entry.customer != shop
+                        && brief.draft_artifact.is_some()
+                        && !shop_snapshot
+                            .state
+                            .parts
+                            .contains_key(&shop_part_id(&entry.customer, &brief.revision)?)
+                    {
+                        shop_snapshot = self.reconcile_shop_queue(
+                            shop,
+                            Some((&entry.customer, order)),
+                            Some((shop_writer, at_ms, QueueCamImport::Requested)),
+                        )?;
+                    }
+                }
+            }
+        }
         let customer_slot = self.slot(&context.tenant)?;
         let result = {
             let mut cached = Self::lock(&customer_slot)?;
@@ -447,7 +512,7 @@ impl Hub {
             self.reconcile_shop_queue(
                 shop,
                 Some((&context.tenant, order)),
-                Some((shop_writer, at_ms)),
+                Some((shop_writer, at_ms, QueueCamImport::Open)),
             )
             .map_err(|error| Error::ShopQueueProjection(Box::new(error)))?;
         }
@@ -460,7 +525,7 @@ impl Hub {
         &self,
         shop: &TenantId,
         target: Option<(&TenantId, &Digest)>,
-        publish: Option<(&TenantLock, u64)>,
+        publish: Option<(&TenantLock, u64, QueueCamImport)>,
     ) -> Result<ReconciledShopQueue> {
         let mut state = self.state(shop)?;
         let mut complete = true;
@@ -516,8 +581,7 @@ impl Hub {
                 };
                 if let Some(entry) = state.orders.queue_entry(&tenant, &record.order) {
                     if &tenant != shop
-                        && record.status.occupies_queue()
-                        && publish.is_some()
+                        && publish.is_some_and(|(_, _, import)| import.includes(record.status))
                         && entry
                             .job_brief
                             .as_ref()
@@ -617,8 +681,7 @@ impl Hub {
                 entry.status = record.status;
                 entry.updated_at_ms = record.updated_at_ms;
                 if &tenant != shop
-                    && record.status.occupies_queue()
-                    && publish.is_some()
+                    && publish.is_some_and(|(_, _, import)| import.includes(record.status))
                     && entry
                         .job_brief
                         .as_ref()
@@ -640,7 +703,7 @@ impl Hub {
         if plan.kinds.is_empty() {
             return Ok(ReconciledShopQueue { state, complete });
         }
-        let Some((writer, at_ms)) = publish else {
+        let Some((writer, at_ms, _)) = publish else {
             for kind in &plan.kinds {
                 if let EventKind::Order { record } = kind {
                     state.orders.apply(record, &actor, 0, state.seq)?;
@@ -1384,24 +1447,20 @@ impl Hub {
                         None,
                     ));
                 }
-                let entry =
-                    if let Some(customer) = customer {
-                        state.orders.queue_entry(&customer, &order)
-                    } else {
-                        let mut matches = state
-                            .orders
-                            .queue_entries()
-                            .filter(|entry| entry.order == order);
-                        let first = matches.next();
-                        if matches.next().is_some() {
-                            return Ok((refused(
-                            format!("Order {order} is queued for more than one customer tenant."),
-                            "Supply --customer with the tenant shown by lsh order queue.",
-                        ), None));
-                        }
-                        first
+                let entry = match find_job_draft_entry(state, &order, customer.as_ref()) {
+                    Ok(entry) => entry.ok_or_else(|| Error::not_found("queued order", &order))?,
+                    Err(()) => {
+                        return Ok((
+                            refused(
+                                format!(
+                                    "Order {order} is queued for more than one customer tenant."
+                                ),
+                                "Supply --customer with the tenant shown by lsh order queue.",
+                            ),
+                            None,
+                        ))
                     }
-                    .ok_or_else(|| Error::not_found("queued order", &order))?;
+                };
                 let Some(brief) = &entry.job_brief else {
                     return Ok((
                         refused(
