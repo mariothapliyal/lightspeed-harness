@@ -502,6 +502,25 @@ struct HarnessClient: Sendable {
     }
 
     func designSource(_ source: DesignSourceRecord, worker: URL) throws -> String {
+        guard let text = try editableDesignSource(source, worker: worker) else {
+            throw HarnessError.message("This revision does not have an editable design saved as JSON.")
+        }
+        return text
+    }
+
+    func openDesign(_ input: DesignRevision.Input, worker: URL) throws -> (text: String, source: DesignSourceRecord?) {
+        switch input {
+        case .design(let source):
+            return (try designSource(source, worker: worker), source)
+        case .proposal(let source, let geometry):
+            if let text = try editableDesignSource(source, worker: worker) { return (text, source) }
+            return (try designModel(geometry, worker: worker), nil)
+        case .step(let geometry):
+            return (try designModel(geometry, worker: worker), nil)
+        }
+    }
+
+    private func editableDesignSource(_ source: DesignSourceRecord, worker: URL) throws -> String? {
         let tree = try JSON.parse(artifactBytes(source.tree))
         guard let entry = tree["entry"]?.string, let digest = tree["files"]?[entry]?.string else {
             throw incomplete
@@ -509,7 +528,7 @@ struct HarnessClient: Sendable {
         let data = try artifactBytes(digest)
         guard let format = (try? JSON.parse(data))?["format"]?.string, format.hasPrefix("solidcraft/"),
               let text = String(data: data, encoding: .utf8) else {
-            throw HarnessError.message("This revision does not have an editable design saved as JSON.")
+            return nil
         }
         guard !source.parameters.isEmpty else { return text }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")

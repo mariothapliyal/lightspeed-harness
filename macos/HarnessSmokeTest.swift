@@ -391,8 +391,8 @@ struct HarnessSmokeTest {
             throw HarnessError.message("The proposal is missing from the inbox.")
         }
         precondition(proposal.author == "review-agent" && proposal.rationale == "Review longer" && proposal.base == base)
-        let openedPreview = try client.designSource(proposal.source(), worker: worker)
-        precondition(openedPreview == previewText)
+        let openedPreview = try client.openDesign(proposal.input, worker: worker)
+        precondition(openedPreview.text == previewText && openedPreview.source != nil)
         let report = try JSON.parse(Data(contentsOf: HarnessClient.artifactURL(
             root: client.root, tenant: client.tenant, digest: proposal.verification
         )))
@@ -423,17 +423,51 @@ struct HarnessSmokeTest {
         precondition(decisions.hasChanges && decisions.nextSeq == decided.seq && decided.openDesignProposals.isEmpty)
         let events = LedgerEvent.read(from: client.designLogURL)
         precondition(events.contains { $0.type == "design_declined" && $0.kind["reason"]?.string == "Keep the longer plate" })
-        guard let revision = decided.designRevisions(events: events).first, revision.id == id, revision.number == 2,
-              case .design(let recipe) = revision.input else {
+        guard let revision = decided.designRevisions(events: events).first, revision.id == id, revision.number == 2 else {
             throw HarnessError.message("The adopted revision did not appear in the Design revision picker.")
         }
-        let reopened = try client.designSource(recipe, worker: worker)
+        let opened = try client.openDesign(revision.input, worker: worker)
+        guard let recipe = opened.source else { throw HarnessError.message("The editable recipe is missing.") }
+        let reopened = opened.text
         precondition(reopened == previewText && recipe.baseRevisions["Plate"] == id)
         precondition(recipe.outputs["Mate"] == mate.part && recipe.baseRevisions["Mate"] == materialID
                      && recipe.materials["Mate"] == "6061-T6",
                      "A retained sibling must use the latest base and material when reopening an adoption")
         _ = try client.submitDesign(reopened, outputs: recipe.outputs, baseRevisions: recipe.baseRevisions,
                                     materials: recipe.materials, worker: worker)
+
+        guard let current = try WorkspaceState(json: client.state()).part("plate")?.revisions.last else {
+            throw HarnessError.message("The current plate revision is missing.")
+        }
+        let scriptSource = try write(.object(["commands": .array([.object([
+            "command": .string("solid.box"),
+            "params": .object(["length": .number(26), "width": .number(10),
+                               "height": .number(10), "body_name": .string("Plate")])
+        ])])]), name: "command-script")
+        let scriptReply = try agent.command(["design", "propose"], [
+            .value("source", scriptSource.path), .value("base", current),
+            .value("rationale", "Rebuild a plate from a command script"), .value("design-worker", declaration.path)
+        ], positionals: ["plate"])
+        let scriptState = try WorkspaceState(json: client.state())
+        guard let scriptID = scriptReply.metadata["proposal"]?.string,
+              let script = scriptState.openDesignProposals.first(where: { $0.id == scriptID }) else {
+            throw HarnessError.message("The command-script proposal is missing.")
+        }
+        let scriptPreview = try client.openDesign(script.input, worker: worker)
+        let imported = try JSON.parse(Data(scriptPreview.text.utf8))
+        guard let step = imported["features"]?.array?.first?["step"]?.string else {
+            throw HarnessError.message("The command-script preview does not contain STEP geometry.")
+        }
+        precondition(scriptPreview.source == nil && !step.isEmpty,
+                     "A command-script proposal previews its recorded STEP, not the script")
+        _ = try client.adoptDesignProposal(scriptID)
+        let scriptAdopted = try WorkspaceState(json: client.state())
+        guard let picked = scriptAdopted.designRevisions(events: LedgerEvent.read(from: client.designLogURL)).first,
+              picked.id == scriptID else { throw HarnessError.message("The adopted command script is missing from the picker.") }
+        let scriptReopened = try client.openDesign(picked.input, worker: worker)
+        let reimported = try JSON.parse(Data(scriptReopened.text.utf8))
+        precondition(scriptReopened.source == nil && reimported["features"]?.array?.first?["step"]?.string == step,
+                     "The adopted command script also opens from the verified STEP")
 
         // A feed can cross a page boundary and can advance over unrelated events without matches.
         let afterSave = try client.drainDesignChanges(afterSeq: decisions.nextSeq)

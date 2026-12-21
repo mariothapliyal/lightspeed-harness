@@ -189,9 +189,9 @@ private struct DesignWorkspace: View {
             guard let client = store.client else { throw HarnessError.message(Banner.missingHarnessText) }
             let name = store.state.part(proposal.part)?.name ?? proposal.part
             let worker = try bundledWorker()
-            let text = try await Task.detached { try client.designSource(proposal.source(), worker: worker) }.value
+            let opened = try await Task.detached { try client.openDesign(proposal.input, worker: worker) }.value
             guard editor.session == session else { return }
-            try await editor.preview(text, name: "Proposal preview · \(name)")
+            try await editor.preview(opened.text, name: "Proposal preview · \(name)")
         }
     }
 
@@ -221,14 +221,10 @@ private struct DesignWorkspace: View {
         switch replacement.action {
         case .revision(let revision):
             guard let client = store.client else { throw HarnessError.message(Banner.missingHarnessText) }
-            text = try await Task.detached {
-                switch revision.input {
-                case .design(let source): try client.designSource(source, worker: worker)
-                case .step(let digest): try client.designModel(digest, worker: worker)
-                }
-            }.value
+            let opened = try await Task.detached { try client.openDesign(revision.input, worker: worker) }.value
+            text = opened.text
+            source = opened.source
             name = revision.name
-            if case .design(let recorded) = revision.input { source = recorded }
         case .file(let file):
             text = try await Task.detached { try DesignModelImport.step(file, worker: worker) }.value
             name = file.deletingPathExtension().lastPathComponent

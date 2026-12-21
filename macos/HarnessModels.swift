@@ -206,6 +206,7 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
     let rationale: String
     let verification: String
     let tree: String
+    let geometry: String
     let material: String?
     let proposedAt: Int
     let decision: String?
@@ -216,6 +217,7 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
               let output = content["output"]?.string, let rationale = content["rationale"]?.string,
               let author = record["proposed_by"]?.string, let proposedAt = record["proposed_at_ms"]?.int,
               let tree = revision["artifacts"]?["design_source"]?.string,
+              let geometry = revision["artifacts"]?["geometry"]?.string,
               let verification = revision["artifacts"]?["design_verification"]?.string else { return nil }
         self.id = id
         self.part = part
@@ -225,6 +227,7 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
         self.rationale = rationale
         self.verification = verification
         self.tree = tree
+        self.geometry = geometry
         self.material = revision["material"]?.string
         self.proposedAt = proposedAt
         if let decision = record["decision"], !decision.isNull {
@@ -234,6 +237,8 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
             self.decision = nil
         }
     }
+
+    var input: DesignRevision.Input { .proposal(source(), geometry: geometry) }
 
     func source(inheriting earlier: DesignSourceRecord? = nil) -> DesignSourceRecord {
         let siblings = earlier?.outputs.filter { $0.value != part } ?? [:]
@@ -448,6 +453,7 @@ struct DesignWorkspaceScope {
 struct DesignRevision: Identifiable, Sendable, Equatable {
     enum Input: Sendable, Equatable {
         case design(DesignSourceRecord)
+        case proposal(DesignSourceRecord, geometry: String)
         case step(String)
     }
 
@@ -782,7 +788,12 @@ struct WorkspaceState: Sendable, Equatable {
                   let part = part(revision.part) else { return nil }
             let input: DesignRevision.Input
             if let source = designSource(for: revision) {
-                input = .design(source)
+                if revision.artifacts["design_verification"] != nil,
+                   let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
+                    input = .proposal(source, geometry: geometry)
+                } else {
+                    input = .design(source)
+                }
             } else if let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
                 input = .step(geometry)
             } else {
