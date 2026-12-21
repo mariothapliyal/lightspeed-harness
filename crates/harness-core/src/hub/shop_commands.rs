@@ -47,14 +47,14 @@ fn refused(summary: impl Into<String>, hint: &str) -> Plan {
     Plan::new(ToolResult::refusal(summary, hint))
 }
 
-fn shop_required() -> Plan {
+pub(super) fn shop_required() -> Plan {
     refused(
         "No shop is configured.",
         "Ask staff to configure the shop tenant on the hub.",
     )
 }
 
-fn profile_required() -> Plan {
+pub(super) fn profile_required() -> Plan {
     refused(
         "The shop has no declared machine profiles.",
         "Ask shop staff to run declare_machine_profile.",
@@ -622,7 +622,166 @@ impl Hub {
             })
         })
     }
+}
 
+pub(super) struct StepPreflightOutcome {
+    pub geometry_valid: bool,
+    pub passed: bool,
+    pub report: crate::geometry::GeometryReport,
+    pub capable_profiles: Vec<String>,
+    pub profile_checks: BTreeMap<String, ProfileCheck>,
+    pub estimates: serde_json::Map<String, serde_json::Value>,
+    pub findings: Vec<String>,
+}
+
+impl Hub {
+    /// Shared zero-commit in-memory STEP geometry inspection, DFM check, and
+    /// multi-tier NZD price + live lead-time preview. Used by `part.preflight`
+    /// and `design.preflight`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn preflight_step_geometry(
+        &self,
+        tenant: &TenantId,
+        shop: &TenantState,
+        bytes: &[u8],
+        media_type: &str,
+        material: Option<&str>,
+        quantity: u32,
+        declared_unit: Option<LengthUnit>,
+        now_ms: u64,
+    ) -> Result<StepPreflightOutcome> {
+        let worker = self.worker()?;
+        let primary = worker.inspect(&GeometryInput {
+            media_type,
+            bytes,
+            declared_unit,
+        })?;
+        if !primary.valid || primary.measurements.is_none() {
+            let findings = primary.findings.clone();
+            return Ok(StepPreflightOutcome {
+                geometry_valid: false,
+                passed: false,
+                report: primary,
+                capable_profiles: Vec::new(),
+                profile_checks: BTreeMap::new(),
+                estimates: serde_json::Map::new(),
+                findings,
+            });
+        }
+        let shape = PartShape::from_report(&primary)?;
+        let profiles = self.profiles(tenant, shop)?;
+        let book = shop
+            .price_book
+            .as_ref()
+            .map(|digest| self.price_book(tenant, digest))
+            .transpose()?;
+        let allowance = book.as_ref().map_or(0.0, |b| b.stock_allowance_mm_per_side);
+        let mut profile_checks = BTreeMap::new();
+        for (name, profile) in &profiles {
+            let findings = profile_check(&shape, material, profile, allowance);
+            let digest = shop
+                .machine_profiles
+                .get(name)
+                .ok_or_else(|| Error::not_found("machine profile", name))?;
+            profile_checks.insert(
+                name.clone(),
+                ProfileCheck {
+                    profile: digest.clone(),
+                    capable: findings.is_empty(),
+                    findings,
+                },
+            );
+        }
+        let capable: Vec<String> = profile_checks
+            .iter()
+            .filter(|(_, p)| p.capable)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let passed = !capable.is_empty();
+        let findings: Vec<String> = profile_checks
+            .iter()
+            .flat_map(|(name, check)| {
+                check
+                    .findings
+                    .iter()
+                    .map(move |f| format!("{name}: {}", f.reason))
+            })
+            .collect();
+
+        let mut estimates = serde_json::Map::new();
+        if passed {
+            if let (Some(book), Some(material)) = (&book, material) {
+                for tier in [ServiceTier::Standard, ServiceTier::Expedite] {
+                    if tier == ServiceTier::Expedite
+                        && book
+                            .lead_time
+                            .as_ref()
+                            .and_then(|s| s.expedite.as_ref())
+                            .is_none()
+                    {
+                        continue;
+                    }
+                    let mut best: Option<(String, PriceBreakdown)> = None;
+                    for name in &capable {
+                        if !book.machine_rate_cents_per_hour.contains_key(name)
+                            || !book.materials.contains_key(material)
+                        {
+                            continue;
+                        }
+                        if let Ok(priced) =
+                            price_with_tier(&shape, material, name, book, quantity, tier)
+                        {
+                            let better = best.as_ref().is_none_or(|(_, cur)| {
+                                priced.total.ex_gst_cents < cur.total.ex_gst_cents
+                            });
+                            if better {
+                                best = Some((name.clone(), priced));
+                            }
+                        }
+                    }
+                    if let Some((profile_name, priced)) = best {
+                        let lead_time = match &book.lead_time {
+                            Some(schedule) => {
+                                let queue_micro =
+                                    shop.orders.active_queue_micro_minutes(&profile_name);
+                                Some(estimate_lead_time(
+                                    schedule,
+                                    material,
+                                    queue_micro,
+                                    priced.machining_micro_minutes_per_part,
+                                    quantity,
+                                    tier,
+                                    now_ms,
+                                )?)
+                            }
+                            None => None,
+                        };
+                        estimates.insert(
+                            tier.as_str().to_owned(),
+                            json!({
+                                "profile_name": profile_name,
+                                "price": priced,
+                                "lead_time": lead_time,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(StepPreflightOutcome {
+            geometry_valid: true,
+            passed,
+            report: primary,
+            capable_profiles: capable,
+            profile_checks,
+            estimates,
+            findings,
+        })
+    }
+}
+
+impl Hub {
     /// Zero-commit, zero-fsync in-memory CAD preflight: runs geometry
     /// inspection, DFM (including 3D hole + thin-section remediation), and
     /// live-queue NZD price/lead-time previews for both standard and expedite
@@ -662,124 +821,37 @@ impl Hub {
                 "Export an ISO 10303-21 STEP model (model/step) and call part.preflight again.",
             ));
         }
-        let worker = self.worker()?;
-        let primary = worker.inspect(&GeometryInput {
-            media_type: &media_type,
-            bytes: &bytes,
+        let outcome = self.preflight_step_geometry(
+            tenant,
+            shop,
+            &bytes,
+            &media_type,
+            Some(&material),
+            quantity,
             declared_unit,
-        })?;
-        if !primary.valid || primary.measurements.is_none() {
+            now_ms,
+        )?;
+        if !outcome.geometry_valid {
             let mut result = ToolResult::success(
                 "Preflight geometry check failed: the model is invalid or has no solid measurements.",
             )
             .meta("committed", false)
             .meta("passed", false)
             .meta("geometry_valid", false)
-            .meta("report", serde_json::to_value(&primary)?);
-            result.findings = primary.findings;
+            .meta("report", serde_json::to_value(&outcome.report)?);
+            result.findings = outcome.findings;
             result = result.next("Fix the geometry issues and call part.preflight again.");
             return Ok(Plan::new(result));
         }
-        let shape = PartShape::from_report(&primary)?;
-        let profiles = self.profiles(tenant, shop)?;
-        let book = shop
-            .price_book
-            .as_ref()
-            .map(|digest| self.price_book(tenant, digest))
-            .transpose()?;
-        let allowance = book.as_ref().map_or(0.0, |b| b.stock_allowance_mm_per_side);
-        let mut profile_checks = BTreeMap::new();
-        for (name, profile) in &profiles {
-            let findings = profile_check(&shape, Some(&material), profile, allowance);
-            let digest = shop
-                .machine_profiles
-                .get(name)
-                .ok_or_else(|| Error::not_found("machine profile", name))?;
-            profile_checks.insert(
-                name.clone(),
-                ProfileCheck {
-                    profile: digest.clone(),
-                    capable: findings.is_empty(),
-                    findings,
-                },
-            );
-        }
-        let capable: Vec<String> = profile_checks
-            .iter()
-            .filter(|(_, p)| p.capable)
-            .map(|(name, _)| name.clone())
-            .collect();
-        let passed = !capable.is_empty();
-        let findings: Vec<String> = profile_checks
-            .iter()
-            .flat_map(|(name, check)| {
-                check
-                    .findings
-                    .iter()
-                    .map(move |f| format!("{name}: {}", f.reason))
-            })
-            .collect();
-
-        let mut estimates = serde_json::Map::new();
-        if passed {
-            if let Some(book) = &book {
-                for tier in [ServiceTier::Standard, ServiceTier::Expedite] {
-                    if tier == ServiceTier::Expedite
-                        && book
-                            .lead_time
-                            .as_ref()
-                            .and_then(|s| s.expedite.as_ref())
-                            .is_none()
-                    {
-                        continue;
-                    }
-                    let mut best: Option<(String, PriceBreakdown)> = None;
-                    for name in &capable {
-                        if !book.machine_rate_cents_per_hour.contains_key(name)
-                            || !book.materials.contains_key(&material)
-                        {
-                            continue;
-                        }
-                        if let Ok(priced) =
-                            price_with_tier(&shape, &material, name, book, quantity, tier)
-                        {
-                            let better = best.as_ref().is_none_or(|(_, cur)| {
-                                priced.total.ex_gst_cents < cur.total.ex_gst_cents
-                            });
-                            if better {
-                                best = Some((name.clone(), priced));
-                            }
-                        }
-                    }
-                    if let Some((profile_name, priced)) = best {
-                        let lead_time = match &book.lead_time {
-                            Some(schedule) => {
-                                let queue_micro =
-                                    shop.orders.active_queue_micro_minutes(&profile_name);
-                                Some(estimate_lead_time(
-                                    schedule,
-                                    &material,
-                                    queue_micro,
-                                    priced.machining_micro_minutes_per_part,
-                                    quantity,
-                                    tier,
-                                    now_ms,
-                                )?)
-                            }
-                            None => None,
-                        };
-                        estimates.insert(
-                            tier.as_str().to_owned(),
-                            json!({
-                                "profile_name": profile_name,
-                                "price": priced,
-                                "lead_time": lead_time,
-                            }),
-                        );
-                    }
-                }
-            }
-        }
+        let StepPreflightOutcome {
+            passed,
+            report: primary,
+            capable_profiles: capable,
+            profile_checks,
+            estimates,
+            findings,
+            ..
+        } = outcome;
 
         let summary = if passed {
             if let Some(std_est) = estimates.get("standard") {

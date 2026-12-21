@@ -326,6 +326,8 @@ impl Command {
         Self::Product(ProductCommand::Design(DesignCommand::Submit(_))) => "design.submit",
         Self::Product(ProductCommand::Design(DesignCommand::Rebuild { .. })) => "design.rebuild",
         Self::Product(ProductCommand::Design(DesignCommand::Show { .. })) => "design.show",
+        Self::Product(ProductCommand::Design(DesignCommand::Context { .. })) => "design.context",
+        Self::Product(ProductCommand::Design(DesignCommand::Preflight(_))) => "design.preflight",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::DefineInterface { .. })) => "interface.define",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. })) => "assembly.check",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::Show { .. })) => "assembly.show",
@@ -432,7 +434,11 @@ impl Command {
                             VerificationCommand::Matrix { .. }
                                 | VerificationCommand::ListAssumptions { .. }
                         )
-                        | ProductCommand::Design(DesignCommand::Show { .. })
+                        | ProductCommand::Design(
+                            DesignCommand::Show { .. }
+                                | DesignCommand::Context { .. }
+                                | DesignCommand::Preflight(_)
+                        )
                         | ProductCommand::Assembly(AssemblyCommand::Show { .. })
                         | ProductCommand::Study(StudyCommand::Show { .. })
                         | ProductCommand::Gate(
@@ -458,6 +464,9 @@ impl Command {
                     | Self::GetQuote { .. }
                     | Self::CompareQuotes { .. }
                     | Self::GetCapabilities
+                    | Self::Product(ProductCommand::Design(
+                        DesignCommand::Context { .. } | DesignCommand::Preflight(_)
+                    ))
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. }))
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::ImportStep { .. }))
             )
@@ -1602,7 +1611,7 @@ impl Hub {
                                 state,
                             )?;
                         }
-                        return self.plan_design(context, state, design);
+                        return self.plan_design(context, state, shop, design, now_ms);
                     }
                     ProductCommand::Autonomy(AutonomyCommand::RecordSuiteRun { report }) => {
                         // The hub reads the stored report itself; the caller states nothing.

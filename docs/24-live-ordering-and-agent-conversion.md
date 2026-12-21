@@ -88,7 +88,7 @@ Both `lsh serve-mcp` (newline-delimited JSON-RPC over stdio) and `POST /mcp` on 
 - `tools/list` backed by a `OnceLock`-cached registry with MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`)
 - `tools/call` returning both text `content` and parsed `structuredContent`
 - `resources/list` and `resources/read` (`lightspeed://capabilities`, `lightspeed://mandate`, `lightspeed://workflow`)
-- `prompts/list` and `prompts/get` (`design_quote_and_order`, `fix_dfm_blockers`)
+- `prompts/list` and `prompts/get` (`design_quote_and_order`, `fix_dfm_blockers` — guides agents editing SolidCraft parts to preserve SolidCraft CAD feature history via `design.context` → `design.preflight` → `design.submit` instead of uploading bare STEP files)
 
 ### Public unauthenticated discovery and HTTP production features
 
