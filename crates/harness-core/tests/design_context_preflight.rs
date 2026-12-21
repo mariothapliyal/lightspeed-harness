@@ -409,6 +409,8 @@ fn proposal_lifecycle_verifies_predictions_estimates_and_same_millisecond_feed()
     ));
     let proposal = digest(&accepted, "proposal");
     assert_eq!(accepted.metadata["predictions_verified"], true);
+    assert!(accepted.metadata["base_measurements"]["volume_mm3"].is_number());
+    assert_eq!(accepted.metadata["base_dfm_findings"], json!([]));
     let price = |key: &str, field: &str| {
         accepted.metadata[key]["standard"]["price"]["total"][field]
             .as_i64()
@@ -449,6 +451,11 @@ fn proposal_lifecycle_verifies_predictions_estimates_and_same_millisecond_feed()
     let decline_id = digest(&blocked, "proposal");
     assert_eq!(blocked.metadata["passed"], false);
     assert!(!blocked.findings.is_empty());
+    assert_eq!(blocked.metadata["base_dfm_findings"], json!([]));
+    assert!(!blocked.metadata["outputs"]["plate_body"]["findings"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     assert_eq!(blocked.metadata["quote_delta"], json!({}));
 
     ok(hub.execute(

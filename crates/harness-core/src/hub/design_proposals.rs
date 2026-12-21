@@ -130,6 +130,8 @@ impl Hub {
         }
 
         let mut base_estimates = Map::new();
+        let mut base_measurements = Value::Null;
+        let mut base_dfm_findings = Value::Null;
         if let (Some((shop_tenant, shop_state)), Some(geometry)) =
             (shop, base_revision.artifacts.get("geometry"))
         {
@@ -148,6 +150,10 @@ impl Hub {
                 base_revision.units.get("geometry").copied(),
                 now_ms,
             )?;
+            base_measurements = json!(outcome.report.measurements);
+            if outcome.geometry_valid && !outcome.profile_checks.is_empty() {
+                base_dfm_findings = json!(outcome.findings);
+            }
             base_estimates = outcome.estimates;
         }
         let primary = outputs
@@ -157,6 +163,8 @@ impl Hub {
         checked = checked
             .meta("quote_delta", json!(delta))
             .meta("base_estimates", json!(base_estimates))
+            .meta("base_measurements", base_measurements)
+            .meta("base_dfm_findings", base_dfm_findings)
             .meta("predictions_verified", true);
         if delta.is_empty() {
             checked.findings.push(
