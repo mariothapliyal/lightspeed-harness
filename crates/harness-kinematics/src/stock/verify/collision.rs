@@ -582,12 +582,17 @@ fn record_contact(
 /// Checks collisions and updates `stock` in place (recording modified cell
 /// indices into `undo` when provided).
 impl PreparedCollision {
+    /// `subdivisions` is the number of enclosures the move is swept in. One
+    /// encloses every joint over its whole range at once: the box the joints
+    /// span, with only the two ends as witnesses.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn check_in_place(
         &mut self,
         setup: &VerificationSetup<'_>,
         motion: &JointMotion<'_>,
         kind: MoveKind,
         rapid_traverse: bool,
+        subdivisions: u32,
         stock: &mut Stock,
         mut undo: Option<&mut Vec<(usize, Material)>>,
     ) -> Vec<Contact> {
@@ -605,7 +610,7 @@ impl PreparedCollision {
         let subdivisions = if motion.is_stationary() {
             1
         } else {
-            setup.subdivisions
+            subdivisions
         };
         let mut contacts: Vec<Contact> = Vec::new();
         let count = if cutting { 1 } else { 2 };
@@ -847,8 +852,15 @@ pub(super) fn check(
     let mut prepared = PreparedCollision::new(setup);
     if kind == MoveKind::Cut {
         let mut next_stock = stock.clone();
-        let contacts =
-            prepared.check_in_place(setup, motion, kind, rapid_traverse, &mut next_stock, None);
+        let contacts = prepared.check_in_place(
+            setup,
+            motion,
+            kind,
+            rapid_traverse,
+            setup.subdivisions,
+            &mut next_stock,
+            None,
+        );
         (contacts, Some(next_stock))
     } else {
         // Traverse moves never modify stock cells, so avoid cloning up to 4 MB upfront.

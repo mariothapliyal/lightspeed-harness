@@ -194,19 +194,25 @@ fn post_iso_rs274(
         let _ = write!(buf, "{cleaned:.prec$}");
     };
 
-    let format_coords = |buf: &mut String, x: f64, y: f64, z: f64, rotaries: &[f64]| {
+    // Writes X, Y, Z when `z` is given, and the rotaries.
+    let format_words = |buf: &mut String, x: f64, y: f64, z: Option<f64>, rotaries: &[f64]| {
         buf.clear();
         buf.push('X');
         write_fixed(buf, x, dialect.linear_decimals);
         buf.push_str(" Y");
         write_fixed(buf, y, dialect.linear_decimals);
-        buf.push_str(" Z");
-        write_fixed(buf, z, dialect.linear_decimals);
+        if let Some(z) = z {
+            buf.push_str(" Z");
+            write_fixed(buf, z, dialect.linear_decimals);
+        }
         for (&letter, &angle) in rotary_letters.iter().zip(rotaries) {
             buf.push(' ');
             buf.push(letter);
             write_fixed(buf, angle, dialect.rotary_decimals);
         }
+    };
+    let format_coords = |buf: &mut String, x: f64, y: f64, z: f64, rotaries: &[f64]| {
+        format_words(buf, x, y, Some(z), rotaries);
     };
 
     let home = manifest.home_position_part_mm;
@@ -263,6 +269,23 @@ fn post_iso_rs274(
                 &op.operation_id,
                 || "home position".to_owned(),
             )?;
+            // The approach: from wherever the tool change left the spindle
+            // to the safe machine Z, across to over home there, then straight
+            // down to home. Verification checks the first two over the whole
+            // travel at and above the safe machine Z.
+            let _ = writeln!(out, "{retract_line}");
+            format_words(
+                &mut coord_buf,
+                home.0,
+                home.1,
+                None,
+                &op.home_joints.rotary_deg,
+            );
+            let _ = writeln!(out, "G00 {coord_buf}");
+            coord_buf.clear();
+            coord_buf.push('Z');
+            write_fixed(&mut coord_buf, home.2, dialect.linear_decimals);
+            let _ = writeln!(out, "G00 {coord_buf}");
             format_coords(
                 &mut coord_buf,
                 home.0,
@@ -270,7 +293,6 @@ fn post_iso_rs274(
                 home.2,
                 &op.home_joints.rotary_deg,
             );
-            let _ = writeln!(out, "G00 {coord_buf}");
             active_tool = Some(op.tool_number);
             active_rpm_word = Some(rpm_str);
             last_coords.clear();

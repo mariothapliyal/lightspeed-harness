@@ -13,7 +13,7 @@ use harness_cam::{
     AutonomyLevel, AutonomyPolicy, ClearanceHeights, ControllerDialect, DataSourceKind,
     DeclaredBodyFrame, DialectFamily, FixtureDeclaration, GeometryCheckEvidence, JobManifest,
     MaterialCuttingDeclaration, OperationCuttingParams, OperationDeclaration, QualificationRecord,
-    ReleaseApproval, RevisionClearanceEvidence, ShopInventoryRecords, SpindleLimits,
+    RapidMotion, ReleaseApproval, RevisionClearanceEvidence, ShopInventoryRecords, SpindleLimits,
     StockBlankShape, StockDeclaration, Strategy3Axis, TargetDeclaration, TargetRefinementSpec,
     ToolDeclaration,
 };
@@ -153,6 +153,7 @@ pub fn sample_facing_manifest() -> JobManifest {
             use_tool_length_comp: true,
             // The top of the Z travel inside its 2 mm margin.
             safe_retract_machine_z_mm: Some(118.0),
+            rapid_motion: RapidMotion::Independent,
         },
         work_offset: WorkOffset::identity(),
         stock: StockDeclaration {

@@ -159,6 +159,12 @@ pub struct SetupDialect {
 /// The safe retract height's key in the setup form.
 const SAFE_Z_KEY: &str = "safe_retract_z";
 
+/// How a setup's controller is taken to move rapids. A setup does not say:
+/// the engine then reads each axis as moving at its own rate, the safe
+/// reading.
+pub(crate) const RAPID_MOVES: &str =
+    "Each axis at its own rate: each rapid is checked over the whole box between its ends";
+
 /// A machine setup in full, as a job file carries it, apart from the work
 /// coordinate. The profile is kept as the JSON the digest is taken over, so
 /// a later change to the engine's types cannot move a stored digest.
@@ -1504,6 +1510,7 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
                 "Not used"
             },
         ),
+        fact("Rapid moves", RAPID_MOVES),
         fact(
             "Work coordinate",
             "Not part of the setup: each job chooses G54 to G59 in the job editor",
@@ -1875,6 +1882,7 @@ pub(super) fn facts(spec: &SetupSpec) -> Vec<Fact> {
                 "Not used"
             },
         ),
+        fact("Rapid moves", RAPID_MOVES),
         fact(
             "Safe retract height",
             match d.safe_retract_machine_z_mm {

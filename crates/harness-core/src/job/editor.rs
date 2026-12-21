@@ -1177,6 +1177,14 @@ fn setup_facts(value: &Value) -> Vec<Fact> {
             },
         ));
         facts.push(fact(
+            "Rapid moves",
+            if dialect.get("rapid_motion").and_then(Value::as_str) == Some("interpolated") {
+                "Straight line: the axes start and stop together"
+            } else {
+                super::setup::RAPID_MOVES
+            },
+        ));
+        facts.push(fact(
             "Safe retract height",
             match dialect
                 .get("safe_retract_machine_z_mm")

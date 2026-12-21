@@ -50,6 +50,8 @@ pub enum DecodeError {
     MissingRetract { line: usize, word: &'static str },
     #[error("line {line}: {reason}")]
     Retract { line: usize, reason: String },
+    #[error("line {line}: {reason}")]
+    Approach { line: usize, reason: String },
     #[error("G-code program ended without M30 or M02")]
     MissingProgramEnd,
     #[error("decoded G-code contains zero motion moves")]
@@ -174,6 +176,22 @@ enum SpindleState {
 enum ToolLengthComp {
     Off,
     Active { h_code: u32 },
+}
+
+/// Where the program is in the approach a tool change needs before the new
+/// tool's first move: `G53 G00 Z` to the safe machine Z from wherever the
+/// change left the spindle, `G00 X Y` across to over home there, then
+/// `G00 Z` straight down to home.
+#[derive(Debug, Clone, PartialEq)]
+enum Approach {
+    /// No tool change waits for its approach.
+    Done,
+    /// Straight after M06: only `G53 G00 Z` may move the spindle.
+    AfterChange,
+    /// At the safe machine Z, X and Y not known: only `G00 X Y`.
+    AtSafeZ,
+    /// Over home at the safe machine Z: only `G00 Z`.
+    OverHome { tip: Vec3, joints: JointPose },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -360,6 +378,7 @@ fn decode_iso_rs274(
     let safe_z = compiled.safe_retract_machine_z_mm();
     let safe_z_tol = 0.5 * 10_f64.powi(-i32::from(dialect.linear_decimals)) + 1e-9;
     let z_index = compiled.safe_retract_z_index();
+    let mut approach = Approach::Done;
 
     let mut current_tip_and_joints: Option<(Vec3, JointPose)> = None;
     let mut segments: Vec<DecodedToolSegment> = Vec::new();
@@ -716,6 +735,16 @@ fn decode_iso_rs274(
                 word,
             });
         }
+        if (block_tool_change || block_end_cmd)
+            && matches!(approach, Approach::AtSafeZ | Approach::OverHome { .. })
+        {
+            return Err(DecodeError::Approach {
+                line: line_no,
+                reason: "a tool change or the end comes before the approach after the last tool \
+                         change reached home"
+                    .into(),
+            });
+        }
 
         let block_sets_wcs = block_wcs_group.is_some();
 
@@ -779,6 +808,7 @@ fn decode_iso_rs274(
             active_tool = Some(next_tool);
             tool_length_comp = ToolLengthComp::Off;
             current_tip_and_joints = None;
+            approach = Approach::AfterChange;
         }
 
         if let Some(tlc_on) = block_tlc_group {
@@ -913,7 +943,10 @@ fn decode_iso_rs274(
             }
             // From an unknown position (the program start, or straight after a
             // tool change) the retract is read but makes no move: where it
-            // starts is not known.
+            // starts is not known. After a tool change it starts the approach.
+            if approach == Approach::AfterChange {
+                approach = Approach::AtSafeZ;
+            }
             retracted = true;
         } else if has_coords {
             retracted = false;
@@ -973,66 +1006,159 @@ fn decode_iso_rs274(
 
             match &current_tip_and_joints {
                 None => {
-                    // Initial home positioning block after tool load.
-                    if dist != DistanceMode::Absolute || mode != MotionMode::Rapid {
-                        return Err(DecodeError::ModalState {
-                            line: line_no,
-                            reason:
-                                "first positioning block after tool change must be absolute G90 G00"
-                                    .into(),
-                        });
-                    }
-                    let (Some(x), Some(y), Some(z)) = (x_val, y_val, z_val) else {
-                        return Err(DecodeError::ModalState {
-                            line: line_no,
-                            reason: "first positioning block after tool change must specify explicit X, Y and Z"
-                                .into(),
-                        });
-                    };
-                    if rot_vals.iter().any(Option::is_none) {
-                        return Err(DecodeError::ModalState {
-                            line: line_no,
-                            reason: "first positioning block after tool change must specify all rotary axes"
-                                .into(),
-                        });
-                    }
-                    let tip = Vec3(x, y, z);
-                    let solved = solve_part_pose(
-                        compiled.machine(),
-                        &tool.assembly,
-                        &manifest.work_offset,
-                        ToolPose {
-                            tip_mm: tip,
-                            axis: manifest.tool_axis_part,
-                        },
-                        None,
-                    )
-                    .map_err(|source| DecodeError::Kinematics {
+                    let refuse = |reason: String| DecodeError::Approach {
                         line: line_no,
-                        source,
-                    })?;
-                    require_zero_rotaries(line_no, &solved.joints)?;
-                    for (r_idx, r_opt) in rot_vals.iter().enumerate() {
-                        if let Some(r_deg) = r_opt {
-                            if (solved.joints.rotary_deg[r_idx] - r_deg).abs() > rotary_tol {
-                                return Err(DecodeError::ModalState {
-                                    line: line_no,
-                                    reason: format!(
-                                        "programmed rotary {}={r_deg} disagrees with manifest tool_axis_part solution {}",
-                                        rotary_letters[r_idx], solved.joints.rotary_deg[r_idx]
-                                    ),
-                                });
+                        reason,
+                    };
+                    if dist != DistanceMode::Absolute || mode != MotionMode::Rapid {
+                        return Err(refuse(
+                            "each move of the approach after a tool change must be absolute \
+                             G90 G00"
+                                .into(),
+                        ));
+                    }
+                    match &approach {
+                        Approach::Done | Approach::AfterChange => {
+                            return Err(refuse(format!(
+                                "after a tool change the first move must be G53 G00 Z{safe_z}, \
+                                 to the safe machine Z from wherever the change left the spindle"
+                            )));
+                        }
+                        Approach::AtSafeZ => {
+                            // Across to over home at the safe machine Z.
+                            let (Some(x), Some(y), None) = (x_val, y_val, z_val) else {
+                                return Err(refuse(
+                                    "after G53 G00 Z the approach must be G00 with X and Y and \
+                                     no Z, across to over home at the safe machine Z"
+                                        .into(),
+                                ));
+                            };
+                            let mut rotary_deg = Vec::with_capacity(rot_vals.len());
+                            for value in &rot_vals {
+                                let Some(angle) = value else {
+                                    return Err(refuse(
+                                        "the approach over home must give every rotary axis".into(),
+                                    ));
+                                };
+                                rotary_deg.push(*angle);
                             }
+                            let mut at_safe = JointPose {
+                                linear_mm: [0.0; 3],
+                                rotary_deg,
+                            };
+                            if let Some(z) = at_safe.linear_mm.get_mut(z_index) {
+                                *z = safe_z;
+                            }
+                            let kinematics = |source: MotionSolveError| DecodeError::Kinematics {
+                                line: line_no,
+                                source,
+                            };
+                            let safe_tip = compiled
+                                .machine()
+                                .forward(&at_safe, &tool.assembly, &manifest.work_offset)
+                                .map_err(|source| kinematics(MotionSolveError::Kinematics(source)))?
+                                .tip_mm;
+                            let tip = Vec3(x, y, safe_tip.2);
+                            let solved = solve_part_pose(
+                                compiled.machine(),
+                                &tool.assembly,
+                                &manifest.work_offset,
+                                ToolPose {
+                                    tip_mm: tip,
+                                    axis: manifest.tool_axis_part,
+                                },
+                                None,
+                            )
+                            .map_err(kinematics)?;
+                            require_zero_rotaries(line_no, &solved.joints)?;
+                            for ((letter, word), angle) in rotary_letters
+                                .iter()
+                                .zip(&at_safe.rotary_deg)
+                                .zip(&solved.joints.rotary_deg)
+                            {
+                                if (angle - word).abs() > rotary_tol {
+                                    return Err(DecodeError::ModalState {
+                                        line: line_no,
+                                        reason: format!(
+                                            "programmed rotary {letter}={word} disagrees with \
+                                             manifest tool_axis_part solution {angle}"
+                                        ),
+                                    });
+                                }
+                            }
+                            let solved_z = solved.joints.linear_mm.get(z_index).copied();
+                            if solved_z.is_none_or(|z| (z - safe_z).abs() > safe_z_tol) {
+                                return Err(refuse(
+                                    "X and Y move the tool along Z here, so the approach over \
+                                     home cannot stay at the safe machine Z"
+                                        .into(),
+                                ));
+                            }
+                            approach = Approach::OverHome {
+                                tip,
+                                joints: solved.joints,
+                            };
+                        }
+                        Approach::OverHome {
+                            tip: over_tip,
+                            joints: over_joints,
+                        } => {
+                            // Straight down to home: the operation starts there.
+                            let (None, None, Some(z)) = (x_val, y_val, z_val) else {
+                                return Err(refuse(
+                                    "over home the approach must go straight down with G00 Z \
+                                     alone"
+                                        .into(),
+                                ));
+                            };
+                            if rot_vals.iter().any(Option::is_some) {
+                                return Err(refuse(
+                                    "over home the approach must go straight down with G00 Z \
+                                     alone"
+                                        .into(),
+                                ));
+                            }
+                            let tip = Vec3(over_tip.0, over_tip.1, z);
+                            let solved = solve_part_pose(
+                                compiled.machine(),
+                                &tool.assembly,
+                                &manifest.work_offset,
+                                ToolPose {
+                                    tip_mm: tip,
+                                    axis: manifest.tool_axis_part,
+                                },
+                                Some(over_joints),
+                            )
+                            .map_err(|source| {
+                                DecodeError::Kinematics {
+                                    line: line_no,
+                                    source,
+                                }
+                            })?;
+                            require_zero_rotaries(line_no, &solved.joints)?;
+                            let others_move = solved
+                                .joints
+                                .linear_mm
+                                .iter()
+                                .zip(&over_joints.linear_mm)
+                                .enumerate()
+                                .any(|(i, (a, b))| i != z_index && (a - b).abs() > safe_z_tol);
+                            if others_move {
+                                return Err(refuse(
+                                    "the descent to home moves an axis other than Z".into(),
+                                ));
+                            }
+                            let seg_idx = segments.len();
+                            segments.push(DecodedToolSegment {
+                                segment_index: seg_idx,
+                                tool_number: tool_no,
+                                home_joints: solved.joints.clone(),
+                                moves: Vec::new(),
+                            });
+                            current_tip_and_joints = Some((tip, solved.joints));
+                            approach = Approach::Done;
                         }
                     }
-                    let seg_idx = segments.len();
-                    segments.push(DecodedToolSegment {
-                        segment_index: seg_idx,
-                        tool_number: tool_no,
-                        home_joints: solved.joints.clone(),
-                        moves: Vec::new(),
-                    });
-                    current_tip_and_joints = Some((tip, solved.joints));
                 }
                 Some((prev_tip, prev_joints)) => {
                     let next_tip = match dist {
@@ -1403,13 +1529,27 @@ pub(crate) fn reverify_decoded_with_grids(
     // checked against their own feed/plunge ceiling. Otherwise fall back to tool-wide limits.
     let mut labels = Vec::new();
     let mut stream = Vec::new();
+    // Where each tool change's segment starts in the flat list. An operation
+    // starts after a tool change when its first move is one of these; any
+    // other start, or a segment with no move, leaves a tool change that no
+    // operation would check, so the operations are not aligned.
+    let mut segment_starts = Vec::with_capacity(decoded.segments.len());
+    let mut flat_at = 0usize;
+    for seg in &decoded.segments {
+        segment_starts.push((!seg.moves.is_empty()).then_some(flat_at));
+        flat_at += seg.moves.len();
+    }
     let per_op_aligned = decoded_flat.len() == total_planned && {
         let mut cursor = 0usize;
+        let mut op_starts = Vec::with_capacity(plan.operations.len());
         plan.operations.iter().all(|op| {
             let slice = &decoded_flat[cursor..cursor + op.moves.len()];
+            op_starts.push(cursor);
             cursor += op.moves.len();
             slice.iter().all(|m| m.tool_number == op.tool_number)
-        })
+        }) && segment_starts
+            .iter()
+            .all(|start| start.is_some_and(|start| op_starts.contains(&start)))
     };
 
     if per_op_aligned {
@@ -1418,6 +1558,7 @@ pub(crate) fn reverify_decoded_with_grids(
         }
         let mut cursor = 0usize;
         for (op, label) in plan.operations.iter().zip(&labels) {
+            let after_tool_change = segment_starts.contains(&Some(cursor));
             let slice = &decoded_flat[cursor..cursor + op.moves.len()];
             cursor += op.moves.len();
             let home_joints = slice
@@ -1427,6 +1568,7 @@ pub(crate) fn reverify_decoded_with_grids(
                 label: label.as_str(),
                 tool_number: op.tool_number,
                 home_joints,
+                after_tool_change,
                 cutting_limits: Some(CuttingLimits {
                     max_feed_mm_min: op.max_feed_mm_min,
                     max_plunge_mm_min: op.max_plunge_feed_mm_min,
@@ -1480,6 +1622,7 @@ pub(crate) fn reverify_decoded_with_grids(
                 label: label.as_str(),
                 tool_number: seg.tool_number,
                 home_joints: &seg.home_joints,
+                after_tool_change: true,
                 cutting_limits: fallback_limits_for_tool(seg.tool_number),
                 moves: seg
                     .moves

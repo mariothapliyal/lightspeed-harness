@@ -61,6 +61,33 @@ pub struct ControllerDialect {
     /// refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_retract_machine_z_mm: Option<f64>,
+    /// How the controller moves the axes in a G00 rapid. Left out, it is
+    /// `independent`, the safe reading: every rapid is checked over the
+    /// whole box between its ends. It is written only when `interpolated`,
+    /// so a manifest that leaves it out keeps its digest.
+    #[serde(default, skip_serializing_if = "RapidMotion::is_independent")]
+    pub rapid_motion: RapidMotion,
+}
+
+/// How a controller moves its axes in a rapid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RapidMotion {
+    /// Each axis moves at its own fastest rate, so the axes do not finish
+    /// together and the tool may pass anywhere in the box between the ends
+    /// of the move. Many controllers do this unless set otherwise.
+    #[default]
+    Independent,
+    /// The axes start and stop together, so the tool moves on the straight
+    /// line between the ends, as in a feed move.
+    Interpolated,
+}
+
+impl RapidMotion {
+    /// Whether this is the default, safe reading.
+    pub fn is_independent(&self) -> bool {
+        *self == Self::Independent
+    }
 }
 
 /// Declared spindle capability envelope for the machine profile.

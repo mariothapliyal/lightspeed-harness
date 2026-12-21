@@ -319,6 +319,7 @@ One template, `vmc-3-axis-iso` version 1, titled "3-axis vertical mill, ISO RS-2
 | Reading the numbers | Travel and the gauge line point are machine positions, in the frame where every axis reads 0. Jog to each end of an axis and read its machine position from the controller |
 | Rotary decimals | 4 (compile needs 3 to 6 even with no rotary axis) |
 | Tool length compensation | Used (G43 Hn) |
+| Rapid moves | Each axis at its own rate: each rapid is checked over the whole box between its ends. The setup does not carry `rapid_motion`, so the engine reads `independent` ([CAM and verification](06-cam-and-verification.md#what-verification-can-and-cannot-prove)) |
 | Work coordinate | Not part of the setup: each job chooses G54 to G59 in the editor, as today |
 
 These are the values of the sample job file `crates/harness-cli/tests/fixtures/job-face-plate.json`, so a setup declared with that file's typed values composes the same machine fields, key for key. "Fits" was checked in the code: `side` on a linear axis is read only by `LinearAxis::tool_relative_direction` (`crates/harness-kinematics/src/machine.rs`); every other read of `side` in the engine crates is of a rotary axis.
@@ -424,6 +425,7 @@ A setup's view in `job.shop_records`:
            {"label": "Spindle nose outline", "value": "2 points, 0 to 20 mm above the gauge line, radius 24 mm"},
            {"label": "Decimals", "value": "linear 4, rotary 4, feed 1, spindle 0"},
            {"label": "Tool length compensation", "value": "Used"},
+           {"label": "Rapid moves", "value": "Each axis at its own rate: each rapid is checked over the whole box between its ends"},
            {"label": "Safe retract height", "value": "machine Z 118 mm (G53 G00 Z)"}],
  "current": true,
  "current_text": "Declared against mill-1 as it is declared now.",

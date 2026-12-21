@@ -49,8 +49,8 @@ pub use manifest::{
     ClearanceHeights, CompileError, CompiledManifest, CompiledTool, ControllerDialect,
     DataSourceKind, DeclaredBodyFrame, DialectFamily, DrillRetract, FixtureDeclaration,
     JobManifest, MaterialCuttingDeclaration, MillingDirection, OperationCuttingParams,
-    OperationDeclaration, SpindleLimits, StockBlankShape, StockDeclaration, Strategy3Axis,
-    TargetDeclaration, TargetRefinementSpec, ToolDeclaration, VerificationGrids,
+    OperationDeclaration, RapidMotion, SpindleLimits, StockBlankShape, StockDeclaration,
+    Strategy3Axis, TargetDeclaration, TargetRefinementSpec, ToolDeclaration, VerificationGrids,
     WorkpieceDeclaration,
 };
 pub use plan::{

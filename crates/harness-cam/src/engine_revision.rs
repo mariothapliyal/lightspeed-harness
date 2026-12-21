@@ -92,6 +92,16 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         11,
         "8753ab9a06e9a2205971ddb12f52e22a0e2da6fc3f9db87de431467c6ca8f3f1",
     ),
+    // Rapids are checked over the whole box between their ends unless the
+    // dialect declares interpolated rapids. After each tool change the post
+    // writes G53 G00 Z to the safe machine Z, G00 X Y over home and G00 Z
+    // down; the reader requires that approach, and verification checks the
+    // new tool anywhere in the travel at or above the safe machine Z, then
+    // the descent to home.
+    (
+        12,
+        "777058f82df82839619609fa13050cba6b207baa3eec04db1943e68ef2a74305",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].

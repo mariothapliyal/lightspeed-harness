@@ -250,6 +250,17 @@ fn the_safe_retract_height_is_filled_from_the_top_of_the_z_travel_and_checked_on
         "The top of the Z travel inside its margin"
     );
     assert!(safe_z["help"].as_str().unwrap().contains("G53 G00 Z"));
+    // The template does not ask how rapids move: they are read the safe way.
+    let rapids = controller["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["label"] == "Rapid moves")
+        .unwrap();
+    assert_eq!(
+        rapids["value"],
+        "Each axis at its own rate: each rapid is checked over the whole box between its ends"
+    );
     assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
     let spec = &answer["metadata"]["declare"]["spec"];
     assert_eq!(spec["dialect"]["safe_retract_machine_z_mm"], json!(118.0));
