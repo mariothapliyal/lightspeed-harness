@@ -268,17 +268,16 @@ impl Hub {
             }
         }
 
-        let bases: BTreeSet<_> = base_revisions.values().flatten().collect();
-        let changed_parameters: BTreeSet<_> = state
-            .products
-            .designs
-            .submissions
-            .values()
-            .filter(|record| record.content.parameters != parameters)
-            .flat_map(|record| record.content.outputs.values())
-            .map(|output| &output.revision)
-            .filter(|revision| bases.contains(revision))
-            .collect();
+        let mut recipe_matches = BTreeMap::new();
+        for record in state.products.designs.submissions.values() {
+            let matches = record.content.parameters == parameters;
+            for output in record.content.outputs.values() {
+                recipe_matches
+                    .entry(&output.revision)
+                    .and_modify(|same| *same &= matches)
+                    .or_insert(matches);
+            }
+        }
         let mut findings = Vec::new();
         let mut outputs = BTreeMap::new();
         for (name, bytes) in built {
@@ -366,11 +365,36 @@ impl Hub {
                 .get(&part)
                 .and_then(|record| record.revisions.last());
             let unchanged = latest
-                .filter(|revision| !changed_parameters.contains(revision))
-                .and_then(|revision| state.revisions.get(revision))
-                .is_some_and(|content| {
-                    content.artifacts == artifacts
-                        && content.material.as_ref() == materials.get(&name)
+                .and_then(|id| state.revisions.get(id).map(|content| (id, content)))
+                .is_some_and(|(id, content)| {
+                    if content.material.as_ref() != materials.get(&name) {
+                        return false;
+                    }
+                    if tree.is_none() {
+                        return content.artifacts == artifacts;
+                    }
+                    let retains_design = |candidate: &RevisionContent| {
+                        candidate.part == part
+                            && candidate
+                                .artifacts
+                                .iter()
+                                .filter(|(role, _)| *role != "mesh")
+                                .eq(artifacts.iter())
+                    };
+                    let mut ancestor = (id, content);
+                    while retains_design(ancestor.1) {
+                        if let Some(matches) = recipe_matches.get(ancestor.0) {
+                            return *matches;
+                        }
+                        let Some(parent) = ancestor.1.parent.as_ref() else {
+                            break;
+                        };
+                        let Some(revision) = state.revisions.get(parent) else {
+                            break;
+                        };
+                        ancestor = (parent, revision);
+                    }
+                    false
                 });
             let revision = match (latest, unchanged) {
                 (Some(latest), true) => latest.clone(),

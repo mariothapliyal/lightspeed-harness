@@ -359,6 +359,83 @@ fn parameter_only_saves_advance_the_base_even_when_step_bytes_do_not_change() {
 }
 
 #[test]
+fn an_unchanged_save_keeps_the_cross_checked_revision_but_a_recipe_edit_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn::new(false)));
+    let who = actor("mario");
+    let mut input = script("plate\ncover\n", &[("plate", "plate"), ("cover", "cover")]);
+    let original = ok(submit(&hub, input.clone()));
+    let mesh = ok(hub.execute(
+        &who,
+        Command::AddArtifact {
+            bytes: include_bytes!("fixtures/plate_with_hole.stl").to_vec(),
+            media_type: "model/stl".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let state = hub.state(&who.tenant).unwrap();
+    for name in ["plate", "cover"] {
+        let id = Digest::parse(
+            original.metadata["outputs"][name]["revision"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut artifacts = state.revisions[&id].artifacts.clone();
+        artifacts.insert("mesh".into(), mesh.clone());
+        let checked = digest(
+            &ok(hub.execute(
+                &who,
+                Command::CreateRevision {
+                    part: PartId::parse(name).unwrap(),
+                    parent: Some(id),
+                    artifacts,
+                    material: None,
+                    quantity: None,
+                    units: BTreeMap::from([("mesh".into(), LengthUnit::Millimetre)]),
+                },
+            )),
+            "revision",
+        );
+        ok(hub.execute(
+            &who,
+            Command::InspectGeometry {
+                revision: checked.clone(),
+                role: "geometry".into(),
+                cross_check: Some("mesh".into()),
+            },
+        ));
+        input.base_revisions.insert(name.into(), Some(checked));
+    }
+    let before = hub.state(&who.tenant).unwrap();
+    let saved = ok(submit(&hub, input.clone()));
+    let after = hub.state(&who.tenant).unwrap();
+    assert_eq!(after.revisions, before.revisions);
+    assert_eq!(after.evidence, before.evidence);
+    for (name, base) in &input.base_revisions {
+        assert_eq!(saved.metadata["outputs"][name]["revision"], json!(base));
+    }
+
+    let bases = input.base_revisions.clone();
+    input.parameters.insert("unused".into(), parameter("1"));
+    let edited = ok(submit(&hub, input));
+    let after = hub.state(&who.tenant).unwrap();
+    for (name, base) in &bases {
+        let output = &edited.metadata["outputs"][name];
+        let id = Digest::parse(output["revision"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            output["geometry"],
+            saved.metadata["outputs"][name]["geometry"]
+        );
+        assert_eq!(&after.revisions[&id].parent, base);
+        assert!(!after.revisions[&id].artifacts.contains_key("mesh"));
+    }
+    assert_eq!(after.evidence, before.evidence);
+}
+
+#[test]
 fn two_saves_from_the_same_base_cannot_both_win() {
     let dir = tempfile::tempdir().unwrap();
     let person = hub(dir.path(), Some(StandIn::new(false)));

@@ -424,7 +424,8 @@ struct HarnessSmokeTest {
                                                     materials: source.materials, worker: worker)
                 let savedID = saved.metadata["outputs"]?[output]?["revision"]?.string ?? ""
                 let resaved = try WorkspaceState(json: client.state()).revisions[savedID]
-                precondition(resaved?.part == original.part && resaved?.parent == meshID && resaved?.material == "6061-T6")
+                precondition(savedID == meshID && resaved?.part == original.part && resaved?.material == "6061-T6",
+                             "An unchanged save must keep the cross-checked revision")
             }
         }
 
