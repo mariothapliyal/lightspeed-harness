@@ -318,6 +318,47 @@ fn the_same_source_and_versions_give_the_same_digests_and_only_the_rebuild_count
 }
 
 #[test]
+fn parameter_only_saves_advance_the_base_even_when_step_bytes_do_not_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn::new(false)));
+    let mut edited = script("plate\n", &[("plate", "plate")]);
+    let first = ok(submit(&hub, edited.clone()));
+    let first_output = &first.metadata["outputs"]["plate"];
+    let base = Digest::parse(first_output["revision"].as_str().unwrap()).unwrap();
+    edited
+        .base_revisions
+        .insert("plate".into(), Some(base.clone()));
+    let mut stale = edited.clone();
+    stale.parameters.insert("another".into(), parameter("1"));
+    edited.parameters.insert("unused".into(), parameter("1"));
+    let second = ok(submit(&hub, edited.clone()));
+    let current = &second.metadata["outputs"]["plate"];
+    assert_eq!(current["geometry"], first_output["geometry"]);
+    assert_ne!(current["revision"], first_output["revision"]);
+    let tenant = actor("mario").tenant;
+    let before = hub.state(&tenant).unwrap();
+    let refusal = submit(&hub, stale);
+    refused(&refusal, "stale base revision");
+    assert_eq!(refusal.metadata["current_revision"], current["revision"]);
+    assert_eq!(hub.state(&tenant).unwrap(), before);
+
+    edited.base_revisions.insert(
+        "plate".into(),
+        Some(Digest::parse(current["revision"].as_str().unwrap()).unwrap()),
+    );
+    edited.parameters.clear();
+    let cleared = ok(submit(&hub, edited));
+    assert_eq!(
+        cleared.metadata["outputs"]["plate"]["geometry"],
+        current["geometry"]
+    );
+    assert_ne!(
+        cleared.metadata["outputs"]["plate"]["revision"],
+        current["revision"]
+    );
+}
+
+#[test]
 fn two_saves_from_the_same_base_cannot_both_win() {
     let dir = tempfile::tempdir().unwrap();
     let person = hub(dir.path(), Some(StandIn::new(false)));

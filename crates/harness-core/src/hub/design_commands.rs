@@ -268,6 +268,17 @@ impl Hub {
             }
         }
 
+        let bases: BTreeSet<_> = base_revisions.values().flatten().collect();
+        let changed_parameters: BTreeSet<_> = state
+            .products
+            .designs
+            .submissions
+            .values()
+            .filter(|record| record.content.parameters != parameters)
+            .flat_map(|record| record.content.outputs.values())
+            .map(|output| &output.revision)
+            .filter(|revision| bases.contains(revision))
+            .collect();
         let mut findings = Vec::new();
         let mut outputs = BTreeMap::new();
         for (name, bytes) in built {
@@ -355,6 +366,7 @@ impl Hub {
                 .get(&part)
                 .and_then(|record| record.revisions.last());
             let unchanged = latest
+                .filter(|revision| !changed_parameters.contains(revision))
                 .and_then(|revision| state.revisions.get(revision))
                 .is_some_and(|content| {
                     content.artifacts == artifacts
