@@ -275,11 +275,10 @@ struct DesignResults: Sendable, Equatable {
         }
     }
 
-    func replacingRevision(_ original: String, with revision: String) -> DesignResults {
+    func usingRevisions(_ revisions: [String: String]) -> DesignResults {
         DesignResults(bodies: bodies.map { body in
-            body.revision == original
-                ? Body(name: body.name, revision: revision, volume: body.volume, envelope: body.envelope)
-                : body
+            Body(name: body.name, revision: revisions[body.name] ?? body.revision,
+                 volume: body.volume, envelope: body.envelope)
         }, findings: findings)
     }
 
@@ -660,7 +659,7 @@ struct WorkspaceState: Sendable, Equatable {
                 return DesignSourceRecord(tree: source.tree, outputs: source.outputs,
                                           baseRevisions: baseRevisions, materials: materials,
                                           parameters: source.parameters,
-                                          results: source.results.replacingRevision(parentID, with: revision.id))
+                                          results: source.results.usingRevisions(baseRevisions))
             }
             ancestor = parent
         }

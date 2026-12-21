@@ -445,13 +445,16 @@ struct HarnessSmokeTest {
             }
             var artifacts = revision.artifacts
             artifacts["mesh"] = meshArtifacts["mesh"]
-            return try client.createRevision(part: revision.part, artifacts: artifacts,
-                                             parent: id, material: material, units: ["mesh": "mm"])
+            let checked = try client.createRevision(part: revision.part, artifacts: artifacts,
+                                                    parent: id, material: material, units: ["mesh": "mm"])
+            _ = try client.inspect(checked, crossCheck: "mesh")
+            return checked
         }
         let baseID = try crossCheckRevision("Base", material: "6061-T6")
         let coverID = try crossCheckRevision("Cover", material: "7075-T6")
         let spacerID = try crossCheckRevision("Spacer", material: nil)
-        let multiRevisions = try WorkspaceState(json: client.state()).designRevisions(events: LedgerEvent.read(from: log))
+        let checkedState = try WorkspaceState(json: client.state())
+        let multiRevisions = try checkedState.designRevisions(events: LedgerEvent.read(from: log))
         guard let base = multiRevisions.first(where: { $0.id == baseID }), case .design(let multiSource) = base.input else {
             throw HarnessError.message("A derived multi-body revision did not open its retained source.")
         }
@@ -459,6 +462,12 @@ struct HarnessSmokeTest {
                      "Opening a derived revision must keep sibling materials, even when they were cleared")
         precondition(multiSource.baseRevisions == ["Base": baseID, "Cover": coverID, "Spacer": spacerID],
                      "Opening a cross-checked design must use the derived sibling bases")
+        for body in multiSource.results.bodies {
+            precondition(body.revision == multiSource.baseRevisions[body.name],
+                         "Results must link to the revision opened for each body")
+            precondition(checkedState.latestEvidence("geometry.inspect", for: body.revision) != nil,
+                         "Results must be able to find each body's recorded inspection")
+        }
         let reopenedMulti = try client.designSource(multiSource, worker: worker)
         let savedMulti = try client.submitDesign(reopenedMulti, outputs: multiSource.outputs,
                                                  baseRevisions: multiSource.baseRevisions,
