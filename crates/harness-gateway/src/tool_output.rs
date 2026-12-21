@@ -360,14 +360,14 @@ fn metadata(tool: &str) -> Option<Value> {
         "requirement.list" => {
             json!({"requirements": array(object(json!({"requirement": digest(), "part": name(),
             "feature": nullable(text()), "confirmed_by": nullable(name()), "requirement_kind": super::requirement_schema(),
-            "source": super::source_schema()})))})
+            "source": super::source_schema(true)})))})
         }
         "requirements.check" => json!({"evidence": digest(), "passed": flag(),
             "outcomes": array(object(json!({"requirement": digest(), "confirmed": flag(), "status": text(), "detail": text()})))}),
         "question.answer" => json!({"question": digest()}),
         "question.list" => {
             json!({"questions": array(object(json!({"question": digest(), "part": name(),
-            "text": text(), "source": super::source_schema(), "answer": nullable(object(json!({"by": name(), "text": text()})))})))})
+            "text": text(), "source": super::source_schema(true), "answer": nullable(object(json!({"by": name(), "text": text()})))})))})
         }
         "option.propose" => {
             json!({"evidence": digest(), "assumptions": array(text()), "options": array(option_estimate())})

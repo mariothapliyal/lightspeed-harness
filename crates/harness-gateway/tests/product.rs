@@ -534,6 +534,116 @@ fn mcp_reaches_the_hub_for_staff_and_hides_staff_tools_from_customers() {
     );
     assert!(hub.state(&tenant("lightspeed")).unwrap().seq >= 1);
 
+    let part = "source-part";
+    as_person(
+        &hub,
+        "agent-1",
+        Command::CreatePart {
+            part: harness_core::PartId::parse(part).unwrap(),
+            name: "Source part".to_owned(),
+        },
+    );
+    let file = as_person(
+        &hub,
+        "agent-1",
+        Command::AddArtifact {
+            bytes: b"note".to_vec(),
+            media_type: "text/plain".to_owned(),
+            name: None,
+        },
+    );
+    let sources = [
+        json!({"from": "stated", "by": "agent-1", "text": "note"}),
+        json!({"from": "artifact", "artifact": file["artifacts"][0], "start": 0, "end": 4, "excerpt": "note"}),
+    ];
+    for source in &sources {
+        as_person(
+            &hub,
+            "agent-1",
+            Command::AddRequirement {
+                content: serde_json::from_value(json!({"part": part,
+                "requirement": {"kind": "note", "text": "Keep flat"}, "source": source}))
+                .unwrap(),
+            },
+        );
+        as_person(
+            &hub,
+            "agent-1",
+            Command::RaiseQuestion {
+                content: serde_json::from_value(
+                    json!({"part": part, "text": "How flat?", "source": source}),
+                )
+                .unwrap(),
+            },
+        );
+    }
+    let checks = [
+        ("requirement.list", "requirements"),
+        ("question.list", "questions"),
+        ("design.context", "open_questions"),
+    ];
+    let requests: Vec<_> = checks
+        .iter()
+        .enumerate()
+        .map(|(id, (name, _))| {
+            rpc(
+                id as u64 + 1,
+                "tools/call",
+                json!({"name": name, "arguments": {"part": part}}),
+            )
+        })
+        .collect();
+    for ((name, rows), response) in checks.into_iter().zip(mcp_session(&hub, &staff, &requests)) {
+        assert_eq!(response["result"]["isError"], false, "{response:#}");
+        let items = response["result"]["structuredContent"]["metadata"][rows]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 2, "{name}");
+        let variants = &schema_for(name)[rows]["items"]["properties"]["source"]["oneOf"];
+        for (index, expected) in sources.iter().enumerate() {
+            let item = items
+                .iter()
+                .find(|row| row["source"]["from"] == expected["from"])
+                .unwrap();
+            assert_eq!(&item["source"], expected, "{name}");
+            let variant = &variants[index];
+            assert_eq!(
+                variant["properties"]["from"]["const"], expected["from"],
+                "{name}"
+            );
+            assert_eq!(variant["additionalProperties"], false, "{name}");
+            let actual_fields: BTreeSet<_> = item["source"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let required_fields: BTreeSet<_> = variant["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| field.as_str().unwrap())
+                .collect();
+            let allowed_fields: BTreeSet<_> = variant["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(allowed_fields, actual_fields, "{name}");
+            assert_eq!(required_fields, actual_fields, "{name}");
+        }
+    }
+    let spoofed = call(
+        &hub,
+        &staff,
+        "requirement.add",
+        &json!({
+            "part": part, "requirement": {"kind": "note", "text": "Spoofed"}, "source": sources[0],
+        }),
+    );
+    assert!(matches!(spoofed, Err(CallError::InvalidArguments(_))));
+
     let customer = Identity::new(tenant("lightspeed"), actor);
     let responses = mcp_session(
         &hub,

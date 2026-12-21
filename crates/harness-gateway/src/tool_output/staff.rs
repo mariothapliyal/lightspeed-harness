@@ -238,7 +238,7 @@ fn design_context() -> Value {
     "dfm": nullable(object(json!({"recorded": flag(), "evidence": digest(), "passed": flag(),
         "findings": strings(), "profiles": dfm_checks(), "assumptions": strings()}))),
     "dfm_findings": strings(), "open_questions": rows(json!({"question": digest(), "text": text(),
-        "source": super::super::source_schema()})),
+            "source": super::super::source_schema(true)})),
     "current_quote": nullable(object(json!({"quote": digest(), "status": quote_status(), "record": quote_record()}))),
     "fieldcraft_results": rows(json!({"simulated": {"const": true}, "advisory": {"const": true},
         "product_revision": digest(), "part_revision": digest(), "feature": text(), "report": digest(),

@@ -519,9 +519,16 @@ fn requirement_schema() -> Value {
     ]})
 }
 
-fn source_schema() -> Value {
+fn source_schema(recorded: bool) -> Value {
+    let mut stated = vec![
+        ("from", json!({"const": "stated"}), true),
+        ("text", field::text(), true),
+    ];
+    if recorded {
+        stated.push(("by", field::name(), true));
+    }
     json!({"oneOf": [
-        schema(&[("from", json!({"const": "stated"}), true), ("text", json!({"type": "string"}), true)]),
+        schema(&stated),
         schema(&[
             ("from", json!({"const": "artifact"}), true),
             ("artifact", json!({"type": "string", "pattern": "^[0-9a-f]{64}$"}), true),
@@ -566,7 +573,7 @@ fn delivery_schema(method_required: bool) -> Value {
 
 fn add_requirement(args: &Args<'_>, actor: &ActorId) -> ArgsResult<Command> {
     let source_value = args.value("source")?;
-    let source_schema = source_schema();
+    let source_schema = source_schema(false);
     let source = match source_value.get("from").and_then(Value::as_str) {
         Some("stated") => {
             let source = Args::new(source_value, &source_schema["oneOf"][0])?;
@@ -924,7 +931,7 @@ fn registry() -> &'static [Tool] {
                     ("part", name(), true),
                     ("feature", text(), false),
                     ("requirement", requirement_schema(), true),
-                    ("source", source_schema(), true),
+                    ("source", source_schema(false), true),
                 ],
                 add_requirement,
             ),
