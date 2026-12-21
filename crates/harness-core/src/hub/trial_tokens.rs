@@ -213,11 +213,20 @@ impl TrialTokens {
         Ok(entries)
     }
 
-    fn read_recovered<T>(directory: &Path, read: impl Fn(&Path) -> Result<T>) -> Result<T> {
-        let result = read(directory);
+    fn read_recovered<T: Default>(
+        directory: &Path,
+        read: impl Fn(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let lock = match File::open(directory.join("write.lock")) {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(T::default()),
+            Err(err) => return Err(err.into()),
+        };
+        lock.lock_shared()?;
         if !directory.join(RECOVERY_MARKER).try_exists()? {
-            return result;
+            return read(directory);
         }
+        drop(lock);
         let _lock = Self::lock(directory)?;
         Self::recover(directory)?;
         read(directory)
@@ -323,6 +332,21 @@ impl TrialTokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_read_holds_the_trial_store_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        drop(TrialTokens::lock(directory.path()).unwrap());
+        TrialTokens::read_recovered(directory.path(), |path| {
+            let writer = File::options().write(true).open(path.join("write.lock"))?;
+            assert!(matches!(
+                writer.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            Ok(())
+        })
+        .unwrap();
+    }
 
     fn audit_entry(action: AuditAction, status: AuditStatus, at_ms: u64) -> AuditEntry {
         AuditEntry {
