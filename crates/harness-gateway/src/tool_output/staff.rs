@@ -254,10 +254,14 @@ fn design_context() -> Value {
     ]}))})
 }
 
-fn design_preflight() -> Value {
-    let estimates = map(object(
+fn design_estimates() -> Value {
+    map(object(
         json!({"profile_name": text(), "price": price(), "lead_time": nullable(super::lead_time())}),
-    ));
+    ))
+}
+
+fn design_preflight() -> Value {
+    let estimates = design_estimates();
     json!({"committed": {"const": false}, "stale": flag(), "passed": flag(), "part": name(),
         "base_revision": digest(), "current_revision": nullable(digest()), "primary_output": name(),
         "material": nullable(text()), "quantity": count(), "worker": worker(), "geometry_valid": flag(),
@@ -267,6 +271,20 @@ fn design_preflight() -> Value {
             "quantity": count(), "measurements": measurements(), "features": features(), "thin_sections": thin_sections(),
             "capable_profiles": strings(), "profiles": dfm_checks(), "estimates": estimates,
             "findings": strings(), "prediction_findings": strings()})))})
+}
+
+fn design_propose() -> Value {
+    let mut fields = design_preflight();
+    fields["committed"] = flag();
+    fields["predictions_verified"] = flag();
+    fields["proposal"] = digest();
+    fields["revision"] = digest();
+    fields["verification"] = digest();
+    fields["base_estimates"] = design_estimates();
+    fields["quote_delta"] = map(object(json!({
+        "currency": {"const": "NZD"}, "ex_gst_cents": super::integer(), "incl_gst_cents": super::integer()
+    })));
+    fields
 }
 
 fn assembly_checks() -> Value {
@@ -447,6 +465,20 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
                 "by": name(), "at_ms": unsigned()}))}))}),
         "design.context" => design_context(),
         "design.preflight" => design_preflight(),
+        "design.propose" => design_propose(),
+        "design.adopt" => json!({}),
+        "design.decline" => json!({"proposal": digest(), "part": name()}),
+        "design.changes" => {
+            json!({"next_seq": unsigned(), "has_more": flag(), "changes": rows(json!({
+                "seq": unsigned(), "at_ms": unsigned(), "tenant": name(), "actor": name(),
+                "kind": enumeration(&["revision", "proposal", "adoption", "decline", "design_request", "design_request_resolved"]),
+                "event": object(json!({
+                    "type": enumeration(&["revision_created", "design_proposed", "design_adopted", "design_declined", "order", "product"]),
+                    "revision": digest(), "proposal": digest(), "reason": text(),
+                    "content": {"type": "object"}, "record": {"type": "object"}
+                }))
+            }))})
+        }
         "assembly.check" => {
             json!({"product_revision": digest(), "passed": flag(), "checks": assembly_checks(),
             "mass_g": nullable(number()), "worker": worker(), "interfaces_left_out": strings()})

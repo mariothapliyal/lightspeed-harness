@@ -484,7 +484,11 @@ fn mcp_reaches_the_hub_for_staff_and_hides_staff_tools_from_customers() {
         }
         if matches!(
             name,
-            "file.attach" | "cost.estimate" | "assumption.rest_on" | "interface.define"
+            "file.attach"
+                | "cost.estimate"
+                | "assumption.rest_on"
+                | "interface.define"
+                | "design.adopt"
         ) {
             assert_eq!(fields.len(), 2, "{name} only returns event fields");
         } else {
@@ -1330,6 +1334,31 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         );
         assert_eq!(status, 200);
         let mcp_tools = mcp_list["result"]["tools"].as_array().unwrap();
+        let schema_fields = |name| {
+            &mcp_tools.iter().find(|tool| tool["name"] == name).unwrap()["outputSchema"]
+                ["properties"]["metadata"]["properties"]
+        };
+        for (name, result) in [
+            ("design.propose", &proposed),
+            ("design.decline", &declined),
+            ("design.changes", &feed),
+        ] {
+            let fields = schema_fields(name);
+            for field in result["metadata"].as_object().unwrap().keys() {
+                assert!(!fields[field].is_null(), "{name}.{field}");
+            }
+        }
+        let event_fields = &schema_fields("design.changes")["changes"]["items"]["properties"];
+        for change in feed["metadata"]["changes"].as_array().unwrap() {
+            assert!(event_fields["kind"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&change["kind"]));
+            assert!(event_fields["event"]["properties"]["type"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&change["event"]["type"]));
+        }
         for tool_name in ["design.context", "design.preflight", "design.changes"] {
             let tool = mcp_tools
                 .iter()
