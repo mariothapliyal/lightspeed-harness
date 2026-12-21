@@ -148,6 +148,9 @@ private struct DesignAgentPromptBar: View {
                     }
                 case .finished(let message):
                     Text(message).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                case .proposalReady(let id):
+                    Text("Proposal ready · \(Format.short(id)). Review it in the inbox.")
+                        .font(Typeface.caption).foregroundStyle(Palette.secondary)
                 case .failed(let message):
                     AlertRow(text: message, tone: .warning)
                 }

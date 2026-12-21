@@ -428,6 +428,10 @@ struct HarnessSmokeTest {
         let (declined, _) = try propose("shorter", length: 15)
         let pending = try WorkspaceState(json: client.state())
         precondition(Set(pending.openDesignProposals.map(\.id)) == Set([id, declined]))
+        let adoptionStatus = DesignAgentStatus.proposalReady(id)
+        let declineStatus = DesignAgentStatus.proposalReady(declined)
+        precondition(adoptionStatus.visible(in: pending.openDesignProposals) != nil
+                     && declineStatus.visible(in: pending.openDesignProposals) != nil)
         precondition(pending.part("plate")?.revisions == [base] && pending.designSources[id] == nil)
         guard let proposal = pending.openDesignProposals.first(where: { $0.id == id }) else {
             throw HarnessError.message("The proposal is missing from the inbox.")
@@ -469,6 +473,10 @@ struct HarnessSmokeTest {
 
         _ = try refusalInFull("An unnamed actor cannot adopt") { try agent.adoptDesignProposal(id) }
         _ = try client.declineDesignProposal(declined, reason: "Keep the longer plate")
+        let afterDecline = try WorkspaceState(json: client.state())
+        precondition(declineStatus.visible(in: afterDecline.openDesignProposals) == nil
+                     && adoptionStatus.visible(in: afterDecline.openDesignProposals) != nil,
+                     "Declining clears only the ready status for the declined proposal")
         guard let mateID = saved.metadata["outputs"]?["Mate"]?["revision"]?.string,
               let mate = pending.revisions[mateID] else { throw HarnessError.message("The mate revision is missing.") }
         let materialID = try client.createRevision(part: mate.part, artifacts: mate.artifacts, parent: mate.id,
@@ -477,6 +485,8 @@ struct HarnessSmokeTest {
         let decisions = try client.drainDesignChanges(afterSeq: proposedCursor.nextSeq)
         let decided = try WorkspaceState(json: client.state())
         precondition(decisions.hasChanges && decisions.nextSeq == decided.seq && decided.openDesignProposals.isEmpty)
+        precondition(adoptionStatus.visible(in: decided.openDesignProposals) == nil,
+                     "Adopting clears the ready status for the adopted proposal")
         precondition(decided.designRequests[ignoredID]?.status == .dismissed
                      && decided.designRequests[ignoredID]?.resolutionNote == "Already checked"
                      && decided.designRequests[faceID]?.status == .resolved

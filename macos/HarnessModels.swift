@@ -407,7 +407,15 @@ struct DesignAgentSetup: Sendable {
 enum DesignAgentStatus {
     case running(String)
     case finished(String)
+    case proposalReady(String)
     case failed(String)
+
+    func visible(in pendingProposals: [DesignProposal]) -> Self? {
+        if case .proposalReady(let id) = self, !pendingProposals.contains(where: { $0.id == id }) {
+            return nil
+        }
+        return self
+    }
 }
 
 struct SolidCraftTarget: Sendable, Equatable {

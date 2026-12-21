@@ -146,7 +146,7 @@ final class WorkspaceStore: ObservableObject {
     private var designLogInode: UInt64?
     @Published private(set) var designSyncError: String?
     @Published var designAgentDraft = ""
-    @Published private(set) var designAgentStatus: DesignAgentStatus?
+    @Published private var designAgentRunStatus: DesignAgentStatus?
     @Published private var designAgentRun: UUID?
     private var designAgentCancel: ProcessCancelToken?
     @Published var route: Route = .overview {
@@ -362,7 +362,7 @@ final class WorkspaceStore: ObservableObject {
             designAgentCancel?.cancel()
             designAgentRun = nil
             designAgentCancel = nil
-            designAgentStatus = nil
+            designAgentRunStatus = nil
             designAgentDraft = ""
             designEditor.reset()
             stopDesignWatch()
@@ -384,6 +384,7 @@ final class WorkspaceStore: ObservableObject {
 
     var designProposals: [DesignProposal] { stateWorkspace == workspaceKey ? state.openDesignProposals : [] }
 
+    var designAgentStatus: DesignAgentStatus? { designAgentRunStatus?.visible(in: designProposals) }
     var designAgentRunning: Bool { designAgentRun != nil }
     var designAgentCanCancel: Bool { designAgentCancel?.isCancelled == false }
 
@@ -394,7 +395,7 @@ final class WorkspaceStore: ObservableObject {
         let seq = stateWorkspace == workspaceKey ? state.seq : 0
         designAgentRun = run
         designAgentCancel = runner == nil ? nil : token
-        designAgentStatus = .running(runner == nil ? "Preparing MCP prompt…" : "Filing design request…")
+        designAgentRunStatus = .running(runner == nil ? "Preparing MCP prompt…" : "Filing design request…")
         Task {
             defer {
                 if designAgentRun == run {
@@ -408,7 +409,7 @@ final class WorkspaceStore: ObservableObject {
                 }.value
                 guard designAgentRun == run else { return }
                 if let runner {
-                    if !token.isCancelled { designAgentStatus = .running("Agent running…") }
+                    if !token.isCancelled { designAgentRunStatus = .running("Agent running…") }
                     let result = await Task.detached {
                         Result { try client.runDesignAgent(runner, setup: setup, cancelToken: token) }
                     }.value
@@ -418,12 +419,12 @@ final class WorkspaceStore: ObservableObject {
                     }.value
                     guard designAgentRun == run else { return }
                     if let proposal {
-                        designAgentStatus = .finished("Proposal ready · \(Format.short(proposal)). Review it in the inbox.")
+                        designAgentRunStatus = .proposalReady(proposal)
                     } else if token.isCancelled {
-                        designAgentStatus = .finished("Cancelled. The filed request remains open.")
+                        designAgentRunStatus = .finished("Cancelled. The filed request remains open.")
                     } else {
                         let code = try result.get()
-                        designAgentStatus = .failed(code == 0
+                        designAgentRunStatus = .failed(code == 0
                             ? "The agent finished without a checked proposal. The request remains open."
                             : "The agent exited with status \(code). Check its MCP configuration and sign-in. The request remains open.")
                     }
@@ -433,12 +434,12 @@ final class WorkspaceStore: ObservableObject {
                     guard clipboard.setString(setup.copyText, forType: .string) else {
                         throw HarnessError.message("The request was filed, but the MCP prompt could not be copied.")
                     }
-                    designAgentStatus = .finished("Request filed. MCP prompt and setup copied.")
+                    designAgentRunStatus = .finished("Request filed. MCP prompt and setup copied.")
                 }
             } catch {
                 guard designAgentRun == run else { return }
                 let hint = (error as? HarnessError)?.recoveryHint
-                designAgentStatus = .failed([error.localizedDescription, hint].compactMap { $0 }.joined(separator: " "))
+                designAgentRunStatus = .failed([error.localizedDescription, hint].compactMap { $0 }.joined(separator: " "))
             }
             if designAgentRun == run { await refresh() }
         }
@@ -447,7 +448,7 @@ final class WorkspaceStore: ObservableObject {
     func cancelDesignAgent() {
         guard let designAgentCancel else { return }
         designAgentCancel.cancel()
-        designAgentStatus = .running("Stopping agent…")
+        designAgentRunStatus = .running("Stopping agent…")
     }
 
     var designRequests: [DesignRequestRecord] {
