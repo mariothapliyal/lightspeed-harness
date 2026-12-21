@@ -848,6 +848,8 @@ impl Hub {
         context: &Context,
         state: &TenantState,
         shop: ShopRef<'_>,
+        idempotency_key: String,
+        request: Digest,
         part: PartId,
         name: Option<String>,
         bytes: Vec<u8>,
@@ -1225,13 +1227,19 @@ impl Hub {
             .meta("revision", rev_digest.as_str())
             .meta("geometry_artifact", geom_digest.as_str())
             .meta("dfm_evidence", dfm_evidence_id.as_str())
-            .meta("mandate_evaluation", serde_json::to_value(&mandate_eval)?);
+            .meta("mandate_evaluation", serde_json::to_value(&mandate_eval)?)
+            .meta("idempotent_replay", false);
         result.next_actions.clear();
         result = result.next(
             "Call order.intent with this quote digest and a unique idempotency key to place your order.",
         );
-        plan.result = result;
-        Ok(plan)
+        plan.result = result.clone();
+        Ok(plan.event(EventKind::QuoteSubmissionRecorded {
+            key: idempotency_key,
+            request,
+            quote: quote_id,
+            result: Box::new(result),
+        }))
     }
 
     pub(super) fn plan_get_quote(

@@ -206,6 +206,7 @@ pub enum Command {
     /// Single-commit atomic submission: part + artifact + revision + inspection
     /// + DFM + valid NZD quote with live lead time in one hub transaction.
     SubmitQuote {
+        idempotency_key: String,
         part: PartId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
@@ -387,6 +388,16 @@ impl Command {
                     ProductCommand::Gate(GateCommand::Pass { .. })
                         | ProductCommand::Verify(VerificationCommand::RunChecks { .. })
                 )
+        )
+    }
+
+    fn reads_queue(&self) -> bool {
+        matches!(
+            self,
+            Self::PreflightPart { .. }
+                | Self::RequestQuote { .. }
+                | Self::SubmitQuote { .. }
+                | Self::GetCapabilities
         )
     }
 
@@ -829,6 +840,15 @@ impl Hub {
         self.shop.as_ref()
     }
 
+    /// Read the effective shop state without publishing any queue updates.
+    pub fn shop_queue_snapshot(&self) -> Result<Option<TenantState>> {
+        let Some(shop) = self.shop() else {
+            return Ok(None);
+        };
+        let _lock = self.log.lock_tenant(shop)?;
+        self.reconcile_shop_queue(shop, None, None).map(Some)
+    }
+
     /// Current clock timestamp in milliseconds since Unix epoch.
     pub fn now_ms(&self) -> u64 {
         self.clock.now_ms()
@@ -1059,16 +1079,44 @@ impl Hub {
         command: Command,
         via_gateway: bool,
     ) -> Result<ToolResult> {
+        if let Command::SubmitQuote {
+            idempotency_key, ..
+        } = &command
+        {
+            let slot = self.slot(&context.tenant)?;
+            let mut cached = Self::lock(&slot)?;
+            let state = self.loaded(&mut cached, &context.tenant)?;
+            if state.quote_submissions.contains_key(idempotency_key) {
+                return Ok(self
+                    .plan(
+                        context,
+                        state,
+                        None,
+                        command,
+                        self.clock.now_ms(),
+                        via_gateway,
+                    )?
+                    .result);
+            }
+        }
         if let Some(shop) = &self.shop {
             if command.records_shop_bindings() && shop != &context.tenant {
                 return self.run_shop_bound(context, shop, command, via_gateway);
             }
         }
         let shop = self.shop.as_ref().filter(|_| command.reads_shop());
-        let shop_snapshot = shop
-            .filter(|shop| *shop != &context.tenant)
-            .map(|shop| self.state(shop))
-            .transpose()?;
+        let shop_snapshot = if let Some(shop) = shop.filter(|_| command.reads_queue()) {
+            if shop == &context.tenant && !command.is_read_only() {
+                None
+            } else {
+                let _lock = self.log.lock_tenant(shop)?;
+                Some(self.reconcile_shop_queue(shop, None, None)?)
+            }
+        } else {
+            shop.filter(|shop| *shop != &context.tenant)
+                .map(|shop| self.state(shop))
+                .transpose()?
+        };
         if command.is_read_only() {
             let slot = self.slot(&context.tenant)?;
             let mut cached = Self::lock(&slot)?;
@@ -1083,12 +1131,14 @@ impl Hub {
         // The tenant's file lock comes first and is held through commit; only this
         // tenant's cache is locked after it, so other tenants never wait on it.
         let writer = self.log.lock_tenant(&context.tenant)?;
+        let at_ms = self.clock.now_ms();
+        if shop == Some(&context.tenant) && command.reads_queue() {
+            self.reconcile_shop_queue(&context.tenant, None, Some((&writer, at_ms)))?;
+        }
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state = self.loaded(&mut cached, &context.tenant)?;
         let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
-        // One clock read: planning decides at the time the commit records.
-        let at_ms = self.clock.now_ms();
         let plan = self.plan(context, state, shop, command, at_ms, via_gateway)?;
         if plan.kinds.is_empty() {
             return Ok(plan.result);
@@ -1106,7 +1156,10 @@ impl Hub {
         let customer_slot = self.slot(&context.tenant)?;
         let shop_slot = self.slot(shop)?;
         for _ in 0..2 {
-            let shop_snapshot = {
+            let shop_snapshot = if command.reads_queue() {
+                let _lock = self.log.lock_tenant(shop)?;
+                self.reconcile_shop_queue(shop, None, None)?
+            } else {
                 let mut cached = Self::lock(&shop_slot)?;
                 self.loaded(&mut cached, shop)?.clone()
             };
@@ -1128,12 +1181,20 @@ impl Hub {
             if !plan.result.ok {
                 return Ok(plan.result);
             }
+            if matches!(command, Command::SubmitQuote { .. }) && plan.kinds.is_empty() {
+                return Ok(plan.result);
+            }
 
             // Keep the shop locked through the append.
-            let (writer, _shop_reader) = self.lock_pair(&context.tenant, shop)?;
+            let (writer, shop_reader) = self.lock_pair(&context.tenant, shop)?;
             let shop_changed = {
-                let mut cached = Self::lock(&shop_slot)?;
-                let current = self.loaded(&mut cached, shop)?;
+                let current = if let Some(shop_reader) =
+                    shop_reader.as_ref().filter(|_| command.reads_queue())
+                {
+                    self.reconcile_shop_queue(shop, None, Some((shop_reader, at_ms)))?
+                } else {
+                    self.state(shop)?
+                };
                 current.price_book != shop_snapshot.price_book
                     || current.machine_profiles != shop_snapshot.machine_profiles
                     || current.orders.shop_queue != shop_snapshot.orders.shop_queue
@@ -1143,6 +1204,9 @@ impl Hub {
             }
             let mut cached = Self::lock(&customer_slot)?;
             if self.loaded(&mut cached, &context.tenant)?.seq != base_seq {
+                if matches!(command, Command::SubmitQuote { .. }) {
+                    continue;
+                }
                 return Ok(ToolResult::refusal(
                     "The tenant changed while this command was being planned.",
                     "Retry the command against the latest revision and evidence.",
@@ -1329,6 +1393,7 @@ impl Hub {
         }
         entry.state = trial;
         for event in events {
+            entry.state.record_submission_event(&event);
             result = result
                 .meta("event_seq", event.body.seq)
                 .meta("event_digest", event.digest.as_str());
@@ -1374,6 +1439,26 @@ impl Hub {
             }
             state.ledger.check_action(&link.run, &command)?;
         }
+        let submission_request = if let Command::SubmitQuote {
+            idempotency_key, ..
+        } = &command
+        {
+            crate::order::validate_idempotency_key(idempotency_key)?;
+            let request = canonical::digest(&command)?;
+            if let Some((prior_request, result)) = state.quote_submissions.get(idempotency_key) {
+                return Ok(Plan::new(if *prior_request == request {
+                    result.clone().meta("idempotent_replay", true)
+                } else {
+                    ToolResult::refusal(
+                        "The idempotency key is already bound to a different quote submission.",
+                        "Retry with the original payload or use a new idempotency key.",
+                    )
+                }));
+            }
+            Some(request)
+        } else {
+            None
+        };
         Ok(match command {
             Command::CreatePart { part, name } => {
                 let result = ToolResult::success(format!("Created part {part}."))
@@ -1704,6 +1789,7 @@ impl Hub {
                 now_ms,
             )?,
             Command::SubmitQuote {
+                idempotency_key,
                 part,
                 name,
                 bytes,
@@ -1717,6 +1803,9 @@ impl Hub {
                 context,
                 state,
                 shop,
+                idempotency_key,
+                submission_request
+                    .ok_or_else(|| Error::invalid("quote submission", "missing request digest"))?,
                 part,
                 name,
                 bytes,
@@ -2345,6 +2434,9 @@ pub fn refusal(error: &Error) -> ToolResult {
         }
         Error::DamagedArtifact { .. } | Error::DamagedLog { .. } => {
             "Stored data has been altered or is incomplete. Stop and ask a person to restore it from backup; do not retry."
+        }
+        Error::ShopQueueProjection(_) => {
+            "The order change is already recorded. Retry the same command to reconcile the shop queue; do not create a new order."
         }
         Error::Io(_) | Error::Json(_) => {
             "Storage failed. Run verify to see what was recorded before trying again."

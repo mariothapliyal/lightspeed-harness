@@ -15,12 +15,14 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use harness_core::auth::{AuthCommand, AuthRole};
-use harness_core::order::{OrderCommand, OrderMandateContent, OrderStatus};
+use harness_core::order::{
+    DeliveryDetails, DeliveryMethod, EvidenceLevel, OrderCommand, OrderMandateContent, OrderStatus,
+};
 use harness_core::shop::{
     CuttingTool, ExpediteOption, LeadTimeSchedule, MachineProfile, MaterialPrice,
-    PhysicsPricingConfig, PriceBook,
+    PhysicsPricingConfig, PriceBook, ServiceTier,
 };
-use harness_core::{ActorId, Command, Context, Digest, Hub, Role, SetupId, TenantId};
+use harness_core::{ActorId, Command, Context, Digest, Hub, PartId, Role, SetupId, TenantId};
 use harness_gateway::http::{Credentials, HttpConfig, HttpServer};
 use harness_geometry::LocalGeometryWorker;
 use serde_json::{json, Value};
@@ -56,9 +58,7 @@ fn staff(tenant_name: &str, actor_name: &str) -> Context {
 }
 
 fn setup_hub(root: &Path, clock: Arc<AtomicU64>) -> Hub {
-    let hub = Hub::with_clock(root, Box::new(FixedClock(clock)))
-        .with_geometry(Box::new(LocalGeometryWorker))
-        .with_shop(tenant("shop"));
+    let hub = reopen_hub(root, clock).with_geometry(Box::new(LocalGeometryWorker));
     let profile = MachineProfile {
         name: "mill".to_owned(),
         travel_mm: [180.0, 140.0, 80.0],
@@ -116,6 +116,310 @@ fn setup_hub(root: &Path, clock: Arc<AtomicU64>) -> Hub {
         .ok
     );
     hub
+}
+
+fn reopen_hub(root: &Path, clock: Arc<AtomicU64>) -> Hub {
+    Hub::with_clock(root, Box::new(FixedClock(clock))).with_shop(tenant("shop"))
+}
+
+fn quote_submission(quantity: u32, service_tier: ServiceTier) -> Command {
+    Command::SubmitQuote {
+        idempotency_key: "submit-plate".to_owned(),
+        part: PartId::parse("plate").unwrap(),
+        name: None,
+        bytes: PLATE.to_vec(),
+        media_type: "model/step".to_owned(),
+        file_name: None,
+        material: AL.to_owned(),
+        quantity,
+        declared_unit: None,
+        service_tier: Some(service_tier),
+    }
+}
+
+fn record_plate_intent(
+    hub: &Hub,
+    customer: &Context,
+    quantity: u32,
+    tier: ServiceTier,
+) -> (Digest, Digest) {
+    let quote = hub
+        .try_execute(customer, quote_submission(quantity, tier))
+        .unwrap();
+    assert!(quote.ok, "{quote:#?}");
+    let quote = Digest::parse(quote.metadata["quote"].as_str().unwrap()).unwrap();
+    let intent = hub.execute(
+        customer,
+        Command::Order(OrderCommand::RecordIntent {
+            quote: quote.clone(),
+            idempotency_key: "order-plate".to_owned(),
+            delivery: DeliveryDetails {
+                recipient: "Receiving".to_owned(),
+                method: DeliveryMethod::Courier,
+                destination: "Auckland".to_owned(),
+                customer_reference: None,
+                notes: None,
+            },
+            evidence_level: EvidenceLevel::FinishedPartOnly,
+        }),
+    );
+    assert!(intent.ok, "{intent:#?}");
+    (
+        quote,
+        Digest::parse(intent.metadata["order"].as_str().unwrap()).unwrap(),
+    )
+}
+
+fn advance_order(order: &Digest, status: OrderStatus) -> Command {
+    Command::Order(OrderCommand::Advance {
+        order: order.clone(),
+        status,
+        note: None,
+        job: None,
+        release_result: None,
+        carrier: None,
+        tracking_number: None,
+        evidence_artifacts: Vec::new(),
+        action_required: None,
+    })
+}
+
+#[test]
+fn reopening_reconciles_queue_add_and_drain_after_shop_publish_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+    let customer = staff("customer", "mario");
+    let (quote, order) = record_plate_intent(&hub, &customer, 4, ServiceTier::Standard);
+    let customer_id = &customer.tenant;
+    let shop = tenant("shop");
+    let obstructed_head = dir.path().join("shop/events.head.tmp");
+    let confirm = Command::Order(OrderCommand::Confirm {
+        order: order.clone(),
+    });
+    let shop_before = hub.state(&shop).unwrap().seq;
+    std::fs::create_dir(&obstructed_head).unwrap();
+    assert!(matches!(
+        hub.try_execute(&customer, confirm.clone()),
+        Err(harness_core::Error::ShopQueueProjection(_))
+    ));
+    assert_eq!(
+        hub.state(&customer.tenant).unwrap().orders.orders[&order].status,
+        OrderStatus::Confirmed
+    );
+    assert_eq!(hub.state(&shop).unwrap().seq, shop_before);
+    assert!(hub
+        .state(&shop)
+        .unwrap()
+        .orders
+        .queue_entry(customer_id, &order)
+        .is_none());
+    let customer_seq = hub.state(customer_id).unwrap().seq;
+    drop(hub);
+    std::fs::remove_dir(&obstructed_head).unwrap();
+
+    let hub = reopen_hub(dir.path(), Arc::clone(&clock));
+    let replayed_submission = hub
+        .try_execute(&customer, quote_submission(4, ServiceTier::Standard))
+        .unwrap();
+    assert_eq!(replayed_submission.metadata["idempotent_replay"], true);
+    assert_eq!(replayed_submission.metadata["quote"], quote.as_str());
+    assert_eq!(hub.state(customer_id).unwrap().seq, customer_seq);
+    let capacity = hub
+        .try_execute(&staff("other", "reader"), Command::GetCapabilities)
+        .unwrap();
+    assert!(
+        capacity.metadata["active_queue_micro_minutes_by_profile"]["mill"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(hub.state(&shop).unwrap().seq, shop_before);
+    let replay = hub.try_execute(&customer, confirm.clone()).unwrap();
+    assert_eq!(replay.metadata["idempotent_replay"], true);
+    assert_eq!(hub.state(customer_id).unwrap().seq, customer_seq);
+    let draft = hub
+        .try_execute(
+            &staff("shop", "mario"),
+            Command::Order(OrderCommand::JobDraft {
+                order: order.clone(),
+                customer: Some(customer_id.clone()),
+            }),
+        )
+        .unwrap();
+    assert_eq!(draft.metadata["draft"]["format"], "lightspeed-job-draft-1");
+    for status in [OrderStatus::Scheduled, OrderStatus::InProduction] {
+        assert!(
+            hub.try_execute(&customer, advance_order(&order, status))
+                .unwrap()
+                .ok
+        );
+        if status == OrderStatus::Scheduled {
+            let scheduled_replay = hub.try_execute(&customer, confirm.clone()).unwrap();
+            assert_eq!(scheduled_replay.metadata["status"], "scheduled");
+            assert_eq!(
+                scheduled_replay.metadata["confirmation"],
+                replay.metadata["confirmation"]
+            );
+        }
+    }
+
+    let dispatch = advance_order(&order, OrderStatus::Dispatched);
+    let shop_before = hub.state(&shop).unwrap().seq;
+    std::fs::create_dir(&obstructed_head).unwrap();
+    assert!(matches!(
+        hub.try_execute(&customer, dispatch.clone()),
+        Err(harness_core::Error::ShopQueueProjection(_))
+    ));
+    assert_eq!(
+        hub.state(customer_id).unwrap().orders.orders[&order].status,
+        OrderStatus::Dispatched
+    );
+    let shop_state = hub.state(&shop).unwrap();
+    assert_eq!(shop_state.seq, shop_before);
+    assert!(shop_state.orders.active_queue_micro_minutes("mill") > 0);
+    let customer_seq = hub.state(customer_id).unwrap().seq;
+    drop(hub);
+    std::fs::remove_dir(&obstructed_head).unwrap();
+
+    let hub = reopen_hub(dir.path(), clock);
+    let replay = hub.try_execute(&customer, dispatch).unwrap();
+    assert_eq!(replay.metadata["idempotent_replay"], true);
+    assert_eq!(hub.verify(customer_id).unwrap().seq, customer_seq);
+    let repaired = hub.verify(&shop).unwrap();
+    assert_eq!(repaired.seq, shop_before + 1);
+    assert_eq!(repaired.orders.active_queue_micro_minutes("mill"), 0);
+    assert_eq!(
+        repaired
+            .orders
+            .queue_entry(customer_id, &order)
+            .unwrap()
+            .status,
+        OrderStatus::Dispatched
+    );
+}
+
+#[test]
+fn fixed_clock_identical_order_digests_get_independent_queue_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = setup_hub(dir.path(), Arc::new(AtomicU64::new(START_MS)));
+    let first = staff("first", "mario");
+    let second = staff("second", "mario");
+    let staff = staff("shop", "mario");
+    let (quote_a, order) = record_plate_intent(&hub, &first, 60, ServiceTier::Expedite);
+    let (quote_b, order_b) = record_plate_intent(&hub, &second, 60, ServiceTier::Expedite);
+    assert_eq!(quote_a, quote_b);
+    assert_eq!(order, order_b);
+    for customer in [&first, &second] {
+        let result = hub
+            .try_execute(
+                customer,
+                Command::Order(OrderCommand::Confirm {
+                    order: order.clone(),
+                }),
+            )
+            .unwrap();
+        assert!(result.ok, "{result:#?}");
+    }
+    let shop_queue = hub
+        .try_execute(&staff, Command::Order(OrderCommand::ShopQueue))
+        .unwrap();
+    assert_eq!(shop_queue.metadata["active_count"], 2);
+    let ambiguous = hub
+        .try_execute(
+            &staff,
+            Command::Order(OrderCommand::JobDraft {
+                order: order.clone(),
+                customer: None,
+            }),
+        )
+        .unwrap();
+    assert!(!ambiguous.ok);
+    let read_draft = |ctx: &Context| {
+        let draft = hub
+            .try_execute(
+                &staff,
+                Command::Order(OrderCommand::JobDraft {
+                    order: order.clone(),
+                    customer: Some(ctx.tenant.clone()),
+                }),
+            )
+            .unwrap();
+        assert_eq!(draft.metadata["customer"], ctx.tenant.as_str());
+        draft.metadata["job_brief"]["suggested_job_id"].clone()
+    };
+    assert_ne!(read_draft(&first), read_draft(&second));
+    let result = hub
+        .try_execute(
+            &first,
+            Command::Order(OrderCommand::Cancel {
+                order: order.clone(),
+                reason: "Duplicate order".to_owned(),
+            }),
+        )
+        .unwrap();
+    assert!(result.ok, "{result:#?}");
+    let state = hub.verify(&staff.tenant).unwrap();
+    assert_eq!(
+        state
+            .orders
+            .queue_entry(&first.tenant, &order)
+            .unwrap()
+            .status,
+        OrderStatus::Cancelled
+    );
+    let active = state.orders.queue_entry(&second.tenant, &order).unwrap();
+    assert_eq!(active.status, OrderStatus::Confirmed);
+    assert_eq!(
+        state.orders.active_queue_micro_minutes("mill"),
+        active.machining_micro_minutes_total
+    );
+}
+
+#[test]
+fn confirmation_refuses_backlog_or_elapsed_date_slippage_without_committing() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+    let first = staff("first", "mario");
+    let second = staff("second", "mario");
+    let third = staff("third", "mario");
+    let (_, order_a) = record_plate_intent(&hub, &first, 60, ServiceTier::Standard);
+    let (_, order_b) = record_plate_intent(&hub, &second, 60, ServiceTier::Standard);
+    let (_, order_c) = record_plate_intent(&hub, &third, 1, ServiceTier::Expedite);
+    clock.fetch_add(1, Ordering::Relaxed);
+    let confirm = |customer: &Context, order: &Digest| {
+        hub.try_execute(
+            customer,
+            Command::Order(OrderCommand::Confirm {
+                order: order.clone(),
+            }),
+        )
+        .unwrap()
+    };
+    let accepted = confirm(&first, &order_a);
+    assert!(accepted.ok, "{accepted:#?}");
+    assert_eq!(
+        accepted.metadata["lead_time"]["production_business_days"],
+        3
+    );
+    let shop_seq = hub.state(&tenant("shop")).unwrap().seq;
+    for (buyer, order) in [(&second, &order_b), (&third, &order_c)] {
+        if buyer.tenant == third.tenant {
+            clock.fetch_add(3 * 86_400_000, Ordering::Relaxed);
+        }
+        let customer_seq = hub.state(&buyer.tenant).unwrap().seq;
+        let refused = confirm(buyer, order);
+        assert!(!refused.ok, "{refused:#?}");
+        assert!(
+            refused.metadata["current_lead_time"]["estimated_ship_at_ms"]
+                .as_u64()
+                .unwrap()
+                > refused.metadata["quoted_ship_at_ms"].as_u64().unwrap()
+        );
+        assert_eq!(hub.state(&buyer.tenant).unwrap().seq, customer_seq);
+    }
+    assert_eq!(hub.state(&tenant("shop")).unwrap().seq, shop_seq);
 }
 
 fn http_raw(
@@ -242,6 +546,18 @@ fn public_discovery_mcp_streamable_http_keep_alive_and_rate_limiting_work_end_to
         let openapi: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(openapi["openapi"], "3.1.0");
         assert!(openapi["paths"]["/v1/tools/order.intent"].is_object());
+        let request_schema = |name: &str| {
+            &openapi["paths"][format!("/v1/tools/{name}")]["post"]["requestBody"]["content"]
+                ["application/json"]["schema"]
+        };
+        assert!(request_schema("quote.submit")["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("idempotency_key")));
+        assert_eq!(
+            request_schema("order.list")["properties"]["cursor"]["type"],
+            "string"
+        );
         assert!(openapi["paths"]["/mcp"].is_object());
 
         let (st, hdrs, body) = http_raw(addr, "GET", "/llms.txt", None, &[], None);
@@ -406,7 +722,7 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
 
     thread::scope(|scope| {
         let bg = scope.spawn(|| {
-            for _ in 0..28 {
+            for _ in 0..32 {
                 assert!(server.serve_next(Duration::from_secs(5)).unwrap());
             }
         });
@@ -662,7 +978,10 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
 
         // --- SHOP FULFILLMENT: Advance pro's order to OnHold, Dispatched, Delivered & verify queue drains! ---
         let pro_order_digest = Digest::parse(&pro_order).unwrap();
-        clock.fetch_add(60_000, Ordering::Relaxed);
+        let before = call_tool("pro-tok", "order.list", json!({}));
+        let cursor = &before["metadata"]["cursor"];
+        let cross_tenant = call_tool("hobby-tok", "order.list", json!({"cursor": cursor}));
+        assert_eq!(cross_tenant["ok"], false);
         assert!(
             hub.execute(
                 &staff("pro", "mario"),
@@ -686,6 +1005,16 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
             .as_str()
             .unwrap()
             .contains("0.5 mm edge break"));
+        let changed = call_tool("pro-tok", "order.list", json!({"cursor": cursor}));
+        assert_eq!(changed["metadata"]["orders"][0]["status"], "on_hold");
+        let replay = call_tool("pro-tok", "order.confirm", json!({"order": pro_order}));
+        assert_eq!(replay["ok"], true);
+        assert_eq!(replay["metadata"]["idempotent_replay"], true);
+        assert_eq!(replay["metadata"]["status"], "on_hold");
+        assert_eq!(
+            replay["metadata"]["confirmation"],
+            held["metadata"]["record"]["confirmation"]
+        );
 
         // Advance through InProduction -> Dispatched (draining shop queue!) -> Delivered.
         clock.fetch_add(60_000, Ordering::Relaxed);
@@ -706,7 +1035,7 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
             )
             .ok
         );
-        clock.fetch_add(60_000, Ordering::Relaxed);
+        clock.fetch_sub(60_000, Ordering::Relaxed);
         assert!(
             hub.execute(
                 &staff("pro", "mario"),
@@ -724,11 +1053,11 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
             )
             .ok
         );
-        // Check order.list updated_after_ms cursor returns the updated order with tracking!
+        // The sequence cursor still finds dispatch after the wall clock rolls back.
         let changed = call_tool(
             "pro-tok",
             "order.list",
-            json!({"updated_after_ms": START_MS + 100_000}),
+            json!({"cursor": changed["metadata"]["cursor"]}),
         );
         assert_eq!(changed["metadata"]["orders"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -846,7 +1175,7 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
 
     thread::scope(|scope| {
         let bg = scope.spawn(|| {
-            for _ in 0..10 {
+            for _ in 0..12 {
                 assert!(server.serve_next(Duration::from_secs(5)).unwrap());
             }
         });
@@ -877,6 +1206,7 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
             Some("pro-tok"),
             &[],
             Some(&json!({
+                "idempotency_key": "reject-stl",
                 "part": "stl-bypass",
                 "bytes_base64": STANDARD.encode(stl_bytes),
                 "media_type": "model/stl",
@@ -954,6 +1284,7 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
             Some("pro-tok"),
             &[],
             Some(&json!({
+                "idempotency_key": "reject-blocked",
                 "part": "bracket",
                 "bytes_base64": STANDARD.encode(BLIND),
                 "material": AL,
@@ -999,24 +1330,29 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
         assert_eq!(hub.state(&tenant("pro")).unwrap().seq, 1);
 
         // 5. Turn 2: quote.submit persists part + artifact + revision + inspection + DFM + quote in ONE commit!
-        let (st, _, raw) = http_raw(
-            addr,
-            "POST",
-            "/v1/tools/quote.submit",
-            Some("pro-tok"),
-            &[],
-            Some(&json!({
-                "part": "fast-bracket",
-                "name": "Fast Bracket",
-                "bytes_base64": STANDARD.encode(PLATE),
-                "file_name": "fast-bracket.step",
-                "material": AL,
-                "quantity": 4,
-                "service_tier": "expedite"
-            })),
-        );
-        assert_eq!(st, 200, "{raw}");
-        let sub: Value = serde_json::from_str(&raw).unwrap();
+        let submit_args = json!({
+            "idempotency_key": "fast-bracket-submit",
+            "part": "fast-bracket",
+            "name": "Fast Bracket",
+            "bytes_base64": STANDARD.encode(PLATE),
+            "file_name": "fast-bracket.step",
+            "material": AL,
+            "quantity": 4,
+            "service_tier": "expedite"
+        });
+        let submit = |args: &Value, headers: &[(&str, &str)]| {
+            let (st, _, raw) = http_raw(
+                addr,
+                "POST",
+                "/v1/tools/quote.submit",
+                Some("pro-tok"),
+                headers,
+                Some(args),
+            );
+            assert_eq!(st, 200, "{raw}");
+            serde_json::from_str::<Value>(&raw).unwrap()
+        };
+        let sub = submit(&submit_args, &[]);
         assert_eq!(sub["ok"], true, "{sub:#}");
         assert_eq!(sub["metadata"]["status"], "valid");
         let quote_id = sub["metadata"]["quote"].as_str().unwrap().to_owned();
@@ -1024,6 +1360,29 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
             sub["metadata"]["record"]["price"]["total"]["ex_gst_cents"],
             ok_pf["metadata"]["estimates"]["expedite"]["price"]["total"]["ex_gst_cents"]
         );
+        let submitted_seq = hub.state(&tenant("pro")).unwrap().seq;
+        let mut retry_args = submit_args.clone();
+        retry_args
+            .as_object_mut()
+            .unwrap()
+            .remove("idempotency_key");
+        let replay = submit(&retry_args, &[("Idempotency-Key", "fast-bracket-submit")]);
+        assert_eq!(replay["ok"], true, "{replay:#}");
+        assert_eq!(replay["metadata"]["idempotent_replay"], true);
+        for field in [
+            "quote",
+            "revision",
+            "record",
+            "dfm_evidence",
+            "event_seq",
+            "event_digest",
+        ] {
+            assert_eq!(replay["metadata"][field], sub["metadata"][field]);
+        }
+        let mut changed_args = submit_args.clone();
+        changed_args["quantity"] = json!(5);
+        assert_eq!(submit(&changed_args, &[])["ok"], false);
+        assert_eq!(hub.state(&tenant("pro")).unwrap().seq, submitted_seq);
 
         // 6. Turn 3: order.intent -> order.confirm queues the job AND auto-drafts the shop CAM job!
         let (st, _, raw) = http_raw(
@@ -1075,6 +1434,7 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
             &staff("shop", "mario"),
             Command::Order(OrderCommand::JobDraft {
                 order: order_digest,
+                customer: Some(tenant("pro")),
             }),
         );
         assert!(draft_res.ok, "{draft_res:#?}");
@@ -1301,6 +1661,7 @@ fn zero_friction_oauth_trial_onboarding_and_live_token_revocation() {
             Some(&trial_token),
             &[],
             Some(&json!({
+                "idempotency_key": "submit-trial-plate",
                 "part": "trial-plate",
                 "bytes_base64": STANDARD.encode(PLATE),
                 "material": AL,

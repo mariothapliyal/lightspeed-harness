@@ -132,7 +132,7 @@ class AgentConversionSuiteTests(unittest.TestCase):
                 q_before = harness.shop_queue()
                 self.assertEqual(q_before["metadata"]["active_count"], 1)
 
-                before_cursor = caller.call_tool("order.get", {"order": outcome.order_id})["metadata"]["updated_at_ms"]
+                before_cursor = caller.call_tool("order.list", {})["metadata"]["cursor"]
                 self.assertTrue(harness.advance_order("pro-buyer", outcome.order_id, "scheduled")["ok"])
                 self.assertTrue(harness.advance_order("pro-buyer", outcome.order_id, "in_production")["ok"])
                 dispatched = harness.advance_order(
@@ -150,7 +150,7 @@ class AgentConversionSuiteTests(unittest.TestCase):
                 self.assertEqual(q_after["metadata"]["active_count"], 0)
 
                 # Change cursor returns the updated order with tracking!
-                changed = caller.call_tool("order.list", {"updated_after_ms": before_cursor - 1})
+                changed = caller.call_tool("order.list", {"cursor": before_cursor})
                 self.assertEqual(len(changed["metadata"]["orders"]), 1)
                 self.assertEqual(
                     changed["metadata"]["orders"][0]["tracking"]["tracking_number"],
@@ -215,4 +215,3 @@ class AgentConversionSuiteTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

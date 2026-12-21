@@ -626,6 +626,7 @@ fn lsh_order_job_draft_auth_lifecycle_and_trial_http_server() {
         "/v1/tools/quote.submit",
         Some(&trial_tok),
         Some(&json!({
+            "idempotency_key": "trial-submit",
             "part": "trial-plate",
             "bytes_base64": step_b64,
             "material": "6061-T6",
@@ -640,6 +641,7 @@ fn lsh_order_job_draft_auth_lifecycle_and_trial_http_server() {
         "/v1/tools/quote.submit",
         Some(&access_token),
         Some(&json!({
+            "idempotency_key": "fast-submit",
             "part": "fast-plate",
             "name": "Fast Plate",
             "bytes_base64": step_b64,

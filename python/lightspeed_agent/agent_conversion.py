@@ -1166,6 +1166,7 @@ def run_fast_path_task(
         sub = caller.call_tool(
             "quote.submit",
             {
+                "idempotency_key": f"quote-fast-{caller.transport}-{task.id}",
                 "part": task.part_id,
                 "name": task.part_name,
                 "bytes_base64": base64.b64encode(step_bytes).decode("ascii"),
@@ -1342,6 +1343,7 @@ def run_zero_onboarding_trial_task(
         sub = caller.call_tool(
             "quote.submit",
             {
+                "idempotency_key": f"quote-trial-{task.id}",
                 "part": task.part_id,
                 "name": task.part_name,
                 "bytes_base64": base64.b64encode(step_bytes).decode("ascii"),

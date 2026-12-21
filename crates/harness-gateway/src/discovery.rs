@@ -21,7 +21,7 @@ pub const AGENT_INSTRUCTIONS: &str = concat!(
     "   - If mandate_evaluation.covered is true: call order.confirm to place and queue the order autonomously.\n",
     "   - If mandate_evaluation.covered is false: call handoff.request so an authorised person can review and confirm.\n",
     "Granular multi-revision workflow (part.create -> file.attach -> revision.create -> geometry.inspect -> dfm.check -> quote.request) also remains available whenever explicit requirements or multi-file cross-checks are needed.\n",
-    "Track production milestones and dispatch tracking via order.get or order.list (with updated_after_ms cursor)."
+    "Track production milestones and dispatch tracking via order.get or order.list (pass the previous response's metadata.cursor to poll for changes)."
 );
 
 /// Canonical step-by-step workflow DAG published in discovery manifests.
@@ -38,7 +38,7 @@ pub fn workflow_steps() -> Value {
 }
 
 /// Public read-only view of shop capabilities (profiles, tools, materials,
-/// lead-time schedule, and aggregated queue load). Never touches any customer tenant.
+/// lead-time schedule, and aggregated queue load). Never exposes customer records.
 pub fn public_capabilities(hub: &Hub) -> Result<Value, (u16, String)> {
     let Some(shop) = hub.shop() else {
         return Err((503, "No shop is configured on this server.".to_owned()));
@@ -57,7 +57,7 @@ pub fn public_capabilities(hub: &Hub) -> Result<Value, (u16, String)> {
     };
     let result = hub
         .try_execute(&ctx, Command::GetCapabilities)
-        .map_err(|e| (500, format!("Failed to read shop capabilities: {e}")))?;
+        .map_err(|_| (500, "Failed to read shop capabilities.".to_owned()))?;
     if !result.ok {
         return Err((503, result.summary));
     }
@@ -84,18 +84,16 @@ pub fn healthz() -> Value {
 /// Readiness probe (`GET /readyz`): verifies shop is configured with at least one
 /// machine profile and a price book. Returns `(http_status, body)`.
 pub fn readyz(hub: &Hub) -> (u16, Value) {
-    let Some(shop) = hub.shop() else {
-        return (
+    match hub.shop_queue_snapshot() {
+        Ok(None) => (
             503,
             json!({
                 "ready": false,
                 "reason": "No shop tenant configured.",
                 "shop_configured": false,
             }),
-        );
-    };
-    match hub.state(shop) {
-        Ok(state) => {
+        ),
+        Ok(Some(state)) => {
             let profiles = state.machine_profiles.len();
             let has_price_book = state.price_book.is_some();
             let ready = profiles > 0 && has_price_book;
@@ -109,18 +107,17 @@ pub fn readyz(hub: &Hub) -> (u16, Value) {
                     "price_book_declared": has_price_book,
                     "active_queued_orders": state
                         .orders
-                        .shop_queue
-                        .values()
+                        .queue_entries()
                         .filter(|e| e.status.occupies_queue())
                         .count(),
                 }),
             )
         }
-        Err(err) => (
+        Err(_) => (
             500,
             json!({
                 "ready": false,
-                "reason": format!("Shop state unreadable: {err}"),
+                "reason": "Shop state unreadable.",
             }),
         ),
     }
