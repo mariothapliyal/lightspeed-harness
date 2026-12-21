@@ -306,16 +306,18 @@ impl Hub {
         let mut cursor = after_seq;
         let mut changes = Vec::new();
         if after_seq < state.seq {
+            let mut at_event = TenantState::default();
             for event in self.log.read(&context.tenant)? {
                 let seq = event.body.seq;
-                if seq <= after_seq {
-                    continue;
-                }
                 if seq > state.seq {
                     break;
                 }
+                at_event.apply(&event)?;
+                if seq <= after_seq {
+                    continue;
+                }
                 cursor = seq;
-                if let Some(kind) = design_change(state, part, &event.body.kind) {
+                if let Some(kind) = design_change(&at_event, part, &event.body.kind) {
                     changes.push(json!({
                         "seq": seq,
                         "at_ms": event.body.at_ms,
@@ -380,6 +382,20 @@ fn design_change(
             Some("design_request_resolved")
         }
         EventKind::Product {
+            record: ProductEvent::RevisionCreated { revision, .. },
+        } if part.is_none_or(|part| product_revision_uses_part(state, revision, part))
+            && state.products.assumptions_under(revision).into_iter().any(
+                |(id, assumption)| {
+                    assumption.is_open()
+                        && part.is_none_or(|part| {
+                            !assumption_affects_part(state, id, None, Some(revision), part)
+                        })
+                },
+            ) =>
+        {
+            Some("design_request")
+        }
+        EventKind::Product {
             record:
                 ProductEvent::Verification {
                     record:
@@ -389,7 +405,9 @@ fn design_change(
                         },
                 },
         } => part
-            .is_none_or(|part| assumption_affects_part(state, assumption, Some(revision), part))
+            .is_none_or(|part| {
+                assumption_affects_part(state, assumption, Some(revision), None, part)
+            })
             .then_some("design_request"),
         EventKind::Product {
             record: ProductEvent::Verification { record },
@@ -403,7 +421,7 @@ fn design_change(
                 }
                 _ => return None,
             };
-            part.is_none_or(|part| assumption_affects_part(state, assumption, None, part))
+            part.is_none_or(|part| assumption_affects_part(state, assumption, None, None, part))
                 .then_some(kind)
         }
         _ => None,
@@ -435,6 +453,7 @@ fn assumption_affects_part(
     state: &TenantState,
     assumption: &Digest,
     linked_revision: Option<&Digest>,
+    before_revision: Option<&Digest>,
     part: &PartId,
 ) -> bool {
     let Some(record) = state.products.verification.assumptions.get(assumption) else {
@@ -448,6 +467,9 @@ fn assumption_affects_part(
         None => record.rests.iter().collect(),
     };
     for id in &product.revisions {
+        if before_revision == Some(id) {
+            break;
+        }
         if state
             .products
             .revisions

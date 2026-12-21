@@ -1333,6 +1333,15 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
 
 #[test]
 fn part_feed_reports_assumptions_linked_to_an_ancestor_without_the_part() {
+    inherited_request_feed(false);
+}
+
+#[test]
+fn part_feed_does_not_backdate_an_inherited_request() {
+    inherited_request_feed(true);
+}
+
+fn inherited_request_feed(link_first: bool) {
     let (_root, hub, _) = setup_hub();
     let revision = proposal_base(&hub);
     let other = body_revision(
@@ -1375,14 +1384,17 @@ fn part_feed_reports_assumptions_linked_to_an_ancestor_without_the_part() {
         )
     };
     let ancestor = revise(None, other);
-    revise(Some(ancestor.clone()), revision.clone());
+    let add_plate = || revise(Some(ancestor.clone()), revision.clone());
+    if !link_first {
+        add_plate();
+    }
     let assumption = digest(
         &ok(product(
             &hub,
             "mario",
             ProductCommand::Verify(VerificationCommand::RecordAssumption {
                 content: AssumptionContent {
-                    product: assembly,
+                    product: assembly.clone(),
                     question: "Does the assembly fit?".into(),
                     assumed: "Yes".into(),
                 },
@@ -1422,11 +1434,27 @@ fn part_feed_reports_assumptions_linked_to_an_ancestor_without_the_part() {
             revision: ancestor.clone(),
         }),
     ));
+    let poll = if link_first {
+        let poll = read(before);
+        assert_eq!(poll.metadata["changes"], json!([]));
+        assert_eq!(poll.metadata["next_seq"], seq(&hub));
+        assert_eq!(context().metadata["outstanding_requests"], json!([]));
+        add_plate();
+        Some(poll)
+    } else {
+        None
+    };
     assert_eq!(
         context().metadata["outstanding_requests"][0]["assumption"],
         assumption.as_str()
     );
-    let page = read(before);
+    let page = read(
+        poll.as_ref()
+            .map_or(before, |poll| poll.metadata["next_seq"].as_u64().unwrap()),
+    );
+    let fresh = read(before);
+    assert_eq!(fresh.metadata["changes"], page.metadata["changes"]);
+    assert_eq!(fresh.metadata["next_seq"], page.metadata["next_seq"]);
     let changes = page.metadata["changes"].as_array().unwrap();
     assert_eq!(
         changes.len(),
@@ -1435,10 +1463,14 @@ fn part_feed_reports_assumptions_linked_to_an_ancestor_without_the_part() {
     );
     assert_eq!(changes[0]["seq"], seq(&hub));
     assert_eq!(changes[0]["kind"], "design_request");
-    assert_eq!(
-        changes[0]["event"]["record"]["record"]["revision"],
-        ancestor.as_str()
-    );
+    if link_first {
+        assert_eq!(changes[0]["event"]["record"]["kind"], "revision_created");
+    } else {
+        assert_eq!(
+            changes[0]["event"]["record"]["record"]["revision"],
+            ancestor.as_str()
+        );
+    }
     assert_eq!(
         read(page.metadata["next_seq"].as_u64().unwrap()).metadata["changes"],
         json!([])
