@@ -176,11 +176,12 @@ private struct DesignWorkspace: View {
                let selection = try? await editor.request("engine.execute", ["command": "selection.get"]),
                let picked = selection["items"]?.array?.lazy.compactMap({ SolidCraftTarget($0) }).first,
                let after = try? await editor.request("document.revision"), after == before {
-                let matching = picked.body.flatMap { name in
-                    pins.first { $0.body == DesignOutput.name(for: name) }
-                }
-                if let matched = matching ?? (pins.count == 1 ? first : nil) {
-                    pin = matched
+                if let body = picked.body {
+                    if let matched = pins.first(where: { $0.body == DesignOutput.name(for: body) }) {
+                        pin = matched
+                        target = picked.target
+                    }
+                } else {
                     target = picked.target
                 }
             }
