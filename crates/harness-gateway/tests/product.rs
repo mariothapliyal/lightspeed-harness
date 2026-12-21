@@ -1491,6 +1491,20 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
             json!({"source": buyer_doc, "base": buyer_base}),
         ));
         assert_eq!(preflight["metadata"]["committed"], false);
+        assert!(
+            preflight["next_actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|action| {
+                    action.as_str().is_some_and(|action| {
+                        action.contains("parameter overrides directly in the SolidCraft source")
+                            && action.contains("rerun design.preflight without overrides")
+                            && action.contains("call design.propose with that source")
+                    })
+                }),
+            "{preflight:#}"
+        );
         for (name, args) in [
             ("design.context", json!({"part": "plate", "revision": rev1})),
             (
