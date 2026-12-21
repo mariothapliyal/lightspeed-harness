@@ -1654,3 +1654,68 @@ fn a_staff_gateway_caller_cannot_rebuild_without_a_sandbox() {
     );
     assert_eq!(hub.state(&tenant("buyer")).unwrap().seq, 0);
 }
+
+#[test]
+fn design_changes_schema_accepts_assumptions_and_product_line_designators() {
+    use harness_core::event::EventKind;
+
+    let id = Digest::of(b"record");
+    let product_event = |record| json!({"type": "product", "record": record});
+    let assumption_event =
+        |record| product_event(json!({"kind": "verification", "record": record}));
+    let events = [
+        (
+            "design_request",
+            assumption_event(json!({
+                "verification": "assumption_recorded", "assumption": id,
+                "content": {"product": "lamp", "question": "What finish?", "assumed": "Plain"}
+            })),
+        ),
+        (
+            "design_request",
+            assumption_event(json!({
+                "verification": "assumption_rested_on", "assumption": id, "revision": id
+            })),
+        ),
+        (
+            "design_request_resolved",
+            assumption_event(json!({
+                "verification": "assumption_answered", "assumption": id, "confirmed": true, "answer": null
+            })),
+        ),
+        (
+            "design_request",
+            product_event(json!({
+                "kind": "revision_created", "revision": id,
+                "content": {"product": "lamp", "parent": null, "lines": [
+                {"designator": "P1.2", "item": {"part_revision": id},
+                 "quantity": {"value": "1", "unit": "each"}, "route": "make"}
+                ]}
+            })),
+        ),
+    ];
+    let changes: Vec<_> = events.into_iter().enumerate().map(|(i, (kind, event))| {
+        let event: EventKind = serde_json::from_value(event).unwrap();
+        json!({"seq": i + 1, "at_ms": 0, "tenant": "buyer", "actor": "agent", "kind": kind, "event": event})
+    }).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    let buyer = Identity::new(tenant("buyer"), ActorId::parse("agent").unwrap());
+    let responses = mcp_session(&hub, &buyer, &[rpc(1, "tools/list", json!({}))]);
+    let tool = responses[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "design.changes")
+        .unwrap();
+    let schema = jsonschema::draft202012::new(&tool["outputSchema"]).unwrap();
+    let mut page = json!({"ok": true, "summary": "Read design changes.",
+        "artifacts": [], "findings": [], "next_actions": [], "recovery_hint": null,
+        "metadata": {"next_seq": 4, "has_more": false, "changes": changes}
+    });
+    let errors: Vec<_> = schema.iter_errors(&page).collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+    page["metadata"]["changes"][3]["event"]["record"]["content"]["lines"][0]["designator"] =
+        json!("invalid/line");
+    assert!(!schema.is_valid(&page));
+}

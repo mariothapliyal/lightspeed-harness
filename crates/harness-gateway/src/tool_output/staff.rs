@@ -338,7 +338,8 @@ fn design_change_event() -> Value {
     };
     let product_revision = object(json!({
         "product": name(), "parent": nullable(digest()),
-        "lines": rows(json!({"designator": name(), "item": item(), "quantity": quantity(),
+        "lines": rows(json!({"designator": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,32}$"},
+            "item": item(), "quantity": quantity(),
             "route": route(), "note": text(), "placements": rows(json!({
                 "at": vector(3, decimal()), "rotation": vector(3, vector(3, decimal()))
             }))}))
@@ -350,6 +351,21 @@ fn design_change_event() -> Value {
             extra,
         ])
     };
+    let assumption_event = |kind, fields: &[(&str, Value, bool)]| {
+        let mut fields = fields.to_vec();
+        fields.push(("verification", json!({"const": kind}), true));
+        fields.push(("assumption", digest(), true));
+        super::schema(&fields)
+    };
+    let verification = json!({"oneOf": [
+        assumption_event("assumption_recorded", &[("content", object(json!({
+            "product": name(), "question": text(), "assumed": text()
+        })), true)]),
+        assumption_event("assumption_rested_on", &[("revision", digest(), true)]),
+        assumption_event("assumption_answered", &[
+            ("confirmed", flag(), true), ("answer", nullable(text()), true)
+        ])
+    ]});
     let mut event = object(json!({
         "type": enumeration(&["revision_created", "design_proposed", "design_adopted", "design_declined", "order", "product"])
     }));
@@ -388,10 +404,10 @@ fn design_change_event() -> Value {
             "product",
             &[(
                 "record",
-                super::tagged(
-                    "revision_created",
-                    &[("revision", digest()), ("content", product_revision)]
-                ),
+                json!({"oneOf": [
+                    super::tagged("revision_created", &[("revision", digest()), ("content", product_revision)]),
+                    super::tagged("verification", &[("record", verification)])
+                ]}),
                 true
             )]
         )
