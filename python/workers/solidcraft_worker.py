@@ -148,9 +148,11 @@ def read_json(path: pathlib.Path, limit: int):
 
 
 def limits() -> None:
-    memory = resource.RLIMIT_AS if sys.platform.startswith("linux") else resource.RLIMIT_DATA
-    for limit, value in ((resource.RLIMIT_CPU, 100), (resource.RLIMIT_FSIZE, MAX_OUTPUT_BYTES + 1024),
-                         (resource.RLIMIT_NOFILE, 128), (resource.RLIMIT_CORE, 0), (memory, 2 << 30)):
+    caps = [(resource.RLIMIT_CPU, 100), (resource.RLIMIT_FSIZE, MAX_OUTPUT_BYTES + 1024),
+            (resource.RLIMIT_NOFILE, 128), (resource.RLIMIT_CORE, 0)]
+    if sys.platform != "darwin":
+        caps.append((resource.RLIMIT_AS, 2 << 30))
+    for limit, value in caps:
         _, hard = resource.getrlimit(limit)
         cap = min(hard, value) if hard != resource.RLIM_INFINITY else value
         resource.setrlimit(limit, (cap, cap))
@@ -177,11 +179,18 @@ def engine(binary: pathlib.Path, work: pathlib.Path, folder: pathlib.Path, *args
     env = dict.fromkeys(("HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
                          "XDG_DATA_HOME", "XDG_RUNTIME_DIR"), str(scratch))
     env.update(PATH="/usr/bin:/bin", LANG="C")
+    command = [str(binary), "--max-file-size", "64MiB", "--plugins-dir", str(work / "plugins"), *args,
+               "--quiet", "--validation", "each_step"]
+    if sys.platform == "darwin":
+        env["MallocNanoZone"] = "0"
+        # Enter the limit from a fresh shell rather than from Python's forked address space.
+        cap = (34 if os.uname().machine == "x86_64" else 8) << 20
+        command = ["/bin/sh", "-c", 'ulimit -v "$1" || exit 1; shift; exec "$@"',
+                   "solidcraft-start", str(cap), *command]
     with tempfile.TemporaryFile(dir=scratch) as stderr:
         try:
             result = subprocess.run(
-                [str(binary), "--max-file-size", "64MiB", "--plugins-dir", str(work / "plugins"), *args,
-                 "--quiet", "--validation", "each_step"],
+                command,
                 cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
                 timeout=TIMEOUT_SECONDS, check=False, preexec_fn=limits,
             )

@@ -558,11 +558,15 @@ impl ProcessWorker {
         // its group (see `START`); until then a shell waits on a pipe.
         if cfg!(unix) {
             let start = match self.what {
+                "design worker" if cfg!(target_os = "macos") => DESIGN_START_MACOS,
                 "design worker" if cfg!(target_os = "linux") => DESIGN_START_LINUX,
                 "design worker" => DESIGN_START_UNIX,
                 _ => START,
             };
             parts.extend(["/bin/sh", "-c", start, "lsh-worker-start"].map(str::to_owned));
+            if cfg!(target_os = "macos") && self.what == "design worker" {
+                parts.push(MACOS_ADDRESS_SPACE_KIB.to_owned());
+            }
         }
         if self.sandbox == Sandbox::Macos {
             let profile = self.reads.profile(work, self.what)?;
@@ -673,6 +677,9 @@ impl ProcessWorker {
             })
             .stdout(Stdio::null())
             .stderr(stderr.try_clone()?);
+        if cfg!(target_os = "macos") && self.what == "design worker" {
+            command.env("MallocNanoZone", "0");
+        }
         // The worker leads a process group of its own, so that it can be
         // stopped with everything it starts.
         #[cfg(unix)]
@@ -1089,11 +1096,16 @@ fn last_bytes(file: &mut fs::File, count: u64) -> Vec<u8> {
 /// Starts the worker's program (its arguments) once `lsh` writes a line, with
 /// nothing on its standard input. If `lsh` ends first, the pipe closes and the
 /// program never starts: so no worker runs that the sentinel was not told of.
-/// The program runs under a file-size limit of `FILE_BLOCKS`. Memory is not
-/// limited: macOS does not enforce `ulimit -v`.
+/// The generic worker runs under a file-size limit of `FILE_BLOCKS`.
 const START: &str = "read -r go || exit 1; ulimit -f 131074 || exit 1; exec \"$@\" </dev/null";
 const DESIGN_START_UNIX: &str = "read -r go || exit 1; ulimit -c 0 && ulimit -t 240 && ulimit -d 2097152 && ulimit -f 131074 && ulimit -n 128 || exit 1; exec \"$@\" </dev/null";
 const DESIGN_START_LINUX: &str = "read -r go || exit 1; ulimit -c 0 && ulimit -t 240 && ulimit -v 2097152 && ulimit -f 131074 && ulimit -n 128 || exit 1; exec \"$@\" </dev/null";
+const DESIGN_START_MACOS: &str = "read -r go || exit 1; ulimit -c 0 && ulimit -t 240 && ulimit -v \"$1\" && ulimit -f 131074 && ulimit -n 128 || exit 1; shift; exec \"$@\" </dev/null";
+// Darwin counts the dyld shared mapping against the address space limit.
+#[cfg(target_arch = "x86_64")]
+const MACOS_ADDRESS_SPACE_KIB: &str = "35651584";
+#[cfg(not(target_arch = "x86_64"))]
+const MACOS_ADDRESS_SPACE_KIB: &str = "8388608";
 
 /// Cleans up after a worker if `lsh` stops while it runs. The worker leads a
 /// process group of its own, so a Ctrl-C or a TERM signal sent to `lsh` does
@@ -1536,9 +1548,16 @@ printf 'ISO-10303-21;\nEND-ISO-10303-21;\n' > "$1/out/p.step"
     fn a_worker_runs_with_a_fixed_python_hash_seed() {
         let folder = tempfile::tempdir().unwrap();
         let script = folder.path().join("worker.sh");
+        let memory_check = if cfg!(target_os = "macos") {
+            format!(
+                "test \"$MallocNanoZone\" = 0 && test \"$(ulimit -Hv)\" = {MACOS_ADDRESS_SPACE_KIB} || exit 3\n"
+            )
+        } else {
+            String::new()
+        };
         fs::write(
             &script,
-            "echo \"seed=$PYTHONHASHSEED\" > \"$1/out/seed.txt\"\n",
+            format!("{memory_check}echo \"seed=$PYTHONHASHSEED\" > \"$1/out/seed.txt\"\n"),
         )
         .unwrap();
         let declaration = folder.path().join("worker.json");
