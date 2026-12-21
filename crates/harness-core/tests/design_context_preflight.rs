@@ -956,9 +956,12 @@ fn changes_pages_without_skipping_events_and_keeps_tenants_separate() {
     );
     let customer = Context {
         role: Role::Customer,
-        ..who
+        ..who.clone()
     };
-    refused(&hub.execute(&customer, cmd), "staff only");
+    assert_eq!(
+        ok(hub.execute(&customer, cmd.clone())).metadata["changes"],
+        ok(hub.execute(&who, cmd)).metadata["changes"]
+    );
 }
 
 fn submit_solidcraft(
@@ -1371,7 +1374,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
     );
     assert_eq!(seq(&hub), seq_after_rev2);
 
-    // 4. Customer role is refused from both design.context and design.preflight.
+    // 4. Customers can read their design, but need a sandboxed worker to run it.
     let customer = Context {
         tenant: staff.tenant.clone(),
         actor: ActorId::parse("buyer").unwrap(),
@@ -1385,7 +1388,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
             revision: None,
         })),
     );
-    refused(&cust_ctx, "staff");
+    assert_eq!(ok(cust_ctx).metadata["current_revision"], rev2.as_str());
     let cust_pf = hub.execute(
         &customer,
         Command::Product(ProductCommand::Design(DesignCommand::Preflight(Box::new(
@@ -1407,7 +1410,8 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
             },
         )))),
     );
-    refused(&cust_pf, "staff");
+    refused(&cust_pf, "requires a configured sandboxed design worker");
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_stale);
 }
 
 #[test]

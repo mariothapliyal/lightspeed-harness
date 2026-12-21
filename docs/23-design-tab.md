@@ -1,6 +1,6 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Steps D1 through D4.4 built; D4.5 and D4.6 planned
+status: Steps D1 through D4.5 built; D4.6 planned
 last_updated_utc: "2026-12-22"
 ---
 
@@ -56,18 +56,17 @@ A read-only panel beside the editor shows each body's exact part revision from t
 
 Staff agents working on a SolidCraft part over MCP (`lsh serve-mcp` / `POST /mcp`), REST (`POST /v1/tools/{name}`), or CLI (`lsh design ...`) can inspect the full part context and dry-run edits without committing revisions:
 
-- **`design.context`** (`lsh design context <part> [--revision <digest>]`): read-only staff tool returning the part's current revision, stored SolidCraft design JSON (when present), body names, recorded measurements, DFM findings, open questions, current quote, simulated FieldCraft results (marked `simulated: true`, `advisory: true`), and outstanding requests (unresolved handoffs and open product assumptions).
-- **`design.preflight`** (`lsh design preflight --source <file-or-dir> --base <digest>`): read-only staff tool taking `{source, base}` (plus optional `parameters`, `output`, `material`, `quantity`, `predictions`). It validates `base` against the part's current revision first and refuses stale bases cleanly before running the design worker. On a current base, it rebuilds the SolidCraft edit in memory, runs geometry inspection, DFM checks, and multi-tier NZD ex-GST / incl-GST price and lead-time estimation, writing zero events to the log.
+- **`design.context`** (`lsh design context <part> [--revision <digest>]`): read-only tool returning the part's current revision, stored SolidCraft design JSON (when present), body names, recorded measurements, DFM findings, open questions, current quote, simulated FieldCraft results (marked `simulated: true`, `advisory: true`), and outstanding requests (unresolved handoffs and open product assumptions).
+- **`design.preflight`** (`lsh design preflight --source <file-or-dir> --base <digest>`): read-only tool taking `{source, base}` (plus optional `parameters`, `output`, `material`, `quantity`, `predictions`). It validates `base` against the part's current revision first and refuses stale bases cleanly before running the design worker. On a current base, it rebuilds the SolidCraft edit, runs geometry inspection, DFM checks, and multi-tier NZD ex-GST / incl-GST price and lead-time estimation, writing zero events to the log.
 - **Preserving CAD feature history:** the gateway's `fix_dfm_blockers` MCP prompt and `initialize.instructions` instruct agents editing SolidCraft parts to read `design.context`, edit the SolidCraft design JSON directly, iterate with `design.preflight`, and commit via `design.submit` with `base_revisions` instead of uploading bare STEP files.
-- **Staff-only gating:** `design.context` and `design.preflight` remain staff-only (hidden from customer tool listings, customer calls, and public `/v1/openapi.json`) until D4.5 worker sandboxing lands.
 
 ### Checked proposals and change feed (D4.2)
 
 - **`design.propose`** takes `{part, source, base, rationale, predictions?}`. Source uses the same forms as preflight; predictions are keyed by rebuilt output name and may claim `volume_mm3` and/or `bbox_mm`. The hub refuses stale bases before rebuilding and refuses invalid geometry or predictions that differ from, or cannot be checked against, its own measurements. It records a non-current child for the specified part, its source and the verification report. A multi-body rebuild is inspected body by body, but the proposal only changes the named part; a rebuild with no identifiable body for that part is refused.
 - **Verification** reports DFM findings and estimates for the rebuilt bodies. The quote delta compares the named body's estimate against a fresh estimate for the base under the same shop declarations, material and quantity. Deltas are proposed minus base, in NZD cents ex GST and incl GST by comparable tier; a missing tier has no delta. DFM blockers are findings for review, not a release or a quote. Use `design.context` with the proposal digest as `revision` to read its stored report later.
-- **`design.adopt`** takes `{proposal}`. A named person in the tenant's sourcing policy runs `lsh design adopt <proposal>` on the hub. It makes the proposed child current only if its base is still current; otherwise it refuses without recording any change. REST and MCP expose the command but staff credentials cannot adopt. **`design.decline`** takes `{proposal, reason?}`; staff may close a pending proposal without changing the current revision. Decisions are terminal. Stale pending proposals can still be declined.
+- **`design.adopt`** takes `{proposal}`. A named person in the tenant's sourcing policy runs `lsh design adopt <proposal>` on the hub. It makes the proposed child current only if its base is still current; otherwise it refuses without recording any change. Adoption is not listed or callable over REST or MCP for any credential. **`design.decline`** takes `{proposal, reason?}`; staff may close a pending proposal without changing the current revision. Decisions are terminal. Stale pending proposals can still be declined.
 - **`design.changes`** takes `{part?, after_seq}`. Start at `0`, then send `metadata.next_seq` unchanged as `after_seq` with the same tenant and part filter. Drain pages while `metadata.has_more` is true. Each entry carries the log sequence, actor, timestamp and event, covering part revisions, proposals, adoptions, declines and design requests (handoffs and product assumptions, including their resolutions). The part filter uses the state at each event's sequence. If a product revision makes an inherited open assumption newly relevant to a part, its revision event appears as a design request at that sequence. Sequence order does not depend on timestamps; unrelated events can advance the cursor even if a page has no matches.
-- All four commands are staff-only on REST and MCP and are available under `lsh design`. Proposal, adoption and decline events replay through `lsh verify`; no Mac UI change is part of this step.
+- The commands are available under `lsh design`. Proposal, adoption and decline events replay through `lsh verify`; no Mac UI change is part of this step.
 
 ### Live proposal inbox and safe preview (D4.3)
 
@@ -76,12 +75,20 @@ Staff agents working on a SolidCraft part over MCP (`lsh serve-mcp` / `POST /mcp
 - **Preview** opens the proposal in its own named SolidCraft tab. The original draft, its undo history and its harness revision links stay in their tab. Preview tabs cannot be saved to the harness; use **Open in Design → Harness revision** to reopen an adopted revision as an editable design with its recorded part and revision.
 - **Adopt** asks the hub to adopt as the app's named person without changing any open SolidCraft document. If there are unsaved edits, choose **Save draft first** and review again, or **Keep my draft** to cancel. Saving a draft on the same part may make the proposal stale; the hub always checks the base again. **Decline** closes the proposal without changing the current revision and may record a reason.
 
+### Sandboxed customer proposals (D4.5)
+
+Authenticated customer agents can call `design.context`, `design.preflight`, `design.propose` and `design.changes` over REST or MCP. The credential selects the tenant; part IDs, base revisions, proposal IDs and change cursors are resolved only there. A proposal is non-current. Only a named person in the tenant's sourcing policy can adopt via `lsh` on the hub. Customers cannot call `design.submit`, `design.adopt` or `design.decline`.
+
+Configure the pinned SolidCraft worker with `"sandbox": "linux"` on Linux, using a distro Python and `/usr/bin/bwrap` with unprivileged user namespaces enabled, or `"sandbox": "macos"` with macOS `sandbox-exec`. Gateway preflight, proposals and submissions from source refuse to run without a sandbox; a sandbox that cannot start does not fall back to direct execution. On Linux the worker sees a private mount, PID, IPC and network namespace, the configured executable files and system libraries read-only, and its own work area. Do not declare sensitive files as worker dependencies or run an operator-supplied worker that is not trusted.
+
+Each rebuild gets a fresh private work area and no inherited environment, with home, temporary and XDG paths inside it. The worker rejects traversal, symbolic links, command-script operations outside design and more than 64 source files, 4 MiB of source or 1,024 commands. CAD and STEP imports run inside the sandbox with CPU, file and descriptor limits, a wall-clock deadline, and bounded output collection. Linux also enforces a worker address-space limit; macOS does not impose a worker memory limit. Each STEP output is limited to 64 MiB, with 128 MiB total. The runner also watches aggregate temporary workspace growth; that watchdog is not a filesystem quota. The hub's Rust geometry inspection measures the rebuilt outputs separately; it does not run CAD commands or resolve file paths from STEP.
+
 ### Face-targeted design requests (D4.4)
 
 - **Request agent fix** pins a plain-text goal to a saved part revision. To attach geometry, select a face, edge, body or point on the saved design before opening the form. The app reads SolidCraft's selection at that moment; clear the attachment in the form to file only the goal. Unsaved geometry and proposal previews cannot supply a target for a saved revision. The request does not edit the design or start an agent.
 - **Open requests** appears in the live Design results panel alongside Proposals. A person can dismiss a request there without changing the design. Reopening an adopted revision uses its stored proposal verification for measurements and DFM when no separate check evidence exists.
 - The staff-only REST/MCP tools are `design.request {part, revision, goal, target?}`, `design.requests {part?, status?}` and `design.resolve_request {request_id, status, note?, proposal?}`. They also have `lsh design request`, `requests` and `resolve-request` commands. Target fields are `kind` (`face`, `edge`, `body` or `point`), optional `entity_id` and `label`, and optional three-number `point_mm` and `normal` vectors. Targets are revision-specific hints, not enduring references across rebuilt geometry.
-- `design.propose` accepts an optional `request_id` on the same part and base. Adoption resolves the linked open request; declining the proposal dismisses it. Open requests appear in `design.context`, and filing and closing appear in `design.changes` as `design_request` and `design_request_resolved`. Requests replay through `lsh verify`. Customer agents cannot see or call the new tools; sandboxing is still D4.5.
+- `design.propose` accepts an optional `request_id` on the same part and base. Adoption resolves the linked open request; declining the proposal dismisses it. Open requests appear in `design.context`, and filing and closing appear in `design.changes` as `design_request` and `design_request_resolved`. Requests replay through `lsh verify`. Customer agents cannot call the staff-only request management tools.
 
 ## What stays out
 
@@ -105,7 +112,8 @@ SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interf
 | D4.2 | Checked proposal revisions, person-only adoption, decline and sequence-based design change feed | `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
 | D4.3 | Live Mac proposal inbox, separate-document preview, person-controlled decisions and reopening adopted revisions | `macos/`, `harness-core`, tests | Built |
 | D4.4 | Revision-pinned design requests with optional selected geometry, a live Mac request inbox and checked results for reopened adoptions | `macos/`, `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
-| Remaining D4 | Remaining collaborative Design tab and agent workflow steps (D4.5–D4.6) | Plan to follow | Not started |
+| D4.5 | Sandboxed SolidCraft rebuilds and tenant-scoped gateway tools for customer proposals | `harness-cli`, `harness-core`, `harness-gateway`, SolidCraft worker | Built |
+| D4.6 | Remaining collaborative Design tab and agent workflow | Plan to follow | Planned |
 
 D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and dark, with `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
 
@@ -115,4 +123,4 @@ D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and d
 - **Source files.** Save submits one design JSON file. Linked files are not embedded by the browser export API and are not copied by the tab.
 - **App size.** The web build is 260 MB of WebAssembly and the macOS `solidcraft-cli` is about 360 MB, so the app grows by about 620 MB before compression.
 - **The worker needs Python 3.** The design worker is a Python script. On a Mac that means `/usr/bin/python3`, which needs Apple's command line tools.
-- **The worker is not a sandbox.** The declaration says `"sandbox": "none"`, as on Linux. A design saved as JSON is evaluated as it is, like a `.sc` design: only command scripts are screened for file names outside the source tree. The app is one person's, on their own Mac.
+- **Local Mac app configuration.** The app's bundled local worker declaration still uses `"sandbox": "none"` for the person's own designs. It is not a gateway configuration for processing customer source.

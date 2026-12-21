@@ -11,10 +11,10 @@ use super::{Context, Hub, InspectionReport, Plan, INSPECT_CHECK, STEP_MEDIA_TYPE
 pub(super) type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 use crate::canonical;
 use crate::design::{
-    check_output_name, check_parameters, check_source_path, DesignCommand, DesignEvent, Measured,
-    Output, Prediction, PreflightInput, RebuildInput, SourceInput, SourceKind, SourceTree,
-    SubmissionContent, SubmissionRecord, SubmitInput, WorkerId, MAX_OUTPUTS, MAX_SOURCE_BYTES,
-    MAX_SOURCE_FILES, PREDICTION_ABSOLUTE_MM, PREDICTION_RELATIVE,
+    check_output_name, check_parameters, check_source, check_source_path, DesignCommand,
+    DesignEvent, Measured, Output, Prediction, PreflightInput, RebuildInput, SourceInput,
+    SourceKind, SourceTree, SubmissionContent, SubmissionRecord, SubmitInput, WorkerId,
+    MAX_OUTPUTS, MAX_SOURCE_BYTES, MAX_SOURCE_FILES, PREDICTION_ABSOLUTE_MM, PREDICTION_RELATIVE,
 };
 use crate::error::{Error, Result};
 use crate::event::EventKind;
@@ -215,26 +215,8 @@ impl Hub {
         let (kind, tree, worker, built): (_, _, Option<WorkerId>, BTreeMap<String, Vec<u8>>) =
             match source {
                 SourceInput::Script { files, entry } => {
-                    let total: usize = files.values().map(|file| file.0.len()).sum();
-                    if files.is_empty()
-                        || files.len() > MAX_SOURCE_FILES
-                        || total > MAX_SOURCE_BYTES
-                    {
-                        return Err(Error::invalid(
-                        "design source",
-                        format!("give 1 to {MAX_SOURCE_FILES} files of at most {MAX_SOURCE_BYTES} bytes in all"),
-                    ));
-                    }
-                    for path in files.keys() {
-                        check_source_path(path)?;
-                    }
-                    if !files.contains_key(&entry) {
-                        return Err(Error::invalid(
-                            "design source",
-                            format!("the entry file {entry} is not among the source files"),
-                        ));
-                    }
                     let worker = self.design_worker()?;
+                    check_source(&files, &entry)?;
                     let files: BTreeMap<String, Vec<u8>> = files
                         .into_iter()
                         .map(|(path, file)| (path, file.0))
@@ -1068,24 +1050,7 @@ impl Hub {
         }
 
         check_parameters(&parameters)?;
-        let total: usize = files.values().map(|file| file.0.len()).sum();
-        if files.is_empty() || files.len() > MAX_SOURCE_FILES || total > MAX_SOURCE_BYTES {
-            return Err(Error::invalid(
-                "design source",
-                format!(
-                    "give 1 to {MAX_SOURCE_FILES} files of at most {MAX_SOURCE_BYTES} bytes in all"
-                ),
-            ));
-        }
-        for path in files.keys() {
-            check_source_path(path)?;
-        }
-        if !files.contains_key(&entry) {
-            return Err(Error::invalid(
-                "design source",
-                format!("the entry file {entry} is not among the source files"),
-            ));
-        }
+        check_source(&files, &entry)?;
         if quantity_override == Some(0) {
             return Ok(Plan::new(
                 ToolResult::refusal(

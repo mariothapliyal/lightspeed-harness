@@ -23,6 +23,7 @@ use common::request;
 const CREDENTIALS: &[u8] = br#"{
     "staff-token": {"tenant": "lightspeed", "actor": "agent-1", "role": "staff"},
     "other-staff": {"tenant": "other", "actor": "agent-2", "role": "staff"},
+    "buyer-staff": {"tenant": "buyer", "actor": "agent-3", "role": "staff"},
     "approver-token": {"tenant": "lightspeed", "actor": "mario", "role": "staff"},
     "buyer-token": {"tenant": "buyer", "actor": "agent"}
 }"#;
@@ -97,15 +98,10 @@ const STAFF_TOOLS: &[&str] = &[
     "design.submit",
     "design.rebuild",
     "design.show",
-    "design.context",
-    "design.preflight",
-    "design.propose",
-    "design.adopt",
     "design.decline",
     "design.request",
     "design.requests",
     "design.resolve_request",
-    "design.changes",
     "interface.define",
     "assembly.check",
     "assembly.show",
@@ -487,11 +483,7 @@ fn mcp_reaches_the_hub_for_staff_and_hides_staff_tools_from_customers() {
         }
         if matches!(
             name,
-            "file.attach"
-                | "cost.estimate"
-                | "assumption.rest_on"
-                | "interface.define"
-                | "design.adopt"
+            "file.attach" | "cost.estimate" | "assumption.rest_on" | "interface.define"
         ) {
             assert_eq!(fields.len(), 2, "{name} only returns event fields");
         } else {
@@ -1050,14 +1042,16 @@ fn a_candidate_reports_the_spend_its_study_budgets() {
     }
 }
 
-struct GatewaySolidCraftWorker;
+struct GatewaySolidCraftWorker {
+    sandboxed: bool,
+}
 
 impl harness_core::design::DesignWorker for GatewaySolidCraftWorker {
     fn id(&self) -> harness_core::design::WorkerId {
         harness_core::design::WorkerId {
             name: "solidcraft-gateway-test".into(),
             version: "1".into(),
-            sandboxed: false,
+            sandboxed: self.sandboxed,
         }
     }
 
@@ -1136,13 +1130,13 @@ impl harness_core::geometry::GeometryWorker for GatewayStandInGeometry {
 }
 
 #[test]
-fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
+fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
     let dir = tempfile::tempdir().unwrap();
     let shop = tenant("shop");
     let hub = Hub::open(dir.path())
         .with_shop(shop.clone())
         .with_geometry(Box::new(GatewayStandInGeometry))
-        .with_design_worker(Box::new(GatewaySolidCraftWorker));
+        .with_design_worker(Box::new(GatewaySolidCraftWorker { sandboxed: true }));
 
     let shop_staff = Context {
         tenant: shop,
@@ -1305,14 +1299,41 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         assert_eq!(proposed["metadata"]["primary_output"], "Plate_2-A");
         assert!(proposed["metadata"]["outputs"]["Plate_2-A"].is_object());
         let proposal = &proposed["metadata"]["proposal"];
-        for token in ["staff-token", "approver-token"] {
-            let (_, adopt) = request(
+        for token in ["staff-token", "approver-token", "buyer-token"] {
+            let (status, adopt) = request(
                 address,
                 "/v1/tools/design.adopt",
                 Some(token),
                 Some(&json!({"proposal": proposal})),
             );
+            assert_eq!(status, 404, "{adopt:#?}");
             assert_eq!(adopt["ok"], false, "{adopt:#?}");
+            assert_eq!(adopt["summary"], "Unknown tool.", "{adopt:#?}");
+
+            let (status, listed) = request(
+                address,
+                "/mcp",
+                Some(token),
+                Some(&rpc(1, "tools/list", json!({}))),
+            );
+            assert_eq!(status, 200, "{listed:#?}");
+            let tools = listed["result"]["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|tool| tool["name"] == "design.propose"));
+            assert!(tools.iter().all(|tool| tool["name"] != "design.adopt"));
+
+            let (status, called) = request(
+                address,
+                "/mcp",
+                Some(token),
+                Some(&rpc(
+                    2,
+                    "tools/call",
+                    json!({"name": "design.adopt", "arguments": {"proposal": proposal}}),
+                )),
+            );
+            assert_eq!(status, 200, "{called:#?}");
+            assert_eq!(called["error"]["code"], -32602, "{called:#?}");
+            assert_eq!(called["error"]["message"], "Unknown tool", "{called:#?}");
         }
         let call_design = |name, arguments| {
             let (status, result) = request(
@@ -1511,8 +1532,7 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         assert!(prompt_text.contains("design.preflight"), "{prompt_text}");
         assert!(prompt_text.contains("design.submit"), "{prompt_text}");
 
-        // 5. Staff-only gating: customer token cannot list or call design.context / design.preflight,
-        //    and public OpenAPI does not expose them.
+        // 5. Customer discovery and tenant scoping.
         let (status, cust_tools) = request(address, "/v1/tools", Some("buyer-token"), None);
         assert_eq!(status, 200);
         let cust_names: Vec<&str> = cust_tools["tools"]
@@ -1521,26 +1541,137 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert!(!cust_names.contains(&"design.context"));
-        assert!(!cust_names.contains(&"design.preflight"));
-
-        for tool_name in [
+        let customer_design_tools = [
             "design.context",
             "design.preflight",
             "design.propose",
-            "design.adopt",
-            "design.decline",
-            "design.request",
-            "design.requests",
-            "design.resolve_request",
             "design.changes",
+        ];
+        for tool_name in customer_design_tools {
+            assert!(cust_names.contains(&tool_name));
+        }
+        let customer_call = |name, args| {
+            request(
+                address,
+                &format!("/v1/tools/{name}"),
+                Some("buyer-token"),
+                Some(&args),
+            )
+        };
+        let buyer_doc = json!({"format": "solidcraft/1", "features": [{
+            "type": "box", "body_names": ["Plate 2-A"], "length": "80", "width": "60", "height": "10"
+        }]});
+        let buyer = ok(request(
+            address,
+            "/v1/tools/design.submit",
+            Some("buyer-staff"),
+            Some(&json!({
+                "script_files": {"design.json": STANDARD.encode(buyer_doc.to_string())},
+                "entry": "design.json", "outputs": {"Plate_2-A": "plate"},
+                "base_revisions": {"Plate_2-A": null}, "materials": {"Plate_2-A": "6061-T6"},
+            })),
+        ));
+        let buyer_base = &buyer["metadata"]["outputs"]["Plate_2-A"]["revision"];
+        assert_ne!(buyer_base, &rev1);
+        let buyer_context = ok(customer_call("design.context", json!({"part": "plate"})));
+        assert_eq!(&buyer_context["metadata"]["current_revision"], buyer_base);
+        let preflight = ok(customer_call(
+            "design.preflight",
+            json!({"source": buyer_doc, "base": buyer_base}),
+        ));
+        assert_eq!(preflight["metadata"]["committed"], false);
+        assert!(
+            preflight["next_actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|action| {
+                    action.as_str().is_some_and(|action| {
+                        action.contains("parameter overrides directly in the SolidCraft source")
+                            && action.contains("rerun design.preflight without overrides")
+                            && action.contains("call design.propose with that source")
+                    })
+                }),
+            "{preflight:#}"
+        );
+        for (name, args) in [
+            ("design.context", json!({"part": "plate", "revision": rev1})),
+            (
+                "design.preflight",
+                json!({"source": buyer_doc, "base": rev1}),
+            ),
+            (
+                "design.propose",
+                json!({"part": "plate", "source": buyer_doc, "base": rev1, "rationale": "test"}),
+            ),
         ] {
+            let (status, response) = customer_call(name, args);
+            assert_eq!(status, 200, "{response:#}");
+            assert_eq!(response["ok"], false, "{name}: {response:#}");
+            assert!(
+                response["metadata"]["design_json"].is_null(),
+                "{response:#}"
+            );
+        }
+        let buyer_identity = Identity::new(tenant("buyer"), ActorId::parse("agent").unwrap());
+        let responses = mcp_session(
+            &hub,
+            &buyer_identity,
+            &[
+                rpc(1, "tools/list", json!({})),
+                rpc(
+                    2,
+                    "tools/call",
+                    json!({"name": "design.propose", "arguments": {
+                        "part": "plate", "source": buyer_doc, "base": buyer_base, "rationale": "For review"
+                    }}),
+                ),
+                rpc(
+                    3,
+                    "tools/call",
+                    json!({"name": "design.changes", "arguments": {"after_seq": 0}}),
+                ),
+                rpc(
+                    4,
+                    "tools/call",
+                    json!({"name": "design.adopt", "arguments": {"proposal": proposal}}),
+                ),
+            ],
+        );
+        let customer_mcp = &responses[0]["result"]["tools"];
+        let buyer_proposal = &responses[1]["result"]["structuredContent"];
+        let buyer_feed = &responses[2]["result"]["structuredContent"];
+        assert_eq!(buyer_proposal["ok"], true, "{responses:#?}");
+        assert_eq!(&buyer_proposal["metadata"]["current_revision"], buyer_base);
+        assert!(responses[3]["error"].is_object(), "{responses:#?}");
+        assert_eq!(buyer_feed["ok"], true, "{responses:#?}");
+        let changes = buyer_feed["metadata"]["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2, "{changes:#?}");
+        assert!(changes.iter().all(|change| change["tenant"] == "buyer"));
+        assert!(!buyer_feed.to_string().contains(&rev1));
+        for (name, result) in customer_design_tools.into_iter().zip([
+            &buyer_context,
+            &preflight,
+            buyer_proposal,
+            buyer_feed,
+        ]) {
+            let tool = customer_mcp
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap();
+            let schema = jsonschema::draft202012::new(&tool["outputSchema"]).unwrap();
+            let errors: Vec<_> = schema.iter_errors(result).collect();
+            assert!(errors.is_empty(), "{name}: {errors:#?}");
+        }
+        for tool_name in ["design.adopt", "design.decline", "design.submit"] {
             assert!(!cust_names.contains(&tool_name));
             let (status, _) = request(
                 address,
                 &format!("/v1/tools/{tool_name}"),
                 Some("buyer-token"),
-                Some(&json!({})),
+                Some(&json!({"proposal": buyer_proposal["metadata"]["proposal"]})),
             );
             assert_eq!(status, 404, "customer must not reach {tool_name}");
         }
@@ -1548,20 +1679,139 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         let (status, openapi) = request(address, "/v1/openapi.json", None, None);
         assert_eq!(status, 200);
         let paths = openapi["paths"].as_object().unwrap();
-        assert!(!paths.contains_key("/v1/tools/design.context"));
-        assert!(!paths.contains_key("/v1/tools/design.preflight"));
+        for tool_name in customer_design_tools {
+            assert_eq!(
+                paths[&format!("/v1/tools/{tool_name}")]["post"]["responses"]["200"]["content"]
+                    ["application/json"]["schema"],
+                *output_schema(tool_name)
+            );
+        }
         for tool_name in [
-            "design.propose",
             "design.adopt",
             "design.decline",
+            "design.submit",
             "design.request",
             "design.requests",
             "design.resolve_request",
-            "design.changes",
         ] {
             assert!(!paths.contains_key(&format!("/v1/tools/{tool_name}")));
         }
 
         done.store(true, Ordering::Relaxed);
     });
+}
+
+#[test]
+fn a_customer_cannot_run_a_worker_declared_without_a_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path())
+        .with_design_worker(Box::new(GatewaySolidCraftWorker { sandboxed: false }));
+    let buyer = Identity::new(tenant("buyer"), ActorId::parse("agent").unwrap());
+    let base = harness_core::Digest::of(b"base");
+    let source = json!({"format": "solidcraft/1"});
+    for (name, args) in [
+        ("design.preflight", json!({"source": source, "base": base})),
+        (
+            "design.propose",
+            json!({"part": "plate", "source": source, "base": base, "rationale": "test"}),
+        ),
+    ] {
+        let refused = call(&hub, &buyer, name, &args).unwrap();
+        assert!(!refused.ok);
+        assert!(
+            refused
+                .summary
+                .contains("requires a configured sandboxed design worker"),
+            "{refused:#?}"
+        );
+    }
+    assert_eq!(hub.state(&tenant("buyer")).unwrap().seq, 0);
+}
+
+#[test]
+fn a_staff_gateway_caller_cannot_rebuild_without_a_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path())
+        .with_design_worker(Box::new(GatewaySolidCraftWorker { sandboxed: false }));
+    let staff = Identity::staff(tenant("buyer"), ActorId::parse("agent").unwrap());
+    let refused = call(
+        &hub,
+        &staff,
+        "design.rebuild",
+        &json!({"submission": harness_core::Digest::of(b"submission")}),
+    )
+    .unwrap();
+    assert!(!refused.ok);
+    assert!(
+        refused
+            .summary
+            .contains("requires a configured sandboxed design worker"),
+        "{refused:#?}"
+    );
+    assert_eq!(hub.state(&tenant("buyer")).unwrap().seq, 0);
+}
+
+#[test]
+fn design_changes_schema_accepts_assumptions_and_product_line_designators() {
+    use harness_core::event::EventKind;
+
+    let id = Digest::of(b"record");
+    let product_event = |record| json!({"type": "product", "record": record});
+    let assumption_event =
+        |record| product_event(json!({"kind": "verification", "record": record}));
+    let events = [
+        (
+            "design_request",
+            assumption_event(json!({
+                "verification": "assumption_recorded", "assumption": id,
+                "content": {"product": "lamp", "question": "What finish?", "assumed": "Plain"}
+            })),
+        ),
+        (
+            "design_request",
+            assumption_event(json!({
+                "verification": "assumption_rested_on", "assumption": id, "revision": id
+            })),
+        ),
+        (
+            "design_request_resolved",
+            assumption_event(json!({
+                "verification": "assumption_answered", "assumption": id, "confirmed": true, "answer": null
+            })),
+        ),
+        (
+            "design_request",
+            product_event(json!({
+                "kind": "revision_created", "revision": id,
+                "content": {"product": "lamp", "parent": null, "lines": [
+                {"designator": "P1.2", "item": {"part_revision": id},
+                 "quantity": {"value": "1", "unit": "each"}, "route": "make"}
+                ]}
+            })),
+        ),
+    ];
+    let changes: Vec<_> = events.into_iter().enumerate().map(|(i, (kind, event))| {
+        let event: EventKind = serde_json::from_value(event).unwrap();
+        json!({"seq": i + 1, "at_ms": 0, "tenant": "buyer", "actor": "agent", "kind": kind, "event": event})
+    }).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    let buyer = Identity::new(tenant("buyer"), ActorId::parse("agent").unwrap());
+    let responses = mcp_session(&hub, &buyer, &[rpc(1, "tools/list", json!({}))]);
+    let tool = responses[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "design.changes")
+        .unwrap();
+    let schema = jsonschema::draft202012::new(&tool["outputSchema"]).unwrap();
+    let mut page = json!({"ok": true, "summary": "Read design changes.",
+        "artifacts": [], "findings": [], "next_actions": [], "recovery_hint": null,
+        "metadata": {"next_seq": 4, "has_more": false, "changes": changes}
+    });
+    let errors: Vec<_> = schema.iter_errors(&page).collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+    page["metadata"]["changes"][3]["event"]["record"]["content"]["lines"][0]["designator"] =
+        json!("invalid/line");
+    assert!(!schema.is_valid(&page));
 }

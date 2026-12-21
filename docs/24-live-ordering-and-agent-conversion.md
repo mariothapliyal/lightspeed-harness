@@ -1,7 +1,7 @@
 ---
 title: "Harness: live ordering, lead times and agent conversion"
 status: Current
-last_updated_utc: "2026-12-20"
+last_updated_utc: "2026-12-21"
 ---
 
 # Live ordering, lead times and agent conversion
@@ -91,7 +91,9 @@ Both `lsh serve-mcp` (newline-delimited JSON-RPC over stdio) and `POST /mcp` on 
 - `tools/list` backed by a `OnceLock`-cached registry with MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`)
 - `tools/call` returning both text `content` and parsed `structuredContent`
 - `resources/list` and `resources/read` (`lightspeed://capabilities`, `lightspeed://mandate`, `lightspeed://workflow`)
-- `prompts/list` and `prompts/get` (`design_quote_and_order`, `fix_dfm_blockers` — guides agents editing SolidCraft parts to preserve SolidCraft CAD feature history via `design.context` → `design.preflight` → `design.submit` instead of uploading bare STEP files)
+- `prompts/list` and `prompts/get` (`design_quote_and_order`, `fix_dfm_blockers` — guides agents to preserve SolidCraft CAD feature history via `design.context` → `design.preflight` → `design.propose` instead of uploading bare STEP files; staff can also use `design.submit`)
+
+Authenticated customer agents can use `design.context`, `design.preflight`, `design.propose` and `design.changes` via both MCP and REST. Their input and output schemas are listed in public OpenAPI; data and cursors are scoped to the credential's tenant. Preflight and proposals fail closed without a configured sandboxed design worker. Proposals do not change the current revision; only a named person on the hub can adopt them. See [sandboxed customer proposals](23-design-tab.md#sandboxed-customer-proposals-d45).
 
 ### Public unauthenticated discovery and HTTP production features
 
