@@ -125,6 +125,120 @@ fn serve_mcp_lists_product_tools_only_with_staff() {
 }
 
 #[test]
+fn scoped_design_mcp_lists_only_design_tools_and_rejects_out_of_scope_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let revision = "a".repeat(64);
+    let request = "b".repeat(64);
+    let scoped = [
+        "serve-mcp",
+        "--staff",
+        "--design-part",
+        "plate",
+        "--design-revision",
+        &revision,
+        "--design-request",
+        &request,
+    ];
+    let incomplete = lsh(dir.path(), "review")
+        .args(&scoped[..6])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!incomplete.status.success());
+
+    let mut child = lsh(dir.path(), "review")
+        .args(scoped)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        let mut send = |id, method, params| {
+            writeln!(
+                input,
+                "{}",
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+            )
+            .unwrap();
+        };
+        send(1, "tools/list", json!({}));
+        send(2, "resources/list", json!({}));
+        for (id, (name, args)) in [
+            ("design.submit", json!({})),
+            ("design.adopt", json!({"proposal": request})),
+            ("design.decline", json!({"proposal": request})),
+            (
+                "design.context",
+                json!({"part": "unrelated", "revision": revision}),
+            ),
+            ("design.context", json!({"part": "plate"})),
+            ("design.preflight", json!({"base": request, "source": {}})),
+            (
+                "design.propose",
+                json!({"part": "plate", "base": revision, "source": {}}),
+            ),
+            (
+                "design.propose",
+                json!({"part": "plate", "base": revision, "request_id": revision}),
+            ),
+            (
+                "design.request",
+                json!({"part": "plate", "revision": request, "goal": "Edit"}),
+            ),
+            ("design.changes", json!({"after_seq": 0})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            send(
+                id + 3,
+                "tools/call",
+                json!({"name": name, "arguments": args}),
+            );
+        }
+        send(
+            13,
+            "tools/call",
+            json!({"name": "design.changes", "arguments": {"part": "plate", "after_seq": 0}}),
+        );
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let responses: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut tools: Vec<&str> = responses[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    tools.sort_unstable();
+    assert_eq!(
+        tools,
+        [
+            "design.changes",
+            "design.context",
+            "design.preflight",
+            "design.propose",
+            "design.request"
+        ]
+    );
+    assert_eq!(responses[1]["error"]["code"], -32601);
+    for response in &responses[2..12] {
+        assert_eq!(
+            response["error"]["message"],
+            "Tool or arguments are outside the pinned Design request"
+        );
+    }
+    assert_eq!(responses[12]["result"]["structuredContent"]["ok"], true);
+}
+
+#[test]
 fn serve_http_refuses_an_unsandboxed_design_worker_for_more_than_one_tenant() {
     let dir = tempfile::tempdir().unwrap();
     let declaration = dir.path().join("worker.json");

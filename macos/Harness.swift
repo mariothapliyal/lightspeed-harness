@@ -398,7 +398,7 @@ enum Lsh {
     /// `HarnessError.cancelled`.
     static func run(
         _ executable: URL, _ arguments: [String], in directory: URL? = nil,
-        timeoutSeconds: Double? = nil, cancelToken: ProcessCancelToken? = nil
+        timeoutSeconds: Double? = nil, cancelToken: ProcessCancelToken? = nil, input: Data? = nil
     ) throws -> Output {
         let process = Process()
         let output = Pipe()
@@ -419,6 +419,16 @@ enum Lsh {
         process.arguments = arguments
         process.standardOutput = output
         process.standardError = errors
+        var inputFile: URL?
+        defer { if let inputFile { try? FileManager.default.removeItem(at: inputFile) } }
+        if let input {
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-stdin-\(UUID()).jsonl")
+            guard FileManager.default.createFile(atPath: file.path, contents: input, attributes: [.posixPermissions: 0o600]) else {
+                throw HarnessError.message("Could not prepare the MCP request.")
+            }
+            inputFile = file
+            process.standardInput = try FileHandle(forReadingFrom: file)
+        }
 
         if let cancelToken, !cancelToken.attach(process) {
             throw HarnessError.cancelled
@@ -426,6 +436,7 @@ enum Lsh {
         defer { cancelToken?.detach(process) }
 
         try process.run()
+        if cancelToken?.isCancelled == true, process.isRunning { process.terminate() }
 
         let timedOut = LockedFlag()
         let processBox = SendableBox(process)
@@ -493,6 +504,119 @@ struct HarnessClient: Sendable {
             executable: executable, root: root, tenant: tenant, actor: actor ?? self.actor, shop: shop,
             timeoutSeconds: timeoutSeconds, cancelToken: cancelToken
         )
+    }
+
+    // MARK: Design agent (local MCP stdio)
+
+    func prepareDesignAgent(_ request: DesignAgentPrompt, worker: URL) throws -> DesignAgentSetup {
+        let directory = root.appendingPathComponent("Design Agent")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let declaration = directory.appendingPathComponent("worker.json")
+        try designWorkerDeclaration(worker).write(to: declaration, options: .atomic)
+        var args: [String: JSON] = ["part": .string(request.part), "revision": .string(request.revision),
+                                    "goal": .string(request.goal)]
+        var targetText = "No geometry target was recorded."
+        if let target = request.target {
+            let data = try JSONEncoder().encode(target)
+            args["target"] = try JSON.parse(data)
+            targetText = "Saved geometry hint: \(String(decoding: data, as: UTF8.self))"
+        }
+        let reply = try designMCP("design.request", args)
+        guard let id = reply.metadata["request_id"]?.string else { throw incomplete }
+        let agent = with(tenant: tenant, actor: "design-agent")
+        let serverArgs = Lsh.arguments(identity: agent.identity, ["serve-mcp"], options: [
+            .flag("staff"), .value("design-worker", declaration.path), .value("design-part", request.part),
+            .value("design-revision", request.revision), .value("design-request", id)
+        ])
+        let config = try JSONSerialization.data(withJSONObject: [
+            "mcpServers": ["lsh-design": ["command": executable.path, "args": serverArgs]]
+        ], options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        let prompt = """
+        Work on the existing Design request \(id) for part \(request.part), saved revision \(request.revision).
+        Use only the lsh-design MCP server. Call design.context with this part and revision. Stop if the revision is no longer current.
+        Preserve SolidCraft feature history; edit a copy of its design JSON, not the open editor or a STEP export.
+        Check the edited JSON with design.preflight (base: \(request.revision)), then call design.propose with the same source and base, part \(request.part), request_id \(id), and a rationale. Do not file a second request, save, adopt or decline. Report any check that prevents submitting a proposal.
+        \(targetText)
+
+        User's design goal:
+        \(request.goal)
+        """
+        return DesignAgentSetup(prompt: prompt, configuration: config, requestID: id)
+    }
+
+    func runDesignAgent(_ runner: DesignAgentRunner, setup: DesignAgentSetup, cancelToken: ProcessCancelToken) throws -> Int32 {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-agent-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                               attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let promptFile = directory.appendingPathComponent("prompt.txt")
+        let configFile = directory.appendingPathComponent("mcp.json")
+        try Data(setup.prompt.utf8).write(to: promptFile)
+        try setup.configuration.write(to: configFile)
+
+        let process = Process()
+        process.executableURL = runner.executable
+        process.currentDirectoryURL = directory
+        process.arguments = runner.arguments(prompt: setup.prompt, promptFile: promptFile, mcpConfig: configFile)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        guard cancelToken.attach(process) else { throw HarnessError.cancelled }
+        defer { cancelToken.detach(process) }
+        do { try process.run() }
+        catch { throw HarnessError.message("Could not start the agent. Check its executable and permissions in Settings → Design Agent.") }
+        if cancelToken.isCancelled, process.isRunning { process.terminate() }
+        process.waitUntilExit()
+        if cancelToken.isCancelled { throw HarnessError.cancelled }
+        return process.terminationStatus
+    }
+
+    func designAgentProposal(part: String, requestID: String, afterSeq: Int) throws -> String? {
+        var cursor = afterSeq
+        while true {
+            let reply = try designMCP("design.changes", ["part": .string(part), "after_seq": .number(Double(cursor))])
+            guard let page = DesignChangePage(metadata: reply.metadata, afterSeq: cursor),
+                  let changes = reply.metadata["changes"]?.array else { throw incomplete }
+            if let proposal = changes.compactMap({ change -> String? in
+                guard change["kind"]?.string == "proposal", let event = change["event"],
+                      event["content"]?["request_id"]?.string == requestID else { return nil }
+                return event["proposal"]?.string
+            }).first { return proposal }
+            if !page.hasMore { return nil }
+            cursor = page.nextSeq
+        }
+    }
+
+    private func designMCP(_ name: String, _ args: [String: JSON]) throws -> Reply {
+        let calls: [JSON] = [
+            .object(["jsonrpc": .string("2.0"), "id": .number(1), "method": .string("initialize"),
+                     "params": .object(["protocolVersion": .string("2025-06-18"), "capabilities": .object([:]),
+                                        "clientInfo": .object(["name": .string("Lightspeed Harness"), "version": .string("1")])])]),
+            .object(["jsonrpc": .string("2.0"), "method": .string("notifications/initialized")]),
+            .object(["jsonrpc": .string("2.0"), "id": .number(2), "method": .string("tools/call"),
+                     "params": .object(["name": .string(name), "arguments": .object(args)])])
+        ]
+        var input = Data()
+        for call in calls {
+            input.append(try JSONEncoder().encode(call))
+            input.append(10)
+        }
+        let output = try Lsh.run(executable, Lsh.arguments(identity: identity, ["serve-mcp"], options: [.flag("staff")]),
+                                 in: root, timeoutSeconds: 30, input: input)
+        guard output.exited, output.status == 0 else {
+            throw HarnessError.message("Could not start the local Design MCP server. \(output.stderr)")
+        }
+        let responses = try output.stdout.split(separator: 10).map { try JSON.parse(Data($0)) }
+        guard responses.first(where: { $0["id"]?.int == 1 })?["result"]?["protocolVersion"]?.string == "2025-06-18",
+              let response = responses.first(where: { $0["id"]?.int == 2 }) else { throw incomplete }
+        if let error = response["error"]?["message"]?.string { throw HarnessError.message(error) }
+        guard let structured = response["result"]?["structuredContent"] else { throw incomplete }
+        let reply = try Reply(json: structured, exitCode: 0)
+        guard reply.ok else {
+            throw HarnessError.refused(summary: reply.summary, hint: reply.recoveryHint, findings: reply.findings)
+        }
+        return reply
     }
 
     // MARK: Parts, files and revisions
@@ -622,14 +746,18 @@ struct HarnessClient: Sendable {
             "materials": .object(materials.mapValues(JSON.string)), "parameters": .object(parameters)
         ]).write(to: spec)
         let declaration = directory.appendingPathComponent("worker.json")
+        try designWorkerDeclaration(worker).write(to: declaration)
+        return try command(["design", "submit"], [.value("source", source.path),
+                                                  .value("design-worker", declaration.path)],
+                           positionals: [spec.path])
+    }
+
+    private func designWorkerDeclaration(_ worker: URL) throws -> Data {
         try JSONSerialization.data(withJSONObject: [
             "name": "solidcraft", "version": "0.68.0", "sandbox": "none", "timeout_seconds": 280,
             "command": ["/usr/bin/python3", worker.appendingPathComponent("solidcraft_worker.py").path,
                         worker.appendingPathComponent("solidcraft-cli").path]
-        ]).write(to: declaration)
-        return try command(["design", "submit"], [.value("source", source.path),
-                                                  .value("design-worker", declaration.path)],
-                           positionals: [spec.path])
+        ])
     }
 
     func addArtifact(_ file: URL, mediaType: String) throws -> String {
@@ -783,10 +911,14 @@ struct HarnessClient: Sendable {
         return incomplete
     }
 
-    private func execute(_ arguments: [String]) throws -> (JSON, Int32, String) {
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    private var identity: [LshOption] {
         var identity: [LshOption] = [.value("root", root.path), .value("tenant", tenant), .value("actor", actor)]
         if let shop { identity.append(.value("shop", shop)) }
+        return identity
+    }
+
+    private func execute(_ arguments: [String]) throws -> (JSON, Int32, String) {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let output = try Lsh.run(
             executable, Lsh.arguments(identity: identity, []) + arguments, in: root,
             timeoutSeconds: timeoutSeconds, cancelToken: cancelToken

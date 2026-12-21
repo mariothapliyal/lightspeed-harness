@@ -7,6 +7,8 @@ struct DesignResultsPanel: View {
     let preview: (DesignProposal) -> Void
     let adopt: (DesignProposal) -> Void
     let decline: (DesignProposal) -> Void
+    let agentPins: [DesignRequestDraft.Pin]
+    let sendPrompt: (String, String, Bool, DesignAgentRunner?) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -16,10 +18,11 @@ struct DesignResultsPanel: View {
             }
             .padding(14)
             Divider()
+            DesignAgentPromptBar(pins: agentPins, actionsDisabled: actionsDisabled, send: sendPrompt)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Proposals").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
+                        Text("Proposal inbox").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
                         if let error = store.designSyncError {
                             AlertRow(text: "Live design updates could not sync: \(error)", tone: .warning)
                         }
@@ -89,6 +92,73 @@ struct DesignResultsPanel: View {
             }
         }
     }
+}
+
+private struct DesignAgentPromptBar: View {
+    @EnvironmentObject private var store: WorkspaceStore
+    @AppStorage(SettingsKey.designAgentCommand) private var command = ""
+    @State private var goal = ""
+    @State private var revision = ""
+    @State private var includeTarget = true
+    let pins: [DesignRequestDraft.Pin]
+    let actionsDisabled: Bool
+    let send: (String, String, Bool, DesignAgentRunner?) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let pin = pins.first {
+                Text("Ask a design agent").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
+                if pins.count > 1 {
+                    Picker("Saved part", selection: $revision) {
+                        Text("Selected body, or \(pin.name)").tag("")
+                        ForEach(pins) { pin in
+                            Text("\(pin.name) · Rev \(pin.number)").tag(pin.id)
+                        }
+                    }
+                    .controlSize(.small)
+                } else {
+                    Text("\(pin.name) · Saved rev \(pin.number) · \(Format.short(pin.id))")
+                        .font(Typeface.caption).foregroundStyle(Palette.secondary)
+                }
+                TextField("Describe what should change", text: $goal, axis: .vertical)
+                    .lineLimit(1...3).textFieldStyle(.plain).fieldStyle()
+                    .accessibilityLabel("Design agent goal")
+                Toggle("Attach selection from saved geometry", isOn: $includeTarget)
+                    .font(Typeface.caption).controlSize(.small)
+                HStack(spacing: 8) {
+                    Button("Copy MCP prompt & setup") { send(goalText, revision, includeTarget, nil) }
+                    if let runner = try? DesignAgentRunner(command) {
+                        Button("Run agent") { send(goalText, revision, includeTarget, runner) }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(actionsDisabled || store.designAgentRunning || goalText.isEmpty)
+            }
+            if let status = store.designAgentStatus {
+                switch status {
+                case .running(let message):
+                    HStack(spacing: 7) {
+                        ProgressView().controlSize(.small)
+                        Text(message).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        Spacer()
+                        if store.designAgentCanCancel {
+                            Button("Cancel", action: store.cancelDesignAgent).buttonStyle(.bordered).controlSize(.small)
+                        }
+                    }
+                case .finished(let message):
+                    Text(message).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                case .failed(let message):
+                    AlertRow(text: message, tone: .warning)
+                }
+            }
+        }
+        .padding(pins.isEmpty && store.designAgentStatus == nil ? 0 : 12)
+        .onChange(of: pins.map(\.id)) { _ in revision = "" }
+    }
+
+    private var goalText: String { goal.trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
 private struct DesignProposalCard: View {

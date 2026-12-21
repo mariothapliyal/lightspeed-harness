@@ -1,6 +1,6 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Steps D1 through D4.4 built; D4.5 and D4.6 planned
+status: Steps D1 through D4.4 and D4.6 built; D4.5 tracked separately
 last_updated_utc: "2026-12-22"
 ---
 
@@ -83,6 +83,24 @@ Staff agents working on a SolidCraft part over MCP (`lsh serve-mcp` / `POST /mcp
 - The staff-only REST/MCP tools are `design.request {part, revision, goal, target?}`, `design.requests {part?, status?}` and `design.resolve_request {request_id, status, note?, proposal?}`. They also have `lsh design request`, `requests` and `resolve-request` commands. Target fields are `kind` (`face`, `edge`, `body` or `point`), optional `entity_id` and `label`, and optional three-number `point_mm` and `normal` vectors. Targets are revision-specific hints, not enduring references across rebuilt geometry.
 - `design.propose` accepts an optional `request_id` on the same part and base. Adoption resolves the linked open request; declining the proposal dismisses it. Open requests appear in `design.context`, and filing and closing appear in `design.changes` as `design_request` and `design_request_resolved`. Requests replay through `lsh verify`. Customer agents cannot see or call the new tools; sandboxing is still D4.5.
 
+### Ask an agent from Design (D4.6)
+
+1. Open or save a harness design and enter a plain-English goal under **Ask a design agent**. On a multi-body design, choose a saved part or let the selected body pick it. **Attach selection from saved geometry** includes an optional face, edge, body or point hint, but only when the active editor revision still matches the saved one. Unsaved changes are neither sent nor replaced.
+2. **Run agent** files a `design.request` and launches the command from **Settings → Design Agent**. Without a runner, **Copy MCP prompt & setup** files the same request and copies a prompt and registration JSON for a local stdio MCP client. Paste the setup into your client and send the prompt there. Both paths name the saved part and revision, the request ID and the recorded geometry hint.
+3. The agent reads `design.context`, dry-runs with `design.preflight`, and submits through `design.propose` with the same base and request ID. The app checks `design.changes` for the linked proposal, not the runner's exit code or text. A checked proposal appears in the **Proposal inbox** for **Safe Preview**, **Adopt** or **Decline**. If the run fails or is cancelled, its filed request remains in **Open requests**. Cancellation stops the configured command; it cannot undo a proposal already recorded.
+
+Enter a JSON array with the runner's absolute executable path and its arguments. The app substitutes `{mcpConfig}` (the path to the generated MCP registration JSON) and either `{promptFile}` or `{prompt}`, without invoking a shell. For example, a runner that accepts a registration file and prompt file can use:
+
+```json
+["/absolute/path/to/runner", "--mcp-config", "{mcpConfig}", "--prompt-file", "{promptFile}"]
+```
+
+Use the flags your client supports or point Settings at a wrapper that reads those files and invokes your client. For example, Claude Code can use `["/absolute/path/to/claude", "--strict-mcp-config", "--mcp-config", "{mcpConfig}", "-p", "{prompt}"]`; configure its permissions and sign-in in the client. For Codex, Gemini CLI, or a remote model (including an OpenAI- or Anthropic-compatible endpoint), use an MCP-capable runner or adapter that accepts the generated stdio registration locally and talks to that backend. The app does not call a model API itself.
+
+Use the client's sign-in, Keychain or inherited environment variables for credentials; do not put tokens in the command, prompt or goal. The app stores the command template in Mac preferences and does not retain the runner's stdout or stderr. A configured command runs with your Mac user's permissions; use a runner and model you trust with the saved design data.
+
+The generated registration runs the bundled `lsh serve-mcp --staff --design-part … --design-revision … --design-request …` against the current workspace, using the bundled design worker. The existing MCP schemas are unchanged; this stdio mode only exposes `design.context`, `design.preflight`, `design.propose`, `design.request` and `design.changes`, checks their applicable pins, and never offers Save, Adopt or Decline. The prompt flow never sends a document change command to the editor. Registering the scoped server is not a sandbox for the runner process or the worker.
+
 ## What stays out
 
 - **No network.** The web view loads only from the app bundle and blocks every other request. The release web build includes SolidCraft's optional anonymous usage statistics; with the network blocked nothing is sent. A build without the `usage-stats` feature is the cleaner answer and is a later choice.
@@ -105,7 +123,8 @@ SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interf
 | D4.2 | Checked proposal revisions, person-only adoption, decline and sequence-based design change feed | `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
 | D4.3 | Live Mac proposal inbox, separate-document preview, person-controlled decisions and reopening adopted revisions | `macos/`, `harness-core`, tests | Built |
 | D4.4 | Revision-pinned design requests with optional selected geometry, a live Mac request inbox and checked results for reopened adoptions | `macos/`, `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
-| Remaining D4 | Remaining collaborative Design tab and agent workflow steps (D4.5–D4.6) | Plan to follow | Not started |
+| D4.5 | Design worker sandboxing | Tracked separately | Not part of D4.6 |
+| D4.6 | Model-agnostic prompt bar, local scoped MCP runner and copy setup | `macos/`, `harness-cli`, `harness-gateway`, tests | Built |
 
 D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and dark, with `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
 
