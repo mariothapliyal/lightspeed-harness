@@ -530,7 +530,13 @@ struct HarnessClient: Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let declaration = directory.appendingPathComponent("worker.json")
-        try designWorkerDeclaration(worker).write(to: declaration, options: .atomic)
+        let lookup = try Lsh.run(URL(fileURLWithPath: "/usr/bin/xcrun"), ["--find", "python3"], timeoutSeconds: 10)
+        let python = String(decoding: lookup.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard lookup.exited, lookup.status == 0, python.hasPrefix("/"),
+              FileManager.default.isExecutableFile(atPath: python) else {
+            throw HarnessError.message("Could not find Python 3 for the sandboxed Design worker. Install Apple's command line tools.")
+        }
+        try designWorkerDeclaration(worker, python: python, sandbox: "macos").write(to: declaration, options: .atomic)
         var args = pin
         args["goal"] = .string(request.goal)
         var targetText = "No geometry target was recorded."
@@ -771,10 +777,11 @@ struct HarnessClient: Sendable {
                            positionals: [spec.path])
     }
 
-    private func designWorkerDeclaration(_ worker: URL) throws -> Data {
+    private func designWorkerDeclaration(_ worker: URL, python: String = "/usr/bin/python3",
+                                         sandbox: String = "none") throws -> Data {
         try JSONSerialization.data(withJSONObject: [
-            "name": "solidcraft", "version": "0.68.0", "sandbox": "none", "timeout_seconds": 280,
-            "command": ["/usr/bin/python3", worker.appendingPathComponent("solidcraft_worker.py").path,
+            "name": "solidcraft", "version": "0.68.0", "sandbox": sandbox, "timeout_seconds": 280,
+            "command": [python, worker.appendingPathComponent("solidcraft_worker.py").path,
                         worker.appendingPathComponent("solidcraft-cli").path]
         ])
     }

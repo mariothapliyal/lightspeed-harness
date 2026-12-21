@@ -631,6 +631,7 @@ struct HarnessSmokeTest {
             predictions = {"Plate": {"volume_mm3": 2800}}
             preflight = tool(3, "design.preflight", {"base": base, "source": source, "predictions": predictions})
             assert not preflight["committed"]
+            assert preflight["worker"]["sandboxed"], preflight
             proposal = tool(4, "design.propose", {"part": part, "base": base, "source": source,
                             "rationale": "Mock clearance check", "predictions": predictions, "request_id": request})
             assert proposal["committed"] and proposal["current_revision"] == base

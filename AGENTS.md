@@ -6,6 +6,7 @@ Steps D1 through D3 of the [Design tab](docs/23-design-tab.md) are built: the wo
 Steps D4.0 through D4.2 are built: stale design saves are refused, staff can read context and dry-run edits, and the hub records checked, non-current proposals and serves a sequence-based design change feed. Only a named person on the hub can adopt a proposal, and only while its base remains current.
 Step D4.3 adds a live Design tab proposal inbox, separate SolidCraft tabs for previews, person-controlled adoption and decline, and opening adopted revisions from the revision picker.
 Step D4.4 adds staff-only, revision-pinned design requests with optional SolidCraft geometry, a live Design tab request inbox, and stored measurements and DFM for reopened adopted revisions.
+Step D4.5 opens tenant-local design context, preflight, proposals and changes to authenticated customer agents. Gateway source rebuilds require a sandboxed SolidCraft worker (Linux bubblewrap or macOS sandbox-exec); only a named person on the hub can adopt.
 Step D4.6 adds the Design agent prompt bar, a configurable MCP client command and a copy-only fallback. The prompt files the request through MCP and gives the runner a local stdio MCP configuration scoped to one saved part, revision and request. The runner records a non-current proposal, never an editor operation, and review still happens in the proposal inbox.
 
 ## Rules

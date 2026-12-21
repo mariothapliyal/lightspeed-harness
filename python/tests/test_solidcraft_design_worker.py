@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -233,6 +234,70 @@ class ContainedTest(unittest.TestCase):
                            "params": {"name": "wall", "expression": "10", "comment": "see https://example.com"}},
                           {"command": "file.import", "params": {"path": "rev..2/bracket.step"}},{"command": "file.import", "params": {"path": "parts/bracket.step"}},
                           {"command": "solid.box", "params": {"length": "wall / 2", "width": 1, "height": 1}}])
+
+    def test_symlink_trees_and_excess_source_fail_before_the_engine(self):
+        for case in ("source-link", "out-link", "file-link", "size"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                root = pathlib.Path(folder)
+                (root / "work").mkdir()
+                work = work_area(root / "work", "part.sc", {}, {"part.sc": b"design"})
+                outside = root / "outside"
+                outside.mkdir()
+                (outside / "secret").write_text("private")
+                if case == "source-link":
+                    shutil.rmtree(work / "source")
+                    (work / "source").symlink_to(outside, target_is_directory=True)
+                elif case == "out-link":
+                    (work / "out").symlink_to(outside, target_is_directory=True)
+                elif case == "file-link":
+                    (work / "source" / "linked").symlink_to(outside / "secret")
+                else:
+                    (work / "source" / "part.sc").write_bytes(b"x" * (worker.MAX_SOURCE_BYTES + 1))
+                with patch.object(worker, "pinned"), patch.object(worker.subprocess, "run") as run:
+                    with self.assertRaises(worker.Refused):
+                        worker.rebuild(pathlib.Path("/engine"), work)
+                run.assert_not_called()
+
+    def test_engine_has_a_private_environment_and_hard_resource_limits(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = pathlib.Path(folder)
+            with patch.dict(os.environ, {"CUSTOMER_TEST_TOKEN": "private"}):
+                program = """
+import mmap, os, pathlib, resource, sys
+assert 'CUSTOMER_TEST_TOKEN' not in os.environ
+assert os.environ['HOME'] == os.environ['TMPDIR'] == os.environ['XDG_DATA_HOME']
+assert pathlib.Path(os.environ['HOME']) == pathlib.Path.cwd() / 'tmp'
+assert resource.getrlimit(resource.RLIMIT_CPU) == (100, 100)
+assert resource.getrlimit(resource.RLIMIT_NOFILE) == (128, 128)
+limit, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+assert limit == hard and hard < 65 * 1024 * 1024
+with open('file', 'wb') as handle:
+    try:
+        os.ftruncate(handle.fileno(), hard + 1)
+    except OSError:
+        pass
+    else:
+        sys.exit('file cap did not apply')
+if sys.platform == 'linux':
+    assert resource.getrlimit(resource.RLIMIT_AS) == (2**31, 2**31)
+    try:
+        with mmap.mmap(-1, 2**31 + 1):
+            sys.exit('memory cap did not apply')
+    except OSError:
+        pass
+"""
+                # Python's -c comes before the CLI arguments expected by the adapter.
+                executable = work / "probe"
+                executable.write_text(f"#!{sys.executable}\n{program}")
+                executable.chmod(0o700)
+                worker.engine(executable, work, work)
+
+    def test_command_count_and_null_path_are_refused(self):
+        command = {"command": "solid.box"}
+        with self.assertRaisesRegex(worker.Refused, "at most"):
+            worker.contained([command] * (worker.MAX_COMMANDS + 1))
+        with self.assertRaisesRegex(worker.Refused, "outside the source tree"):
+            worker.contained([{"command": "file.import", "params": {"path": "part.step\0"}}])
 
 
 @unittest.skipUnless(ENGINE, "set LSH_SOLIDCRAFT_TEST_BIN to the pinned release executable")

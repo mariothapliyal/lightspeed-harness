@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 
-use harness_core::{Digest, Hub, PartId};
+use harness_core::{Digest, Hub, PartId, Role};
 use serde_json::{json, Map, Value};
 
 use crate::discovery::{workflow_steps, AGENT_INSTRUCTIONS};
@@ -229,7 +229,7 @@ fn prompts_list() -> Value {
     })
 }
 
-fn get_prompt(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, String)> {
+fn get_prompt(name: &str, args: &Map<String, Value>, role: Role) -> Result<Value, (i32, String)> {
     match name {
         "design_quote_and_order" => {
             let desc = args
@@ -268,13 +268,18 @@ fn get_prompt(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, Stri
                 .and_then(Value::as_str)
                 .map(|part| format!(" (part {part})"))
                 .unwrap_or_default();
+            let next = if role == Role::Staff {
+                "submit via design.submit with base_revisions, or send design.propose for person review"
+            } else {
+                "send design.propose for person review and follow design.changes for the decision"
+            };
             let text = format!(
                 "Revision {revision}{part_hint} has blocking DFM findings. Follow these exact steps:\n\
                  1. Run dfm.check on revision {revision} and inspect every finding's remediation (axis_origin_mm, measured_mm, limit_mm, fixes).\n\
                  2. Run option.propose on revision {revision} to compare cost/lead-time trade-offs.\n\
-                 3. Check whether the part has SolidCraft design JSON (when staff design tools are available, call design.context on the part):\n\
-                    - If SolidCraft design JSON is present: edit the SolidCraft design JSON directly so you preserve SolidCraft CAD feature history (sketches, extrudes, holes, fillets) instead of uploading a bare STEP file. Test each edit in memory with design.preflight (source + base={revision}) until passed=true, then commit via design.submit with base_revisions.\n\
-                    - Only if the part has no SolidCraft design source (bare STEP upload) or staff design tools are unavailable: update the STEP geometry or material, upload the new STEP file with file.attach, call revision.create with parent={revision}, and re-run geometry.inspect, requirements.check, and dfm.check until passed=true."
+                 3. Call design.context on the part in your tenant to check for SolidCraft design JSON:\n\
+                    - If SolidCraft design JSON is present: edit the SolidCraft design JSON directly so you preserve SolidCraft CAD feature history (sketches, extrudes, holes, fillets) instead of uploading a bare STEP file. Test each edit in memory with design.preflight (source + base={revision}) until passed=true, then {next}.\n\
+                    - Only if the part has no SolidCraft design source (bare STEP upload): update the STEP geometry or material, upload the new STEP file with file.attach, call revision.create with parent={revision}, and re-run geometry.inspect, requirements.check, and dfm.check until passed=true."
             );
             Ok(json!({
                 "description": "Diagnose and remediate blocking DFM findings while preserving SolidCraft CAD feature history when present.",
@@ -434,7 +439,7 @@ fn handle_scoped_request(
                     )))
                 }
             };
-            match get_prompt(name, args) {
+            match get_prompt(name, args, identity.role()) {
                 Ok(res) => res,
                 Err((code, msg)) => return Ok(Some(error(id, code, &msg))),
             }

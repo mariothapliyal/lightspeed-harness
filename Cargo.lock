@@ -364,6 +364,7 @@ dependencies = [
  "harness-gateway",
  "harness-geometry",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
