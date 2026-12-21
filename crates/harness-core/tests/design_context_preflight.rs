@@ -634,3 +634,326 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
     );
     refused(&cust_pf, "staff");
 }
+
+#[test]
+fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_scoped_summary() {
+    let (_root, hub, _calls) = setup_hub();
+    let staff = actor("mario");
+    let primary_part = PartId::parse("plate").unwrap();
+    let sibling_part = PartId::parse("pin").unwrap();
+    ok(hub.execute(
+        &staff,
+        Command::CreatePart {
+            part: primary_part.clone(),
+            name: "Plate".into(),
+        },
+    ));
+    ok(hub.execute(
+        &staff,
+        Command::CreatePart {
+            part: sibling_part.clone(),
+            name: "Pin".into(),
+        },
+    ));
+
+    // Deliberately name the sibling output "plate" (colliding with primary_part's PartId)
+    // while mapping output "main_body" -> primary_part ("plate").
+    let doc = serde_json::json!({
+        "format": "solidcraft/1",
+        "units": "mm",
+        "bodies": [
+            {"name": "main_body", "size": [100.0, 60.0, 10.0]},
+            {"name": "plate", "size": [30.0, 20.0, 10.0]},
+        ]
+    });
+    let doc_bytes = serde_json::to_vec(&doc).unwrap();
+    let sub = ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Design(DesignCommand::Submit(Box::new(SubmitInput {
+            source: SourceInput::Script {
+                files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes.clone()))]),
+                entry: "design.json".into(),
+            },
+            parameters: BTreeMap::new(),
+            outputs: BTreeMap::from([
+                ("main_body".into(), primary_part.clone()),
+                ("plate".into(), sibling_part.clone()),
+            ]),
+            base_revisions: BTreeMap::from([("main_body".into(), None), ("plate".into(), None)]),
+            materials: BTreeMap::from([
+                ("main_body".into(), "6061-T6".into()),
+                ("plate".into(), "titanium-unsupported".into()),
+            ]),
+            predictions: BTreeMap::new(),
+            claimed: BTreeMap::new(),
+        }))),
+    ));
+    let primary_rev = Digest::parse(
+        sub.metadata["outputs"]["main_body"]["revision"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Primary output must resolve to "main_body" (from saved mapping), NOT sibling "plate".
+    //    Sibling "plate" must be checked in its recorded material "titanium-unsupported" and fail DFM.
+    let pf_mixed = ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Design(DesignCommand::Preflight(Box::new(PreflightInput {
+            files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes.clone()))]),
+            entry: "design.json".into(),
+            base: primary_rev.clone(),
+            parameters: BTreeMap::new(),
+            output: None,
+            material: None,
+            quantity: None,
+            predictions: BTreeMap::new(),
+        }))),
+    ));
+    assert_eq!(pf_mixed.metadata["primary_output"], "main_body");
+    assert_eq!(
+        pf_mixed.metadata["outputs"]["main_body"]["material"],
+        "6061-T6"
+    );
+    assert_eq!(
+        pf_mixed.metadata["outputs"]["plate"]["material"],
+        "titanium-unsupported"
+    );
+    assert_eq!(pf_mixed.metadata["outputs"]["main_body"]["passed"], true);
+    assert_eq!(pf_mixed.metadata["outputs"]["plate"]["passed"], false);
+    assert_eq!(
+        pf_mixed.metadata["passed"], false,
+        "mixed-material sibling failure must fail overall preflight"
+    );
+
+    // 2. When both bodies use supported material, multi-body summary must explicitly scope price
+    //    to the primary output instead of implying the single-body estimate covers all outputs.
+    let sub_ok = ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Design(DesignCommand::Submit(Box::new(SubmitInput {
+            source: SourceInput::Script {
+                files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes.clone()))]),
+                entry: "design.json".into(),
+            },
+            parameters: BTreeMap::new(),
+            outputs: BTreeMap::from([
+                ("main_body".into(), primary_part),
+                ("plate".into(), sibling_part),
+            ]),
+            base_revisions: BTreeMap::from([
+                ("main_body".into(), Some(primary_rev)),
+                (
+                    "plate".into(),
+                    Some(
+                        Digest::parse(
+                            sub.metadata["outputs"]["plate"]["revision"]
+                                .as_str()
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                    ),
+                ),
+            ]),
+            materials: BTreeMap::from([
+                ("main_body".into(), "6061-T6".into()),
+                ("plate".into(), "6061-T6".into()),
+            ]),
+            predictions: BTreeMap::new(),
+            claimed: BTreeMap::new(),
+        }))),
+    ));
+    let primary_rev2 = Digest::parse(
+        sub_ok.metadata["outputs"]["main_body"]["revision"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let pf_ok = ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Design(DesignCommand::Preflight(Box::new(PreflightInput {
+            files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes))]),
+            entry: "design.json".into(),
+            base: primary_rev2,
+            parameters: BTreeMap::new(),
+            output: None,
+            material: None,
+            quantity: None,
+            predictions: BTreeMap::new(),
+        }))),
+    ));
+    assert_eq!(pf_ok.metadata["passed"], true);
+    assert_eq!(pf_ok.metadata["primary_output"], "main_body");
+    assert!(
+        pf_ok.summary.contains("primary output 'main_body'"),
+        "multi-body summary must scope estimate to primary output, got: {}",
+        pf_ok.summary
+    );
+}
+
+#[test]
+fn design_context_includes_nested_and_inherited_product_assumptions() {
+    let (_root, hub, _calls) = setup_hub();
+    let staff = actor("mario");
+    let part_id = PartId::parse("bolt_block").unwrap();
+    ok(hub.execute(
+        &staff,
+        Command::CreatePart {
+            part: part_id.clone(),
+            name: "Bolt block".into(),
+        },
+    ));
+    let sub = ok(submit_solidcraft(
+        &hub,
+        "mario",
+        "bolt_block",
+        "block",
+        [60.0, 40.0, 10.0],
+        None,
+    ));
+    let rev = Digest::parse(
+        sub.metadata["outputs"]["block"]["revision"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Child sub-assembly referencing the part revision.
+    let child_prod = ProductId::parse("sub_asm").unwrap();
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Create {
+            product: child_prod.clone(),
+            name: "Sub assembly".into(),
+        },
+    ));
+    let child_lines: Vec<Line> = serde_json::from_value(json!([
+        {
+            "designator": "B1",
+            "item": { "part_revision": rev.as_str() },
+            "quantity": { "value": 1, "unit": "each" },
+            "route": "make"
+        }
+    ]))
+    .unwrap();
+    let child_pr1 = digest(
+        &ok(product(
+            &hub,
+            "mario",
+            ProductCommand::Revise {
+                product: child_prod.clone(),
+                parent: None,
+                lines: child_lines.clone(),
+                change: None,
+            },
+        )),
+        "product_revision",
+    );
+    // Record an open assumption on child_pr1, then create child_pr2 inheriting from child_pr1.
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Verify(VerificationCommand::RecordAssumption {
+            content: AssumptionContent {
+                product: child_prod.clone(),
+                question: "Does sub-assembly need Loctite?".into(),
+                assumed: "Yes".into(),
+            },
+            revisions: vec![child_pr1.clone()],
+        }),
+    ));
+    let child_lines_v2: Vec<Line> = serde_json::from_value(json!([
+        {
+            "designator": "B1",
+            "item": { "part_revision": rev.as_str() },
+            "quantity": { "value": 2, "unit": "each" },
+            "route": "make"
+        }
+    ]))
+    .unwrap();
+    let child_pr2 = digest(
+        &ok(product(
+            &hub,
+            "mario",
+            ProductCommand::Revise {
+                product: child_prod,
+                parent: Some(child_pr1),
+                lines: child_lines_v2,
+                change: None,
+            },
+        )),
+        "product_revision",
+    );
+
+    // Parent assembly referencing child_pr2 (nested ProductRevision), with its own open assumption.
+    let parent_prod = ProductId::parse("top_asm").unwrap();
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Create {
+            product: parent_prod.clone(),
+            name: "Top assembly".into(),
+        },
+    ));
+    let parent_lines: Vec<Line> = serde_json::from_value(json!([
+        {
+            "designator": "S1",
+            "item": { "product_revision": child_pr2.as_str() },
+            "quantity": { "value": 1, "unit": "each" },
+            "route": "make"
+        }
+    ]))
+    .unwrap();
+    let parent_pr = digest(
+        &ok(product(
+            &hub,
+            "mario",
+            ProductCommand::Revise {
+                product: parent_prod.clone(),
+                parent: None,
+                lines: parent_lines,
+                change: None,
+            },
+        )),
+        "product_revision",
+    );
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Verify(VerificationCommand::RecordAssumption {
+            content: AssumptionContent {
+                product: parent_prod,
+                question: "Is top assembly outdoor-rated?".into(),
+                assumed: "Indoor only".into(),
+            },
+            revisions: vec![parent_pr],
+        }),
+    ));
+
+    let ctx = ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Design(DesignCommand::Context {
+            part: part_id,
+            revision: Some(rev),
+        }),
+    ));
+    let requests = ctx.metadata["outstanding_requests"].as_array().unwrap();
+    let questions: Vec<&str> = requests
+        .iter()
+        .filter(|r| r["kind"] == "assumption")
+        .filter_map(|r| r["question"].as_str())
+        .collect();
+    assert!(
+        questions.contains(&"Does sub-assembly need Loctite?"),
+        "inherited assumption must appear in design.context: {questions:?}"
+    );
+    assert!(
+        questions.contains(&"Is top assembly outdoor-rated?"),
+        "nested parent assembly assumption must appear in design.context: {questions:?}"
+    );
+}
