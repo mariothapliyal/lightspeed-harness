@@ -925,3 +925,96 @@ fn the_reader_refuses_a_tool_change_approach_that_is_not_up_across_and_down() {
         }
     }
 }
+
+/// The reader is separate code from the planner: it solves no pose with the
+/// planner's solver and times no move with the planner's timing, so a fault
+/// in either shows as a disagreement instead of being read back the same.
+#[test]
+fn the_reader_shares_no_pose_solver_or_move_timing_with_the_planner() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/decode.rs");
+    let source = std::fs::read_to_string(path).unwrap();
+    for shared in [
+        "crate::motion",
+        "crate::post::",
+        "use crate::post",
+        "solve_part_pose",
+        "compute_move_duration_s",
+        "joints_differ",
+        ".machine()",
+        ".forward(",
+        ".inverse(",
+    ] {
+        assert!(!source.contains(shared), "the reader uses {shared}");
+    }
+}
+
+/// The reader's own axis model, checked against numbers worked by hand on a
+/// work offset shifted to (5, -3, 2). X and Y move the table toward -X and
+/// -Y, so they move the tool toward +X and +Y; Z moves the head up. The tip
+/// of the 50 mm tool under a gauge line at machine Z 90 is then at part
+/// (X + 5, Y - 3, Z + 2 - 90 + 50) negated per axis: joints = (x + 5, y - 3,
+/// z - 38).
+#[test]
+fn the_reader_turns_words_into_axis_positions_and_times_with_its_own_maths() {
+    let mut manifest = sample_facing_manifest();
+    manifest.work_offset.origin_mm = Vec3(5.0, -3.0, 2.0);
+    let compiled = manifest.compile().unwrap();
+    let program = |feed_line: &str| {
+        format!(
+            "%\nG90G21G17G94G40G49G80\nG54\nG53G00Z118.0000\nT1\nM06\nG43H1\nS10000M03\n\
+             G53G00Z118.0000\nG00X0.0000Y0.0000\nG00Z35.0000\n{feed_line}\nG00Z45.0000\n\
+             G53G00Z118.0000\nM05\nG49\nM30\n%\n"
+        )
+    };
+    let decoded = decode_program(&compiled, &program("G01X10.0000F600.0")).unwrap();
+    let segment = &decoded.segments[0];
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+    let joints = |pose: &harness_kinematics::JointPose| pose.linear_mm;
+    assert_eq!(joints(&segment.home_joints), [5.0, -3.0, -3.0]);
+    let [feed, up, retract] = segment.moves.as_slice() else {
+        panic!("{:?}", segment.moves);
+    };
+    assert_eq!(joints(&feed.end_joints), [15.0, -3.0, -3.0]);
+    assert_eq!(joints(&up.end_joints), [15.0, -3.0, 7.0]);
+    assert_eq!(joints(&retract.end_joints), [15.0, -3.0, 118.0]);
+    assert_eq!(retract.end_part_tip_mm, Vec3(10.0, 0.0, 156.0));
+
+    // Rest to rest, every axis at a share of its rate and acceleration.
+    // Each time carries a guard of 1e-8.
+    let rest_to_rest = |speed_per_s: f64, accel_per_s2: f64| {
+        if speed_per_s * speed_per_s >= accel_per_s2 {
+            2.0 / accel_per_s2.sqrt()
+        } else {
+            1.0 / speed_per_s + speed_per_s / accel_per_s2
+        }
+    };
+    // 10 mm of X at F600 (10 mm/s): the feed, not the 100 mm/s X rate,
+    // bounds the speed; X accelerates at 500 mm/s^2.
+    let feed_s = rest_to_rest(10.0 / 10.0, 500.0 / 10.0) * (1.0 + 1e-8);
+    assert!(
+        close(feed.duration_s, feed_s),
+        "{} {feed_s}",
+        feed.duration_s
+    );
+    assert!(close(feed_s, 1.02 * (1.0 + 1e-8)));
+    // 10 mm of Z at 4000 mm/min and 400 mm/s^2: too short to reach speed.
+    let up_s = rest_to_rest(4000.0 / 60.0 / 10.0, 400.0 / 10.0) * (1.0 + 1e-8);
+    assert!(close(up.duration_s, up_s), "{} {up_s}", up.duration_s);
+    assert!(close(up_s, 2.0 / 40.0_f64.sqrt() * (1.0 + 1e-8)));
+    // 111 mm of Z up to the safe machine Z.
+    let retract_s = rest_to_rest(4000.0 / 60.0 / 111.0, 400.0 / 111.0) * (1.0 + 1e-8);
+    assert!(close(retract.duration_s, retract_s));
+
+    // A word that needs an axis past its travel inside the margin (X at
+    // 145 + 5 = 150 against 148) is refused by the reader itself.
+    match decode_program(&compiled, &program("G01X145.0000F600.0")) {
+        Err(DecodeError::Axes { reason, .. }) => {
+            assert!(reason.contains("axis X at 150"), "{reason}");
+            assert!(
+                reason.contains("outside its travel -148 to 148"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected an axis refusal, got {other:?}"),
+    }
+}

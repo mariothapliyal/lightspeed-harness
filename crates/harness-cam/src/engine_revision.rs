@@ -102,6 +102,13 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         12,
         "777058f82df82839619609fa13050cba6b207baa3eec04db1943e68ef2a74305",
     ),
+    // The reader turns words into axis positions with its own linear model
+    // of the declared axes and times moves itself, sharing neither the
+    // planner's pose solver nor its move timing.
+    (
+        13,
+        "a3b8316cbaa072c53ab959e9fe9452e42b9288eecb20efd632d6c0a9b2c50f90",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].
