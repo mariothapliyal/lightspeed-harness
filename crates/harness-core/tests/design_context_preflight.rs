@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
 use harness_core::design::{
-    DesignCommand, DesignWorker, FileBytes, Prediction, PreflightInput, ProposalInput,
-    ProposalSource, RebuildInput, SourceInput, SubmitInput, WorkerId,
+    DesignCommand, DesignRequestDecision, DesignRequestInput, DesignRequestStatus, DesignTarget,
+    DesignWorker, FileBytes, Prediction, PreflightInput, ProposalInput, ProposalSource,
+    RebuildInput, SourceInput, SubmitInput, WorkerId,
 };
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::geometry::{GeometryInput, GeometryReport, GeometryWorker, Measurements};
@@ -206,6 +207,7 @@ fn design_proposal(
         base: base.clone(),
         rationale: "Review a wider mounting plate".into(),
         predictions,
+        request_id: None,
     }))
 }
 
@@ -228,6 +230,7 @@ fn propose_bodies(hub: &Hub, base: &Digest, bodies: Value) -> ToolResult {
             base: base.clone(),
             rationale: "Review updated bodies".into(),
             predictions: BTreeMap::new(),
+            request_id: None,
         })),
     )
 }
@@ -368,6 +371,234 @@ fn proposal_base(hub: &Hub) -> Digest {
             .unwrap(),
     )
     .unwrap()
+}
+
+#[test]
+fn design_requests_pin_saved_revisions_and_close_with_proposal_decisions() {
+    let (root, hub, _) = setup_hub();
+    let base = proposal_base(&hub);
+    let tenant = actor("agent").tenant;
+    let part = PartId::parse("plate").unwrap();
+    let target: DesignTarget = serde_json::from_str(
+        r#"{"kind":"face","entity_id":"plate/face-2","point_mm":[-4.839384287183932,0,10],"normal":[0,0,1]}"#,
+    ).unwrap();
+    for invalid in [
+        r#"{"kind":"face","point_mm":[1,2]}"#,
+        r#"{"kind":"face","normal":[1e999,0,0]}"#,
+        r#"{"kind":"vertex","entity_id":"2"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<DesignTarget>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+    let file = |part: PartId, revision: Digest, goal: &str, target: Option<DesignTarget>| {
+        design(
+            &hub,
+            "agent",
+            DesignCommand::Request(Box::new(DesignRequestInput {
+                part,
+                revision,
+                goal: goal.to_owned(),
+                target,
+            })),
+        )
+    };
+    let context = || {
+        ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Context {
+                part: part.clone(),
+                revision: Some(base.clone()),
+            },
+        ))
+    };
+    assert_eq!(context().metadata["design_requests"], json!([]));
+    let before = seq(&hub);
+    refused(&file(part.clone(), base.clone(), "  ", None), "it is empty");
+    refused(
+        &file(part.clone(), Digest::of(b"unknown"), "New goal", None),
+        "not a saved revision",
+    );
+    ok(hub.execute(
+        &actor("mario"),
+        Command::CreatePart {
+            part: PartId::parse("other").unwrap(),
+            name: "Other".into(),
+        },
+    ));
+    refused(
+        &file(
+            PartId::parse("other").unwrap(),
+            base.clone(),
+            "Wrong part",
+            None,
+        ),
+        "not a saved revision",
+    );
+    assert_eq!(seq(&hub), before + 1);
+
+    let first = digest(
+        &ok(file(
+            part.clone(),
+            base.clone(),
+            "Open a clearance here",
+            Some(target.clone()),
+        )),
+        "request_id",
+    );
+    let second = digest(
+        &ok(file(
+            part.clone(),
+            base.clone(),
+            "Open a clearance here",
+            Some(target.clone()),
+        )),
+        "request_id",
+    );
+    let third = digest(
+        &ok(file(part.clone(), base.clone(), "Check fit", None)),
+        "request_id",
+    );
+    assert_ne!(first, second);
+    let open = &context().metadata["design_requests"];
+    assert_eq!(open.as_array().unwrap().len(), 3);
+    let record = open
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == first.as_str())
+        .unwrap();
+    assert_eq!(record["target"], json!(target));
+    assert_eq!(record["tenant"], tenant.as_str());
+    assert_eq!(record["revision"], base.as_str());
+    assert_eq!(record["author"], "agent");
+    assert_eq!(record["status"], "open");
+    assert_eq!(
+        context().metadata["outstanding_requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let propose = |request_id: Digest, width| {
+        let DesignCommand::Propose(mut input) = design_proposal(&base, width, BTreeMap::new())
+        else {
+            unreachable!();
+        };
+        input.request_id = Some(request_id);
+        design(&hub, "agent", DesignCommand::Propose(input))
+    };
+    refused(&propose(Digest::of(b"unknown"), 120.0), "design request");
+    let adopted = digest(&ok(propose(first.clone(), 120.0)), "proposal");
+    let declined = digest(&ok(propose(second.clone(), 125.0)), "proposal");
+    let close = |request_id: Digest, status, proposal| {
+        design(
+            &hub,
+            "agent",
+            DesignCommand::ResolveRequest {
+                request_id,
+                status,
+                note: Some("Reviewed".into()),
+                proposal,
+            },
+        )
+    };
+    refused(
+        &close(
+            first.clone(),
+            DesignRequestDecision::Resolved,
+            Some(adopted.clone()),
+        ),
+        "must be adopted",
+    );
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: adopted.clone(),
+        },
+    ));
+    ok(design(
+        &hub,
+        "agent",
+        DesignCommand::Decline {
+            proposal: declined.clone(),
+            reason: Some("Keep original".into()),
+        },
+    ));
+    ok(close(third.clone(), DesignRequestDecision::Dismissed, None));
+    refused(
+        &close(third.clone(), DesignRequestDecision::Dismissed, None),
+        "already closed",
+    );
+    assert_eq!(context().metadata["design_requests"], json!([]));
+    let requests = ok(design(
+        &hub,
+        "agent",
+        DesignCommand::Requests {
+            part: Some(part.clone()),
+            status: Some(DesignRequestStatus::Resolved),
+        },
+    ));
+    assert_eq!(requests.metadata["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        requests.metadata["requests"][0]["resolved_by_proposal"],
+        adopted.as_str()
+    );
+
+    let feed = ok(design(
+        &hub,
+        "agent",
+        DesignCommand::Changes {
+            part: Some(part),
+            after_seq: before,
+        },
+    ));
+    let changes = feed.metadata["changes"].as_array().unwrap();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|change| change["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "design_request",
+            "design_request",
+            "design_request",
+            "proposal",
+            "proposal",
+            "adoption",
+            "design_request_resolved",
+            "decline",
+            "design_request_resolved",
+            "design_request_resolved"
+        ]
+    );
+    assert_eq!(changes[0]["event"]["request_id"], first.as_str());
+    assert_eq!(changes[8]["event"]["proposal"], declined.as_str());
+    let replay = Hub::open(root.path()).verify(&tenant).unwrap();
+    assert_eq!(
+        replay.design_requests,
+        hub.state(&tenant).unwrap().design_requests
+    );
+    assert_eq!(
+        replay.design_requests[&first].status,
+        DesignRequestStatus::Resolved
+    );
+    assert_eq!(
+        replay.design_requests[&second].status,
+        DesignRequestStatus::Dismissed
+    );
+    assert_eq!(
+        replay.design_requests[&second].resolution_note.as_deref(),
+        Some("Keep original")
+    );
+    assert_eq!(
+        replay.design_requests[&third].closed_by.as_ref(),
+        Some(&actor("agent").actor)
+    );
 }
 
 #[test]

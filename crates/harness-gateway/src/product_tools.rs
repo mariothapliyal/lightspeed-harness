@@ -14,8 +14,8 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::AutonomyCommand;
 use harness_core::build::{BuildCommand, Status};
 use harness_core::design::{
-    DesignCommand, FileBytes, PreflightInput, ProposalInput, ProposalSource, SourceInput,
-    SubmitInput,
+    DesignCommand, DesignRequestInput, FileBytes, PreflightInput, ProposalInput, ProposalSource,
+    SourceInput, SubmitInput,
 };
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
@@ -940,6 +940,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                 ("base", digest(), true),
                 ("rationale", text(), true),
                 ("predictions", object("Predictions by output: volume_mm3, bbox_mm"), false),
+                ("request_id", digest(), false),
             ],
             |a, _| {
                 let (files, entry) = preflight_source(a.value("source")?)?;
@@ -949,6 +950,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                     base: a.digest("base")?,
                     rationale: a.text("rationale")?.to_owned(),
                     predictions: maybe(a, "predictions")?.unwrap_or_default(),
+                    request_id: maybe_digest(a, "request_id")?,
                 })))
             },
         ),
@@ -965,6 +967,61 @@ pub(crate) fn tools() -> Vec<Tool> {
             |a, _| design(DesignCommand::Decline {
                 proposal: a.digest("proposal")?,
                 reason: a.maybe_text("reason")?.map(str::to_owned),
+            }),
+        ),
+        staff(
+            "design.request",
+            "File a plain-text design goal pinned to a saved part revision, with an optional SolidCraft target.",
+            &[
+                ("part", name(), true),
+                ("revision", digest(), true),
+                ("goal", text(), true),
+                ("target", json!({
+                    "type": "object",
+                    "required": ["kind"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["face", "edge", "body", "point"]},
+                        "entity_id": {"type": "string"},
+                        "label": {"type": "string"},
+                        "point_mm": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                        "normal": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+                    }
+                }), false),
+            ],
+            |a, _| design(DesignCommand::Request(Box::new(DesignRequestInput {
+                part: id(a, "part", PartId::parse)?,
+                revision: a.digest("revision")?,
+                goal: a.text("goal")?.to_owned(),
+                target: maybe(a, "target")?,
+            }))),
+        ),
+        staff(
+            "design.requests",
+            "List tenant design requests, optionally filtered by part and status.",
+            &[
+                ("part", name(), false),
+                ("status", json!({"type": "string", "enum": ["open", "resolved", "dismissed"]}), false),
+            ],
+            |a, _| design(DesignCommand::Requests {
+                part: a.maybe_text("part")?.map(PartId::parse).transpose().map_err(invalid)?,
+                status: maybe(a, "status")?,
+            }),
+        ),
+        staff(
+            "design.resolve_request",
+            "Resolve or dismiss an open design request. An optional proposal must match its part and base and have already been adopted or declined, respectively.",
+            &[
+                ("request_id", digest(), true),
+                ("status", json!({"type": "string", "enum": ["resolved", "dismissed"]}), true),
+                ("note", text(), false),
+                ("proposal", digest(), false),
+            ],
+            |a, _| design(DesignCommand::ResolveRequest {
+                request_id: a.digest("request_id")?,
+                status: parse(a, "status")?,
+                note: a.maybe_text("note")?.map(str::to_owned),
+                proposal: maybe_digest(a, "proposal")?,
             }),
         ),
         customer(

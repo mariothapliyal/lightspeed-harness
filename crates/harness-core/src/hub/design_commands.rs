@@ -120,6 +120,16 @@ impl Hub {
             DesignCommand::Changes { part, after_seq } => {
                 self.plan_design_changes(context, state, part.as_ref(), after_seq)
             }
+            DesignCommand::Request(content) => self.plan_design_request(context, state, content),
+            DesignCommand::Requests { part, status } => {
+                self.plan_design_requests(state, part.as_ref(), status)
+            }
+            DesignCommand::ResolveRequest {
+                request_id,
+                status,
+                note,
+                proposal,
+            } => Ok(self.plan_close_design_request(request_id, status, note, proposal)),
         }
     }
 
@@ -924,6 +934,19 @@ impl Hub {
             }
         }
 
+        let design_requests: Vec<_> = state
+            .design_requests
+            .values()
+            .filter(|request| {
+                &request.content.part == part
+                    && request.status == crate::design::DesignRequestStatus::Open
+            })
+            .collect();
+        outstanding_requests.extend(
+            design_requests
+                .iter()
+                .map(|request| json!({ "kind": "design_request", "request": request })),
+        );
         let summary = match &revision_id {
             Some(rev_id) => format!(
                 "Design context for part {part} (revision {rev_id}): {} body(s), {} DFM finding(s), {} open question(s), {} simulated FieldCraft result(s), {} outstanding request(s).",
@@ -961,6 +984,7 @@ impl Hub {
             .meta("open_questions", json!(open_questions))
             .meta("current_quote", current_quote)
             .meta("fieldcraft_results", json!(fieldcraft_results))
+            .meta("design_requests", json!(design_requests))
             .meta("outstanding_requests", json!(outstanding_requests));
         if !design_json.is_null() {
             result = result.next(

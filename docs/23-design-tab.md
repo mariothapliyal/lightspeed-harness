@@ -1,7 +1,7 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Steps D1 through D4.3 and D4.5 built
-last_updated_utc: "2026-12-21"
+status: Steps D1 through D4.5 built; D4.6 planned
+last_updated_utc: "2026-12-22"
 ---
 
 # Design tab: SolidCraft inside the Mac app
@@ -83,6 +83,13 @@ Configure the pinned SolidCraft worker with `"sandbox": "linux"` on Linux, using
 
 Each rebuild gets a fresh private work area and no inherited environment, with home, temporary and XDG paths inside it. The worker rejects traversal, symbolic links, command-script operations outside design and more than 64 source files, 4 MiB of source or 1,024 commands. CAD and STEP imports run inside the sandbox with CPU, memory, file and descriptor limits, a wall-clock deadline, and bounded output collection. Each STEP output is limited to 64 MiB, with 128 MiB total. The runner also watches aggregate temporary workspace growth; that watchdog is not a filesystem quota. The hub's Rust geometry inspection measures the rebuilt outputs separately; it does not run CAD commands or resolve file paths from STEP.
 
+### Face-targeted design requests (D4.4)
+
+- **Request agent fix** pins a plain-text goal to a saved part revision. To attach geometry, select a face, edge, body or point on the saved design before opening the form. The app reads SolidCraft's selection at that moment; clear the attachment in the form to file only the goal. Unsaved geometry and proposal previews cannot supply a target for a saved revision. The request does not edit the design or start an agent.
+- **Open requests** appears in the live Design results panel alongside Proposals. A person can dismiss a request there without changing the design. Reopening an adopted revision uses its stored proposal verification for measurements and DFM when no separate check evidence exists.
+- The staff-only REST/MCP tools are `design.request {part, revision, goal, target?}`, `design.requests {part?, status?}` and `design.resolve_request {request_id, status, note?, proposal?}`. They also have `lsh design request`, `requests` and `resolve-request` commands. Target fields are `kind` (`face`, `edge`, `body` or `point`), optional `entity_id` and `label`, and optional three-number `point_mm` and `normal` vectors. Targets are revision-specific hints, not enduring references across rebuilt geometry.
+- `design.propose` accepts an optional `request_id` on the same part and base. Adoption resolves the linked open request; declining the proposal dismisses it. Open requests appear in `design.context`, and filing and closing appear in `design.changes` as `design_request` and `design_request_resolved`. Requests replay through `lsh verify`. Customer agents cannot call the staff-only request management tools.
+
 ## What stays out
 
 - **No network.** The web view loads only from the app bundle and blocks every other request. The release web build includes SolidCraft's optional anonymous usage statistics; with the network blocked nothing is sent. A build without the `usage-stats` feature is the cleaner answer and is a later choice.
@@ -104,8 +111,9 @@ SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interf
 | D4.1 | Read-only `design.context`, zero-commit `design.preflight`, and SolidCraft feature-history DFM-fix prompt/guidance (staff-only) | `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
 | D4.2 | Checked proposal revisions, person-only adoption, decline and sequence-based design change feed | `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
 | D4.3 | Live Mac proposal inbox, separate-document preview, person-controlled decisions and reopening adopted revisions | `macos/`, `harness-core`, tests | Built |
+| D4.4 | Revision-pinned design requests with optional selected geometry, a live Mac request inbox and checked results for reopened adoptions | `macos/`, `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
 | D4.5 | Sandboxed SolidCraft rebuilds and tenant-scoped gateway tools for customer proposals | `harness-cli`, `harness-core`, `harness-gateway`, SolidCraft worker | Built |
-| Remaining D4 | Other collaborative Design tab and agent workflow steps | Plan to follow | Planned |
+| D4.6 | Remaining collaborative Design tab and agent workflow | Plan to follow | Planned |
 
 D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and dark, with `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
 

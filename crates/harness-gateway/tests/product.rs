@@ -100,6 +100,9 @@ const STAFF_TOOLS: &[&str] = &[
     "design.show",
     "design.adopt",
     "design.decline",
+    "design.request",
+    "design.requests",
+    "design.resolve_request",
     "interface.define",
     "assembly.check",
     "assembly.show",
@@ -777,8 +780,14 @@ fn every_staff_tool_refuses_missing_and_unknown_arguments_before_the_hub() {
     let identity = Identity::staff(tenant("lightspeed"), ActorId::parse("agent-1").unwrap());
     for name in STAFF_TOOLS {
         for arguments in [json!({}), json!({"bogus": 1})] {
-            // The one tool with no arguments has nothing to be missing.
+            // A tool with no required arguments has nothing to be missing.
             if *name == "autonomy.show" && arguments == json!({}) {
+                continue;
+            }
+            if *name == "design.requests" && arguments == json!({}) {
+                let listed = call(&hub, &identity, name, &arguments).unwrap();
+                assert!(listed.ok);
+                assert_eq!(listed.metadata["requests"], json!([]));
                 continue;
             }
             match call(&hub, &identity, name, &arguments) {
@@ -1345,6 +1354,47 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
             .collect::<Vec<_>>();
         assert_eq!(kinds, ["revision", "proposal", "decline"]);
 
+        let (status, filed) = request(
+            address,
+            "/v1/tools/design.request",
+            Some("staff-token"),
+            Some(&json!({
+                "part": "plate", "revision": rev1, "goal": "Give the fastener clearance",
+                "target": {"kind": "face", "entity_id": "face-3", "point_mm": [20, 40, 10]}
+            })),
+        );
+        assert_eq!(status, 200, "{filed:#?}");
+        assert_eq!(filed["ok"], true, "{filed:#?}");
+        let request_id = &filed["metadata"]["request_id"];
+        let open_requests = call_design(
+            "design.requests",
+            json!({"part": "plate", "status": "open"}),
+        );
+        let record = &open_requests["metadata"]["requests"][0];
+        assert_eq!(&record["id"], request_id);
+        assert_eq!(record["target"]["entity_id"], "face-3");
+        let context = call_design("design.context", json!({"part": "plate"}));
+        assert_eq!(&context["metadata"]["design_requests"][0], record);
+        let closed = call_design(
+            "design.resolve_request",
+            json!({
+                "request_id": request_id, "status": "dismissed", "note": "No longer needed"
+            }),
+        );
+        assert_eq!(closed["ok"], true, "{closed:#?}");
+        let listed = call_design(
+            "design.requests",
+            json!({"part": "plate", "status": "open"}),
+        );
+        assert_eq!(listed["metadata"]["requests"], json!([]));
+        let request_feed = call_design("design.changes", json!({"part": "plate", "after_seq": 0}));
+        let request_changes = request_feed["metadata"]["changes"].as_array().unwrap();
+        assert_eq!(
+            request_changes[3]["event"]["type"],
+            "design_request_created"
+        );
+        assert_eq!(request_changes[4]["event"]["type"], "design_request_closed");
+
         // 4. Verify MCP tools/list, tools/call, and fix_dfm_blockers prompt over Streamable HTTP /mcp.
         let (status, mcp_list) = request(
             address,
@@ -1363,6 +1413,18 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
             assert!(result["metadata"]["proposal"]["verification"].is_object());
             let errors: Vec<_> = context_validator.iter_errors(result).collect();
             assert!(errors.is_empty(), "{errors:#?}");
+        }
+        for (name, result) in [
+            ("design.request", &filed),
+            ("design.requests", &open_requests),
+            ("design.requests", &listed),
+            ("design.context", &context),
+            ("design.resolve_request", &closed),
+            ("design.changes", &request_feed),
+        ] {
+            let validator = jsonschema::draft202012::new(output_schema(name)).unwrap();
+            let errors: Vec<_> = validator.iter_errors(result).collect();
+            assert!(errors.is_empty(), "{name}: {errors:#?}");
         }
         assert_eq!(
             schema_fields("design.propose")["primary_output"]["pattern"],
@@ -1393,7 +1455,12 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
                 .unwrap()
                 .contains(&change["event"]["type"]));
         }
-        for tool_name in ["design.context", "design.preflight", "design.changes"] {
+        for tool_name in [
+            "design.context",
+            "design.preflight",
+            "design.changes",
+            "design.requests",
+        ] {
             let tool = mcp_tools
                 .iter()
                 .find(|t| t["name"] == tool_name)
@@ -1597,7 +1664,14 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
                 *output_schema(tool_name)
             );
         }
-        for tool_name in ["design.adopt", "design.decline", "design.submit"] {
+        for tool_name in [
+            "design.adopt",
+            "design.decline",
+            "design.submit",
+            "design.request",
+            "design.requests",
+            "design.resolve_request",
+        ] {
             assert!(!paths.contains_key(&format!("/v1/tools/{tool_name}")));
         }
 
