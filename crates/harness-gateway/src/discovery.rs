@@ -424,38 +424,51 @@ pub fn openapi_spec(public_url: Option<&str>, allow_trial_registration: bool) ->
                 continue;
             };
             let description = tool["description"].as_str().unwrap_or("");
-            let input_schema = tool["inputSchema"].clone();
+            let mut input_schema = tool["inputSchema"].clone();
+            let accepts_idempotency_header = matches!(name, "order.intent" | "quote.submit");
+            if accepts_idempotency_header {
+                if let Some(required) = input_schema["required"].as_array_mut() {
+                    required.retain(|field| field != "idempotency_key");
+                }
+            }
             let op_id = name.replace('.', "_");
-            paths.insert(
-                format!("/v1/tools/{name}"),
-                json!({
-                    "post": {
-                        "operationId": op_id,
-                        "summary": description,
-                        "requestBody": {
-                            "required": true,
+            let mut path = json!({
+                "post": {
+                    "operationId": op_id,
+                    "summary": description,
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": input_schema
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Structured ToolResult (check ok, summary, findings, next_actions, recovery_hint, metadata)",
                             "content": {
                                 "application/json": {
-                                    "schema": input_schema
+                                    "schema": { "$ref": "#/components/schemas/ToolResult" }
                                 }
                             }
                         },
-                        "responses": {
-                            "200": {
-                                "description": "Structured ToolResult (check ok, summary, findings, next_actions, recovery_hint, metadata)",
-                                "content": {
-                                    "application/json": {
-                                        "schema": { "$ref": "#/components/schemas/ToolResult" }
-                                    }
-                                }
-                            },
-                            "400": { "description": "Invalid arguments or JSON" },
-                            "401": { "description": "Authentication required" },
-                            "429": { "description": "Rate limit exceeded" }
-                        }
+                        "400": { "description": "Invalid arguments or JSON" },
+                        "401": { "description": "Authentication required" },
+                        "429": { "description": "Rate limit exceeded" }
                     }
-                }),
-            );
+                }
+            });
+            if accepts_idempotency_header {
+                path["post"]["parameters"] = json!([{
+                    "name": "Idempotency-Key",
+                    "in": "header",
+                    "required": false,
+                    "description": "Supply the key here or as idempotency_key in the request body. If both are present they must match. Duplicate headers are not allowed.",
+                    "schema": input_schema["properties"]["idempotency_key"]
+                }]);
+            }
+            paths.insert(format!("/v1/tools/{name}"), path);
         }
     }
 

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 
 use serde_json::json;
 
@@ -380,7 +381,31 @@ impl Hub {
             };
             let slot = self.slot(&tenant)?;
             let mut cached = Self::lock(&slot)?;
-            let customer = self.loaded(&mut cached, &tenant)?;
+            let customer = match self.loaded(&mut cached, &tenant) {
+                Ok(state) => state,
+                Err(error) if customer.is_none() && &tenant != shop => {
+                    let detail = match error {
+                        Error::Io(error) => format!("storage failed: {}", error.kind()),
+                        Error::DamagedLog { seq, .. } => {
+                            format!("damaged event log at entry {seq}")
+                        }
+                        _ => "could not replay customer events".to_owned(),
+                    };
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "{}",
+                        json!({
+                            "level": "warn",
+                            "event": "shop_queue_customer_load_failed",
+                            "shop": shop,
+                            "customer": tenant,
+                            "error": detail,
+                        })
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             for record in customer.orders.orders.values() {
                 let Some(confirmation) = record
                     .confirmation

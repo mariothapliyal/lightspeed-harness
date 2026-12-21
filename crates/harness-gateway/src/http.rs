@@ -1116,7 +1116,21 @@ impl<'a> HttpServer<'a> {
             );
         };
         if matches!(name, "order.intent" | "quote.submit") {
-            if let Ok(Some(header_key)) = header(headers, "Idempotency-Key") {
+            let header_key = match header(headers, "Idempotency-Key") {
+                Ok(key) => key,
+                Err(()) => {
+                    return (
+                        HttpResponse::from_tuple(refusal(
+                            400,
+                            "Duplicate or invalid Idempotency-Key header.",
+                            "Send at most one Idempotency-Key header.",
+                        )),
+                        tenant,
+                        actor,
+                    );
+                }
+            };
+            if let Some(header_key) = header_key {
                 if let Some(obj) = arguments.as_object_mut() {
                     match obj.get("idempotency_key") {
                         None => {

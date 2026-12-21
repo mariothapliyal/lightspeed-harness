@@ -481,6 +481,150 @@ fn http_raw(
 }
 
 #[test]
+fn unreadable_customer_log_does_not_break_shop_discovery_or_other_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = setup_hub(dir.path(), Arc::new(AtomicU64::new(START_MS)));
+    let customer = staff("sandbox", "mario");
+    let (_, order) = record_plate_intent(&hub, &customer, 4, ServiceTier::Standard);
+    assert!(
+        hub.try_execute(
+            &customer,
+            Command::Order(OrderCommand::Confirm {
+                order: order.clone(),
+            }),
+        )
+        .unwrap()
+        .ok
+    );
+    let shop = tenant("shop");
+    let before = hub.state(&shop).unwrap();
+    assert!(before
+        .orders
+        .queue_entry(&customer.tenant, &order)
+        .is_some());
+    let head = dir.path().join("sandbox/events.head");
+    let original_head = std::fs::read(&head).unwrap();
+    std::fs::remove_file(&head).unwrap();
+    std::fs::create_dir(&head).unwrap();
+    assert!(hub.state(&customer.tenant).is_err());
+
+    let creds =
+        Credentials::from_json(br#"{"pro-tok": {"tenant": "pro", "actor": "agent"}}"#).unwrap();
+    let server = HttpServer::bind("127.0.0.1:0", &hub, creds).unwrap();
+    let addr = server.local_addr().unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..3 {
+                assert!(server.serve_next(Duration::from_secs(5)).unwrap());
+            }
+        });
+        let (ready, _, ready_body) = http_raw(addr, "GET", "/readyz", None, &[], None);
+        let (caps, _, caps_body) = http_raw(addr, "GET", "/v1/capabilities", None, &[], None);
+        let (quote, _, quote_body) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/quote.submit",
+            Some("pro-tok"),
+            &[],
+            Some(&json!({
+                "idempotency_key": "healthy-quote",
+                "part": "plate",
+                "bytes_base64": STANDARD.encode(PLATE),
+                "material": AL,
+                "quantity": 4
+            })),
+        );
+        assert_eq!(ready, 200, "{ready_body}");
+        assert_eq!(caps, 200, "{caps_body}");
+        assert_eq!(quote, 200, "{quote_body}");
+        assert!(!ready_body.contains("sandbox"));
+        assert!(!caps_body.contains("sandbox"));
+        let ready: Value = serde_json::from_str(&ready_body).unwrap();
+        assert_eq!(ready["active_queued_orders"], 1);
+        let caps: Value = serde_json::from_str(&caps_body).unwrap();
+        assert!(
+            caps["active_queue_micro_minutes_by_profile"]["mill"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        let quote: Value = serde_json::from_str(&quote_body).unwrap();
+        assert_eq!(quote["ok"], true, "{quote}");
+    });
+    let after = hub.state(&shop).unwrap();
+    assert_eq!(after.seq, before.seq);
+    assert_eq!(
+        after.orders.queue_entry(&customer.tenant, &order),
+        before.orders.queue_entry(&customer.tenant, &order)
+    );
+    std::fs::remove_dir(&head).unwrap();
+    std::fs::write(&head, original_head).unwrap();
+    assert_eq!(
+        hub.state(&customer.tenant).unwrap().orders.orders[&order].status,
+        OrderStatus::Confirmed
+    );
+}
+
+#[test]
+fn rest_quote_submit_rejects_ambiguous_idempotency_headers_before_committing() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = setup_hub(dir.path(), Arc::new(AtomicU64::new(START_MS)));
+    let creds =
+        Credentials::from_json(br#"{"pro-tok": {"tenant": "pro", "actor": "agent"}}"#).unwrap();
+    let server = HttpServer::bind("127.0.0.1:0", &hub, creds).unwrap();
+    let addr = server.local_addr().unwrap();
+    let args = json!({
+        "idempotency_key": "body-key",
+        "part": "plate",
+        "bytes_base64": STANDARD.encode(PLATE),
+        "material": AL,
+        "quantity": 4
+    });
+    let customer = tenant("pro");
+    let before = hub.state(&customer).unwrap().seq;
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..4 {
+                assert!(server.serve_next(Duration::from_secs(5)).unwrap());
+            }
+        });
+        let submit = |headers: &[(&str, &str)]| {
+            http_raw(
+                addr,
+                "POST",
+                "/v1/tools/quote.submit",
+                Some("pro-tok"),
+                headers,
+                Some(&args),
+            )
+        };
+        let refusals: [&[(&str, &str)]; 3] = [
+            &[
+                ("Idempotency-Key", "first-key"),
+                ("idempotency-key", "second-key"),
+            ],
+            &[
+                ("Idempotency-Key", "body-key"),
+                ("Idempotency-Key", "body-key"),
+            ],
+            &[("Idempotency-Key", "different-key")],
+        ];
+        for headers in refusals {
+            let (status, _, response) = submit(headers);
+            assert_eq!(status, 400, "{response}");
+            assert_eq!(hub.state(&customer).unwrap().seq, before);
+        }
+        let (status, _, response) = submit(&[("Idempotency-Key", "body-key")]);
+        assert_eq!(status, 200, "{response}");
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["metadata"]["idempotent_replay"], false);
+        assert!(hub.state(&customer).unwrap().seq > before);
+    });
+}
+
+#[test]
 fn public_discovery_mcp_streamable_http_keep_alive_and_rate_limiting_work_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
@@ -550,10 +694,20 @@ fn public_discovery_mcp_streamable_http_keep_alive_and_rate_limiting_work_end_to
             &openapi["paths"][format!("/v1/tools/{name}")]["post"]["requestBody"]["content"]
                 ["application/json"]["schema"]
         };
-        assert!(request_schema("quote.submit")["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("idempotency_key")));
+        for name in ["quote.submit", "order.intent"] {
+            let schema = request_schema(name);
+            assert!(!schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("idempotency_key")));
+            assert_eq!(schema["properties"]["idempotency_key"]["type"], "string");
+            let header = &openapi["paths"][format!("/v1/tools/{name}")]["post"]["parameters"][0];
+            assert_eq!(header["name"], "Idempotency-Key");
+            assert_eq!(header["in"], "header");
+            assert_eq!(header["required"], false);
+            assert_eq!(header["schema"]["type"], "string");
+        }
+        assert!(openapi["paths"]["/v1/tools/order.list"]["post"]["parameters"].is_null());
         assert_eq!(
             request_schema("order.list")["properties"]["cursor"]["type"],
             "string"
