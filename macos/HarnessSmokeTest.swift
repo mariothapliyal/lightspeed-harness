@@ -1,4 +1,5 @@
 import CryptoKit
+import Dispatch
 import Foundation
 
 @main
@@ -160,8 +161,9 @@ struct HarnessSmokeTest {
         precondition(designScope.changed(to: "workspace-a"), "Returning to a workspace starts a fresh editor")
         try structuralPartNames()
         try designFlow(app: app, root: root, stlFixture: stlFixture)
+        try designProposalFlow(app: app, root: root, fixtures: jobFixtures)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option and design smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design and proposal inbox smoke tests.")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
@@ -276,6 +278,26 @@ struct HarnessSmokeTest {
         records.update(documents(["sample", "new-design"], active: "sample"))
         records["sample"] = "part-four"
         precondition(records["sample"] == nil, "Reopening a duplicate does not clear the session rule")
+
+        let draft = documents(["draft"], active: "draft")
+        let preview = documents(["draft", "preview"], active: "preview")
+        var draftLinks = SolidCraftRecords<String>()
+        draftLinks.update(draft)
+        draftLinks["draft"] = "unsaved draft's part"
+        draftLinks.update(preview)
+        precondition(preview.importedPreviewID(preserving: draft, blank: "blank") == "preview")
+        precondition(draftLinks["draft"] == "unsaved draft's part" && draftLinks["preview"] == nil,
+                     "Opening a preview must keep the draft's links and not assign them to the preview")
+        precondition(documents(["preview"], active: "preview").importedPreviewID(preserving: draft, blank: "blank") == nil,
+                     "Replacing the draft is not a preview")
+        precondition(documents(["draft", "blank"], active: "blank").importedPreviewID(preserving: draft, blank: "blank") == nil,
+                     "A blank tab is not an imported preview")
+        let dirty = SolidCraftDocuments(.object([
+            "active_document_id": .string("preview"), "start_page": .bool(false),
+            "documents": .array([.object(["document_id": .string("draft"), "dirty": .bool(true)]),
+                                 .object(["document_id": .string("preview"), "dirty": .bool(false)])])
+        ]))
+        precondition(dirty?.dirtyIDs == ["draft"], "A clean active preview must not hide a draft's unsaved edits")
     }
 
     static func designDownloadRules(root: URL) throws {
@@ -291,6 +313,192 @@ struct HarnessSmokeTest {
         try DesignDownload.save(source, to: destination)
         let replaced = try Data(contentsOf: destination)
         precondition(replaced == replacement, "Download must replace an existing file with the new bytes")
+    }
+
+    static func designProposalFlow(app: URL, root: URL, fixtures: URL) throws {
+        let client = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                   root: root.appendingPathComponent("Proposal workspace"),
+                                   tenant: "review", actor: "mario", shop: "review-shop")
+        let shop = client.with(tenant: "review-shop")
+        let agent = client.with(tenant: client.tenant, actor: "review-agent")
+        let worker = app.appendingPathComponent("Contents/Resources/DesignWorker")
+        let fixture = try JSON.parse(Data(contentsOf: fixtures.appendingPathComponent("job-release-records.json")))
+        func write(_ json: JSON, name: String) throws -> URL {
+            let path = root.appendingPathComponent("proposal-\(name).json")
+            try JSONEncoder().encode(json).write(to: path)
+            return path
+        }
+        func seed(_ name: String, length: Int) throws -> URL {
+            let commands = try write(.object(["commands": .array([.object([
+                "command": .string("solid.box"),
+                "params": .object(["length": .number(Double(length)), "width": .number(10),
+                                   "height": .number(10), "body_name": .string("Plate")])
+            ]), .object([
+                "command": .string("solid.box"),
+                "params": .object(["length": .number(12), "width": .number(10), "height": .number(10),
+                                   "corner": .array([.number(40), .number(0), .number(0)]), "body_name": .string("Mate")])
+            ])])]), name: "\(name)-commands")
+            let source = root.appendingPathComponent("proposal-\(name).json")
+            let result = try Lsh.run(worker.appendingPathComponent("solidcraft-cli"),
+                                     ["run", commands.path, "--save", source.path, "--quiet"], in: root)
+            guard result.status == 0 else { throw HarnessError.message(result.stderr) }
+            return source
+        }
+        let appeared = DispatchSemaphore(value: 0)
+        let fallback = DesignLogWatch.start(at: client.designLogURL) { appeared.signal() }
+        defer { fallback.forEach { $0.cancel() } }
+        try client.createPart("plate", name: "Plate")
+        precondition(appeared.wait(timeout: .now() + 5) == .success, "A new tenant log must wake its directory watcher")
+        _ = try client.declareSourcingPolicy(write(fixture["policy"] ?? .null, name: "policy"))
+        _ = try shop.declareMachineProfile(write(fixture["machine_profile"] ?? .null, name: "mill"))
+        let declaration = try write(.object([
+            "name": .string("solidcraft"), "version": .string("0.68.0"), "sandbox": .string("none"),
+            "timeout_seconds": .number(280), "command": .array([
+                .string("/usr/bin/python3"), .string(worker.appendingPathComponent("solidcraft_worker.py").path),
+                .string(worker.appendingPathComponent("solidcraft-cli").path)
+            ])
+        ]), name: "worker")
+        let baseSource = try seed("base", length: 20)
+        let saved = try client.submitDesign(String(contentsOf: baseSource, encoding: .utf8),
+                                            outputs: ["Plate": "plate", "Mate": "mate"], baseRevisions: [:],
+                                            materials: ["Plate": "6061-T6"], worker: worker)
+        let base = saved.metadata["outputs"]?["Plate"]?["revision"]?.string ?? ""
+        let baseline = try client.drainDesignChanges(afterSeq: 0)
+        let empty = try client.designChanges(afterSeq: baseline.nextSeq)
+        precondition(baseline.hasChanges && !empty.hasChanges && !empty.hasMore && empty.nextSeq == baseline.nextSeq)
+
+        let changed = DispatchSemaphore(value: 0)
+        let watch = DesignLogWatch.start(at: client.designLogURL) { changed.signal() }
+        defer { watch.forEach { $0.cancel() } }
+        func propose(_ name: String, length: Int) throws -> (String, String) {
+            let source = try seed(name, length: length)
+            let reply = try agent.command(["design", "propose"], [
+                .value("source", source.path), .value("base", base),
+                .value("rationale", "Review \(name)"), .value("design-worker", declaration.path)
+            ], positionals: ["plate"])
+            guard let id = reply.metadata["proposal"]?.string else { throw HarnessError.message(reply.summary) }
+            return (id, try String(contentsOf: source, encoding: .utf8))
+        }
+        let (id, previewText) = try propose("longer", length: 25)
+        precondition(changed.wait(timeout: .now() + 5) == .success, "A proposal from another client must wake the log watcher")
+        let proposedCursor = try client.drainDesignChanges(afterSeq: baseline.nextSeq)
+        precondition(proposedCursor.hasChanges && proposedCursor.nextSeq > baseline.nextSeq)
+        let (declined, _) = try propose("shorter", length: 15)
+        let pending = try WorkspaceState(json: client.state())
+        precondition(Set(pending.openDesignProposals.map(\.id)) == Set([id, declined]))
+        precondition(pending.part("plate")?.revisions == [base] && pending.designSources[id] == nil)
+        guard let proposal = pending.openDesignProposals.first(where: { $0.id == id }) else {
+            throw HarnessError.message("The proposal is missing from the inbox.")
+        }
+        precondition(proposal.author == "review-agent" && proposal.rationale == "Review longer" && proposal.base == base)
+        let openedPreview = try client.openDesign(proposal.input, worker: worker)
+        precondition(openedPreview.text == previewText && openedPreview.source != nil)
+        let report = try JSON.parse(Data(contentsOf: HarnessClient.artifactURL(
+            root: client.root, tenant: client.tenant, digest: proposal.verification
+        )))
+        guard let verified = DesignProposalVerification(report, output: proposal.output),
+              let before = verified.base?.volume, let after = verified.proposed?.volume else {
+            throw HarnessError.message("The proposal report has no comparison.")
+        }
+        precondition(abs(before - 2000) < 0.01 && abs(after - 2500) < 0.01)
+        precondition(verified.geometryValid == true && verified.predictionsVerified == true
+                     && verified.cleared == [] && verified.added == [])
+        let unavailable = DesignProposalVerification(.object([:]), output: "Plate")
+        precondition(unavailable == nil)
+        let deltas = try JSON.parse(Data(#"{"verification":{"base_dfm_findings":["M: Old","M: Same"],"outputs":{"Plate":{"findings":["M: Same","M: New"]}},"quote_delta":{"standard":{"currency":"NZD","ex_gst_cents":-100,"incl_gst_cents":-115}}}}"#.utf8))
+        let compared = DesignProposalVerification(deltas, output: "Plate")
+        precondition(compared?.cleared == ["M: Old"] && compared?.added == ["M: New"])
+        precondition(compared?.prices == [.init(id: "standard", exGST: -100, inclGST: -115)])
+        precondition(compared?.base == nil && compared?.predictionsVerified == nil)
+        func travel(_ axis: String, _ required: String) -> String {
+            "mill-1: Part (including stock) needs \(required) mm on \(axis); Mill has 200.000 mm of travel. Reduce part \(axis) dimension to at most 198.000 mm (allowing 1.000 mm stock per side)."
+        }
+        let stillBlocked = travel("X", "220.000")
+        let removed = travel("Y", "250.000")
+        let introduced = travel("Z", "230.000")
+        let travelReport = JSON.object(["verification": .object([
+            "base_dfm_findings": .array([.string(travel("X", "240.000")), .string(removed)]),
+            "outputs": .object(["Plate": .object(["findings": .array([.string(stillBlocked), .string(introduced)])])])
+        ])])
+        let travelComparison = DesignProposalVerification(travelReport, output: "Plate")
+        precondition(travelComparison?.cleared == [removed] && travelComparison?.added == [introduced]
+                     && travelComparison?.currentWarnings == [stillBlocked, introduced],
+                     "Changing the required travel must not clear or add a blocker on the same axis")
+
+        _ = try refusalInFull("An unnamed actor cannot adopt") { try agent.adoptDesignProposal(id) }
+        _ = try client.declineDesignProposal(declined, reason: "Keep the longer plate")
+        guard let mateID = saved.metadata["outputs"]?["Mate"]?["revision"]?.string,
+              let mate = pending.revisions[mateID] else { throw HarnessError.message("The mate revision is missing.") }
+        let materialID = try client.createRevision(part: mate.part, artifacts: mate.artifacts, parent: mate.id,
+                                                   material: "6061-T6")
+        _ = try client.adoptDesignProposal(id)
+        let decisions = try client.drainDesignChanges(afterSeq: proposedCursor.nextSeq)
+        let decided = try WorkspaceState(json: client.state())
+        precondition(decisions.hasChanges && decisions.nextSeq == decided.seq && decided.openDesignProposals.isEmpty)
+        let events = LedgerEvent.read(from: client.designLogURL)
+        precondition(events.contains { $0.type == "design_declined" && $0.kind["reason"]?.string == "Keep the longer plate" })
+        guard let revision = decided.designRevisions(events: events).first, revision.id == id, revision.number == 2 else {
+            throw HarnessError.message("The adopted revision did not appear in the Design revision picker.")
+        }
+        let opened = try client.openDesign(revision.input, worker: worker)
+        guard let recipe = opened.source else { throw HarnessError.message("The editable recipe is missing.") }
+        let reopened = opened.text
+        precondition(reopened == previewText && recipe.baseRevisions["Plate"] == id)
+        precondition(recipe.outputs["Mate"] == mate.part && recipe.baseRevisions["Mate"] == materialID
+                     && recipe.materials["Mate"] == "6061-T6",
+                     "A retained sibling must use the latest base and material when reopening an adoption")
+        _ = try client.submitDesign(reopened, outputs: recipe.outputs, baseRevisions: recipe.baseRevisions,
+                                    materials: recipe.materials, worker: worker)
+
+        guard let current = try WorkspaceState(json: client.state()).part("plate")?.revisions.last else {
+            throw HarnessError.message("The current plate revision is missing.")
+        }
+        let scriptSource = try write(.object(["commands": .array([.object([
+            "command": .string("solid.box"),
+            "params": .object(["length": .number(26), "width": .number(10),
+                               "height": .number(10), "body_name": .string("Plate")])
+        ])])]), name: "command-script")
+        let scriptReply = try agent.command(["design", "propose"], [
+            .value("source", scriptSource.path), .value("base", current),
+            .value("rationale", "Rebuild a plate from a command script"), .value("design-worker", declaration.path)
+        ], positionals: ["plate"])
+        let scriptState = try WorkspaceState(json: client.state())
+        guard let scriptID = scriptReply.metadata["proposal"]?.string,
+              let script = scriptState.openDesignProposals.first(where: { $0.id == scriptID }) else {
+            throw HarnessError.message("The command-script proposal is missing.")
+        }
+        let scriptPreview = try client.openDesign(script.input, worker: worker)
+        let imported = try JSON.parse(Data(scriptPreview.text.utf8))
+        guard let step = imported["features"]?.array?.first?["step"]?.string else {
+            throw HarnessError.message("The command-script preview does not contain STEP geometry.")
+        }
+        precondition(scriptPreview.source == nil && !step.isEmpty,
+                     "A command-script proposal previews its recorded STEP, not the script")
+        _ = try client.adoptDesignProposal(scriptID)
+        let scriptAdopted = try WorkspaceState(json: client.state())
+        guard let picked = scriptAdopted.designRevisions(events: LedgerEvent.read(from: client.designLogURL)).first,
+              picked.id == scriptID else { throw HarnessError.message("The adopted command script is missing from the picker.") }
+        let scriptReopened = try client.openDesign(picked.input, worker: worker)
+        let reimported = try JSON.parse(Data(scriptReopened.text.utf8))
+        precondition(scriptReopened.source == nil && reimported["features"]?.array?.first?["step"]?.string == step,
+                     "The adopted command script also opens from the verified STEP")
+
+        // A feed can cross a page boundary and can advance over unrelated events without matches.
+        let afterSave = try client.drainDesignChanges(afterSeq: decisions.nextSeq)
+        try client.createPart("cursor", name: "Cursor coverage")
+        let artifact = try client.addArtifact(baseSource, mediaType: "application/json")
+        var parent: String?
+        for quantity in 1...101 {
+            parent = try client.createRevision(part: "cursor", artifacts: ["source": artifact], parent: parent, quantity: quantity)
+        }
+        let firstPage = try client.designChanges(afterSeq: afterSave.nextSeq)
+        let drained = try client.drainDesignChanges(afterSeq: afterSave.nextSeq)
+        let filtered = try client.designChanges(afterSeq: afterSave.nextSeq, part: "plate")
+        precondition(firstPage.hasMore && firstPage.hasChanges && drained.hasChanges && drained.nextSeq > firstPage.nextSeq)
+        precondition(!filtered.hasMore && !filtered.hasChanges && filtered.nextSeq == drained.nextSeq)
+        _ = try refusalInFull("A future design cursor must be refused") {
+            try client.designChanges(afterSeq: drained.nextSeq + 1)
+        }
     }
 
     static func designFlow(app: URL, root: URL, stlFixture: URL) throws {

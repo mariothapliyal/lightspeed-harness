@@ -197,10 +197,149 @@ struct DesignSourceRecord: Sendable, Equatable {
     let results: DesignResults
 }
 
+struct DesignProposal: Identifiable, Sendable, Equatable {
+    let id: String
+    let part: String
+    let base: String
+    let output: String
+    let author: String
+    let rationale: String
+    let verification: String
+    let tree: String
+    let geometry: String
+    let material: String?
+    let proposedAt: Int
+    let decision: String?
+
+    init?(id: String, record: JSON) {
+        guard let content = record["content"], let revision = content["revision"],
+              let part = revision["part"]?.string, let base = revision["parent"]?.string,
+              let output = content["output"]?.string, let rationale = content["rationale"]?.string,
+              let author = record["proposed_by"]?.string, let proposedAt = record["proposed_at_ms"]?.int,
+              let tree = revision["artifacts"]?["design_source"]?.string,
+              let geometry = revision["artifacts"]?["geometry"]?.string,
+              let verification = revision["artifacts"]?["design_verification"]?.string else { return nil }
+        self.id = id
+        self.part = part
+        self.base = base
+        self.output = output
+        self.author = author
+        self.rationale = rationale
+        self.verification = verification
+        self.tree = tree
+        self.geometry = geometry
+        self.material = revision["material"]?.string
+        self.proposedAt = proposedAt
+        if let decision = record["decision"], !decision.isNull {
+            guard let status = decision.array?.first?["status"]?.string else { return nil }
+            self.decision = status
+        } else {
+            self.decision = nil
+        }
+    }
+
+    var input: DesignRevision.Input { .proposal(source(), geometry: geometry) }
+
+    func source(inheriting earlier: DesignSourceRecord? = nil) -> DesignSourceRecord {
+        let siblings = earlier?.outputs.filter { $0.value != part } ?? [:]
+        var outputs = siblings
+        var bases = earlier?.baseRevisions.filter { siblings[$0.key] != nil } ?? [:]
+        var materials = earlier?.materials.filter { siblings[$0.key] != nil } ?? [:]
+        outputs[output] = part
+        bases[output] = id
+        materials[output] = material
+        let results = DesignResults(outputs: .object([output: .object(["revision": .string(id)])]), findings: [])
+        return DesignSourceRecord(tree: tree, outputs: outputs, baseRevisions: bases,
+                                  materials: materials, parameters: [:], results: results)
+    }
+}
+
+struct DesignProposalVerification: Sendable, Equatable {
+    struct Measurements: Sendable, Equatable {
+        let volume: Double?
+        let area: Double?
+        let envelope: [Double]?
+
+        init?(_ json: JSON?) {
+            guard let json, json.object != nil else { return nil }
+            volume = json["volume_mm3"]?.double
+            area = json["area_mm2"]?.double
+            let min = json["bbox_min_mm"]?.doubles ?? [], max = json["bbox_max_mm"]?.doubles ?? []
+            envelope = min.count == 3 && max.count == 3 ? zip(max, min).map { $0.0 - $0.1 } : nil
+        }
+    }
+
+    struct PriceDelta: Identifiable, Sendable, Equatable {
+        let id: String
+        let exGST: Int
+        let inclGST: Int
+    }
+
+    let base: Measurements?
+    let proposed: Measurements?
+    let cleared: [String]?
+    let added: [String]?
+    let prices: [PriceDelta]
+    let geometryValid: Bool?
+    let predictionsVerified: Bool?
+    let dfmPassed: Bool?
+    let sandboxed: Bool?
+    let currentWarnings: [String]
+
+    init?(_ report: JSON, output: String) {
+        guard let verification = report["verification"],
+              let body = verification["outputs"]?[output] else { return nil }
+        base = Measurements(verification["base_measurements"])
+        proposed = Measurements(body["measurements"])
+        currentWarnings = body["findings"]?.strings ?? []
+        if let previous = verification["base_dfm_findings"], previous.array != nil, body["findings"]?.array != nil {
+            let before = Set(previous.strings), after = Set(currentWarnings)
+            let beforeKeys = Set(before.map(Self.findingKey)), afterKeys = Set(after.map(Self.findingKey))
+            cleared = before.filter { !afterKeys.contains(Self.findingKey($0)) }.sorted()
+            added = after.filter { !beforeKeys.contains(Self.findingKey($0)) }.sorted()
+        } else {
+            cleared = nil
+            added = nil
+        }
+        prices = (verification["quote_delta"]?.object ?? [:]).sorted { $0.key < $1.key }.compactMap { tier, delta in
+            guard delta["currency"]?.string == "NZD", let ex = delta["ex_gst_cents"]?.int,
+                  let incl = delta["incl_gst_cents"]?.int else { return nil }
+            return PriceDelta(id: tier, exGST: ex, inclGST: incl)
+        }
+        geometryValid = body["geometry_valid"]?.bool
+        predictionsVerified = verification["predictions_verified"]?.bool
+        dfmPassed = body["passed"]?.bool
+        sandboxed = verification["worker"]?["sandboxed"]?.bool
+    }
+
+    private static func findingKey(_ finding: String) -> String {
+        guard let required = finding.range(of: #"(?<=: Part \(including stock\) needs )[0-9]+\.[0-9]{3}(?= mm on [XYZ];)"#,
+                                           options: .regularExpression),
+              let axisEnd = finding[required.upperBound...].firstIndex(of: ";") else { return finding }
+        return String(finding[..<required.lowerBound]) + String(finding[required.upperBound...axisEnd])
+    }
+}
+
+struct DesignChangePage: Sendable, Equatable {
+    let nextSeq: Int
+    let hasMore: Bool
+    let hasChanges: Bool
+
+    init?(metadata: JSON, afterSeq: Int) {
+        guard let next = metadata["next_seq"]?.int, next >= afterSeq,
+              let more = metadata["has_more"]?.bool, let changes = metadata["changes"]?.array,
+              (!more && changes.isEmpty) || next > afterSeq else { return nil }
+        nextSeq = next
+        hasMore = more
+        hasChanges = !changes.isEmpty
+    }
+}
+
 struct SolidCraftDocuments: Equatable {
     let activeID: String
     let startPage: Bool
-    fileprivate let ids: [String]
+    let ids: [String]
+    let dirtyIDs: [String]
 
     init?(_ json: JSON) {
         guard let activeID = json["active_document_id"]?.string,
@@ -211,6 +350,14 @@ struct SolidCraftDocuments: Equatable {
         self.activeID = activeID
         self.startPage = startPage
         self.ids = ids
+        dirtyIDs = documents.filter { $0["dirty"]?.bool != false }.compactMap { $0["document_id"]?.string }
+    }
+
+    func importedPreviewID(preserving prior: Self, blank: String) -> String? {
+        guard !prior.ids.contains(activeID), !ids.contains(blank),
+              ids.filter({ $0 != activeID }).sorted() == prior.ids.sorted(),
+              ids.count == prior.ids.count + 1 else { return nil }
+        return activeID
     }
 }
 
@@ -314,6 +461,7 @@ struct DesignWorkspaceScope {
 struct DesignRevision: Identifiable, Sendable, Equatable {
     enum Input: Sendable, Equatable {
         case design(DesignSourceRecord)
+        case proposal(DesignSourceRecord, geometry: String)
         case step(String)
     }
 
@@ -497,6 +645,7 @@ struct WorkspaceState: Sendable, Equatable {
     let parts: [PartRecord]
     let revisions: [String: RevisionRecord]
     let designSources: [String: DesignSourceRecord]
+    let openDesignProposals: [DesignProposal]
     let artifacts: [String: ArtifactRecord]
     let evidence: [String: EvidenceRecord]
     let evidenceOrder: [String]
@@ -537,6 +686,26 @@ struct WorkspaceState: Sendable, Equatable {
             let source = DesignSourceRecord(tree: tree, outputs: parts, baseRevisions: revisions, materials: materials,
                                             parameters: parameters, results: results)
             for id in revisions.values { sources[id] = source }
+        }
+        let proposals = (json["design_proposals"]?.object ?? [:])
+            .compactMap { DesignProposal(id: $0.key, record: $0.value) }
+            .sorted { $0.proposedAt == $1.proposedAt ? $0.id < $1.id : $0.proposedAt > $1.proposedAt }
+        openDesignProposals = proposals.filter { $0.decision == nil }
+        let adopted = Dictionary(uniqueKeysWithValues: proposals.filter { $0.decision == "adopted" }.map { ($0.id, $0) })
+        // Part history orders adoptions even when their proposal timestamps tie.
+        for part in (json["parts"]?.object ?? [:]).values {
+            for id in part["revisions"]?.strings ?? [] {
+                guard let proposal = adopted[id] else { continue }
+                var ancestor = proposal.base
+                while sources[ancestor] == nil,
+                      let revision = json["revisions"]?[ancestor],
+                      let parent = revision["parent"]?.string,
+                      let tree = revision["artifacts"]?["design_source"]?.string,
+                      json["revisions"]?[parent]?["artifacts"]?["design_source"]?.string == tree {
+                    ancestor = parent
+                }
+                sources[id] = proposal.source(inheriting: sources[ancestor])
+            }
         }
         designSources = sources
         let sortedParts = (json["parts"]?.object ?? [:]).map { id, value in
@@ -617,12 +786,22 @@ struct WorkspaceState: Sendable, Equatable {
             for (index, id) in part.revisions.enumerated() { numbers[id] = index + 1 }
         }
         return events.reversed().compactMap { event in
-            guard event.type == "revision_created", let id = event.kind["revision"]?.string,
+            let id = switch event.type {
+            case "revision_created": event.kind["revision"]?.string
+            case "design_adopted": event.kind["proposal"]?.string
+            default: nil as String?
+            }
+            guard let id,
                   let revision = revisions[id], let number = numbers[id],
                   let part = part(revision.part) else { return nil }
             let input: DesignRevision.Input
             if let source = designSource(for: revision) {
-                input = .design(source)
+                if revision.artifacts["design_verification"] != nil,
+                   let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
+                    input = .proposal(source, geometry: geometry)
+                } else {
+                    input = .design(source)
+                }
             } else if let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
                 input = .step(geometry)
             } else {
@@ -633,7 +812,7 @@ struct WorkspaceState: Sendable, Equatable {
     }
 
     private func designSource(for revision: RevisionRecord) -> DesignSourceRecord? {
-        if let source = designSources[revision.id] { return source }
+        if let source = designSources[revision.id] { return advancingProposalSiblings(source, for: revision) }
         guard let tree = revision.artifacts["design_source"], let geometry = revision.artifacts["geometry"] else {
             return nil
         }
@@ -642,6 +821,7 @@ struct WorkspaceState: Sendable, Equatable {
               parent.part == revision.part, parent.artifacts["design_source"] == tree,
               parent.artifacts["geometry"] == geometry {
             if let source = designSources[parentID] {
+                let source = advancingProposalSiblings(source, for: parent)
                 var materials = source.materials
                 var baseRevisions = source.baseRevisions
                 for body in source.results.bodies {
@@ -664,6 +844,20 @@ struct WorkspaceState: Sendable, Equatable {
             ancestor = parent
         }
         return nil
+    }
+
+    private func advancingProposalSiblings(_ source: DesignSourceRecord, for revision: RevisionRecord) -> DesignSourceRecord {
+        guard revision.artifacts["design_verification"] != nil else { return source }
+        var bases = source.baseRevisions
+        var materials = source.materials
+        for (output, partID) in source.outputs where partID != revision.part {
+            guard let base = bases[output], let sibling = part(partID), let latest = latestRevision(of: sibling),
+                  retainsDesign(from: base, through: latest) else { continue }
+            bases[output] = latest.id
+            materials[output] = latest.material
+        }
+        return DesignSourceRecord(tree: source.tree, outputs: source.outputs, baseRevisions: bases,
+                                  materials: materials, parameters: source.parameters, results: source.results)
     }
 
     private func retainsDesign(from original: String, through latest: RevisionRecord) -> Bool {
