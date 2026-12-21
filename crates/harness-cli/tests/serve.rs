@@ -187,6 +187,10 @@ fn scoped_design_mcp_lists_only_design_tools_and_rejects_out_of_scope_calls() {
                 "design.request",
                 json!({"part": "plate", "revision": request, "goal": "Edit"}),
             ),
+            (
+                "design.request",
+                json!({"part": "plate", "revision": revision, "goal": "An unrelated request"}),
+            ),
             ("design.changes", json!({"after_seq": 0})),
         ]
         .into_iter()
@@ -199,7 +203,7 @@ fn scoped_design_mcp_lists_only_design_tools_and_rejects_out_of_scope_calls() {
             );
         }
         send(
-            13,
+            14,
             "tools/call",
             json!({"name": "design.changes", "arguments": {"part": "plate", "after_seq": 0}}),
         );
@@ -224,18 +228,17 @@ fn scoped_design_mcp_lists_only_design_tools_and_rejects_out_of_scope_calls() {
             "design.changes",
             "design.context",
             "design.preflight",
-            "design.propose",
-            "design.request"
+            "design.propose"
         ]
     );
     assert_eq!(responses[1]["error"]["code"], -32601);
-    for response in &responses[2..12] {
+    for response in &responses[2..13] {
         assert_eq!(
             response["error"]["message"],
             "Tool or arguments are outside the pinned Design request"
         );
     }
-    assert_eq!(responses[12]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(responses[13]["result"]["structuredContent"]["ok"], true);
 }
 
 #[test]

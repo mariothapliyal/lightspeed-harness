@@ -22,7 +22,7 @@ impl DesignScope {
         let revision = args["revision"].as_str() == Some(self.revision.as_str());
         let base = args["base"].as_str() == Some(self.revision.as_str());
         match name {
-            "design.context" | "design.request" => part && revision,
+            "design.context" => part && revision,
             "design.changes" => part,
             "design.preflight" => base,
             "design.propose" => {
@@ -37,7 +37,6 @@ const DESIGN_TOOLS: &[&str] = &[
     "design.context",
     "design.preflight",
     "design.propose",
-    "design.request",
     "design.changes",
 ];
 
