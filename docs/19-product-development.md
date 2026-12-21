@@ -780,6 +780,12 @@ Step 5 is in `crates/harness-core/src/design.rs` and `crates/harness-core/src/hu
 | `design.show` | `lsh design show <submission>` | The submission with its outputs, measurements, findings and rebuild checks |
 | `design.context` | `lsh design context <part> [--revision <digest>]` | Read-only snapshot of a part's current revision, SolidCraft design JSON (when present), body names, measurements, DFM findings, open questions, current quote, simulated FieldCraft results and outstanding requests |
 | `design.preflight` | `lsh --design-worker <worker.json> design preflight --source <file-or-dir> --base <digest>` | Validates `base` (refusing stale bases before invoking the worker), rebuilds in memory, inspects geometry, runs DFM and estimates NZD ex-GST / incl-GST pricing without writing any revision or event |
+| `design.propose` | `lsh --design-worker <worker.json> design propose <part> --source <file-or-dir> --base <digest> --rationale <text> [--predictions <file>]` | Rebuilds, compares optional geometry predictions with hub measurements, and records a non-current child with DFM findings and NZD ex-GST / incl-GST estimate deltas where comparable |
+| `design.adopt` | `lsh design adopt <proposal>` | A named person makes a pending proposal current only if its base is still current |
+| `design.decline` | `lsh design decline <proposal> [--reason <text>]` | Closes a pending proposal without changing the current revision |
+| `design.changes` | `lsh design changes --after-seq <cursor> [--part <part>]` | Pages through revisions, proposals, adoptions, declines and design requests by tenant log sequence |
+
+The [Design tab lifecycle and feed contract](23-design-tab.md#checked-proposals-and-change-feed-d42) describes the verification report, estimate deltas and cursor.
 
 The spec file names `entry`, `parameters` (each with a value, a unit and an optional range), `outputs` (output name to part id) and `predictions` (volume and bounding box per output). `--claim <name>=<file>` sends the agent's own copy of an output; it must equal the rebuild or the submission is refused. Giving one output twice with `--exact` or `--claim`, or `entry` together with `--exact`, is refused. A source folder with a link in it, anything in it that is not a regular file (a pipe, a socket or a device), more than 64 files or more than 4 MiB is refused.
 
@@ -1065,7 +1071,7 @@ Step 11's gateway tools are in `crates/harness-gateway/src/product_tools.rs`, an
 | Build | `build.start`, `build.set_status` (not `received` or `made`), `build.substitute`, `build.as_built`, `build.draft_procedure`, `build.assign_serials`, `build.install`, `build.where_lot`, `build.plan_assembly` |
 | Requirements | `product.requirement.add` (a proposal), `verification.check`, `verification.record`, `verification.matrix`, `verification.record_structural` |
 | Assumptions | `assumption.record`, `assumption.rest_on`, `assumption.list` |
-| Design and assembly | `design.submit`, `design.rebuild`, `design.show`, `design.context`, `design.preflight`, `interface.define`, `assembly.check`, `assembly.show`, `assembly.import_step` |
+| Design and assembly | `design.submit`, `design.rebuild`, `design.show`, `design.context`, `design.preflight`, `design.propose`, `design.adopt` (refuses over the gateway; run on the hub as a named person), `design.decline`, `design.changes`, `interface.define`, `assembly.check`, `assembly.show`, `assembly.import_step` |
 | Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.show` |
 | Gate | `gate.check`, `gate.show`, `gate.pass` (`concept` and `prototype` only; the hub decides who may) |
 | Autonomy | `autonomy.show` (reading only) |

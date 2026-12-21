@@ -1,7 +1,7 @@
 //! Staff-only tools for product development (docs/19-product-development.md).
 //!
-//! Each tool's name is the hub command it runs. A decision that only a named
-//! person may make is not here, and `registry::call` refuses every call by a
+//! Each tool's name is the hub command it runs. Named-person design adoption
+//! returns a refusal over the gateway, and `registry::call` refuses every call by a
 //! staff identity that is a declared approver of its tenant at the time of
 //! the call, so a staff network token cannot act as a named person. A
 //! customer credential is not checked this way: it reaches only the customer
@@ -13,7 +13,10 @@ use std::collections::BTreeMap;
 use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::AutonomyCommand;
 use harness_core::build::{BuildCommand, Status};
-use harness_core::design::{DesignCommand, FileBytes, PreflightInput, SourceInput, SubmitInput};
+use harness_core::design::{
+    DesignCommand, FileBytes, PreflightInput, ProposalInput, ProposalSource, SourceInput,
+    SubmitInput,
+};
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
 use harness_core::lots::UnitCommand;
@@ -920,6 +923,58 @@ pub(crate) fn tools() -> Vec<Tool> {
                 ("predictions", object("Predictions by output: volume_mm3, bbox_mm"), false),
             ],
             |a, _| preflight(a),
+        ),
+        staff(
+            "design.propose",
+            "Rebuild and check an edit against the current part revision and record a non-current proposal for a named person to review.",
+            &[
+                ("part", name(), true),
+                ("source", json!({
+                    "description": "SolidCraft design JSON object, UTF-8 JSON string, or a design.preflight source bundle.",
+                    "anyOf": [{"type": "object"}, {"type": "string"}]
+                }), true),
+                ("base", digest(), true),
+                ("rationale", text(), true),
+                ("predictions", object("Predictions by output: volume_mm3, bbox_mm"), false),
+            ],
+            |a, _| {
+                let (files, entry) = preflight_source(a.value("source")?)?;
+                design(DesignCommand::Propose(Box::new(ProposalInput {
+                    part: id(a, "part", PartId::parse)?,
+                    source: ProposalSource { files, entry },
+                    base: a.digest("base")?,
+                    rationale: a.text("rationale")?.to_owned(),
+                    predictions: maybe(a, "predictions")?.unwrap_or_default(),
+                })))
+            },
+        ),
+        staff(
+            "design.adopt",
+            "Adopt a proposal only as a named person on the hub via lsh; staff gateway credentials cannot adopt.",
+            &[("proposal", digest(), true)],
+            |a, _| design(DesignCommand::Adopt { proposal: a.digest("proposal")? }),
+        ),
+        staff(
+            "design.decline",
+            "Close a proposal with an optional reason without changing the current revision.",
+            &[("proposal", digest(), true), ("reason", text(), false)],
+            |a, _| design(DesignCommand::Decline {
+                proposal: a.digest("proposal")?,
+                reason: a.maybe_text("reason")?.map(str::to_owned),
+            }),
+        ),
+        staff(
+            "design.changes",
+            "Read tenant design changes after a sequence cursor. Start at 0, then send next_seq with the same part filter.",
+            &[
+                ("part", name(), false),
+                ("after_seq", json!({"type": "integer", "minimum": 0}), true),
+            ],
+            |a, _| design(DesignCommand::Changes {
+                part: a.maybe_text("part")?.map(PartId::parse).transpose().map_err(invalid)?,
+                after_seq: a.value("after_seq")?.as_u64()
+                    .ok_or_else(|| invalid("Argument \"after_seq\" must be a non-negative integer"))?,
+            }),
         ),
         staff(
             "interface.define",
