@@ -1242,7 +1242,7 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         let doc_v2_edit = json!({
             "format": "solidcraft/1",
             "units": "mm",
-            "bodies": [{ "name": "plate", "size": [125.0, 60.0, 10.0], "features": [{ "kind": "extrude" }] }]
+            "bodies": [{ "name": "Plate_2-A", "size": [125.0, 60.0, 10.0], "features": [{ "kind": "extrude" }] }]
         });
         let (status, pf) = request(
             address,
@@ -1282,12 +1282,14 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             Some("staff-token"),
             Some(&json!({
                 "part": "plate", "source": doc_v2_edit, "base": rev1, "rationale": "Room for fastener",
-                "predictions": {"plate": {"bbox_mm": ["125", "60", "10"]}}
+                "predictions": {"Plate_2-A": {"bbox_mm": ["125", "60", "10"]}}
             })),
         );
         assert_eq!(status, 200, "{proposed:#?}");
         assert_eq!(proposed["ok"], true);
         assert_eq!(proposed["metadata"]["current_revision"], rev1);
+        assert_eq!(proposed["metadata"]["primary_output"], "Plate_2-A");
+        assert!(proposed["metadata"]["outputs"]["Plate_2-A"].is_object());
         let proposal = &proposed["metadata"]["proposal"];
         for token in ["staff-token", "approver-token"] {
             let (_, adopt) = request(
@@ -1338,6 +1340,10 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             &mcp_tools.iter().find(|tool| tool["name"] == name).unwrap()["outputSchema"]
                 ["properties"]["metadata"]["properties"]
         };
+        assert_eq!(
+            schema_fields("design.propose")["primary_output"]["pattern"],
+            "^[A-Za-z0-9_-]{1,64}$"
+        );
         for (name, result) in [
             ("design.propose", &proposed),
             ("design.decline", &declined),

@@ -224,13 +224,17 @@ fn design_outputs() -> Value {
     ))
 }
 
+fn design_output_name() -> Value {
+    json!({"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"})
+}
+
 fn design_context() -> Value {
     json!({"part": name(), "part_name": text(), "current_revision": nullable(digest()),
     "revision": nullable(digest()), "is_current": flag(), "material": nullable(text()), "quantity": nullable(count()),
     "design_json": nullable(object(json!({}))),
     "design_source": nullable(object(json!({"tree": digest(), "entry": text(), "submission": nullable(digest()),
         "parameters": nullable(parameters()), "is_solidcraft_json": flag()}))),
-    "body_names": strings(), "output_name": nullable(name()),
+    "body_names": array(design_output_name()), "output_name": nullable(design_output_name()),
     "sibling_outputs": map(object(json!({"part": name(), "revision": digest(), "current_revision": nullable(digest())}))),
     "measurements": nullable(object(json!({"recorded": flag(), "evidence": digest(), "valid": flag(),
         "measurements": measurements(), "features": features(), "thin_sections": thin_sections(),
@@ -263,7 +267,7 @@ fn design_estimates() -> Value {
 fn design_preflight() -> Value {
     let estimates = design_estimates();
     json!({"committed": {"const": false}, "stale": flag(), "passed": flag(), "part": name(),
-        "base_revision": digest(), "current_revision": nullable(digest()), "primary_output": name(),
+        "base_revision": digest(), "current_revision": nullable(digest()), "primary_output": design_output_name(),
         "material": nullable(text()), "quantity": count(), "worker": worker(), "geometry_valid": flag(),
         "measurements": measurements(), "features": features(), "thin_sections": thin_sections(),
         "capable_profiles": strings(), "profiles": dfm_checks(), "estimates": estimates,
