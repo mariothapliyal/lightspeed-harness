@@ -1084,13 +1084,41 @@ impl Hub {
         let mut primary_json = serde_json::Value::Null;
 
         for (name, bytes) in &built {
+            let sibling_rev = (name != &primary_name)
+                .then(|| {
+                    matched_submission
+                        .and_then(|(_, rec)| rec.content.outputs.get(name))
+                        .and_then(|out| {
+                            state
+                                .parts
+                                .get(&out.part)
+                                .and_then(|p| p.revisions.last())
+                                .and_then(|rev_id| state.revisions.get(rev_id))
+                                .or_else(|| state.revisions.get(&out.revision))
+                        })
+                })
+                .flatten();
+            let output_material = if name == &primary_name {
+                effective_material.as_deref()
+            } else {
+                sibling_rev
+                    .and_then(|rev| rev.material.as_deref())
+                    .or(effective_material.as_deref())
+            };
+            let output_quantity = if name == &primary_name {
+                effective_quantity
+            } else {
+                sibling_rev
+                    .and_then(|rev| rev.quantity)
+                    .unwrap_or(effective_quantity)
+            };
             let outcome = self.preflight_step_geometry(
                 shop_tenant,
                 shop_state,
                 bytes,
                 STEP_MEDIA_TYPE,
-                effective_material.as_deref(),
-                effective_quantity,
+                output_material,
+                output_quantity,
                 None,
                 now_ms,
             )?;
@@ -1132,6 +1160,8 @@ impl Hub {
             let entry_json = json!({
                 "geometry_valid": geometry_valid,
                 "passed": passed,
+                "material": output_material,
+                "quantity": output_quantity,
                 "measurements": report.measurements,
                 "features": report.features,
                 "thin_sections": report.thin_sections,
