@@ -227,6 +227,10 @@ fn outside_agent_finds_a_blocker_revises_the_part_and_receives_a_changed_quote()
                 "order.list",
                 "handoff.request",
                 "handoff.list",
+                "design.context",
+                "design.preflight",
+                "design.propose",
+                "design.changes",
             ]
         );
         let capability = client.tool("capabilities.get", json!({}));

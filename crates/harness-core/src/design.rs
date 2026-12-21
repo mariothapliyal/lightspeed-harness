@@ -20,6 +20,8 @@ use crate::state::MAX_FIELD_LEN;
 pub const MAX_SOURCE_FILES: usize = 64;
 /// Maximum total size of a submission's source files.
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of steps in a SolidCraft command script.
+pub const MAX_COMMANDS: usize = 1024;
 /// Maximum number of outputs one submission may declare.
 pub const MAX_OUTPUTS: usize = 64;
 /// Maximum number of parameters one submission may give.
@@ -467,6 +469,124 @@ pub fn check_source_path(path: &str) -> Result<()> {
     }
 }
 
+pub(crate) fn check_source(files: &BTreeMap<String, FileBytes>, entry: &str) -> Result<()> {
+    let bad = |reason| Error::invalid("design source", reason);
+    if files.is_empty()
+        || files.len() > MAX_SOURCE_FILES
+        || files.values().map(|file| file.0.len()).sum::<usize>() > MAX_SOURCE_BYTES
+    {
+        return Err(bad(format!(
+            "give 1 to {MAX_SOURCE_FILES} files of at most {MAX_SOURCE_BYTES} bytes in all"
+        )));
+    }
+    for path in files.keys() {
+        check_source_path(path)?;
+    }
+    let bytes = &files
+        .get(entry)
+        .ok_or_else(|| {
+            bad(format!(
+                "the entry file {entry} is not among the source files"
+            ))
+        })?
+        .0;
+    if entry.ends_with(".json") {
+        let doc: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|error| bad(format!("the entry is not valid JSON: {error}")))?;
+        if let Some(commands) = doc.get("commands") {
+            check_commands(commands)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_commands(commands: &serde_json::Value) -> Result<()> {
+    let bad = |reason| Error::invalid("SolidCraft command script", reason);
+    let commands = commands
+        .as_array()
+        .filter(|commands| commands.len() <= MAX_COMMANDS)
+        .ok_or_else(|| {
+            bad(format!(
+                "commands must be an array of at most {MAX_COMMANDS} steps"
+            ))
+        })?;
+    for (index, step) in commands.iter().enumerate() {
+        let number = index + 1;
+        let object = step
+            .as_object()
+            .ok_or_else(|| bad(format!("step {number} is not a command")))?;
+        let mut names = ["command", "id"]
+            .iter()
+            .filter_map(|key| object.get(*key).filter(|v| !v.is_null()))
+            .peekable();
+        if names.peek().is_none() {
+            return Err(bad(format!("step {number} is not a command")));
+        }
+        for (key, value) in object {
+            if !matches!(key.as_str(), "command" | "id") && unsafe_argument(key, value) {
+                return Err(bad(format!(
+                    "step {number} names a file outside the source tree"
+                )));
+            }
+        }
+        for name in names {
+            let name = name
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if !name.contains('.')
+                || !name.split('.').all(|component| {
+                    !component.is_empty()
+                        && component
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                })
+            {
+                return Err(bad(format!("step {number} is not a command")));
+            }
+            let namespace = name.split('.').next().unwrap_or_default();
+            if matches!(
+                namespace,
+                "config"
+                    | "diagnostics"
+                    | "engine"
+                    | "panel"
+                    | "plugin"
+                    | "settings"
+                    | "storage"
+                    | "tab"
+                    | "ui"
+                    | "window"
+            ) || (namespace == "file" && name != "file.import")
+            {
+                return Err(bad(format!(
+                    "step {number}: {name} reaches outside the design"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unsafe_argument(key: &str, value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            text.contains('\0')
+                || (!matches!(key, "comment" | "description" | "label" | "note" | "title")
+                    && (trimmed.starts_with(['/', '~'])
+                        || trimmed.split('/').any(|part| part == "..")
+                        || text.contains(['\\', ':'])))
+        }
+        serde_json::Value::Array(items) => items.iter().any(|item| unsafe_argument("", item)),
+        serde_json::Value::Object(items) => {
+            items.iter().any(|(key, item)| unsafe_argument(key, item))
+        }
+        _ => false,
+    }
+}
+
 /// An output name is a file stem of plain characters.
 pub fn check_output_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
@@ -520,4 +640,51 @@ pub fn check_parameters(parameters: &BTreeMap<String, Parameter>) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod source_checks {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn solidcraft_source_accepts_local_files_and_rejects_unsafe_scripts() {
+        let script = |commands| {
+            BTreeMap::from([(
+                "main.json".to_owned(),
+                FileBytes(json!({"commands": commands}).to_string().into_bytes()),
+            )])
+        };
+        assert!(check_source(
+            &script(json!([{"command": "file.import", "params": {"path": "inside/part.step"}}])),
+            "main.json"
+        )
+        .is_ok());
+        for step in [
+            json!({"id": " PLUGIN.install "}),
+            json!({"command": "file.export", "params": {"path": "part.step"}}),
+            json!({"command": "file.import", "params": {"path": "inside/../../hub.log"}}),
+            json!({"command": "file.import", "params": {"path": "/shop/secret.step"}}),
+            json!({"command": "file.import", "params": {"path": "part.step\0"}}),
+            json!({"command": "solid.box", "description": {"path": "../other-tenant.step"}}),
+        ] {
+            assert!(check_source(&script(json!([step])), "main.json").is_err());
+        }
+        assert!(check_source(
+            &script(json!(vec![
+                json!({"command": "solid.box"});
+                MAX_COMMANDS + 1
+            ])),
+            "main.json"
+        )
+        .is_err());
+        assert!(check_source(&BTreeMap::new(), "main.json").is_err());
+        for (entry, size) in [("../main.sc", 1), ("main.sc", MAX_SOURCE_BYTES + 1)] {
+            assert!(check_source(
+                &BTreeMap::from([(entry.to_owned(), FileBytes(vec![0; size]))]),
+                entry
+            )
+            .is_err());
+        }
+    }
 }

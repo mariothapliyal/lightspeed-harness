@@ -298,18 +298,27 @@ fn design_propose() -> Value {
     fields
 }
 
-fn design_proposal_context() -> Value {
-    let revision = object(json!({
+fn part_revision() -> Value {
+    object(json!({
         "part": name(), "parent": nullable(digest()), "artifacts": map(digest()),
         "material": nullable(text()), "quantity": nullable(count()), "units": map(super::field::unit())
-    }));
+    }))
+}
+
+fn proposal_content() -> Value {
+    object(
+        json!({"revision": part_revision(), "output": design_output_name(), "rationale": text()}),
+    )
+}
+
+fn design_proposal_context() -> Value {
     let decision = json!({"oneOf": [
         super::schema(&[("status", json!({"const": "adopted"}), true)]),
         super::schema(&[("status", json!({"const": "declined"}), true), ("reason", text(), false)])
     ]});
     object(json!({
         "record": object(json!({
-            "content": object(json!({"revision": revision, "output": design_output_name(), "rationale": text()})),
+            "content": proposal_content(),
             "proposed_by": name(), "proposed_at_ms": unsigned(),
             "decision": {"type": "array", "prefixItems": [decision, name(), unsigned()], "minItems": 3, "maxItems": 3}
         })),
@@ -319,6 +328,91 @@ fn design_proposal_context() -> Value {
             "predictions": map(measured()), "verification": object(design_proposal_verification()), "findings": strings()
         }))
     }))
+}
+
+fn design_change_event() -> Value {
+    let tagged = |kind, fields: &[(&str, Value, bool)]| {
+        let mut fields = fields.to_vec();
+        fields.push(("type", json!({"const": kind}), true));
+        super::schema(&fields)
+    };
+    let product_revision = object(json!({
+        "product": name(), "parent": nullable(digest()),
+        "lines": rows(json!({"designator": name(), "item": item(), "quantity": quantity(),
+            "route": route(), "note": text(), "placements": rows(json!({
+                "at": vector(3, decimal()), "rotation": vector(3, vector(3, decimal()))
+            }))}))
+    }));
+    let order = |kind, extra: (&str, Value, bool)| {
+        super::schema(&[
+            ("order_event", json!({"const": kind}), true),
+            ("handoff", digest(), true),
+            extra,
+        ])
+    };
+    let mut event = object(json!({
+        "type": enumeration(&["revision_created", "design_proposed", "design_adopted", "design_declined", "order", "product"])
+    }));
+    event["oneOf"] = json!([
+        tagged(
+            "revision_created",
+            &[
+                ("revision", digest(), true),
+                ("content", part_revision(), true)
+            ]
+        ),
+        tagged(
+            "design_proposed",
+            &[
+                ("proposal", digest(), true),
+                ("content", proposal_content(), true)
+            ]
+        ),
+        tagged("design_adopted", &[("proposal", digest(), true)]),
+        tagged(
+            "design_declined",
+            &[("proposal", digest(), true), ("reason", text(), false)]
+        ),
+        tagged(
+            "order",
+            &[(
+                "record",
+                json!({"oneOf": [
+                    order("handoff_requested", ("content", super::handoff_content(), true)),
+                    order("handoff_resolved", ("resolution", text(), true))
+                ]}),
+                true
+            )]
+        ),
+        tagged(
+            "product",
+            &[(
+                "record",
+                super::tagged(
+                    "revision_created",
+                    &[("revision", digest()), ("content", product_revision)]
+                ),
+                true
+            )]
+        )
+    ]);
+    event
+}
+
+pub(super) fn public_design_metadata(tool: &str) -> Option<Value> {
+    Some(match tool {
+        "design.context" => design_context(),
+        "design.preflight" => design_preflight(),
+        "design.propose" => design_propose(),
+        "design.changes" => {
+            json!({"next_seq": unsigned(), "has_more": flag(), "changes": rows(json!({
+                "seq": unsigned(), "at_ms": unsigned(), "tenant": name(), "actor": name(),
+                "kind": enumeration(&["revision", "proposal", "adoption", "decline", "design_request", "design_request_resolved"]),
+                "event": design_change_event()
+            }))})
+        }
+        _ => return None,
+    })
 }
 
 fn assembly_checks() -> Value {
@@ -497,22 +591,8 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
                 "worker": nullable(worker()), "outputs": design_outputs(), "findings": strings()})),
             "by": name(), "at_ms": unsigned(), "rebuilds": rows(json!({"reproduced": flag(), "worker": worker(),
                 "by": name(), "at_ms": unsigned()}))}))}),
-        "design.context" => design_context(),
-        "design.preflight" => design_preflight(),
-        "design.propose" => design_propose(),
         "design.adopt" => json!({}),
         "design.decline" => json!({"proposal": digest(), "part": name()}),
-        "design.changes" => {
-            json!({"next_seq": unsigned(), "has_more": flag(), "changes": rows(json!({
-                "seq": unsigned(), "at_ms": unsigned(), "tenant": name(), "actor": name(),
-                "kind": enumeration(&["revision", "proposal", "adoption", "decline", "design_request", "design_request_resolved"]),
-                "event": object(json!({
-                    "type": enumeration(&["revision_created", "design_proposed", "design_adopted", "design_declined", "order", "product"]),
-                    "revision": digest(), "proposal": digest(), "reason": text(),
-                    "content": {"type": "object"}, "record": {"type": "object"}
-                }))
-            }))})
-        }
         "assembly.check" => {
             json!({"product_revision": digest(), "passed": flag(), "checks": assembly_checks(),
             "mass_g": nullable(number()), "worker": worker(), "interfaces_left_out": strings()})

@@ -1716,8 +1716,17 @@ impl Hub {
                 })
             }
             Command::Product(command) => {
-                // Internal first: docs/19-product-development.md, decision 2.
-                if context.role != Role::Staff {
+                if context.role != Role::Staff
+                    && !matches!(
+                        &command,
+                        ProductCommand::Design(
+                            DesignCommand::Context { .. }
+                                | DesignCommand::Preflight(_)
+                                | DesignCommand::Propose(_)
+                                | DesignCommand::Changes { .. }
+                        )
+                    )
+                {
                     return Err(Error::invalid(
                         "product command",
                         "product development is open to staff only",
@@ -1725,6 +1734,33 @@ impl Hub {
                 }
                 let command = match command {
                     ProductCommand::Design(design) => {
+                        if via_gateway && matches!(design, DesignCommand::Adopt { .. }) {
+                            return Err(Error::invalid(
+                                "design adoption",
+                                "only a named person on the hub can adopt a design proposal with lsh",
+                            ));
+                        }
+                        if (via_gateway || context.role == Role::Customer)
+                            && match &design {
+                                DesignCommand::Preflight(_) | DesignCommand::Propose(_) => true,
+                                DesignCommand::Submit(input) => {
+                                    matches!(
+                                        input.source,
+                                        crate::design::SourceInput::Script { .. }
+                                    )
+                                }
+                                _ => false,
+                            }
+                            && !self
+                                .design
+                                .as_ref()
+                                .is_some_and(|worker| worker.id().sandboxed)
+                        {
+                            return Err(Error::invalid(
+                                "design worker",
+                                "this command requires a configured sandboxed design worker",
+                            ));
+                        }
                         if let DesignCommand::Submit(input) = &design {
                             // Refused before the worker runs: design autonomy D0.
                             state.products.agent_may_submit(

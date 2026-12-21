@@ -1,11 +1,11 @@
-//! Staff-only tools for product development (docs/19-product-development.md).
+//! Product development tools (docs/19-product-development.md and docs/23-design-tab.md).
 //!
 //! Each tool's name is the hub command it runs. Named-person design adoption
 //! returns a refusal over the gateway, and `registry::call` refuses every call by a
 //! staff identity that is a declared approver of its tenant at the time of
 //! the call, so a staff network token cannot act as a named person. A
 //! customer credential is not checked this way: it reaches only the customer
-//! tools, and the hub refuses every product command to the customer role.
+//! tools, including the tenant-local design reads, dry-run and proposal.
 //! See "Step 11's gateway tools" in docs/19-product-development.md.
 
 use std::collections::BTreeMap;
@@ -388,6 +388,10 @@ pub(crate) fn tools() -> Vec<Tool> {
         audience: Audience::Staff,
         schema: schema(fields),
         action: ToolAction::Command(command),
+    };
+    let customer = |name, description, fields: &[(&str, Value, bool)], command| Tool {
+        audience: Audience::Everyone,
+        ..staff(name, description, fields, command)
     };
     use crate::registry::field::{count, digest, name, rev, text};
     let base64 = || json!({"type": "string", "contentEncoding": "base64"});
@@ -886,7 +890,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                 })
             },
         ),
-        staff(
+        customer(
             "design.context",
             "Read a part's design context: current revision, SolidCraft design JSON (when present), body names, measurements, DFM findings, open questions, current quote, simulated FieldCraft results, and outstanding requests.",
             &[
@@ -900,7 +904,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                 })
             },
         ),
-        staff(
+        customer(
             "design.preflight",
             "Dry-run a SolidCraft edit in memory against a base revision: validates base (refusing stale edits), rebuilds via the design worker, inspects geometry, runs DFM, and estimates price without writing a revision to the event log.",
             &[
@@ -924,7 +928,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             ],
             |a, _| preflight(a),
         ),
-        staff(
+        customer(
             "design.propose",
             "Rebuild and check an edit against the current part revision and record a non-current proposal for a named person to review.",
             &[
@@ -963,7 +967,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                 reason: a.maybe_text("reason")?.map(str::to_owned),
             }),
         ),
-        staff(
+        customer(
             "design.changes",
             "Read tenant design changes after a sequence cursor. Start at 0, then send next_seq with the same part filter.",
             &[

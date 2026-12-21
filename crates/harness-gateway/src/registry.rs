@@ -326,6 +326,11 @@ fn customer_wording(text: &str) -> String {
     .replace(" with confirm_requirement", "")
     .replace("run declare_machine_profile", "declare a machine profile")
     .replace("run declare_price_book", "declare a price book")
+    .replace("before saving with design.submit", "before sending a proposal with design.propose")
+    .replace(
+        "Call design.submit with the edited SolidCraft source and base_revisions to record a new revision while preserving CAD feature history.",
+        "Call design.propose with the edited SolidCraft source and current base for a named person to review.",
+    )
     .replace(
         "Run verify to see what was recorded",
         "Ask staff to check what was recorded",
@@ -1320,6 +1325,7 @@ fn registry() -> &'static [Tool] {
             ),
         ];
         tools.extend(crate::product_tools::tools());
+        tools.sort_by_key(|tool| tool.audience == Audience::Staff);
         tools
     })
 }
