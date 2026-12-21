@@ -728,6 +728,13 @@ struct HarnessSmokeTest {
         let secondID = second.metadata["outputs"]?[output]?["revision"]?.string ?? ""
         let revised = try WorkspaceState(json: client.state())
         precondition(revised.revisions[secondID]?.parent == firstID && secondID != firstID)
+        let historical = try refusalInFull("The agent cannot propose against a historical revision") {
+            try client.prepareDesignAgent(.init(part: "design-box", revision: firstID, goal: "Edit the wall", target: nil),
+                                          worker: worker)
+        }
+        precondition(historical.summary.contains("no longer current"))
+        let afterHistorical = try WorkspaceState(json: client.state())
+        precondition(afterHistorical.seq == revised.seq, "Refusing a historical revision must not file a request")
         let resaved = DesignResults(outputs: second.metadata["outputs"], findings: second.findings)
         precondition(resaved.bodies.map(\.revision) == [secondID], "A later save refreshes the panel to the new revision")
         let oldInspection = try client.inspect(firstID)

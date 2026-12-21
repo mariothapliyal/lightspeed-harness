@@ -511,6 +511,11 @@ struct HarnessClient: Sendable {
     func prepareDesignAgent(_ request: DesignAgentPrompt, worker: URL) throws -> DesignAgentSetup {
         let pin: [String: JSON] = ["part": .string(request.part), "revision": .string(request.revision)]
         let context = try designMCP("design.context", pin).metadata
+        guard context["is_current"]?.bool == true else {
+            throw HarnessError.refused(summary: "This saved revision is no longer current.",
+                                       hint: "Open the current harness revision before asking an agent.",
+                                       findings: [])
+        }
         if let parameters = context["design_source"]?["parameters"]?.object, !parameters.isEmpty {
             throw HarnessError.refused(summary: "This revision has saved parameter overrides.",
                                        hint: "Open it and save the editable SolidCraft design before asking an agent.",
