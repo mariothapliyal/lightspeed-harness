@@ -43,7 +43,8 @@ use harness_core::{
 };
 use harness_gateway::http::{
     Credentials, HttpConfig, HttpServer, DEFAULT_MAX_BODY_BYTES,
-    DEFAULT_MAX_CONNECTIONS_PER_ADDRESS, DEFAULT_MAX_WORKERS,
+    DEFAULT_MAX_CONNECTIONS_PER_ADDRESS, DEFAULT_MAX_WORKERS, DEFAULT_TRIAL_RATE_LIMIT_PER_MINUTE,
+    DEFAULT_TRIAL_REGISTRATIONS_PER_ADDRESS_PER_HOUR, DEFAULT_TRIAL_STORAGE_QUOTA_BYTES,
 };
 use harness_gateway::{mcp, Identity};
 use harness_geometry::LocalGeometryWorker;
@@ -298,9 +299,22 @@ enum Action {
         /// minting isolated $0-mandate trial credentials.
         #[arg(long)]
         allow_trial_registration: bool,
-        /// Rate limit for POST /oauth/register across all callers (requests per minute).
+        /// Rate limit for POST /oauth/register across all callers (requests per
+        /// minute): a ceiling behind the per-address limit.
         #[arg(long, default_value_t = 30)]
         trial_registrations_per_minute: u32,
+        /// Trial sign-ups one client address may make in an hour (an IPv6
+        /// client is counted by its /64; behind a --trusted-proxy, the address
+        /// is the last in X-Forwarded-For).
+        #[arg(long, default_value_t = DEFAULT_TRIAL_REGISTRATIONS_PER_ADDRESS_PER_HOUR)]
+        trial_registrations_per_address_per_hour: u32,
+        /// Calls one trial token may make in a minute.
+        #[arg(long, default_value_t = DEFAULT_TRIAL_RATE_LIMIT_PER_MINUTE)]
+        trial_rate_limit_per_minute: u32,
+        /// What one trial tenant may store, in MiB, before calls that write
+        /// are refused; a trial request body may be no larger.
+        #[arg(long, default_value_t = DEFAULT_TRIAL_STORAGE_QUOTA_BYTES / (1024 * 1024))]
+        trial_storage_quota_mib: u64,
         /// Lifetime in hours for self-registered trial tokens.
         #[arg(long, default_value_t = 24)]
         trial_ttl_hours: u64,
@@ -2547,6 +2561,9 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         access_log,
         allow_trial_registration,
         trial_registrations_per_minute,
+        trial_registrations_per_address_per_hour,
+        trial_rate_limit_per_minute,
+        trial_storage_quota_mib,
         trial_ttl_hours,
     } = &cli.action
     {
@@ -2604,6 +2621,11 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             allow_hub_tokens,
             max_connections_per_address: *max_connections_per_address,
             trusted_proxies: trusted_proxies.clone(),
+            trial_registrations_per_address_per_hour: *trial_registrations_per_address_per_hour,
+            trial_rate_limit_per_minute: *trial_rate_limit_per_minute,
+            trial_storage_quota_bytes: trial_storage_quota_mib
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| Error::invalid("trial-storage-quota-mib", "too large"))?,
             ..HttpConfig::default()
         };
         let server = HttpServer::bind_with_config(bind, &hub, credentials, config)?;

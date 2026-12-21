@@ -409,7 +409,9 @@ impl Command {
         )
     }
 
-    fn is_read_only(&self) -> bool {
+    /// Whether the command only reads: it commits no event and stores no
+    /// artifact, so the hub runs it without the tenant lock.
+    pub fn is_read_only(&self) -> bool {
         matches!(
             self,
             Self::SummarizeGeometry { .. }
@@ -922,6 +924,48 @@ impl Hub {
         let slot = self.slot(tenant)?;
         let mut cached = Self::lock(&slot)?;
         Ok(self.loaded(&mut cached, tenant)?.clone())
+    }
+
+    /// What the tenant has stored, in bytes: its committed log and every
+    /// artifact it has recorded.
+    pub fn stored_bytes(&self, tenant: &TenantId) -> Result<u64> {
+        let slot = self.slot(tenant)?;
+        let mut cached = Self::lock(&slot)?;
+        let artifacts = self
+            .loaded(&mut cached, tenant)?
+            .artifacts
+            .values()
+            .fold(0_u64, |sum, info| sum.saturating_add(info.size));
+        let log = cached.as_ref().map_or(0, |entry| entry.committed_len);
+        Ok(artifacts.saturating_add(log))
+    }
+
+    /// Lets go of the tenant's state held in memory, if no command is using
+    /// it now. It is read again from the log when next needed. Returns
+    /// whether it was let go.
+    pub fn release_cached_state(&self, tenant: &TenantId) -> bool {
+        let Ok(mut states) = Self::lock(&self.states) else {
+            return false;
+        };
+        // Only the map holds the slot: no command has it, and none can take
+        // it while the map is locked.
+        if states
+            .get(tenant)
+            .is_some_and(|slot| Arc::strong_count(slot) == 1)
+        {
+            states.remove(tenant);
+            drop(states);
+            if let Ok(mut versions) = Self::lock(&self.job_versions) {
+                versions.retain(|(t, _), _| t != tenant);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Whether the tenant's state is held in memory now.
+    pub fn holds_state(&self, tenant: &TenantId) -> bool {
+        Self::lock(&self.states).is_ok_and(|states| states.contains_key(tenant))
     }
 
     /// Whether `actor` is a declared approver in the tenant's sourcing policy now.
