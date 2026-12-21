@@ -180,7 +180,10 @@ impl TrialTokens {
     }
 
     fn recover(directory: &Path) -> Result<Vec<AuditEntry>> {
-        let mut entries = Self::read_audit(directory)?;
+        Self::recover_audit(directory, Self::read_audit(directory)?)
+    }
+
+    fn recover_audit(directory: &Path, mut entries: Vec<AuditEntry>) -> Result<Vec<AuditEntry>> {
         if entries
             .iter()
             .any(|entry| entry.status == AuditStatus::Pending)
@@ -215,7 +218,7 @@ impl TrialTokens {
 
     fn read_recovered<T: Default>(
         directory: &Path,
-        read: impl Fn(&Path) -> Result<T>,
+        read: impl Fn(&Path, &[Digest]) -> Result<T>,
     ) -> Result<T> {
         let lock = match File::open(directory.join("write.lock")) {
             Ok(lock) => lock,
@@ -224,12 +227,20 @@ impl TrialTokens {
         };
         lock.lock_shared()?;
         if !directory.join(RECOVERY_MARKER).try_exists()? {
-            return read(directory);
+            return read(directory, &[]);
         }
         drop(lock);
         let _lock = Self::lock(directory)?;
-        Self::recover(directory)?;
-        read(directory)
+        let audit = Self::read_audit(directory)?;
+        let pending: Vec<_> = audit
+            .iter()
+            .filter(|entry| entry.status == AuditStatus::Pending)
+            .map(|entry| entry.token_id.clone())
+            .collect();
+        match Self::recover_audit(directory, audit) {
+            Ok(_) => read(directory, &[]),
+            Err(_) => read(directory, &pending),
+        }
     }
 
     pub(super) fn find(
@@ -238,14 +249,21 @@ impl TrialTokens {
         hash: &Digest,
         now_ms: u64,
     ) -> Result<Option<TokenRecord>> {
-        Ok(Self::read_recovered(&self.directory(shop), |directory| {
-            Self::read(directory, hash)
-        })?
-        .filter(|record| &record.tenant != shop && record.is_active(now_ms)))
+        Ok(
+            Self::read_recovered(&self.directory(shop), |directory, pending| {
+                Ok(Self::read(directory, hash)?
+                    .filter(|record| !pending.contains(&record.token_id)))
+            })?
+            .filter(|record| &record.tenant != shop && record.is_active(now_ms)),
+        )
     }
 
     pub(super) fn list(&self, shop: &TenantId, now_ms: u64) -> Result<Vec<TokenRecord>> {
-        let mut records = Self::read_recovered(&self.directory(shop), Self::records)?;
+        let mut records = Self::read_recovered(&self.directory(shop), |directory, pending| {
+            let mut records = Self::records(directory)?;
+            records.retain(|record| !pending.contains(&record.token_id));
+            Ok(records)
+        })?;
         records.retain(|record| record.is_active(now_ms));
         records.sort_by(|a, b| a.token_id.cmp(&b.token_id));
         Ok(records)
@@ -340,7 +358,7 @@ mod tests {
     fn credential_read_holds_the_trial_store_lock() {
         let directory = tempfile::tempdir().unwrap();
         drop(TrialTokens::lock(directory.path()).unwrap());
-        TrialTokens::read_recovered(directory.path(), |path| {
+        TrialTokens::read_recovered(directory.path(), |path, _| {
             let writer = File::options().write(true).open(path.join("write.lock"))?;
             assert!(matches!(
                 writer.try_lock(),
@@ -361,6 +379,65 @@ mod tests {
             actor: ActorId::parse("operator").unwrap(),
             reason: "fixture".to_owned(),
         }
+    }
+
+    fn token_record(entry: &AuditEntry, hash: Digest) -> TokenRecord {
+        TokenRecord {
+            token_id: entry.token_id.clone(),
+            token_hash: hash,
+            tenant: entry.tenant.clone(),
+            actor: ActorId::parse("agent").unwrap(),
+            role: AuthRole::Customer,
+            trial: true,
+            client_name: None,
+            issued_by: entry.actor.clone(),
+            issued_at_ms: 1,
+            expires_at_ms: Some(100),
+            revoked_at_ms: None,
+            revoked_by: None,
+            revoked_reason: None,
+        }
+    }
+
+    #[test]
+    fn failed_revocation_finalization_does_not_hide_untouched_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let shop = TenantId::parse("shop").unwrap();
+        let tokens = TrialTokens::new(root.path());
+        let directory = tokens.directory(&shop);
+        let entry = audit_entry(AuditAction::Revoked, AuditStatus::Pending, 2);
+        let revoked = token_record(&entry, Digest::of(b"revoked trial fixture"));
+        let live = TokenRecord {
+            token_id: Digest::of(b"live trial identity"),
+            tenant: TenantId::parse("trial-live").unwrap(),
+            ..token_record(&entry, Digest::of(b"live trial fixture"))
+        };
+        tokens.insert(&shop, &revoked, 1).unwrap();
+        tokens.insert(&shop, &live, 1).unwrap();
+        let obstruction = directory.join("audit.pending.json");
+        {
+            let _lock = TrialTokens::lock(&directory).unwrap();
+            let mut audit = TrialTokens::read_audit(&directory).unwrap();
+            TrialTokens::begin_change(&directory, &mut audit, entry).unwrap();
+            fs::create_dir(&obstruction).unwrap();
+        }
+        assert!(tokens.find(&shop, &live.token_hash, 3).unwrap().is_some());
+        assert!(tokens
+            .find(&shop, &revoked.token_hash, 3)
+            .unwrap()
+            .is_none());
+        let listed = tokens.list(&shop, 3).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].token_id, live.token_id);
+        let audit = TrialTokens::read_audit(&directory).unwrap();
+        assert_eq!(audit.last().unwrap().status, AuditStatus::Pending);
+        fs::remove_dir(obstruction).unwrap();
+        assert!(tokens
+            .find(&shop, &revoked.token_hash, 3)
+            .unwrap()
+            .is_none());
+        let audit = TrialTokens::read_audit(&directory).unwrap();
+        assert_eq!(audit.last().unwrap().status, AuditStatus::Committed);
     }
 
     #[test]
@@ -400,21 +477,7 @@ mod tests {
                 let tokens = TrialTokens::new(root.path());
                 let directory = tokens.directory(&shop);
                 let entry = audit_entry(action, AuditStatus::Pending, 2);
-                let record = TokenRecord {
-                    token_id: entry.token_id.clone(),
-                    token_hash: Digest::of(b"trial credential hash fixture"),
-                    tenant: entry.tenant.clone(),
-                    actor: ActorId::parse("agent").unwrap(),
-                    role: AuthRole::Customer,
-                    trial: true,
-                    client_name: None,
-                    issued_by: entry.actor.clone(),
-                    issued_at_ms: 1,
-                    expires_at_ms: Some(100),
-                    revoked_at_ms: None,
-                    revoked_by: None,
-                    revoked_reason: None,
-                };
+                let record = token_record(&entry, Digest::of(b"trial credential hash fixture"));
                 if matches!(action, AuditAction::Revoked) {
                     tokens.insert(&shop, &record, 1).unwrap();
                 }
