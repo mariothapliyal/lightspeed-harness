@@ -33,6 +33,8 @@ pub(super) struct RebuiltEdit {
     pub geometry: Vec<u8>,
 }
 
+type MatchedSubmission<'a> = (&'a Digest, &'a SubmissionRecord);
+
 fn decimal(value: f64) -> Option<Decimal> {
     // `abs` turns -0.0 (which passes `>= 0.0`) into 0, which formats without
     // the sign `Decimal::parse` refuses.
@@ -1113,7 +1115,11 @@ impl Hub {
                 ));
             }
         }
-        let matched_submission = find_submission_for_revision(state, &base, base_rev);
+        let (proposal_output, matched_submission) = if rebuilt.is_some() {
+            proposal_output_mapping(state, &base, base_rev)
+        } else {
+            (None, find_submission_for_revision(state, &base, base_rev))
+        };
         if rebuilt.is_some() {
             if built.len() > MAX_OUTPUTS {
                 return Err(Error::invalid(
@@ -1152,24 +1158,9 @@ impl Hub {
                 name
             }
             None if rebuilt.is_some() => {
-                let mut ancestor = Some(&base);
-                let mut proposal_output = None;
-                while let Some(id) = ancestor {
-                    if let Some(record) = state.design_proposals.get(id) {
-                        proposal_output = Some(&record.content.output);
-                        break;
-                    }
-                    ancestor = state.revisions.get(id).and_then(|rev| {
-                        (rev.artifacts.get("design_source")
-                            == base_rev.artifacts.get("design_source"))
-                        .then_some(rev.parent.as_ref())
-                        .flatten()
-                    });
-                }
-                matched_submission
+                proposal_output.or_else(|| matched_submission
                     .and_then(|(_, rec)| rec.content.outputs.iter()
-                        .find(|(_, out)| out.part == part).map(|(name, _)| name))
-                    .or(proposal_output)
+                        .find(|(_, out)| out.part == part).map(|(name, _)| name)))
                     .or_else(|| built.get_key_value(part.as_str()).map(|(name, _)| name))
                     .filter(|name| built.contains_key(*name))
                     .cloned()
@@ -1408,13 +1399,50 @@ fn extract_solidcraft_body_names(value: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn proposal_output_mapping<'a>(
+    state: &'a TenantState,
+    mut revision: &'a Digest,
+    mut content: &'a RevisionContent,
+) -> (Option<&'a String>, Option<MatchedSubmission<'a>>) {
+    let mut output = None;
+    loop {
+        if let Some(submission) = find_submission_for_revision(state, revision, content) {
+            return (output, Some(submission));
+        }
+        let tree = content.artifacts.get("design_source");
+        loop {
+            let Some(parent_id) = content.parent.as_ref() else {
+                return (output, None);
+            };
+            let Some(parent) = state
+                .revisions
+                .get(parent_id)
+                .filter(|parent| parent.part == content.part)
+            else {
+                return (output, None);
+            };
+            if let Some(proposal) = state.design_proposals.get(revision) {
+                output.get_or_insert(&proposal.content.output);
+                revision = parent_id;
+                content = parent;
+                break;
+            }
+            if tree.is_none() || parent.artifacts.get("design_source") != tree {
+                return (output, None);
+            }
+            revision = parent_id;
+            content = parent;
+        }
+    }
+}
+
 /// Finds the latest design submission that produced `rev_id` or an ancestor
 /// retaining the same `design_source` artifact for the same part.
 fn find_submission_for_revision<'a>(
     state: &'a TenantState,
     rev_id: &'a Digest,
     rev_content: &'a RevisionContent,
-) -> Option<(&'a Digest, &'a SubmissionRecord)> {
+) -> Option<MatchedSubmission<'a>> {
     let mut candidate_revs = Vec::new();
     let tree = rev_content.artifacts.get("design_source");
     let mut current = Some((rev_id, rev_content));

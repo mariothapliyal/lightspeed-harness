@@ -290,12 +290,70 @@ fn proposal_cannot_replace_the_target_with_its_only_surviving_sibling() {
     assert_eq!(seq(&hub), before);
 }
 
-fn proposal_base(hub: &Hub) -> Digest {
+fn declare_approver(hub: &Hub) {
     ok(product(hub, "mario", ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
         content: serde_json::from_value(json!({
             "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"], "fx": {}
         })).unwrap(),
     })));
+}
+
+#[test]
+fn follow_up_proposal_uses_current_sibling_inputs_after_adopting_a_new_source_tree() {
+    let (_root, hub, _) = setup_hub();
+    declare_approver(&hub);
+    let submission = submit_plate_and_pin(&hub);
+    let base = body_revision(&submission, "plate_body");
+    let sibling = body_revision(&submission, "pin_body");
+    let bodies = |width| {
+        json!([
+            {"name":"plate_body","size":[width,60.0,10.0]},
+            {"name":"pin_body","size":[30.0,20.0,10.0]}
+        ])
+    };
+    let proposal = digest(&ok(propose_bodies(&hub, &base, bodies(120.0))), "proposal");
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: proposal.clone(),
+        },
+    ));
+
+    let staff = actor("mario");
+    let state = hub.state(&staff.tenant).unwrap();
+    assert_ne!(
+        state.revisions[&base].artifacts["design_source"],
+        state.revisions[&proposal].artifacts["design_source"]
+    );
+    let sibling_content = state.revisions[&sibling].clone();
+    ok(hub.execute(
+        &staff,
+        Command::CreateRevision {
+            part: sibling_content.part,
+            parent: Some(sibling),
+            artifacts: sibling_content.artifacts,
+            material: sibling_content.material,
+            quantity: Some(8),
+            units: sibling_content.units,
+        },
+    ));
+    let result = ok(propose_bodies(&hub, &proposal, bodies(125.0)));
+    let pin = &result.metadata["outputs"]["pin_body"];
+    assert_eq!(pin["material"], "titanium-unsupported");
+    assert_eq!(pin["quantity"], 8);
+    assert_eq!(pin["passed"], false);
+    assert_eq!(pin["estimates"], json!({}));
+    let wrong_body = propose_bodies(
+        &hub,
+        &proposal,
+        json!([{"name":"pin_body","size":[30.0,20.0,10.0]}]),
+    );
+    refused(&wrong_body, "belongs to a sibling");
+}
+
+fn proposal_base(hub: &Hub) -> Digest {
+    declare_approver(hub);
     let base = ok(submit_solidcraft(
         hub,
         "mario",
