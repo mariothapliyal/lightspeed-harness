@@ -1742,7 +1742,9 @@ impl Hub {
                         }
                         if (via_gateway || context.role == Role::Customer)
                             && match &design {
-                                DesignCommand::Preflight(_) | DesignCommand::Propose(_) => true,
+                                DesignCommand::Preflight(_)
+                                | DesignCommand::Propose(_)
+                                | DesignCommand::Rebuild { .. } => true,
                                 DesignCommand::Submit(input) => {
                                     matches!(
                                         input.source,

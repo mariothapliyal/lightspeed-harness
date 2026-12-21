@@ -1617,3 +1617,26 @@ fn a_customer_cannot_run_a_worker_declared_without_a_sandbox() {
     }
     assert_eq!(hub.state(&tenant("buyer")).unwrap().seq, 0);
 }
+
+#[test]
+fn a_staff_gateway_caller_cannot_rebuild_without_a_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path())
+        .with_design_worker(Box::new(GatewaySolidCraftWorker { sandboxed: false }));
+    let staff = Identity::staff(tenant("buyer"), ActorId::parse("agent").unwrap());
+    let refused = call(
+        &hub,
+        &staff,
+        "design.rebuild",
+        &json!({"submission": harness_core::Digest::of(b"submission")}),
+    )
+    .unwrap();
+    assert!(!refused.ok);
+    assert!(
+        refused
+            .summary
+            .contains("requires a configured sandboxed design worker"),
+        "{refused:#?}"
+    );
+    assert_eq!(hub.state(&tenant("buyer")).unwrap().seq, 0);
+}
