@@ -97,7 +97,6 @@ struct DesignResultsPanel: View {
 private struct DesignAgentPromptBar: View {
     @EnvironmentObject private var store: WorkspaceStore
     @AppStorage(SettingsKey.designAgentCommand) private var command = ""
-    @State private var goal = ""
     @State private var revision = ""
     @State private var includeTarget = true
     let pins: [DesignRequestDraft.Pin]
@@ -120,7 +119,7 @@ private struct DesignAgentPromptBar: View {
                     Text("\(pin.name) · Saved rev \(pin.number) · \(Format.short(pin.id))")
                         .font(Typeface.caption).foregroundStyle(Palette.secondary)
                 }
-                TextField("Describe what should change", text: $goal, axis: .vertical)
+                TextField("Describe what should change", text: $store.designAgentDraft, axis: .vertical)
                     .lineLimit(1...3).textFieldStyle(.plain).fieldStyle()
                     .accessibilityLabel("Design agent goal")
                 Toggle("Attach selection from saved geometry", isOn: $includeTarget)
@@ -158,7 +157,7 @@ private struct DesignAgentPromptBar: View {
         .onChange(of: pins.map(\.id)) { _ in revision = "" }
     }
 
-    private var goalText: String { goal.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var goalText: String { store.designAgentDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
 private struct DesignProposalCard: View {

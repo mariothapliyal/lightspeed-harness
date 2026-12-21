@@ -1,7 +1,9 @@
 import AppKit
 import SwiftUI
 
+#if !HARNESS_SMOKE_TEST
 @main
+#endif
 enum LightspeedHarnessEntry {
     @MainActor static func main() {
         let arguments = CommandLine.arguments.dropFirst()

@@ -4,7 +4,7 @@ import Foundation
 
 @main
 struct HarnessSmokeTest {
-    static func main() throws {
+    @MainActor static func main() throws {
         let tinyVolume = 0.04 * 0.03 * 0.02
         precondition(Inspection.formatMeasurement(tinyVolume) ==
                      0.000024.formatted(.number.precision(.fractionLength(6))),
@@ -23,6 +23,7 @@ struct HarnessSmokeTest {
                      "A typed amount that cannot be held is refused")
 
         solidCraftRecordRules()
+        designAgentDraftRules()
 
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()
@@ -164,6 +165,18 @@ struct HarnessSmokeTest {
         try designProposalFlow(app: app, root: root, fixtures: jobFixtures)
 
         print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox, design request and Design agent MCP smoke tests.")
+    }
+
+    @MainActor static func designAgentDraftRules() {
+        let store = WorkspaceStore()
+        store.route = .design
+        let draft = "Thicken this wall to 2 mm"
+        store.designAgentDraft = draft
+        store.toggleDesignFullScreen()
+        precondition(store.designFullScreen && store.designAgentDraft == draft)
+        store.toggleDesignFullScreen()
+        precondition(!store.designFullScreen && store.designAgentDraft == draft,
+                     "Leaving Design Full Screen must restore the unsent prompt")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
