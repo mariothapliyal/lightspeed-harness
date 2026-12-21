@@ -307,6 +307,7 @@ impl Hub {
         let mut changes = Vec::new();
         if after_seq < state.seq {
             let mut at_event = TenantState::default();
+            let mut parts = RevisionParts::default();
             for event in self.log.read(&context.tenant)? {
                 let seq = event.body.seq;
                 if seq > state.seq {
@@ -317,7 +318,7 @@ impl Hub {
                     continue;
                 }
                 cursor = seq;
-                if let Some(kind) = design_change(&at_event, part, &event.body.kind) {
+                if let Some(kind) = design_change(&at_event, part, &event.body.kind, &mut parts) {
                     changes.push(json!({
                         "seq": seq,
                         "at_ms": event.body.at_ms,
@@ -345,6 +346,7 @@ fn design_change(
     state: &TenantState,
     part: Option<&PartId>,
     event: &EventKind,
+    parts: &mut RevisionParts,
 ) -> Option<&'static str> {
     let matches_part = |p: &PartId| part.is_none_or(|target| target == p);
     match event {
@@ -383,7 +385,9 @@ fn design_change(
         }
         EventKind::Product {
             record: ProductEvent::RevisionCreated { revision, .. },
-        } if revision_adds_inherited_request(state, revision, part) => Some("design_request"),
+        } if revision_adds_inherited_request(state, revision, part, parts) => {
+            Some("design_request")
+        }
         EventKind::Product {
             record:
                 ProductEvent::Verification {
@@ -395,7 +399,7 @@ fn design_change(
                 },
         } => part
             .is_none_or(|part| {
-                assumption_affects_part(state, assumption, Some(revision), None, part)
+                assumption_affects_part(state, assumption, Some(revision), part, parts)
             })
             .then_some("design_request"),
         EventKind::Product {
@@ -410,7 +414,7 @@ fn design_change(
                 }
                 _ => return None,
             };
-            part.is_none_or(|part| assumption_affects_part(state, assumption, None, None, part))
+            part.is_none_or(|part| assumption_affects_part(state, assumption, None, part, parts))
                 .then_some(kind)
         }
         _ => None,
@@ -442,62 +446,98 @@ fn revision_adds_inherited_request(
     state: &TenantState,
     revision: &Digest,
     part: Option<&PartId>,
+    parts: &mut RevisionParts,
 ) -> bool {
-    let open = state.products.assumptions_under(revision);
-    if !open.iter().any(|(_, assumption)| assumption.is_open()) {
+    let mut open = state
+        .products
+        .assumptions_under(revision)
+        .into_iter()
+        .filter(|(_, assumption)| assumption.is_open())
+        .peekable();
+    if open.peek().is_none() {
         return false;
     }
-    product_revision_parts(state, revision)
-        .filter(|found| part.is_none_or(|part| part == *found))
-        .any(|found| {
-            open.iter().any(|(id, assumption)| {
-                assumption.is_open()
-                    && !assumption_affects_part(state, id, None, Some(revision), found)
-            })
-        })
+    if let Some(part) = part {
+        return parts.for_revision(state, revision).contains(part)
+            && open.any(|(id, _)| {
+                !assumption_revisions(state, id, None, Some(revision))
+                    .any(|previous| parts.for_revision(state, previous).contains(part))
+            });
+    }
+    let relevant = parts.for_revision(state, revision).clone();
+    if relevant.is_empty() {
+        return false;
+    }
+    open.any(|(id, _)| {
+        let mut newly_affected = relevant.clone();
+        for previous in assumption_revisions(state, id, None, Some(revision)) {
+            for covered in parts.for_revision(state, previous) {
+                newly_affected.remove(covered);
+            }
+            if newly_affected.is_empty() {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 fn assumption_affects_part(
     state: &TenantState,
     assumption: &Digest,
     linked_revision: Option<&Digest>,
-    before_revision: Option<&Digest>,
     part: &PartId,
+    parts: &mut RevisionParts,
 ) -> bool {
-    let Some(record) = state.products.verification.assumptions.get(assumption) else {
-        return false;
-    };
-    let Some(product) = state.products.products.get(&record.content.product) else {
-        return false;
-    };
-    let mut affected: BTreeSet<_> = match linked_revision {
-        Some(revision) => BTreeSet::from([revision]),
-        None => record.rests.iter().collect(),
-    };
-    for id in &product.revisions {
-        if before_revision == Some(id) {
-            break;
-        }
-        if state
-            .products
-            .revisions
-            .get(id)
-            .and_then(|rev| rev.parent.as_ref())
-            .is_some_and(|parent| affected.contains(parent))
-        {
-            affected.insert(id);
-        }
-        if affected.contains(id) && product_revision_parts(state, id).any(|found| found == part) {
-            return true;
-        }
-    }
-    false
+    assumption_revisions(state, assumption, linked_revision, None)
+        .any(|id| parts.for_revision(state, id).contains(part))
 }
 
-fn product_revision_parts<'a>(
+fn assumption_revisions<'a>(
     state: &'a TenantState,
-    root: &'a Digest,
-) -> impl Iterator<Item = &'a PartId> {
+    assumption: &Digest,
+    linked_revision: Option<&'a Digest>,
+    before_revision: Option<&'a Digest>,
+) -> impl Iterator<Item = &'a Digest> {
+    let record = state.products.verification.assumptions.get(assumption);
+    let mut affected: BTreeSet<_> = match linked_revision {
+        Some(revision) => BTreeSet::from([revision]),
+        None => record
+            .into_iter()
+            .flat_map(|record| &record.rests)
+            .collect(),
+    };
+    record
+        .and_then(|record| state.products.products.get(&record.content.product))
+        .into_iter()
+        .flat_map(|product| &product.revisions)
+        .take_while(move |id| before_revision != Some(*id))
+        .filter(move |id| {
+            if state
+                .products
+                .revisions
+                .get(*id)
+                .and_then(|rev| rev.parent.as_ref())
+                .is_some_and(|parent| affected.contains(parent))
+            {
+                affected.insert(*id);
+            }
+            affected.contains(*id)
+        })
+}
+
+#[derive(Default)]
+struct RevisionParts(BTreeMap<Digest, BTreeSet<PartId>>);
+
+impl RevisionParts {
+    fn for_revision(&mut self, state: &TenantState, revision: &Digest) -> &BTreeSet<PartId> {
+        self.0
+            .entry(revision.clone())
+            .or_insert_with(|| product_revision_parts(state, revision))
+    }
+}
+
+fn product_revision_parts(state: &TenantState, root: &Digest) -> BTreeSet<PartId> {
     let mut pending = Vec::new();
     if let Some(revision) = state.products.revisions.get(root) {
         pending.extend(revision.lines.iter().map(|line| &line.item));
@@ -508,7 +548,7 @@ fn product_revision_parts<'a>(
         match item {
             Item::PartRevision(id) => {
                 if let Some(revision) = state.revisions.get(id) {
-                    parts.insert(&revision.part);
+                    parts.insert(revision.part.clone());
                 }
             }
             Item::ProductRevision(id) if visited.insert(id) => {
@@ -519,7 +559,7 @@ fn product_revision_parts<'a>(
             _ => {}
         }
     }
-    parts.into_iter()
+    parts
 }
 
 #[cfg(test)]
@@ -587,13 +627,17 @@ mod tests {
                 },
             },
         };
+        let mut parts = RevisionParts::default();
         assert_eq!(
-            design_change(&state, Some(&part), &link(&including)),
+            design_change(&state, Some(&part), &link(&including), &mut parts),
             Some("design_request")
         );
-        assert_eq!(design_change(&state, Some(&part), &link(&excluding)), None);
         assert_eq!(
-            design_change(&state, None, &link(&excluding)),
+            design_change(&state, Some(&part), &link(&excluding), &mut parts),
+            None
+        );
+        assert_eq!(
+            design_change(&state, None, &link(&excluding), &mut parts),
             Some("design_request")
         );
     }
