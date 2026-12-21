@@ -333,6 +333,7 @@ pub fn box_fixture(hub: &Hub) -> BoxFixture {
             },
             parameters: BTreeMap::new(),
             outputs: BTreeMap::from([("plate".to_owned(), PartId::parse("plate").unwrap())]),
+            base_revisions: BTreeMap::from([("plate".to_owned(), None)]),
             materials: BTreeMap::from([("plate".to_owned(), "6061-T6".to_owned())]),
             predictions: BTreeMap::new(),
             claimed: BTreeMap::new(),

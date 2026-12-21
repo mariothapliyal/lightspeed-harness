@@ -147,6 +147,10 @@ fn script(entry: &str, outputs: &[(&str, &str)]) -> SubmitInput {
             .iter()
             .map(|(name, part)| ((*name).to_owned(), PartId::parse(part).unwrap()))
             .collect(),
+        base_revisions: outputs
+            .iter()
+            .map(|(name, _)| ((*name).to_owned(), None))
+            .collect(),
         materials: BTreeMap::new(),
         predictions: BTreeMap::new(),
         claimed: BTreeMap::new(),
@@ -225,10 +229,14 @@ fn the_same_source_and_versions_give_the_same_digests_and_only_the_rebuild_count
     );
 
     // The same source and worker again: the same files, so the same submission. Nothing new is recorded.
-    refused(
-        &submit(&hub, script("plate\nspacer\n", &two)),
-        "identical submission",
-    );
+    let mut same = script("plate\nspacer\n", &two);
+    same.base_revisions = record
+        .content
+        .outputs
+        .iter()
+        .map(|(name, output)| (name.clone(), Some(output.revision.clone())))
+        .collect();
+    refused(&submit(&hub, same.clone()), "identical submission");
     let rebuilt = ok(design(
         &hub,
         &actor("agent-1"),
@@ -240,7 +248,7 @@ fn the_same_source_and_versions_give_the_same_digests_and_only_the_rebuild_count
     assert_eq!(rebuilt.metadata["same_worker_version"], true);
 
     // A changed parameter is a new candidate: new files, and a new revision that names the old one.
-    let mut changed = script("plate\nspacer\n", &two);
+    let mut changed = same;
     changed
         .parameters
         .insert("blind".to_owned(), parameter("1"));
@@ -263,27 +271,37 @@ fn the_same_source_and_versions_give_the_same_digests_and_only_the_rebuild_count
         &[("plate", "plate"), ("bracket", "bracket")],
     );
     honest
+        .base_revisions
+        .insert("plate".into(), Some(newer.revision.clone()));
+    honest
         .claimed
         .insert("bracket".to_owned(), Digest::of(PLATE));
-    let mut forged = script(
-        "plate\nbracket\n",
-        &[("plate", "plate"), ("bracket", "bracket")],
-    );
+    let mut forged = honest.clone();
     forged.claimed.insert(
         "bracket".to_owned(),
         Digest::of(b"a nicer file the agent made itself"),
     );
     refused(&submit(&hub, forged), "differs from the rebuild");
     // What is declared must be exactly what is produced.
-    refused(&submit(&hub, script("plate\n", &two)), "missing: [spacer]");
-    refused(
-        &submit(&hub, script("plate\nspacer\nextra\n", &two)),
-        "not declared: [extra]",
-    );
-    refused(
-        &submit(&hub, script("raise\n", &[("raise", "plate")])),
-        "raised an error",
-    );
+    let bases = &state.products.designs.submissions[&digest(&second, "submission")]
+        .content
+        .outputs;
+    for (source, message) in [
+        ("plate\n", "missing: [spacer]"),
+        ("plate\nspacer\nextra\n", "not declared: [extra]"),
+    ] {
+        let mut input = script(source, &two);
+        input.base_revisions = bases
+            .iter()
+            .map(|(name, output)| (name.clone(), Some(output.revision.clone())))
+            .collect();
+        refused(&submit(&hub, input), message);
+    }
+    let mut raises = script("raise\n", &[("raise", "plate")]);
+    raises
+        .base_revisions
+        .insert("raise".into(), Some(newer.revision.clone()));
+    refused(&submit(&hub, raises), "raised an error");
     assert_eq!(hub.state(&actor("mario").tenant).unwrap(), before);
     ok(submit(&hub, honest));
 
@@ -297,6 +315,182 @@ fn the_same_source_and_versions_give_the_same_digests_and_only_the_rebuild_count
         &submit(&reopened, script("plate\n", &[("plate", "other")])),
         "no design worker",
     );
+}
+
+#[test]
+fn parameter_only_saves_advance_the_base_even_when_step_bytes_do_not_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn::new(false)));
+    let mut edited = script("plate\n", &[("plate", "plate")]);
+    let first = ok(submit(&hub, edited.clone()));
+    let first_output = &first.metadata["outputs"]["plate"];
+    let base = Digest::parse(first_output["revision"].as_str().unwrap()).unwrap();
+    edited
+        .base_revisions
+        .insert("plate".into(), Some(base.clone()));
+    let mut stale = edited.clone();
+    stale.parameters.insert("another".into(), parameter("1"));
+    edited.parameters.insert("unused".into(), parameter("1"));
+    let second = ok(submit(&hub, edited.clone()));
+    let current = &second.metadata["outputs"]["plate"];
+    assert_eq!(current["geometry"], first_output["geometry"]);
+    assert_ne!(current["revision"], first_output["revision"]);
+    let tenant = actor("mario").tenant;
+    let before = hub.state(&tenant).unwrap();
+    let refusal = submit(&hub, stale);
+    refused(&refusal, "stale base revision");
+    assert_eq!(refusal.metadata["current_revision"], current["revision"]);
+    assert_eq!(hub.state(&tenant).unwrap(), before);
+
+    edited.base_revisions.insert(
+        "plate".into(),
+        Some(Digest::parse(current["revision"].as_str().unwrap()).unwrap()),
+    );
+    edited.parameters.clear();
+    let cleared = ok(submit(&hub, edited));
+    assert_eq!(
+        cleared.metadata["outputs"]["plate"]["geometry"],
+        current["geometry"]
+    );
+    assert_ne!(
+        cleared.metadata["outputs"]["plate"]["revision"],
+        current["revision"]
+    );
+}
+
+#[test]
+fn an_unchanged_save_keeps_the_cross_checked_revision_but_a_recipe_edit_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn::new(false)));
+    let who = actor("mario");
+    let mut input = script("plate\ncover\n", &[("plate", "plate"), ("cover", "cover")]);
+    let original = ok(submit(&hub, input.clone()));
+    let mesh = ok(hub.execute(
+        &who,
+        Command::AddArtifact {
+            bytes: include_bytes!("fixtures/plate_with_hole.stl").to_vec(),
+            media_type: "model/stl".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let state = hub.state(&who.tenant).unwrap();
+    for name in ["plate", "cover"] {
+        let id = Digest::parse(
+            original.metadata["outputs"][name]["revision"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut artifacts = state.revisions[&id].artifacts.clone();
+        artifacts.insert("mesh".into(), mesh.clone());
+        let checked = digest(
+            &ok(hub.execute(
+                &who,
+                Command::CreateRevision {
+                    part: PartId::parse(name).unwrap(),
+                    parent: Some(id),
+                    artifacts,
+                    material: None,
+                    quantity: None,
+                    units: BTreeMap::from([("mesh".into(), LengthUnit::Millimetre)]),
+                },
+            )),
+            "revision",
+        );
+        ok(hub.execute(
+            &who,
+            Command::InspectGeometry {
+                revision: checked.clone(),
+                role: "geometry".into(),
+                cross_check: Some("mesh".into()),
+            },
+        ));
+        input.base_revisions.insert(name.into(), Some(checked));
+    }
+    let before = hub.state(&who.tenant).unwrap();
+    let saved = ok(submit(&hub, input.clone()));
+    let after = hub.state(&who.tenant).unwrap();
+    assert_eq!(after.revisions, before.revisions);
+    assert_eq!(after.evidence, before.evidence);
+    for (name, base) in &input.base_revisions {
+        assert_eq!(saved.metadata["outputs"][name]["revision"], json!(base));
+    }
+
+    let bases = input.base_revisions.clone();
+    input.parameters.insert("unused".into(), parameter("1"));
+    let edited = ok(submit(&hub, input));
+    let after = hub.state(&who.tenant).unwrap();
+    for (name, base) in &bases {
+        let output = &edited.metadata["outputs"][name];
+        let id = Digest::parse(output["revision"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            output["geometry"],
+            saved.metadata["outputs"][name]["geometry"]
+        );
+        assert_eq!(&after.revisions[&id].parent, base);
+        assert!(!after.revisions[&id].artifacts.contains_key("mesh"));
+    }
+    assert_eq!(after.evidence, before.evidence);
+}
+
+#[test]
+fn two_saves_from_the_same_base_cannot_both_win() {
+    let dir = tempfile::tempdir().unwrap();
+    let person = hub(dir.path(), Some(StandIn::new(false)));
+    let agent = hub(dir.path(), Some(StandIn::new(false)));
+    let outputs = [("plate", "plate")];
+    let first = ok(submit(&person, script("plate\n", &outputs)));
+    let base = Digest::parse(
+        first.metadata["outputs"]["plate"]["revision"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let tenant = actor("mario").tenant;
+    let before = person.state(&tenant).unwrap();
+    assert_eq!(agent.state(&tenant).unwrap(), before);
+    let ready = std::sync::Barrier::new(2);
+    let save = |hub: &Hub, who, source| {
+        let mut input = script(source, &outputs);
+        input
+            .base_revisions
+            .insert("plate".into(), Some(base.clone()));
+        ready.wait();
+        design(hub, &actor(who), DesignCommand::Submit(Box::new(input)))
+    };
+    let (human, agent) = std::thread::scope(|threads| {
+        let human = threads.spawn(|| save(&person, "mario", "plate\n\n"));
+        let agent = threads.spawn(|| save(&agent, "agent-1", "plate\n\n\n"));
+        (human.join().unwrap(), agent.join().unwrap())
+    });
+    assert_ne!(human.ok, agent.ok, "{human:#?}\n{agent:#?}");
+    let (winner, loser) = if human.ok {
+        (human, agent)
+    } else {
+        (agent, human)
+    };
+    let current = &winner.metadata["outputs"]["plate"]["revision"];
+    assert_eq!(&loser.metadata["current_revision"], current);
+    refused(
+        &loser,
+        &format!("current revision is {}", current.as_str().unwrap()),
+    );
+    assert!(loser
+        .recovery_hint
+        .unwrap()
+        .contains("reconcile your edits"));
+
+    let state = person.verify(&tenant).unwrap();
+    let current = Digest::parse(current.as_str().unwrap()).unwrap();
+    assert_eq!(state.revisions[&current].parent, Some(base.clone()));
+    assert_eq!(
+        state.parts[&PartId::parse("plate").unwrap()].revisions,
+        vec![base, current]
+    );
+    assert_eq!(state.products.designs.submissions.len(), 2);
+    assert_eq!(state.artifacts.len(), before.artifacts.len() + 2);
 }
 
 #[test]
@@ -318,6 +512,17 @@ fn a_prediction_that_misses_is_a_finding_and_a_worker_that_drifts_is_caught() {
 
     // The agent expected a solid plate. The hole is there whether it expected it or not.
     let mut wrong = script("plate\n\n", &[("plate", "plate")]);
+    wrong.base_revisions.insert(
+        "plate".into(),
+        Some(
+            Digest::parse(
+                held.metadata["outputs"]["plate"]["revision"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap(),
+        ),
+    );
     wrong.predictions.insert(
         "plate".to_owned(),
         Prediction {
@@ -366,6 +571,7 @@ fn a_prediction_that_misses_is_a_finding_and_a_worker_that_drifts_is_caught() {
         },
         parameters,
         outputs: BTreeMap::from([("spacer".to_owned(), PartId::parse("spacer").unwrap())]),
+        base_revisions: BTreeMap::from([("spacer".to_owned(), None)]),
         materials: BTreeMap::new(),
         predictions: BTreeMap::new(),
         claimed: BTreeMap::new(),
@@ -398,6 +604,13 @@ fn a_prediction_that_misses_is_a_finding_and_a_worker_that_drifts_is_caught() {
     // Bad input never reaches the worker.
     let with = |change: &dyn Fn(&mut SubmitInput)| {
         let mut input = script("plate\n", &[("plate", "plate")]);
+        input.base_revisions.insert(
+            "plate".into(),
+            state.parts[&PartId::parse("plate").unwrap()]
+                .revisions
+                .last()
+                .cloned(),
+        );
         change(&mut input);
         submit(&hub, input)
     };

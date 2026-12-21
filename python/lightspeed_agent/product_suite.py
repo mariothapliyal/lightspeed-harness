@@ -247,6 +247,7 @@ class Tools:
         spec = self._file("spec.json", {
             "entry": "design.json",
             "outputs": {name: f"{self.product}-{name.lower()}" for name in outputs},
+            "base_revisions": dict.fromkeys(outputs),
         })
         result = self._ask(["--design-worker", self._workers["design"], "design", "submit", spec, "--source", str(source)])
         _note_worker(self._seen, "design_worker", result)

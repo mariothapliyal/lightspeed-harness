@@ -503,7 +503,8 @@ struct HarnessClient: Sendable {
         return bytes
     }
 
-    func submitDesign(_ text: String, outputs: [String: String], materials: [String: String],
+    func submitDesign(_ text: String, outputs: [String: String], baseRevisions: [String: String],
+                      materials: [String: String],
                       parameters: [String: JSON] = [:], worker: URL) throws -> Reply {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -516,6 +517,8 @@ struct HarnessClient: Sendable {
         let spec = directory.appendingPathComponent("submission.json")
         try JSONEncoder().encode([
             "entry": JSON.string(entry), "outputs": .object(outputs.mapValues(JSON.string)),
+            "base_revisions": .object(outputs.mapValues { _ in JSON.null }
+                .merging(baseRevisions.mapValues(JSON.string)) { _, base in base }),
             "materials": .object(materials.mapValues(JSON.string)), "parameters": .object(parameters)
         ]).write(to: spec)
         let declaration = directory.appendingPathComponent("worker.json")

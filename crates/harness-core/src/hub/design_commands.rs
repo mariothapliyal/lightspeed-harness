@@ -97,6 +97,7 @@ impl Hub {
             source,
             parameters,
             outputs: declared,
+            base_revisions,
             materials,
             predictions,
             claimed,
@@ -116,6 +117,44 @@ impl Hub {
                 "design submission",
                 "two outputs name the same part; one output is one part",
             ));
+        }
+        for name in base_revisions.keys() {
+            if !declared.contains_key(name) {
+                return Err(Error::invalid(
+                    "design submission",
+                    format!("base_revisions names undeclared output {name}"),
+                ));
+            }
+        }
+        for (name, part) in &declared {
+            let expected = base_revisions.get(name).ok_or_else(|| {
+                Error::invalid(
+                    "design submission",
+                    format!("base_revisions must give a revision for output {name}, or null if its part has no revisions"),
+                )
+            })?;
+            let current = state
+                .parts
+                .get(part)
+                .and_then(|record| record.revisions.last());
+            if expected.as_ref() != current {
+                let label = |revision: Option<&Digest>| {
+                    revision.map_or_else(|| "none".to_owned(), ToString::to_string)
+                };
+                return Ok(Plan::new(
+                    ToolResult::refusal(
+                        format!(
+                            "Refused: stale base revision for output {name} (part {part}): expected {}, current revision is {}.",
+                            label(expected.as_ref()),
+                            label(current),
+                        ),
+                        "Open the current revision and reconcile your edits before saving again. Nothing was changed.",
+                    )
+                    .meta("output", name.as_str())
+                    .meta("part", part.as_str())
+                    .meta("current_revision", json!(current)),
+                ));
+            }
         }
         check_parameters(&parameters)?;
         for name in predictions
@@ -229,6 +268,16 @@ impl Hub {
             }
         }
 
+        let mut recipe_matches = BTreeMap::new();
+        for record in state.products.designs.submissions.values() {
+            let matches = record.content.parameters == parameters;
+            for output in record.content.outputs.values() {
+                recipe_matches
+                    .entry(&output.revision)
+                    .and_modify(|same| *same &= matches)
+                    .or_insert(matches);
+            }
+        }
         let mut findings = Vec::new();
         let mut outputs = BTreeMap::new();
         for (name, bytes) in built {
@@ -316,10 +365,36 @@ impl Hub {
                 .get(&part)
                 .and_then(|record| record.revisions.last());
             let unchanged = latest
-                .and_then(|revision| state.revisions.get(revision))
-                .is_some_and(|content| {
-                    content.artifacts == artifacts
-                        && content.material.as_ref() == materials.get(&name)
+                .and_then(|id| state.revisions.get(id).map(|content| (id, content)))
+                .is_some_and(|(id, content)| {
+                    if content.material.as_ref() != materials.get(&name) {
+                        return false;
+                    }
+                    if tree.is_none() {
+                        return content.artifacts == artifacts;
+                    }
+                    let retains_design = |candidate: &RevisionContent| {
+                        candidate.part == part
+                            && candidate
+                                .artifacts
+                                .iter()
+                                .filter(|(role, _)| *role != "mesh")
+                                .eq(artifacts.iter())
+                    };
+                    let mut ancestor = (id, content);
+                    while retains_design(ancestor.1) {
+                        if let Some(matches) = recipe_matches.get(ancestor.0) {
+                            return *matches;
+                        }
+                        let Some(parent) = ancestor.1.parent.as_ref() else {
+                            break;
+                        };
+                        let Some(revision) = state.revisions.get(parent) else {
+                            break;
+                        };
+                        ancestor = (parent, revision);
+                    }
+                    false
                 });
             let revision = match (latest, unchanged) {
                 (Some(latest), true) => latest.clone(),
@@ -512,7 +587,8 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::decimal;
+    use super::*;
+    use crate::ids::PartId;
 
     #[test]
     fn a_negative_zero_measurement_is_zero() {
@@ -525,5 +601,34 @@ mod tests {
             Some("1.5".to_owned())
         );
         assert_eq!(decimal(-1.0), None);
+    }
+
+    #[test]
+    fn every_output_requires_an_explicit_base_before_the_worker_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let hub = Hub::open(root.path());
+        let state = TenantState::default();
+        let mut input = SubmitInput {
+            source: SourceInput::Script {
+                files: BTreeMap::from([("design.json".into(), crate::design::FileBytes(vec![]))]),
+                entry: "design.json".into(),
+            },
+            parameters: BTreeMap::new(),
+            outputs: BTreeMap::from([("plate".into(), PartId::parse("plate").unwrap())]),
+            base_revisions: BTreeMap::new(),
+            materials: BTreeMap::new(),
+            predictions: BTreeMap::new(),
+            claimed: BTreeMap::new(),
+        };
+        let error = hub.plan_design_submit(&state, input.clone()).err().unwrap();
+        assert!(error
+            .to_string()
+            .contains("give a revision for output plate"));
+        input.base_revisions.insert("typo".into(), None);
+        let error = hub.plan_design_submit(&state, input.clone()).err().unwrap();
+        assert!(error.to_string().contains("undeclared output typo"));
+        input.base_revisions = BTreeMap::from([("plate".into(), None)]);
+        let error = hub.plan_design_submit(&state, input).err().unwrap();
+        assert!(error.to_string().contains("no design worker"));
     }
 }

@@ -335,7 +335,8 @@ struct HarnessSmokeTest {
             "wall": .object(["value": .string("20"), "unit": .string("mm"), "min": .string("5"), "max": .string("30")]),
             "d1": .object(["value": .string("40"), "unit": .string("mm")])
         ]
-        let first = try client.submitDesign(text, outputs: outputs, materials: [:], parameters: parameters, worker: worker)
+        let first = try client.submitDesign(text, outputs: outputs, baseRevisions: [:],
+                                            materials: [:], parameters: parameters, worker: worker)
         precondition(volume(first) == 16_000, "The hub applies both the parameter and the feature dimension overrides")
         precondition(DesignOutput.summary(first.metadata["outputs"]) == "Recorded outputs: Body1_2.")
         let firstID = first.metadata["outputs"]?[output]?["revision"]?.string ?? ""
@@ -357,7 +358,8 @@ struct HarnessSmokeTest {
             {"commands":[{"command":"parameters.change","params":{"name":"base","new_name":"stock"}},
             {"command":"parameters.change","params":{"name":"stock","expression":"12 mm"}}]}
             """, startingAt: opened)
-        let second = try client.submitDesign(renamed, outputs: recipe.outputs, materials: [:], worker: worker)
+        let second = try client.submitDesign(renamed, outputs: recipe.outputs, baseRevisions: recipe.baseRevisions,
+                                             materials: [:], worker: worker)
         precondition(volume(second) == 19_200, "Both overrides survive a dependency rename without a submission override")
         let secondID = second.metadata["outputs"]?[output]?["revision"]?.string ?? ""
         let revised = try WorkspaceState(json: client.state())
@@ -373,11 +375,19 @@ struct HarnessSmokeTest {
         let edited = try runDesign("""
             {"commands":[{"command":"parameters.change","params":{"name":"wall","expression":"15 mm"}}]}
             """, startingAt: renamed)
-        let third = try client.submitDesign(edited, outputs: recipe.outputs, materials: [:], worker: worker)
+        let stale = try refusalInFull("The originally opened revision is now stale") {
+            try client.submitDesign(edited, outputs: recipe.outputs, baseRevisions: recipe.baseRevisions,
+                                    materials: [:], worker: worker)
+        }
+        precondition(stale.summary.contains("stale base revision") && stale.summary.contains(secondID))
+        let third = try client.submitDesign(edited, outputs: recipe.outputs, baseRevisions: [output: secondID],
+                                            materials: [:], worker: worker)
         precondition(volume(third) == 14_400, "A new wall expression must supersede the recorded override")
         let beforeRefusal = try WorkspaceState(json: client.state())
         let refused = try refusal("A missing body must be refused") {
-            try client.submitDesign(text, outputs: ["Missing": "design-box"], materials: [:], worker: worker)
+            try client.submitDesign(text, outputs: ["Missing": "design-box"],
+                                    baseRevisions: ["Missing": third.metadata["outputs"]?[output]?["revision"]?.string ?? ""],
+                                    materials: [:], worker: worker)
         }
         let afterRefusal = try WorkspaceState(json: client.state())
         precondition(refused.contains("Missing") && afterRefusal.seq == beforeRefusal.seq)
@@ -410,10 +420,12 @@ struct HarnessSmokeTest {
             let reopened = try client.designSource(source, worker: worker)
             precondition(reopened == edited, "Derived revisions preserve the original editable design")
             if id == meshID {
-                let saved = try client.submitDesign(reopened, outputs: source.outputs, materials: source.materials, worker: worker)
+                let saved = try client.submitDesign(reopened, outputs: source.outputs, baseRevisions: source.baseRevisions,
+                                                    materials: source.materials, worker: worker)
                 let savedID = saved.metadata["outputs"]?[output]?["revision"]?.string ?? ""
                 let resaved = try WorkspaceState(json: client.state()).revisions[savedID]
-                precondition(resaved?.part == original.part && resaved?.parent == meshID && resaved?.material == "6061-T6")
+                precondition(savedID == meshID && resaved?.part == original.part && resaved?.material == "6061-T6",
+                             "An unchanged save must keep the cross-checked revision")
             }
         }
 
@@ -423,28 +435,42 @@ struct HarnessSmokeTest {
             {"command":"solid.box","params":{"length":20,"width":10,"height":10,"body_name":"Spacer"}}]}
             """)
         let multiOutputs = ["Base": "multi-base", "Cover": "multi-cover", "Spacer": "multi-spacer"]
-        let multi = try client.submitDesign(multiBody, outputs: multiOutputs,
+        let multi = try client.submitDesign(multiBody, outputs: multiOutputs, baseRevisions: [:],
                                             materials: ["Cover": "6061-T6", "Spacer": "6061-T6"], worker: worker)
         let multiState = try WorkspaceState(json: client.state())
-        func reviseMaterial(_ body: String, to material: String?) throws -> String {
+        func crossCheckRevision(_ body: String, material: String?) throws -> String {
             guard let id = multi.metadata["outputs"]?[body]?["revision"]?.string,
                   let revision = multiState.revisions[id] else {
                 throw HarnessError.message("No revision for \(body).")
             }
-            return try client.createRevision(part: revision.part, artifacts: revision.artifacts,
-                                             parent: id, material: material)
+            var artifacts = revision.artifacts
+            artifacts["mesh"] = meshArtifacts["mesh"]
+            let checked = try client.createRevision(part: revision.part, artifacts: artifacts,
+                                                    parent: id, material: material, units: ["mesh": "mm"])
+            _ = try client.inspect(checked, crossCheck: "mesh")
+            return checked
         }
-        let baseID = try reviseMaterial("Base", to: "6061-T6")
-        _ = try reviseMaterial("Cover", to: "7075-T6")
-        _ = try reviseMaterial("Spacer", to: nil)
-        let multiRevisions = try WorkspaceState(json: client.state()).designRevisions(events: LedgerEvent.read(from: log))
+        let baseID = try crossCheckRevision("Base", material: "6061-T6")
+        let coverID = try crossCheckRevision("Cover", material: "7075-T6")
+        let spacerID = try crossCheckRevision("Spacer", material: nil)
+        let checkedState = try WorkspaceState(json: client.state())
+        let multiRevisions = try checkedState.designRevisions(events: LedgerEvent.read(from: log))
         guard let base = multiRevisions.first(where: { $0.id == baseID }), case .design(let multiSource) = base.input else {
             throw HarnessError.message("A derived multi-body revision did not open its retained source.")
         }
         precondition(multiSource.materials == ["Base": "6061-T6", "Cover": "7075-T6"],
                      "Opening a derived revision must keep sibling materials, even when they were cleared")
+        precondition(multiSource.baseRevisions == ["Base": baseID, "Cover": coverID, "Spacer": spacerID],
+                     "Opening a cross-checked design must use the derived sibling bases")
+        for body in multiSource.results.bodies {
+            precondition(body.revision == multiSource.baseRevisions[body.name],
+                         "Results must link to the revision opened for each body")
+            precondition(checkedState.latestEvidence("geometry.inspect", for: body.revision) != nil,
+                         "Results must be able to find each body's recorded inspection")
+        }
         let reopenedMulti = try client.designSource(multiSource, worker: worker)
         let savedMulti = try client.submitDesign(reopenedMulti, outputs: multiSource.outputs,
+                                                 baseRevisions: multiSource.baseRevisions,
                                                  materials: multiSource.materials, worker: worker)
         let savedMultiState = try WorkspaceState(json: client.state())
         let savedMaterials = multiOutputs.keys.reduce(into: [String: String]()) { materials, name in

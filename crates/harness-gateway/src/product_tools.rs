@@ -198,6 +198,7 @@ fn submit(a: &Args<'_>) -> ArgsResult<Command> {
         source,
         parameters: maybe(a, "parameters")?.unwrap_or_default(),
         outputs,
+        base_revisions: parse(a, "base_revisions")?,
         materials: maybe(a, "materials")?.unwrap_or_default(),
         predictions: maybe(a, "predictions")?.unwrap_or_default(),
         claimed,
@@ -744,6 +745,11 @@ pub(crate) fn tools() -> Vec<Tool> {
             "Submit a design for the hub to rebuild and check: script_files with entry, or exact_outputs, as base64.",
             &[
                 ("outputs", json!({"type": "object", "additionalProperties": name()}), true),
+                ("base_revisions", json!({
+                    "type": "object",
+                    "description": "Expected current part revision for every output name; null only when the part has no revisions.",
+                    "additionalProperties": {"anyOf": [digest(), {"type": "null"}]}
+                }), true),
                 ("script_files", files_schema(), false),
                 ("entry", text(), false),
                 ("exact_outputs", files_schema(), false),

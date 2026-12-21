@@ -311,6 +311,7 @@ class RealEngine(unittest.TestCase):
             spec.write_text(json.dumps({
                 "entry": "plate.sc", "parameters": {"wall": {"value": "1", "unit": "in"}},
                 "outputs": {"plate": "plate", "lid": "lid"},
+                "base_revisions": {"plate": None, "lid": None},
                 "predictions": {"plate": {"volume_mm3": "152400", "bbox_mm": ["100", "60", "25.4"]},
                                 "lid": {"volume_mm3": "10160", "bbox_mm": ["20", "20", "25.4"]}}}))
             lsh = [lsh_path(), f"--root={root / 'data'}", "--tenant=acme", "--actor=agent-1"]

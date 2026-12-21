@@ -191,6 +191,7 @@ struct RevisionRecord: Identifiable, Sendable, Equatable {
 struct DesignSourceRecord: Sendable, Equatable {
     let tree: String
     let outputs: [String: String]
+    let baseRevisions: [String: String]
     let materials: [String: String]
     let parameters: [String: JSON]
     let results: DesignResults
@@ -274,11 +275,10 @@ struct DesignResults: Sendable, Equatable {
         }
     }
 
-    func replacingRevision(_ original: String, with revision: String) -> DesignResults {
+    func usingRevisions(_ revisions: [String: String]) -> DesignResults {
         DesignResults(bodies: bodies.map { body in
-            body.revision == original
-                ? Body(name: body.name, revision: revision, volume: body.volume, envelope: body.envelope)
-                : body
+            Body(name: body.name, revision: revisions[body.name] ?? body.revision,
+                 volume: body.volume, envelope: body.envelope)
         }, findings: findings)
     }
 
@@ -534,7 +534,7 @@ struct WorkspaceState: Sendable, Equatable {
             let materials = revisions.compactMapValues { json["revisions"]?[$0]?["material"]?.string }
             let parameters = content["parameters"]?.object ?? [:]
             let results = DesignResults(submission: content)
-            let source = DesignSourceRecord(tree: tree, outputs: parts, materials: materials,
+            let source = DesignSourceRecord(tree: tree, outputs: parts, baseRevisions: revisions, materials: materials,
                                             parameters: parameters, results: results)
             for id in revisions.values { sources[id] = source }
         }
@@ -643,21 +643,40 @@ struct WorkspaceState: Sendable, Equatable {
               parent.artifacts["geometry"] == geometry {
             if let source = designSources[parentID] {
                 var materials = source.materials
+                var baseRevisions = source.baseRevisions
                 for body in source.results.bodies {
                     if body.revision == parentID {
                         materials[body.name] = revision.material
+                        baseRevisions[body.name] = revision.id
                     } else if let partID = source.outputs[body.name], let sibling = part(partID),
                               let latest = latestRevision(of: sibling) {
                         materials[body.name] = latest.material
+                        if retainsDesign(from: body.revision, through: latest) {
+                            baseRevisions[body.name] = latest.id
+                        }
                     }
                 }
-                return DesignSourceRecord(tree: source.tree, outputs: source.outputs, materials: materials,
+                return DesignSourceRecord(tree: source.tree, outputs: source.outputs,
+                                          baseRevisions: baseRevisions, materials: materials,
                                           parameters: source.parameters,
-                                          results: source.results.replacingRevision(parentID, with: revision.id))
+                                          results: source.results.usingRevisions(baseRevisions))
             }
             ancestor = parent
         }
         return nil
+    }
+
+    private func retainsDesign(from original: String, through latest: RevisionRecord) -> Bool {
+        guard let base = revisions[original] else { return false }
+        let designArtifacts = base.artifacts.filter { $0.key != "mesh" }
+        var current = latest
+        while current.id != original {
+            guard designSources[current.id] == nil, current.part == base.part,
+                  current.artifacts.filter({ $0.key != "mesh" }) == designArtifacts,
+                  let parent = current.parent, let revision = revisions[parent] else { return false }
+            current = revision
+        }
+        return true
     }
 
     func latestRevision(of part: PartRecord) -> RevisionRecord? {
