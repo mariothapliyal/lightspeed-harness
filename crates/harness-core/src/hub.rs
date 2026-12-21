@@ -55,6 +55,7 @@ mod job_record_commands;
 mod job_setup;
 mod order_commands;
 mod shop_commands;
+mod trial_tokens;
 
 /// The media type the hub stores STEP geometry under.
 const STEP_MEDIA_TYPE: &str = "model/step";
@@ -649,6 +650,7 @@ struct Plan {
     kinds: Vec<EventKind>,
     /// Artifact bytes to store before the events are appended.
     store: Vec<Vec<u8>>,
+    copy_artifacts: Vec<(TenantId, Digest)>,
     result: ToolResult,
 }
 
@@ -657,6 +659,7 @@ impl Plan {
         Self {
             kinds: Vec::new(),
             store: Vec::new(),
+            copy_artifacts: Vec::new(),
             result,
         }
     }
@@ -781,6 +784,7 @@ struct CachedTenant {
 pub struct Hub {
     artifacts: Box<dyn ArtifactStore>,
     log: FsEventLog,
+    trial_tokens: trial_tokens::TrialTokens,
     clock: Box<dyn Clock>,
     geometry: Option<Box<dyn GeometryWorker>>,
     design: Option<Box<dyn DesignWorker>>,
@@ -804,6 +808,7 @@ impl Hub {
         Self {
             artifacts: Box::new(FsArtifactStore::new(root)),
             log: FsEventLog::new(root),
+            trial_tokens: trial_tokens::TrialTokens::new(root),
             clock,
             geometry: None,
             design: None,
@@ -1091,6 +1096,13 @@ impl Hub {
                 self.job_export(context, cam, result, via_gateway)
             }
             Command::Order(command) => self.run_order_command(context, command, via_gateway),
+            Command::Auth(AuthCommand::RevokeToken { token_id, reason })
+                if !via_gateway
+                    && context.role == Role::Staff
+                    && self.shop.as_ref() == Some(&context.tenant) =>
+            {
+                self.revoke_gateway_token(context, token_id, reason)
+            }
             command => self.run_planned(context, command, via_gateway),
         }
     }
@@ -1348,6 +1360,10 @@ impl Hub {
             let digest = self.artifacts.put(&context.tenant, bytes)?;
             just_stored.insert(digest);
         }
+        for (source, digest) in &plan.copy_artifacts {
+            self.artifacts.copy(source, &context.tenant, digest)?;
+            just_stored.insert(digest.clone());
+        }
         let verify_existing = |artifact: &Digest| -> Result<()> {
             if !just_stored.contains(artifact) {
                 self.artifacts.verify(&context.tenant, artifact)?;
@@ -1514,6 +1530,7 @@ impl Hub {
                                 },
                             }],
                             store: vec![bytes],
+                            copy_artifacts: Vec::new(),
                             result: ToolResult::success(format!(
                                 "Referenced stored artifact {digest}."
                             ))
@@ -1542,6 +1559,7 @@ impl Hub {
                         name,
                     }],
                     store: vec![bytes],
+                    copy_artifacts: Vec::new(),
                     result,
                 }
             }

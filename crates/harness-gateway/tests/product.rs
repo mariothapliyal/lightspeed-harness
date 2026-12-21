@@ -475,10 +475,185 @@ fn mcp_reaches_the_hub_for_staff_and_hides_staff_tools_from_customers() {
         ],
     );
     assert_eq!(responses[0]["result"]["tools"], tools_for(Role::Staff));
-    for response in &responses[1..] {
-        assert_eq!(response["result"]["isError"], false, "{response:#}");
+    let listed_tools = responses[0]["result"]["tools"].as_array().unwrap();
+    for tool in listed_tools {
+        let name = tool["name"].as_str().unwrap();
+        let metadata = &tool["outputSchema"]["properties"]["metadata"];
+        let fields = metadata["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("missing metadata schema for {name}"));
+        if STAFF_TOOLS.contains(&name) {
+            assert_eq!(metadata["additionalProperties"], false, "{name}");
+        }
+        if matches!(
+            name,
+            "file.attach"
+                | "cost.estimate"
+                | "assumption.rest_on"
+                | "interface.define"
+                | "design.adopt"
+        ) {
+            assert_eq!(fields.len(), 2, "{name} only returns event fields");
+        } else {
+            assert!(
+                fields.keys().any(|key| !key.starts_with("event_")),
+                "{name} lacks output fields"
+            );
+        }
     }
+    let schema_for = |name| {
+        &listed_tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["outputSchema"]["properties"]["metadata"]["properties"]
+    };
+    for (name, response) in ["product.create", "assumption.list"]
+        .into_iter()
+        .zip(&responses[1..])
+    {
+        assert_eq!(response["result"]["isError"], false, "{response:#}");
+        let value = response["result"]["structuredContent"]["metadata"]
+            .as_object()
+            .unwrap();
+        for (key, value) in value {
+            let field = &schema_for(name)[key];
+            assert_eq!(
+                field["type"],
+                match value {
+                    Value::String(_) => "string",
+                    Value::Number(_) => "integer",
+                    Value::Array(_) => "array",
+                    _ => panic!("unexpected field {key}: {value}"),
+                },
+                "{name}.{key}"
+            );
+        }
+    }
+    assert_eq!(
+        schema_for("assumption.list")["assumptions"]["items"]["properties"]["record"]["properties"]
+            ["content"]["properties"]["assumed"]["type"],
+        "string"
+    );
+    assert_eq!(
+        schema_for("build.where_lot")["uses"]["items"]["properties"]["deliveries"]["items"]
+            ["properties"]["quantity"]["type"],
+        "string"
+    );
+    assert_eq!(
+        schema_for("gate.check")["missing"]["items"]["properties"]["acceptable"]["type"],
+        "boolean"
+    );
     assert!(hub.state(&tenant("lightspeed")).unwrap().seq >= 1);
+
+    let part = "source-part";
+    as_person(
+        &hub,
+        "agent-1",
+        Command::CreatePart {
+            part: harness_core::PartId::parse(part).unwrap(),
+            name: "Source part".to_owned(),
+        },
+    );
+    let file = as_person(
+        &hub,
+        "agent-1",
+        Command::AddArtifact {
+            bytes: b"note".to_vec(),
+            media_type: "text/plain".to_owned(),
+            name: None,
+        },
+    );
+    let sources = [
+        json!({"from": "stated", "by": "agent-1", "text": "note"}),
+        json!({"from": "artifact", "artifact": file["artifacts"][0], "start": 0, "end": 4, "excerpt": "note"}),
+    ];
+    for source in &sources {
+        as_person(
+            &hub,
+            "agent-1",
+            Command::AddRequirement {
+                content: serde_json::from_value(json!({"part": part,
+                "requirement": {"kind": "note", "text": "Keep flat"}, "source": source}))
+                .unwrap(),
+            },
+        );
+        as_person(
+            &hub,
+            "agent-1",
+            Command::RaiseQuestion {
+                content: serde_json::from_value(
+                    json!({"part": part, "text": "How flat?", "source": source}),
+                )
+                .unwrap(),
+            },
+        );
+    }
+    let checks = [
+        ("requirement.list", "requirements"),
+        ("question.list", "questions"),
+        ("design.context", "open_questions"),
+    ];
+    let requests: Vec<_> = checks
+        .iter()
+        .enumerate()
+        .map(|(id, (name, _))| {
+            rpc(
+                id as u64 + 1,
+                "tools/call",
+                json!({"name": name, "arguments": {"part": part}}),
+            )
+        })
+        .collect();
+    for ((name, rows), response) in checks.into_iter().zip(mcp_session(&hub, &staff, &requests)) {
+        assert_eq!(response["result"]["isError"], false, "{response:#}");
+        let items = response["result"]["structuredContent"]["metadata"][rows]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 2, "{name}");
+        let variants = &schema_for(name)[rows]["items"]["properties"]["source"]["oneOf"];
+        for (index, expected) in sources.iter().enumerate() {
+            let item = items
+                .iter()
+                .find(|row| row["source"]["from"] == expected["from"])
+                .unwrap();
+            assert_eq!(&item["source"], expected, "{name}");
+            let variant = &variants[index];
+            assert_eq!(
+                variant["properties"]["from"]["const"], expected["from"],
+                "{name}"
+            );
+            assert_eq!(variant["additionalProperties"], false, "{name}");
+            let actual_fields: BTreeSet<_> = item["source"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let required_fields: BTreeSet<_> = variant["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| field.as_str().unwrap())
+                .collect();
+            let allowed_fields: BTreeSet<_> = variant["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(allowed_fields, actual_fields, "{name}");
+            assert_eq!(required_fields, actual_fields, "{name}");
+        }
+    }
+    let spoofed = call(
+        &hub,
+        &staff,
+        "requirement.add",
+        &json!({
+            "part": part, "requirement": {"kind": "note", "text": "Spoofed"}, "source": sources[0],
+        }),
+    );
+    assert!(matches!(spoofed, Err(CallError::InvalidArguments(_))));
 
     let customer = Identity::new(tenant("lightspeed"), actor);
     let responses = mcp_session(
@@ -896,14 +1071,18 @@ impl harness_core::design::DesignWorker for GatewaySolidCraftWorker {
             .ok_or_else(|| harness_core::Error::invalid("entry", "missing entry"))?;
         let doc: Value = serde_json::from_slice(bytes)
             .map_err(|e| harness_core::Error::invalid("solidcraft", e.to_string()))?;
-        let bodies = doc["bodies"]
+        let features = doc["features"]
             .as_array()
-            .ok_or_else(|| harness_core::Error::invalid("solidcraft", "missing bodies"))?;
+            .ok_or_else(|| harness_core::Error::invalid("solidcraft", "missing features"))?;
         let mut out = std::collections::BTreeMap::new();
-        for body in bodies {
-            let name = body["name"].as_str().unwrap().to_owned();
-            let size = body["size"].clone();
-            out.insert(name, serde_json::to_vec(&json!({ "size": size })).unwrap());
+        for feature in features {
+            let names = feature["body_names"].as_array().unwrap();
+            for name in names {
+                let name = name.as_str().unwrap().replace(' ', "_");
+                let size = ["length", "width", "height"]
+                    .map(|key| feature[key].as_str().unwrap().parse::<f64>().unwrap());
+                out.insert(name, serde_json::to_vec(&json!({ "size": size })).unwrap());
+            }
         }
         Ok(out)
     }
@@ -1037,7 +1216,7 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         let doc_v1 = json!({
             "format": "solidcraft/1",
             "units": "mm",
-            "bodies": [{ "name": "plate", "size": [100.0, 60.0, 10.0], "features": [{ "kind": "extrude" }] }]
+            "features": [{ "type": "box", "body_names": ["Plate 2-A"], "length": "100", "width": "60", "height": "10" }]
         });
         let doc_v1_b64 = STANDARD.encode(serde_json::to_vec(&doc_v1).unwrap());
         let (status, submitted) = request(
@@ -1047,14 +1226,14 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             Some(&json!({
                 "script_files": { "design.json": doc_v1_b64 },
                 "entry": "design.json",
-                "outputs": { "plate": "plate" },
-                "base_revisions": { "plate": null },
-                "materials": { "plate": "6061-T6" }
+                "outputs": { "Plate_2-A": "plate" },
+                "base_revisions": { "Plate_2-A": null },
+                "materials": { "Plate_2-A": "6061-T6" }
             })),
         );
         assert_eq!(status, 200, "{submitted:#?}");
         assert!(submitted["ok"].as_bool().unwrap(), "{submitted:#?}");
-        let rev1 = submitted["metadata"]["outputs"]["plate"]["revision"]
+        let rev1 = submitted["metadata"]["outputs"]["Plate_2-A"]["revision"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -1070,13 +1249,14 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         assert!(ctx["ok"].as_bool().unwrap(), "{ctx:#?}");
         assert_eq!(ctx["metadata"]["current_revision"], rev1);
         assert_eq!(ctx["metadata"]["design_json"]["format"], "solidcraft/1");
-        assert_eq!(ctx["metadata"]["body_names"], json!(["plate"]));
+        assert_eq!(ctx["metadata"]["body_names"], json!(["Plate 2-A"]));
+        assert_eq!(ctx["metadata"]["output_name"], "Plate_2-A");
 
         // 3. Call design.preflight over REST as staff passing SolidCraft JSON object directly as `source`.
         let doc_v2_edit = json!({
             "format": "solidcraft/1",
             "units": "mm",
-            "bodies": [{ "name": "plate", "size": [125.0, 60.0, 10.0], "features": [{ "kind": "extrude" }] }]
+            "features": [{ "type": "box", "body_names": ["Plate 2-A"], "length": "125", "width": "60", "height": "10" }]
         });
         let (status, pf) = request(
             address,
@@ -1116,12 +1296,14 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             Some("staff-token"),
             Some(&json!({
                 "part": "plate", "source": doc_v2_edit, "base": rev1, "rationale": "Room for fastener",
-                "predictions": {"plate": {"bbox_mm": ["125", "60", "10"]}}
+                "predictions": {"Plate_2-A": {"bbox_mm": ["125", "60", "10"]}}
             })),
         );
         assert_eq!(status, 200, "{proposed:#?}");
         assert_eq!(proposed["ok"], true);
         assert_eq!(proposed["metadata"]["current_revision"], rev1);
+        assert_eq!(proposed["metadata"]["primary_output"], "Plate_2-A");
+        assert!(proposed["metadata"]["outputs"]["Plate_2-A"].is_object());
         let proposal = &proposed["metadata"]["proposal"];
         for token in ["staff-token", "approver-token"] {
             let (_, adopt) = request(
@@ -1145,11 +1327,25 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             assert_eq!(status, 200, "{result:#?}");
             result["result"]["structuredContent"].clone()
         };
+        let proposal_context = call_design(
+            "design.context",
+            json!({"part": "plate", "revision": proposal}),
+        );
+        assert_eq!(proposal_context["ok"], true, "{proposal_context:#?}");
+        assert_eq!(
+            proposal_context["metadata"]["body_names"],
+            json!(["Plate 2-A"])
+        );
+        assert_eq!(proposal_context["metadata"]["output_name"], "Plate_2-A");
         let declined = call_design(
             "design.decline",
             json!({"proposal": proposal, "reason": "Keep original"}),
         );
         assert_eq!(declined["ok"], true, "{declined:#?}");
+        let declined_context = call_design(
+            "design.context",
+            json!({"part": "plate", "revision": proposal}),
+        );
         let feed = call_design("design.changes", json!({"part": "plate", "after_seq": 0}));
         let kinds = feed["metadata"]["changes"]
             .as_array()
@@ -1171,11 +1367,11 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         assert_eq!(status, 200, "{filed:#?}");
         assert_eq!(filed["ok"], true, "{filed:#?}");
         let request_id = &filed["metadata"]["request_id"];
-        let listed = call_design(
+        let open_requests = call_design(
             "design.requests",
             json!({"part": "plate", "status": "open"}),
         );
-        let record = &listed["metadata"]["requests"][0];
+        let record = &open_requests["metadata"]["requests"][0];
         assert_eq!(&record["id"], request_id);
         assert_eq!(record["target"]["entity_id"], "face-3");
         let context = call_design("design.context", json!({"part": "plate"}));
@@ -1192,6 +1388,13 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
             json!({"part": "plate", "status": "open"}),
         );
         assert_eq!(listed["metadata"]["requests"], json!([]));
+        let request_feed = call_design("design.changes", json!({"part": "plate", "after_seq": 0}));
+        let request_changes = request_feed["metadata"]["changes"].as_array().unwrap();
+        assert_eq!(
+            request_changes[3]["event"]["type"],
+            "design_request_created"
+        );
+        assert_eq!(request_changes[4]["event"]["type"], "design_request_closed");
 
         // 4. Verify MCP tools/list, tools/call, and fix_dfm_blockers prompt over Streamable HTTP /mcp.
         let (status, mcp_list) = request(
@@ -1202,6 +1405,57 @@ fn design_context_and_preflight_work_over_rest_and_mcp_and_stay_staff_only() {
         );
         assert_eq!(status, 200);
         let mcp_tools = mcp_list["result"]["tools"].as_array().unwrap();
+        let output_schema =
+            |name| &mcp_tools.iter().find(|tool| tool["name"] == name).unwrap()["outputSchema"];
+        let schema_fields = |name| &output_schema(name)["properties"]["metadata"]["properties"];
+        let context_validator =
+            jsonschema::draft202012::new(output_schema("design.context")).unwrap();
+        for result in [&proposal_context, &declined_context] {
+            assert!(result["metadata"]["proposal"]["verification"].is_object());
+            let errors: Vec<_> = context_validator.iter_errors(result).collect();
+            assert!(errors.is_empty(), "{errors:#?}");
+        }
+        for (name, result) in [
+            ("design.request", &filed),
+            ("design.requests", &open_requests),
+            ("design.requests", &listed),
+            ("design.context", &context),
+            ("design.resolve_request", &closed),
+            ("design.changes", &request_feed),
+        ] {
+            let validator = jsonschema::draft202012::new(output_schema(name)).unwrap();
+            let errors: Vec<_> = validator.iter_errors(result).collect();
+            assert!(errors.is_empty(), "{name}: {errors:#?}");
+        }
+        assert_eq!(
+            schema_fields("design.propose")["primary_output"]["pattern"],
+            "^[A-Za-z0-9_-]{1,64}$"
+        );
+        assert_eq!(
+            schema_fields("design.context")["body_names"]["items"],
+            json!({"type": "string"})
+        );
+        for (name, result) in [
+            ("design.propose", &proposed),
+            ("design.decline", &declined),
+            ("design.changes", &feed),
+        ] {
+            let fields = schema_fields(name);
+            for field in result["metadata"].as_object().unwrap().keys() {
+                assert!(!fields[field].is_null(), "{name}.{field}");
+            }
+        }
+        let event_fields = &schema_fields("design.changes")["changes"]["items"]["properties"];
+        for change in feed["metadata"]["changes"].as_array().unwrap() {
+            assert!(event_fields["kind"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&change["kind"]));
+            assert!(event_fields["event"]["properties"]["type"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&change["event"]["type"]));
+        }
         for tool_name in [
             "design.context",
             "design.preflight",

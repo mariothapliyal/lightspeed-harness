@@ -776,8 +776,11 @@ impl Hub {
                 });
             }
 
+            body_names = extract_solidcraft_body_names(&design_json);
             if let Some((_, record)) = matched_submission {
-                body_names = record.content.outputs.keys().cloned().collect();
+                if body_names.is_empty() {
+                    body_names = record.content.outputs.keys().cloned().collect();
+                }
                 for (name, output) in &record.content.outputs {
                     if &output.part == part {
                         output_name = Some(name.clone());
@@ -795,8 +798,6 @@ impl Hub {
                         }),
                     );
                 }
-            } else if !design_json.is_null() {
-                body_names = extract_solidcraft_body_names(&design_json);
             }
 
             if let Some((ev_id, ev)) = state.latest_check_with_id(rev_id, INSPECT_CHECK) {
@@ -1410,17 +1411,26 @@ fn is_solidcraft_design_json(value: &serde_json::Value) -> bool {
 }
 
 fn extract_solidcraft_body_names(value: &serde_json::Value) -> Vec<String> {
-    value
-        .get("bodies")
-        .and_then(serde_json::Value::as_array)
-        .map(|bodies| {
-            bodies
-                .iter()
-                .filter_map(|body| body.get("name").and_then(serde_json::Value::as_str))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut seen = BTreeSet::new();
+    let names: Vec<_> = value["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|feature| feature["body_names"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_str)
+        .filter(|name| seen.insert(*name))
+        .map(str::to_owned)
+        .collect();
+    if !names.is_empty() {
+        return names;
+    }
+    value["bodies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|body| body["name"].as_str())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn proposal_output_mapping<'a>(
