@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::design::{ProposalDecision, ProposalRecord};
+use crate::design::{
+    DesignRequest, DesignRequestDecision, DesignRequestStatus, ProposalDecision, ProposalRecord,
+};
 use crate::error::{Error, Result};
 use crate::event::{Event, EventKind, RunLink};
 use crate::evidence::EvidenceContent;
@@ -136,6 +138,8 @@ pub struct TenantState {
     pub auth: crate::auth::AuthState,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub design_proposals: BTreeMap<Digest, ProposalRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub design_requests: BTreeMap<Digest, DesignRequest>,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -246,6 +250,8 @@ impl TenantState {
             | EventKind::DesignProposed { .. }
             | EventKind::DesignAdopted { .. }
             | EventKind::DesignDeclined { .. }
+            | EventKind::DesignRequestCreated { .. }
+            | EventKind::DesignRequestClosed { .. }
             | EventKind::RequirementConfirmed { .. }
             | EventKind::QuestionRaised { .. }
             | EventKind::QuestionAnswered { .. }
@@ -307,6 +313,13 @@ impl TenantState {
                 crate::design::check_output_name(&content.output)?;
                 self.check_revision(proposal, &content.revision)?;
                 self.check_proposal_base(&content.revision)?;
+                if let Some(request_id) = &content.request_id {
+                    self.check_request_base(
+                        request_id,
+                        &content.revision.part,
+                        content.revision.parent.as_ref(),
+                    )?;
+                }
                 if let Some(base) = content
                     .revision
                     .parent
@@ -336,6 +349,77 @@ impl TenantState {
                 self.pending_proposal(proposal)?;
                 if let Some(reason) = reason {
                     statement("decline reason", reason)?;
+                }
+            }
+            EventKind::DesignRequestCreated {
+                request_id,
+                tenant,
+                content,
+            } => {
+                if *request_id != crate::canonical::digest(&(tenant, self.seq + 1))? {
+                    return Err(Error::invalid(
+                        "design request id",
+                        "does not match its event",
+                    ));
+                }
+                statement("design request goal", &content.goal)?;
+                let part = self
+                    .parts
+                    .get(&content.part)
+                    .ok_or_else(|| Error::not_found("part", &content.part))?;
+                if !part.revisions.contains(&content.revision) {
+                    return Err(Error::invalid(
+                        "design request revision",
+                        format!(
+                            "{} is not a saved revision of part {}",
+                            content.revision, content.part
+                        ),
+                    ));
+                }
+                if let Some(target) = &content.target {
+                    if let Some(id) = &target.entity_id {
+                        nonblank("design target entity id", id)?;
+                    }
+                    if let Some(label) = &target.label {
+                        nonblank("design target label", label)?;
+                    }
+                }
+            }
+            EventKind::DesignRequestClosed {
+                request_id,
+                status,
+                note,
+                proposal,
+            } => {
+                let request = self.open_design_request(request_id)?;
+                if let Some(note) = note {
+                    statement("design request resolution note", note)?;
+                }
+                if let Some(proposal) = proposal {
+                    let record = self
+                        .design_proposals
+                        .get(proposal)
+                        .ok_or_else(|| Error::not_found("design proposal", proposal))?;
+                    self.check_request_base(
+                        request_id,
+                        &record.content.revision.part,
+                        record.content.revision.parent.as_ref(),
+                    )?;
+                    if !matches!(
+                        (status, &record.decision),
+                        (
+                            DesignRequestDecision::Resolved,
+                            Some((ProposalDecision::Adopted, _, _))
+                        ) | (
+                            DesignRequestDecision::Dismissed,
+                            Some((ProposalDecision::Declined { .. }, _, _))
+                        )
+                    ) {
+                        return Err(Error::invalid(
+                            "design request decision",
+                            format!("proposal {proposal} must be adopted to resolve or declined to dismiss request {}", request.id),
+                        ));
+                    }
                 }
             }
             EventKind::RequirementAdded {
@@ -688,8 +772,46 @@ impl TenantState {
         Ok(())
     }
 
+    fn open_design_request(&self, id: &Digest) -> Result<&DesignRequest> {
+        let request = self
+            .design_requests
+            .get(id)
+            .ok_or_else(|| Error::not_found("design request", id))?;
+        if request.status != DesignRequestStatus::Open {
+            return Err(Error::invalid(
+                "design request",
+                format!("{id} is already closed"),
+            ));
+        }
+        Ok(request)
+    }
+
+    pub(crate) fn check_request_base(
+        &self,
+        request_id: &Digest,
+        part: &PartId,
+        revision: Option<&Digest>,
+    ) -> Result<()> {
+        let request = self.open_design_request(request_id)?;
+        if &request.content.part != part || revision != Some(&request.content.revision) {
+            return Err(Error::invalid(
+                "design request",
+                format!("{request_id} is pinned to a different part or revision"),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn apply(&mut self, event: &Event) -> Result<()> {
         let body = &event.body;
+        if let EventKind::DesignRequestCreated { tenant, .. } = &body.kind {
+            if tenant != &body.tenant {
+                return Err(Error::invalid(
+                    "design request tenant",
+                    "does not match its event",
+                ));
+            }
+        }
         self.apply_entry(
             &body.kind,
             &body.actor,
@@ -840,6 +962,41 @@ impl TenantState {
                         actor.clone(),
                         at_ms,
                     ));
+                }
+            }
+            EventKind::DesignRequestCreated {
+                request_id,
+                tenant,
+                content,
+            } => {
+                self.design_requests.insert(
+                    request_id.clone(),
+                    DesignRequest {
+                        id: request_id.clone(),
+                        tenant: tenant.clone(),
+                        content: *content.clone(),
+                        author: actor.clone(),
+                        created_at_ms: at_ms,
+                        status: DesignRequestStatus::Open,
+                        resolution_note: None,
+                        resolved_by_proposal: None,
+                        closed_by: None,
+                        closed_at_ms: None,
+                    },
+                );
+            }
+            EventKind::DesignRequestClosed {
+                request_id,
+                status,
+                note,
+                proposal,
+            } => {
+                if let Some(request) = self.design_requests.get_mut(request_id) {
+                    request.status = (*status).into();
+                    request.resolution_note = note.clone();
+                    request.resolved_by_proposal = proposal.clone();
+                    request.closed_by = Some(actor.clone());
+                    request.closed_at_ms = Some(at_ms);
                 }
             }
             EventKind::RequirementAdded {

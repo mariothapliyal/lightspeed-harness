@@ -228,6 +228,27 @@ fn design_output_name() -> Value {
     json!({"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"})
 }
 
+fn design_request_content() -> Value {
+    json!({"part": name(), "revision": digest(), "goal": text(), "target": object(json!({
+        "kind": enumeration(&["face", "edge", "body", "point"]), "entity_id": text(), "label": text(),
+        "point_mm": vector(3, number()), "normal": vector(3, number())
+    }))})
+}
+
+fn design_request_record() -> Value {
+    let mut fields = design_request_content();
+    fields["id"] = digest();
+    fields["tenant"] = name();
+    fields["author"] = name();
+    fields["created_at_ms"] = unsigned();
+    fields["status"] = enumeration(&["open", "resolved", "dismissed"]);
+    fields["resolution_note"] = text();
+    fields["resolved_by_proposal"] = digest();
+    fields["closed_by"] = name();
+    fields["closed_at_ms"] = unsigned();
+    object(fields)
+}
+
 fn design_context() -> Value {
     json!({"part": name(), "part_name": text(), "current_revision": nullable(digest()),
     "revision": nullable(digest()), "is_current": flag(), "material": nullable(text()), "quantity": nullable(count()),
@@ -248,13 +269,15 @@ fn design_context() -> Value {
         "product_revision": digest(), "part_revision": digest(), "feature": text(), "report": digest(),
         "engine": object(json!({"name": text(), "version": text()})), "converged": flag(),
         "failure": nullable(text()), "measurements": structural_measurements(), "recorded": signed()})),
+    "design_requests": array(design_request_record()),
     "outstanding_requests": array(json!({"oneOf": [
         super::tagged("assumption", &[("assumption", digest()), ("product", name()),
             ("question", text()), ("assumed", text()), ("recorded", signed())]),
         super::tagged("handoff", &[("handoff", digest()), ("topic", text()),
             ("summary", text()), ("part", nullable(name())), ("revision", nullable(digest())),
             ("quote", nullable(digest())), ("order", nullable(digest())),
-            ("created_by", name()), ("created_at_ms", unsigned())])
+            ("created_by", name()), ("created_at_ms", unsigned())]),
+        super::tagged("design_request", &[("request", design_request_record())])
     ]}))})
 }
 
@@ -295,6 +318,7 @@ fn design_propose() -> Value {
     fields["proposal"] = digest();
     fields["revision"] = digest();
     fields["verification"] = digest();
+    fields["request_id"] = digest();
     fields
 }
 
@@ -309,14 +333,16 @@ fn design_proposal_context() -> Value {
     ]});
     object(json!({
         "record": object(json!({
-            "content": object(json!({"revision": revision, "output": design_output_name(), "rationale": text()})),
+            "content": object(json!({"revision": revision, "output": design_output_name(),
+                "rationale": text(), "request_id": digest()})),
             "proposed_by": name(), "proposed_at_ms": unsigned(),
             "decision": {"type": "array", "prefixItems": [decision, name(), unsigned()], "minItems": 3, "maxItems": 3}
         })),
         "report": digest(),
         "verification": object(json!({
             "part": name(), "base": digest(), "rationale": text(), "source": digest(), "geometry": digest(),
-            "predictions": map(measured()), "verification": object(design_proposal_verification()), "findings": strings()
+            "predictions": map(measured()), "verification": object(design_proposal_verification()),
+            "findings": strings(), "request_id": digest()
         }))
     }))
 }
@@ -501,14 +527,23 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         "design.preflight" => design_preflight(),
         "design.propose" => design_propose(),
         "design.adopt" => json!({}),
-        "design.decline" => json!({"proposal": digest(), "part": name()}),
+        "design.decline" => json!({"proposal": digest(), "part": name(), "request_id": digest()}),
+        "design.request" => {
+            json!({"request_id": digest(), "part": name(), "revision": digest(), "status": {"const": "open"}})
+        }
+        "design.requests" => json!({"requests": array(design_request_record())}),
+        "design.resolve_request" => {
+            json!({"request_id": digest(), "status": enumeration(&["resolved", "dismissed"])})
+        }
         "design.changes" => {
             json!({"next_seq": unsigned(), "has_more": flag(), "changes": rows(json!({
                 "seq": unsigned(), "at_ms": unsigned(), "tenant": name(), "actor": name(),
                 "kind": enumeration(&["revision", "proposal", "adoption", "decline", "design_request", "design_request_resolved"]),
                 "event": object(json!({
-                    "type": enumeration(&["revision_created", "design_proposed", "design_adopted", "design_declined", "order", "product"]),
-                    "revision": digest(), "proposal": digest(), "reason": text(),
+                    "type": enumeration(&["revision_created", "design_proposed", "design_adopted", "design_declined",
+                        "design_request_created", "design_request_closed", "order", "product"]),
+                    "revision": digest(), "proposal": digest(), "reason": text(), "request_id": digest(),
+                    "tenant": name(), "status": enumeration(&["resolved", "dismissed"]), "note": text(),
                     "content": {"type": "object"}, "record": {"type": "object"}
                 }))
             }))})
