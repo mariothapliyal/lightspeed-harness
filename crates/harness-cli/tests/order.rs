@@ -670,18 +670,29 @@ fn lsh_order_job_draft_auth_lifecycle_and_trial_http_server() {
     assert_eq!(st_int, 200, "{intent}");
     let order_id = intent["metadata"]["order"].as_str().unwrap().to_owned();
 
+    let obstructed_head = root.join("shop/events.head.tmp");
+    std::fs::create_dir(&obstructed_head).unwrap();
     let (st_conf, confirmed) = http_call(
         "POST",
         "/v1/tools/order.confirm",
         Some(&access_token),
         Some(&json!({"order": order_id})),
     );
-    assert_eq!(st_conf, 200, "{confirmed}");
-    assert_eq!(confirmed["metadata"]["status"], "confirmed");
+    assert_eq!(st_conf, 500, "{confirmed}");
+    std::fs::remove_dir(&obstructed_head).unwrap();
+
+    let queue = run_json({
+        let mut c = lsh(&root, "shop");
+        c.env_remove("LSH_SHOP");
+        c.args(["order", "queue"]);
+        c
+    });
+    assert_eq!(queue["metadata"]["entries"][0]["order"], order_id);
 
     // 3. Shop staff reads the auto-drafted CAM job brief & draft JSON via `lsh order job-draft <order>`!
     let job_draft = run_json({
         let mut c = lsh(&root, "shop");
+        c.env_remove("LSH_SHOP");
         c.args(["order", "job-draft", &order_id]);
         c
     });
@@ -699,6 +710,15 @@ fn lsh_order_job_draft_auth_lifecycle_and_trial_http_server() {
         job_draft["metadata"]["draft"]["values"]["setup"],
         "shop:mill-vice-1"
     );
+
+    let (st_conf, confirmed) = http_call(
+        "POST",
+        "/v1/tools/order.confirm",
+        Some(&access_token),
+        Some(&json!({"order": order_id})),
+    );
+    assert_eq!(st_conf, 200, "{confirmed}");
+    assert_eq!(confirmed["metadata"]["status"], "confirmed");
 
     // 4. Revoke the buyer token via CLI and verify ZERO-RESTART immediate 401 rejection on the live HTTP server!
     let revoked = run_json({

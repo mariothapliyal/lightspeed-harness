@@ -283,18 +283,20 @@ impl Hub {
                 | OrderCommand::Cancel { .. }
                 | OrderCommand::Advance { .. }
         );
-        let Some(shop) = self.shop.as_ref() else {
+        let local_shop_read = context.role == Role::Staff
+            && !via_gateway
+            && matches!(
+                command,
+                OrderCommand::ShopQueue | OrderCommand::JobDraft { .. }
+            );
+        let Some(shop) = self
+            .shop
+            .as_ref()
+            .or(local_shop_read.then_some(&context.tenant))
+        else {
             return self.run_planned(context, super::Command::Order(command), via_gateway);
         };
-        if !syncs_shop
-            && !(shop == &context.tenant
-                && context.role == Role::Staff
-                && !via_gateway
-                && matches!(
-                    command,
-                    OrderCommand::ShopQueue | OrderCommand::JobDraft { .. }
-                ))
-        {
+        if !(syncs_shop || local_shop_read && shop == &context.tenant) {
             return self.run_planned(context, super::Command::Order(command), via_gateway);
         }
 
