@@ -1,7 +1,12 @@
 import SwiftUI
 
 struct DesignResultsPanel: View {
+    @EnvironmentObject private var store: WorkspaceStore
     let results: DesignResults?
+    let actionsDisabled: Bool
+    let preview: (DesignProposal) -> Void
+    let adopt: (DesignProposal) -> Void
+    let decline: (DesignProposal) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -13,6 +18,21 @@ struct DesignResultsPanel: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Proposals").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
+                        if let error = store.designSyncError {
+                            AlertRow(text: "Live proposals could not sync: \(error)", tone: .warning)
+                        }
+                        if store.designProposals.isEmpty {
+                            Text("No open proposals.").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        }
+                        ForEach(store.designProposals) { proposal in
+                            DesignProposalCard(proposal: proposal, actionsDisabled: actionsDisabled,
+                                               preview: { preview(proposal) }, adopt: { adopt(proposal) },
+                                               decline: { decline(proposal) })
+                        }
+                    }
+                    Divided()
                     if let results, !results.bodies.isEmpty {
                         if !results.findings.isEmpty {
                             Panel("Submission findings") {
@@ -32,6 +52,103 @@ struct DesignResultsPanel: View {
             }
         }
         .background(Palette.well)
+    }
+}
+
+private struct DesignProposalCard: View {
+    @EnvironmentObject private var store: WorkspaceStore
+    let proposal: DesignProposal
+    let actionsDisabled: Bool
+    let preview: () -> Void
+    let adopt: () -> Void
+    let decline: () -> Void
+
+    var body: some View {
+        let part = store.state.part(proposal.part)
+        let stale = part?.revisions.last != proposal.base
+        let baseNumber = part?.revisions.firstIndex(of: proposal.base).map { $0 + 1 }
+        Panel(part?.name ?? proposal.part, subtitle: "By \(proposal.author) · Base \(baseNumber.map { "rev \($0)" } ?? Format.short(proposal.base))") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(proposal.rationale).font(Typeface.caption).foregroundStyle(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                if stale { AlertRow(text: "Base is no longer current. This proposal cannot be adopted.", tone: .warning) }
+                if let report = store.report(proposal.verification),
+                   let verified = DesignProposalVerification(report, output: proposal.output) {
+                    verification(verified)
+                } else {
+                    note("Hub verification report not available yet.")
+                }
+                HStack(spacing: 6) {
+                    Button("Preview", action: preview)
+                    Button("Adopt", action: adopt).disabled(stale)
+                    Button("Decline", action: decline)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(actionsDisabled)
+            }
+        }
+    }
+
+    private func verification(_ verified: DesignProposalVerification) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if verified.geometryValid == true, verified.predictionsVerified == true {
+                StatusPill(text: "HUB VERIFIED", tone: .positive)
+                note("Geometry checked; any supplied predictions matched.")
+            } else {
+                note("Hub verification status unavailable.")
+            }
+            if verified.sandboxed == false {
+                AlertRow(text: "The verification worker ran without a sandbox.", tone: .warning)
+            }
+            if let passed = verified.dfmPassed {
+                note(passed ? "DFM: a capable profile was found." : "DFM: no capable profile was found.")
+            }
+            if let proposed = verified.proposed {
+                if let volume = proposed.volume {
+                    KeyValueRow(key: "Volume (mm³)", value: change(verified.base?.volume, to: volume), mono: false)
+                }
+                if let area = proposed.area {
+                    KeyValueRow(key: "Area (mm²)", value: change(verified.base?.area, to: area), mono: false)
+                }
+                if let envelope = proposed.envelope {
+                    let before = verified.base?.envelope?.map(Inspection.formatMeasurement).joined(separator: " × ")
+                    let after = envelope.map(Inspection.formatMeasurement).joined(separator: " × ")
+                    KeyValueRow(key: "Envelope (mm)", value: before.map { "\($0) → \(after)" } ?? after, mono: false)
+                }
+            }
+            if verified.base == nil { note("Base measurements were not recorded for this comparison.") }
+            if let cleared = verified.cleared, let added = verified.added {
+                note(cleared.isEmpty ? "DFM warnings cleared: none." : "DFM warnings cleared")
+                RecordedFindings(findings: cleared, tone: .neutral)
+                note(added.isEmpty ? "DFM warnings added: none." : "DFM warnings added")
+                RecordedFindings(findings: added, tone: .warning)
+            } else {
+                note("DFM warning comparison unavailable.")
+                RecordedFindings(findings: verified.currentWarnings, tone: .warning)
+            }
+            if verified.prices.isEmpty {
+                note("No comparable NZD estimate.")
+            } else {
+                ForEach(verified.prices) { tier in
+                    note("\(tier.id.capitalized) estimate Δ: NZD \(signedMoney(tier.exGST)) ex GST · NZD \(signedMoney(tier.inclGST)) incl GST")
+                }
+            }
+        }
+    }
+
+    private func change(_ before: Double?, to after: Double) -> String {
+        let value = Inspection.formatMeasurement(after)
+        return before.map { "\(Inspection.formatMeasurement($0)) → \(value)" } ?? value
+    }
+
+    private func signedMoney(_ cents: Int) -> String {
+        (cents > 0 ? "+" : "") + Format.money(cents: cents)
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(Typeface.caption).foregroundStyle(Palette.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 

@@ -1,6 +1,6 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Steps D1 through D4.2 built; remaining D4 planned
+status: Steps D1 through D4.3 built; remaining D4 planned
 last_updated_utc: "2026-12-21"
 ---
 
@@ -69,6 +69,13 @@ Staff agents working on a SolidCraft part over MCP (`lsh serve-mcp` / `POST /mcp
 - **`design.changes`** takes `{part?, after_seq}`. Start at `0`, then send `metadata.next_seq` unchanged as `after_seq` with the same tenant and part filter. Drain pages while `metadata.has_more` is true. Each entry carries the log sequence, actor, timestamp and event, covering part revisions, proposals, adoptions, declines and design requests (handoffs and product assumptions, including their resolutions). The part filter uses the state at each event's sequence. If a product revision makes an inherited open assumption newly relevant to a part, its revision event appears as a design request at that sequence. Sequence order does not depend on timestamps; unrelated events can advance the cursor even if a page has no matches.
 - All four commands are staff-only on REST and MCP and are available under `lsh design`. Proposal, adoption and decline events replay through `lsh verify`; no Mac UI change is part of this step.
 
+### Live proposal inbox and safe preview (D4.3)
+
+- The Mac app watches the workspace tenant's event log and its containing directory. After a short debounce, it drains `lsh design changes --after-seq` from the last cursor and refreshes the workspace when there are design changes. Switching workspaces replaces the watcher and cursor. External proposals, decisions and revisions do not require a manual refresh.
+- **Proposals** in the Design results panel lists open proposals across the tenant, with author, rationale, base revision, the hub's geometry and prediction checks, DFM status, and comparable NZD estimate deltas, ex GST then incl GST. New verification reports also retain base measurements and DFM findings from the same check so the app can show measured changes and which warnings cleared or appeared. Older reports and checks without comparable measurements, warnings or prices say what is unavailable rather than treating it as zero. A verified proposal is not a release or a binding quote.
+- **Preview** opens the proposal in its own named SolidCraft tab. The original draft, its undo history and its harness revision links stay in their tab. Preview tabs cannot be saved to the harness; use **Open in Design → Harness revision** to reopen an adopted revision as an editable design with its recorded part and revision.
+- **Adopt** asks the hub to adopt as the app's named person without changing any open SolidCraft document. If there are unsaved edits, choose **Save draft first** and review again, or **Keep my draft** to cancel. Saving a draft on the same part may make the proposal stale; the hub always checks the base again. **Decline** closes the proposal without changing the current revision and may record a reason.
+
 ## What stays out
 
 - **No network.** The web view loads only from the app bundle and blocks every other request. The release web build includes SolidCraft's optional anonymous usage statistics; with the network blocked nothing is sent. A build without the `usage-stats` feature is the cleaner answer and is a later choice.
@@ -89,7 +96,8 @@ SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interf
 | D4.0 | Refuse design saves based on stale part revisions | `design.submit`, CLI and gateway, Design tab | Built |
 | D4.1 | Read-only `design.context`, zero-commit `design.preflight`, and SolidCraft feature-history DFM-fix prompt/guidance (staff-only) | `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
 | D4.2 | Checked proposal revisions, person-only adoption, decline and sequence-based design change feed | `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
-| Remaining D4 | Remaining collaborative Design tab and agent workflow steps (D4.3–D4.6) | Plan to follow | Not started |
+| D4.3 | Live Mac proposal inbox, separate-document preview, person-controlled decisions and reopening adopted revisions | `macos/`, `harness-core`, tests | Built |
+| Remaining D4 | Remaining collaborative Design tab and agent workflow steps (D4.4–D4.6) | Plan to follow | Not started |
 
 D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and dark, with `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
 

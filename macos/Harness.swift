@@ -1,3 +1,4 @@
+import Darwin
 import Dispatch
 import Foundation
 
@@ -6,6 +7,41 @@ enum STLUnit: String, CaseIterable, Identifiable, Sendable {
 
     var id: Self { self }
     var label: String { self == .um ? "µm" : rawValue }
+}
+
+enum DesignLogWatch {
+    static func inode(at log: URL) -> UInt64? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: log.path)
+        return (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
+    }
+
+    static func start(at log: URL, onChange: @escaping @Sendable () -> Void) -> [DispatchSourceFileSystemObject] {
+        let tenant = log.deletingLastPathComponent()
+        var sources = [log, tenant].compactMap { watch($0, onChange: onChange) }
+        var ancestor = tenant.deletingLastPathComponent()
+        while true {
+            if let source = watch(ancestor, onChange: onChange) {
+                sources.append(source)
+                break
+            }
+            let parent = ancestor.deletingLastPathComponent()
+            guard parent.path != ancestor.path else { break }
+            ancestor = parent
+        }
+        return sources
+    }
+
+    private static func watch(_ url: URL, onChange: @escaping @Sendable () -> Void) -> DispatchSourceFileSystemObject? {
+        let fd = Darwin.open(url.path, O_EVTONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename, .revoke], queue: .global(qos: .utility)
+        )
+        source.setEventHandler(handler: onChange)
+        source.setCancelHandler { _ = Darwin.close(fd) }
+        source.resume()
+        return source
+    }
 }
 
 struct Inspection: Decodable, Sendable {
@@ -488,6 +524,36 @@ struct HarnessClient: Sendable {
                                  in: directory, timeoutSeconds: 130)
         guard result.status == 0 else { throw HarnessError.message(result.stderr) }
         return try String(contentsOf: directory.appendingPathComponent("editable.json"), encoding: .utf8)
+    }
+
+    var designLogURL: URL { root.appendingPathComponent(tenant).appendingPathComponent("events.jsonl") }
+
+    func designChanges(afterSeq: Int, part: String? = nil) throws -> DesignChangePage {
+        var options: [LshOption] = [.value("after-seq", String(afterSeq))]
+        if let part { options.append(.value("part", part)) }
+        let reply = try command(["design", "changes"], options)
+        guard let page = DesignChangePage(metadata: reply.metadata, afterSeq: afterSeq) else { throw incomplete }
+        return page
+    }
+
+    func drainDesignChanges(afterSeq: Int) throws -> (nextSeq: Int, hasChanges: Bool) {
+        var cursor = afterSeq
+        var changed = false
+        while true {
+            let page = try designChanges(afterSeq: cursor)
+            cursor = page.nextSeq
+            changed = changed || page.hasChanges
+            if !page.hasMore { return (cursor, changed) }
+        }
+    }
+
+    func adoptDesignProposal(_ id: String) throws -> Reply {
+        try command(["design", "adopt"], positionals: [id])
+    }
+
+    func declineDesignProposal(_ id: String, reason: String?) throws -> Reply {
+        let options: [LshOption] = reason.map { [.value("reason", $0)] } ?? []
+        return try command(["design", "decline"], options, positionals: [id])
     }
 
     func designModel(_ digest: String, worker: URL) throws -> String {

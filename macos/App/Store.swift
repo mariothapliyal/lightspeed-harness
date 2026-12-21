@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Dispatch
 import Foundation
 import SwiftUI
 
@@ -134,6 +135,15 @@ private struct Declarations: Sendable {
 final class WorkspaceStore: ObservableObject {
     let designEditor = DesignEditor()
     private var designScope = DesignWorkspaceScope()
+    private var designWatchWorkspace: String?
+    private var designWatchID = UUID()
+    private var designWatchSources: [DispatchSourceFileSystemObject] = []
+    private var designDebounce: Task<Void, Never>?
+    private var designSyncing = false
+    private var designSyncAgain = false
+    private var designCursor = 0
+    private var designLogInode: UInt64?
+    @Published private(set) var designSyncError: String?
     @Published var route: Route = .overview {
         didSet {
             if route != .design, designFullScreen { designFullScreen = false }
@@ -275,6 +285,7 @@ final class WorkspaceStore: ObservableObject {
         watchForWake()
         let opening = readLaunchTarget()
         await refresh()
+        startDesignWatch()
         if let opening { route = opening.route }
         loaded = true
     }
@@ -310,7 +321,10 @@ final class WorkspaceStore: ObservableObject {
     private func watchForWake() {
         guard wakeObservers.isEmpty else { return }
         let ask: @Sendable (Notification) -> Void = { [weak self] _ in
-            Task { @MainActor in await self?.refreshQuoteStatuses() }
+            Task { @MainActor in
+                if let self { self.queueDesignSync(self.designWatchID) }
+                await self?.refreshQuoteStatuses()
+            }
         }
         wakeObservers = [
             NSWorkspace.shared.notificationCenter.addObserver(
@@ -339,11 +353,15 @@ final class WorkspaceStore: ObservableObject {
         keptDimensions.removeAll()
         keptAnswers.removeAll()
         keptQuantities.removeAll()
-        if designScope.changed(to: workspaceKey) { designEditor.reset() }
+        if designScope.changed(to: workspaceKey) {
+            designEditor.reset()
+            stopDesignWatch()
+        }
         objectWillChange.send()
         hubCache.reset()
         loadRenderIndex()
         await refresh()
+        startDesignWatch()
         await refreshQuoteStatuses()
         if case .part(let id) = route, state.part(id) == nil { route = .parts }
         if case .product(let id) = route, state.products.product(id) == nil { route = .products }
@@ -353,6 +371,93 @@ final class WorkspaceStore: ObservableObject {
 
     /// Names the data folder, tenant and shop a read is for.
     var workspaceKey: String { "\(dataRoot.path)\n\(tenant)\n\(shopTenant)" }
+
+    var designProposals: [DesignProposal] { stateWorkspace == workspaceKey ? state.openDesignProposals : [] }
+
+    private func startDesignWatch() {
+        guard designWatchWorkspace != workspaceKey, let client else { return }
+        stopDesignWatch()
+        designWatchWorkspace = workspaceKey
+        designCursor = stateWorkspace == workspaceKey ? state.seq : 0
+        designLogInode = DesignLogWatch.inode(at: client.designLogURL)
+        armDesignWatch(client, id: designWatchID)
+        queueDesignSync(designWatchID)
+    }
+
+    private func stopDesignWatch() {
+        designWatchID = UUID()
+        designWatchWorkspace = nil
+        designWatchSources.forEach { $0.cancel() }
+        designWatchSources = []
+        designDebounce?.cancel()
+        designDebounce = nil
+        designSyncing = false
+        designSyncAgain = false
+        designLogInode = nil
+        designSyncError = nil
+    }
+
+    private func armDesignWatch(_ client: HarnessClient, id: UUID) {
+        let previous = designWatchSources
+        designWatchSources = DesignLogWatch.start(at: client.designLogURL) { [weak self] in
+            Task { @MainActor in self?.queueDesignSync(id) }
+        }
+        previous.forEach { $0.cancel() }
+    }
+
+    private func queueDesignSync(_ id: UUID) {
+        guard id == designWatchID, designWatchWorkspace == workspaceKey else { return }
+        if designSyncing {
+            designSyncAgain = true
+            return
+        }
+        designDebounce?.cancel()
+        designDebounce = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            await self?.syncDesignChanges(id)
+        }
+    }
+
+    private func syncDesignChanges(_ id: UUID) async {
+        guard id == designWatchID, designWatchWorkspace == workspaceKey, let client else { return }
+        designDebounce = nil
+        designSyncing = true
+        armDesignWatch(client, id: id)
+        let inode = DesignLogWatch.inode(at: client.designLogURL)
+        let logReplaced = designLogInode != inode
+        let cursor = logReplaced ? 0 : designCursor
+        let result = await Task.detached {
+            Result {
+                do { return try client.drainDesignChanges(afterSeq: cursor) }
+                catch {
+                    guard let seq = try? client.state()["seq"]?.int, seq < cursor else { throw error }
+                    let reset = try client.drainDesignChanges(afterSeq: 0)
+                    return (nextSeq: reset.nextSeq, hasChanges: true)
+                }
+            }
+        }.value
+        guard id == designWatchID, designWatchWorkspace == workspaceKey else { return }
+        switch result {
+        case .success(let page):
+            let needsRefresh = logReplaced || page.hasChanges
+            if needsRefresh { await refresh() }
+            guard id == designWatchID, designWatchWorkspace == workspaceKey else { return }
+            if needsRefresh, let readError {
+                designSyncError = readError
+            } else {
+                designCursor = page.nextSeq
+                designLogInode = inode
+                designSyncError = nil
+            }
+        case .failure(let error):
+            designSyncError = error.localizedDescription
+        }
+        designSyncing = false
+        if designSyncAgain {
+            designSyncAgain = false
+            queueDesignSync(id)
+        }
+    }
 
     func refresh() async {
         guard client != nil, shopClient != nil else {
@@ -433,8 +538,7 @@ final class WorkspaceStore: ObservableObject {
         async let workspaceTask = Task.detached { () -> (WorkspaceState?, String?, LedgerLogCache) in
             do {
                 let state = WorkspaceState(json: try client.state())
-                let logURL = root.appendingPathComponent(client.tenant).appendingPathComponent("events.jsonl")
-                let ledger = LedgerEvent.readIncremental(from: logURL, cache: priorLedger)
+                let ledger = LedgerEvent.readIncremental(from: client.designLogURL, cache: priorLedger)
                 return (state, nil, ledger)
             } catch let failure {
                 return (nil, failure.localizedDescription, LedgerLogCache())

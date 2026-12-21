@@ -4,6 +4,7 @@ This repository is the Lightspeed engineering-agent harness: a standalone produc
 
 Steps D1 through D3 of the [Design tab](docs/23-design-tab.md) are built: the worker accepts design JSON and the pinned macOS CLI, and the Mac app embeds the pinned browser editor offline. The Design tab opens saved design JSON from a part revision and saves through the hub's design submission command. Its results panel shows the hub's recorded results for each body of the last save or open and links to the exact Part and Product revisions.
 Steps D4.0 through D4.2 are built: stale design saves are refused, staff can read context and dry-run edits, and the hub records checked, non-current proposals and serves a sequence-based design change feed. Only a named person on the hub can adopt a proposal, and only while its base remains current.
+Step D4.3 adds a live Design tab proposal inbox, separate SolidCraft tabs for previews, person-controlled adoption and decline, and opening adopted revisions from the revision picker.
 
 ## Rules
 

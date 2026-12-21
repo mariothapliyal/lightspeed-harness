@@ -16,6 +16,9 @@ private struct DesignWorkspace: View {
     @ObservedObject var editor: DesignEditor
     let dark: Bool
     @State private var replacement: DesignReplacement?
+    @State private var draftToSave: String?
+    @State private var declining: DesignProposal?
+    @State private var declineReason = ""
 
     var body: some View {
         let actionsDisabled = !editor.ready || editor.busy
@@ -38,7 +41,9 @@ private struct DesignWorkspace: View {
                 if !editor.ready, editor.failure == nil {
                     Text("Starting editor…").foregroundStyle(Palette.secondary)
                 }
-                if editor.documentVisible {
+                if editor.isPreview {
+                    Text("Proposal preview").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                } else if editor.documentVisible {
                     Button("Save to harness") { run { _ in try await save() } }
                         .buttonStyle(.borderedProminent)
                         .disabled(actionsDisabled)
@@ -81,17 +86,59 @@ private struct DesignWorkspace: View {
         } message: {
             _ in Text("Unsaved changes to the current design will be lost.")
         }
-        .onChange(of: editor.session) { _ in replacement = nil }
+        .confirmationDialog("Save your draft before adopting?", isPresented: Binding(
+            get: { draftToSave != nil },
+            set: { if !$0 { draftToSave = nil } }
+        ), presenting: draftToSave) { document in
+            Button("Save draft first") {
+                run { session in
+                    try await editor.activateDocument(document)
+                    guard editor.session == session else { return }
+                    try await save(expectedDocument: document)
+                }
+            }
+            Button("Keep my draft", role: .cancel) {}
+        } message: { _ in
+            Text("Adoption is blocked while there are unsaved edits. Save your draft to the harness, then review the proposal again, or keep your draft open without adopting.")
+        }
+        .alert("Decline proposal?", isPresented: Binding(
+            get: { declining != nil },
+            set: { if !$0 { declining = nil } }
+        ), presenting: declining) { proposal in
+            TextField("Reason (optional)", text: $declineReason)
+            Button("Decline", role: .destructive) {
+                let reason = declineReason.trimmingCharacters(in: .whitespacesAndNewlines)
+                run { _ in
+                    _ = await store.perform("design-decline", "Declining proposal…", success: "Proposal declined") {
+                        try $0.declineDesignProposal(proposal.id, reason: reason.isEmpty ? nil : reason)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Declining closes the proposal without changing the current revision.")
+        }
+        .onChange(of: editor.session) { _ in
+            replacement = nil
+            draftToSave = nil
+            declining = nil
+        }
     }
 
     private var editorPane: some View {
         HStack(spacing: 0) {
             DesignEditorView(editor: editor)
                 .id(editor.session)
+                .allowsHitTesting(!editor.busy)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !store.designFullScreen, editor.documentVisible {
+            if !store.designFullScreen, editor.documentVisible || !store.designProposals.isEmpty
+                || store.designSyncError != nil {
                 Divider()
-                DesignResultsPanel(results: editor.results)
+                DesignResultsPanel(results: editor.results, actionsDisabled: !editor.ready || editor.busy,
+                                   preview: preview, adopt: adopt, decline: { proposal in
+                                       declineReason = ""
+                                       declining = proposal
+                                   })
                     .frame(width: 328)
             }
         }
@@ -128,11 +175,41 @@ private struct DesignWorkspace: View {
     private func run(_ action: @escaping @MainActor (UUID) async throws -> Void) {
         guard editor.ready, !editor.busy else { return }
         editor.busy = true
+        editor.resignEditorFocus()
         let session = editor.session
         Task {
             defer { if editor.session == session { editor.busy = false } }
             do { try await action(session) }
             catch { if editor.session == session { store.banner = Banner(error: error) } }
+        }
+    }
+
+    private func preview(_ proposal: DesignProposal) {
+        run { session in
+            guard let client = store.client else { throw HarnessError.message(Banner.missingHarnessText) }
+            let name = store.state.part(proposal.part)?.name ?? proposal.part
+            let worker = try bundledWorker()
+            let text = try await Task.detached { try client.designSource(proposal.source(), worker: worker) }.value
+            guard editor.session == session else { return }
+            try await editor.preview(text, name: "Proposal preview · \(name)")
+        }
+    }
+
+    private func adopt(_ proposal: DesignProposal) {
+        run { session in
+            let documents = try await editor.documents()
+            guard editor.session == session else { return }
+            if let draft = documents.dirtyIDs.first(where: { !editor.isPreview($0) }) {
+                draftToSave = draft
+                return
+            }
+            guard documents.dirtyIDs.isEmpty else {
+                throw HarnessError.message("A proposal preview has unsaved edits. Undo the edits or close the preview before adopting.")
+            }
+            await store.perform("design-adopt", "Adopting proposal…",
+                                success: "Proposal adopted. Open it from Harness revision.") {
+                try $0.adoptDesignProposal(proposal.id)
+            }
         }
     }
 
@@ -185,10 +262,14 @@ private struct DesignWorkspace: View {
         return worker
     }
 
-    private func save() async throws {
+    private func save(expectedDocument: String? = nil) async throws {
         let session = editor.session
         try await editor.refreshDocument()
         guard editor.session == session, editor.documentVisible else { return }
+        guard let activeID = editor.active?.activeID, !editor.isPreview(activeID),
+              expectedDocument == nil || activeID == expectedDocument else {
+            throw HarnessError.message("Choose the draft to save. Proposal previews cannot be saved to the harness.")
+        }
         let exported = try await editor.request("document.export")
         let inspected = try await editor.request("document.inspect", ["timeline": false, "bodies": "names"])
         let current = try await editor.request("document.revision")
@@ -199,7 +280,7 @@ private struct DesignWorkspace: View {
             throw HarnessError.message("The editor did not return a design and its body names.")
         }
         guard current["revision"]?.int == revision, current["document_id"]?.string == document,
-              editor.active?.activeID == document else {
+              activeID == document else {
             throw HarnessError.message("The design changed while preparing the save. Save again to record the new version.")
         }
         let worker = try bundledWorker()
@@ -274,11 +355,21 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     @Published var busy = false
     @Published private(set) var active: SolidCraftDocuments?
     @Published private var records = SolidCraftRecords<Record>()
+    @Published private var previewIDs: Set<String> = []
     private var view: WKWebView?
     private var downloads: [ObjectIdentifier: (file: URL, name: String)] = [:]
 
     var documentVisible: Bool { ready && active?.startPage == false }
     var results: DesignResults? { active.flatMap { record(for: $0.activeID)?.results } }
+    var isPreview: Bool { active.map { isPreview($0.activeID) } ?? false }
+
+    func isPreview(_ document: String) -> Bool { previewIDs.contains(document) }
+
+    func resignEditorFocus() {
+        if let view, let responder = view.window?.firstResponder as? NSView, responder.isDescendant(of: view) {
+            view.window?.makeFirstResponder(nil)
+        }
+    }
 
     func record(for document: String) -> Record? { records[document] }
     func record(_ record: Record, for document: String) {
@@ -286,14 +377,65 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     }
     func forgetDocument(_ document: String) { records[document] = nil }
 
+    func documents() async throws -> SolidCraftDocuments {
+        let documents = try await request("engine.execute", ["command": "document.list"])
+        guard let parsed = SolidCraftDocuments(documents) else {
+            throw HarnessError.message("The editor did not return its open designs.")
+        }
+        return parsed
+    }
+
+    func activateDocument(_ document: String) async throws {
+        _ = try await request("engine.execute", ["command": "document.activate", "params": ["document_id": document]])
+    }
+
     func refreshDocument() async throws {
         let session = self.session
-        let documents = try await request("engine.execute", ["command": "document.list"])
-        guard !Task.isCancelled, self.session == session, ready,
-              let state = SolidCraftDocuments(documents) else { return }
+        let state = try await documents()
+        guard !Task.isCancelled, self.session == session, ready else { return }
         if active != state {
             records.update(state)
+            previewIDs.formIntersection(state.ids)
             active = state
+        }
+    }
+
+    func preview(_ text: String, name: String) async throws {
+        let session = self.session
+        let before = try await documents()
+        guard self.session == session else { return }
+        // Import replaces the active tab. Give it a blank tab of its own and check the target first.
+        let created = try await request("engine.execute", ["command": "file.new", "params": ["new_tab": true]])
+        guard self.session == session else { return }
+        guard let blank = created["document_id"]?.string, !before.ids.contains(blank) else {
+            throw HarnessError.message("SolidCraft did not open a separate tab for the preview.")
+        }
+        do {
+            let target = try await documents()
+            guard self.session == session else { return }
+            guard target.activeID == blank, !target.dirtyIDs.contains(blank) else {
+                throw HarnessError.message("SolidCraft did not activate the blank preview tab.")
+            }
+            let imported = try await request("document.import", ["text": text, "name": name])
+            guard self.session == session else { return }
+            let after = try await documents()
+            guard self.session == session else { return }
+            guard let preview = after.importedPreviewID(preserving: before, blank: blank) else {
+                throw HarnessError.message("SolidCraft could not identify the imported preview tab.")
+            }
+            records.update(after)
+            previewIDs.formIntersection(after.ids)
+            previewIDs.insert(preview)
+            active = after
+            if let errors = imported["errors"]?.int, errors > 0 {
+                throw HarnessError.message("SolidCraft opened the proposal preview with \(errors) rebuild error(s).")
+            }
+        } catch {
+            if self.session == session {
+                _ = try? await request("document.close", ["document_id": blank])
+                if self.session == session { try? await refreshDocument() }
+            }
+            throw error
         }
     }
 
@@ -307,6 +449,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         failure = nil
         active = nil
         records = .init()
+        previewIDs = []
         busy = false
         session = UUID()
     }
