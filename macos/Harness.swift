@@ -619,7 +619,9 @@ struct HarnessClient: Sendable {
             input.append(try JSONEncoder().encode(call))
             input.append(10)
         }
-        let output = try Lsh.run(executable, Lsh.arguments(identity: identity, ["serve-mcp"], options: [.flag("staff")]),
+        let promptClient = with(tenant: tenant, actor: "design-prompt")
+        let server = Lsh.arguments(identity: promptClient.identity, ["serve-mcp"], options: [.flag("staff")])
+        let output = try Lsh.run(executable, server,
                                  in: root, timeoutSeconds: 30, input: input)
         guard output.exited, output.status == 0 else {
             throw HarnessError.message("Could not start the local Design MCP server. \(output.stderr)")

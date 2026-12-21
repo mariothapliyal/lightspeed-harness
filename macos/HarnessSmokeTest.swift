@@ -642,6 +642,7 @@ struct HarnessSmokeTest {
         precondition(proposal.base == base && proposal.author == "design-agent"
                      && verification?.geometryValid == true && verification?.predictionsVerified == true)
         precondition(state.designRequests[setup.requestID]?.target == target
+                     && state.designRequests[setup.requestID]?.author == "design-prompt"
                      && state.designRequests[setup.requestID]?.status == .open)
         let unchanged = try Data(contentsOf: draft)
         precondition(state.part(part)?.revisions == initial.part(part)?.revisions && unchanged == unsaved,
