@@ -284,11 +284,11 @@ enum Action {
         /// Emit structured JSON access logs (without tokens) to stderr.
         #[arg(long)]
         access_log: bool,
-        /// Enable unauthenticated MCP OAuth 2.1 Dynamic Client Registration (POST /oauth/register)
+        /// Enable proprietary trial onboarding (POST /v1/tokens/trial)
         /// minting isolated $0-mandate trial credentials.
         #[arg(long)]
         allow_trial_registration: bool,
-        /// Rate limit for POST /oauth/register across all callers (requests per minute).
+        /// Rate limit for POST /v1/tokens/trial across all callers (requests per minute).
         #[arg(long, default_value_t = 30)]
         trial_registrations_per_minute: u32,
         /// Lifetime in hours for self-registered trial tokens.

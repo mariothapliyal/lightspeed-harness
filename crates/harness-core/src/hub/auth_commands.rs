@@ -1,5 +1,4 @@
-//! Hub execution for append-only gateway credentials and ephemeral `$0`-mandate
-//! OAuth 2.1 Dynamic Client Registration trial tokens.
+//! Hub execution for append-only gateway credentials and ephemeral trial tokens.
 
 use super::{Context, Hub, Plan, Role};
 use crate::auth::{
@@ -25,11 +24,16 @@ impl Hub {
         let Some(shop) = self.shop.as_ref() else {
             return Ok(None);
         };
-        let slot = self.slot(shop)?;
-        let mut cached = Self::lock(&slot)?;
-        let state = self.loaded(&mut cached, shop)?;
         let now_ms = self.clock.now_ms();
-        Ok(state.auth.authenticate(token_hash, now_ms).cloned())
+        {
+            let slot = self.slot(shop)?;
+            let mut cached = Self::lock(&slot)?;
+            let state = self.loaded(&mut cached, shop)?;
+            if let Some(record) = state.auth.authenticate(token_hash, now_ms) {
+                return Ok(Some(record.clone()));
+            }
+        }
+        self.trial_tokens.find(shop, token_hash, now_ms)
     }
 
     /// Generates a new cryptographically random bearer token, records its
@@ -97,24 +101,18 @@ impl Hub {
     }
 
     /// Self-registers a fresh, isolated, `$0`-mandate customer trial tenant and
-    /// mints an expiring bearer token for MCP OAuth 2.1 Dynamic Client
-    /// Registration (`POST /oauth/register`). Can NEVER mint staff tokens or
-    /// access any existing customer or shop tenant.
+    /// mints an expiring bearer token for proprietary `POST /v1/tokens/trial`.
     pub fn issue_trial_token(
         &self,
         client_name: Option<String>,
         ttl_ms: u64,
     ) -> Result<IssuedToken> {
-        let shop = self
-            .shop
-            .as_ref()
-            .ok_or_else(|| {
-                Error::invalid(
-                    "auth",
-                    "a shop tenant must be configured for trial registration",
-                )
-            })?
-            .clone();
+        let shop = self.shop.as_ref().ok_or_else(|| {
+            Error::invalid(
+                "auth",
+                "a shop tenant must be configured for trial registration",
+            )
+        })?;
         let clean_name = validate_client_name(client_name.as_deref())?;
         let ttl = crate::auth::clamp_trial_ttl_ms(ttl_ms);
         let tenant_suffix = random_hex(8)?;
@@ -126,33 +124,23 @@ impl Hub {
         let expires_at_ms = now_ms
             .checked_add(ttl)
             .ok_or_else(|| Error::invalid("auth", "trial expiry overflowed"))?;
-        let ctx = Context {
-            tenant: shop,
-            actor: ActorId::parse("oauth-registrar")?,
-            role: Role::Staff,
-            run: None,
+        let token_id = compute_token_id(&token_hash, &tenant, &actor, AuthRole::Customer, now_ms)?;
+        let record = TokenRecord {
+            token_id: token_id.clone(),
+            token_hash,
+            tenant: tenant.clone(),
+            actor: actor.clone(),
+            role: AuthRole::Customer,
+            trial: true,
+            client_name: clean_name,
+            issued_by: ActorId::parse("trial-registrar")?,
+            issued_at_ms: now_ms,
+            expires_at_ms: Some(expires_at_ms),
+            revoked_at_ms: None,
+            revoked_by: None,
+            revoked_reason: None,
         };
-        let result = self.execute(
-            &ctx,
-            super::Command::Auth(AuthCommand::IssueToken {
-                token_hash,
-                tenant: tenant.clone(),
-                actor: actor.clone(),
-                role: AuthRole::Customer,
-                trial: true,
-                client_name: clean_name,
-                expires_at_ms: Some(expires_at_ms),
-            }),
-        );
-        if !result.ok {
-            return Err(Error::invalid("auth", result.summary));
-        }
-        let token_id = result
-            .metadata
-            .get("token_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::invalid("auth", "missing token_id in trial response"))
-            .and_then(Digest::parse)?;
+        self.trial_tokens.insert(shop, &record, now_ms)?;
         Ok(IssuedToken {
             access_token: secret,
             token_id,
@@ -162,6 +150,39 @@ impl Hub {
             trial: true,
             expires_at_ms: Some(expires_at_ms),
         })
+    }
+
+    pub(super) fn revoke_gateway_token(
+        &self,
+        context: &Context,
+        token_id: Digest,
+        reason: String,
+    ) -> Result<ToolResult> {
+        statement("revocation reason", &reason)?;
+        let is_shop_credential = {
+            let slot = self.slot(&context.tenant)?;
+            let mut cached = Self::lock(&slot)?;
+            self.loaded(&mut cached, &context.tenant)?
+                .auth
+                .tokens
+                .contains_key(&token_id)
+        };
+        if !is_shop_credential
+            && self.trial_tokens.revoke(
+                &context.tenant,
+                &token_id,
+                &context.actor,
+                &reason,
+                self.clock.now_ms(),
+            )?
+        {
+            return Ok(revoked_result(&token_id, &reason));
+        }
+        self.run_planned(
+            context,
+            super::Command::Auth(AuthCommand::RevokeToken { token_id, reason }),
+            false,
+        )
     }
 
     pub(super) fn plan_auth(
@@ -209,18 +230,10 @@ impl Hub {
                         "Issue the token for a customer or staff working tenant instead.",
                     ));
                 }
-                if trial && role != AuthRole::Customer {
+                if trial {
                     return Ok(refused(
-                        "Trial tokens must have customer role.",
-                        "Issue trial tokens with customer role only.",
-                    ));
-                }
-                if trial
-                    && state.auth.active_trial_count(now_ms) >= crate::auth::MAX_ACTIVE_TRIAL_TOKENS
-                {
-                    return Ok(refused(
-                        "Active trial token limit reached.",
-                        "Wait for existing trial tokens to expire or revoke unused trial tokens with lsh auth revoke.",
+                        "Trials are not issued through the permanent credential log.",
+                        "Use proprietary trial onboarding on a server that enables it.",
                     ));
                 }
                 let clean_name = validate_client_name(client_name.as_deref())?;
@@ -263,19 +276,19 @@ impl Hub {
                     reason: reason.clone(),
                 };
                 state.auth.check(&event)?;
-                let result = ToolResult::success(format!("Revoked credential {token_id}."))
-                    .meta("token_id", token_id.as_str())
-                    .meta("reason", reason.as_str());
+                let result = revoked_result(&token_id, &reason);
                 Ok(Plan::new(result).event(EventKind::Auth { record: event }))
             }
             AuthCommand::ListTokens {
                 tenant,
                 active_only,
             } => {
+                let trials = self.trial_tokens.list(shop, now_ms)?;
                 let rows: Vec<_> = state
                     .auth
                     .tokens
                     .values()
+                    .chain(trials.iter())
                     .filter(|t| tenant.as_ref().is_none_or(|want| &t.tenant == want))
                     .filter(|t| !active_only || t.is_active(now_ms))
                     .map(|t| t.summary(now_ms))
@@ -287,4 +300,10 @@ impl Hub {
             }
         }
     }
+}
+
+fn revoked_result(id: &Digest, reason: &str) -> ToolResult {
+    ToolResult::success(format!("Revoked credential {id}."))
+        .meta("token_id", id.as_str())
+        .meta("reason", reason)
 }

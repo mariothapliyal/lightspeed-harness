@@ -131,48 +131,6 @@ fn endpoint(base: Option<&str>, path: &str) -> String {
     }
 }
 
-/// RFC 9728 OAuth 2.0 Protected Resource Metadata (`GET /.well-known/oauth-protected-resource`)
-/// used by MCP 2025-06-18 clients for automatic authorization discovery.
-pub fn oauth_protected_resource(public_url: Option<&str>, allow_trial_registration: bool) -> Value {
-    let resource = public_url
-        .map(|u| u.trim_end_matches('/').to_owned())
-        .unwrap_or_else(|| "/".to_owned());
-    json!({
-        "resource": resource,
-        "authorization_servers": [resource],
-        "bearer_methods_supported": ["header"],
-        "scopes_supported": ["preflight", "quote", "order:intent"],
-        "registration_endpoint": if allow_trial_registration {
-            Value::String(endpoint(public_url, "/oauth/register"))
-        } else {
-            Value::Null
-        },
-        "resource_documentation": endpoint(public_url, "/llms.txt"),
-    })
-}
-
-/// RFC 8414 OAuth 2.0 Authorization Server Metadata (`GET /.well-known/oauth-authorization-server`).
-pub fn oauth_authorization_server(
-    public_url: Option<&str>,
-    allow_trial_registration: bool,
-) -> Value {
-    let issuer = public_url
-        .map(|u| u.trim_end_matches('/').to_owned())
-        .unwrap_or_else(|| "/".to_owned());
-    json!({
-        "issuer": issuer,
-        "registration_endpoint": if allow_trial_registration {
-            Value::String(endpoint(public_url, "/oauth/register"))
-        } else {
-            Value::Null
-        },
-        "trial_registration_enabled": allow_trial_registration,
-        "token_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": ["preflight", "quote", "order:intent"],
-        "service_documentation": endpoint(public_url, "/llms.txt"),
-    })
-}
-
 /// Machine-readable discovery manifest served at `/.well-known/mcp.json`,
 /// `/.well-known/agent-card.json`, and `/v1/discovery`.
 pub fn well_known_manifest(
@@ -217,14 +175,13 @@ pub fn well_known_manifest(
             "header": "Authorization",
             "scheme": "Bearer",
             "trial_registration_enabled": allow_trial_registration,
-            "registration_endpoint": if allow_trial_registration {
-                Value::String(endpoint(public_url, "/oauth/register"))
+            "proprietary_trial_token_endpoint": if allow_trial_registration {
+                Value::String(endpoint(public_url, "/v1/tokens/trial"))
             } else {
                 Value::Null
             },
-            "oauth_protected_resource": endpoint(public_url, "/.well-known/oauth-protected-resource"),
             "note": if allow_trial_registration {
-                "Supply a bearer token, or call POST /oauth/register for an instant isolated $0-mandate trial credential (preflight, quote, and order intent ready immediately)."
+                "Supply a bearer token, or call the proprietary POST /v1/tokens/trial endpoint for an isolated $0-mandate trial credential. This is not OAuth."
             } else {
                 "Bearer token binds tenant, actor and role; discovery endpoints and /v1/capabilities are public."
             }
@@ -256,9 +213,8 @@ pub fn well_known_manifest(
             "llms_txt": endpoint(public_url, "/llms.txt"),
             "mcp": endpoint(public_url, "/mcp"),
             "tools": endpoint(public_url, "/v1/tools"),
-            "oauth_protected_resource": endpoint(public_url, "/.well-known/oauth-protected-resource"),
-            "oauth_register": if allow_trial_registration {
-                Value::String(endpoint(public_url, "/oauth/register"))
+            "trial_token": if allow_trial_registration {
+                Value::String(endpoint(public_url, "/v1/tokens/trial"))
             } else {
                 Value::Null
             }
@@ -310,24 +266,13 @@ pub fn openapi_spec(public_url: Option<&str>, allow_trial_registration: bool) ->
             }
         }),
     );
-    paths.insert(
-        "/.well-known/oauth-protected-resource".to_owned(),
-        json!({
-            "get": {
-                "operationId": "oauthProtectedResource",
-                "summary": "RFC 9728 OAuth 2.1 protected resource metadata",
-                "security": [],
-                "responses": { "200": { "description": "Protected resource metadata" } }
-            }
-        }),
-    );
     if allow_trial_registration {
         paths.insert(
-            "/oauth/register".to_owned(),
+            "/v1/tokens/trial".to_owned(),
             json!({
                 "post": {
-                    "operationId": "oauthDynamicRegister",
-                    "summary": "RFC 7591 Dynamic Client Registration minting an instant isolated $0-mandate trial bearer token",
+                    "operationId": "issueProprietaryTrialToken",
+                    "summary": "Proprietary onboarding (not OAuth): mint an isolated $0-mandate trial bearer token",
                     "security": [],
                     "requestBody": {
                         "required": false,
@@ -362,19 +307,6 @@ pub fn openapi_spec(public_url: Option<&str>, allow_trial_registration: bool) ->
         }),
     );
     paths.insert(
-        "/v1/preflight".to_owned(),
-        json!({
-            "post": {
-                "operationId": "preflightPartShortcut",
-                "summary": "Zero-commit in-memory CAD preflight (alias of POST /v1/tools/part.preflight)",
-                "responses": {
-                    "200": { "description": "Structured ToolResult with measurements, 3D DFM remediation, and multi-tier price/lead-time preview" },
-                    "401": { "description": "Authentication required" }
-                }
-            }
-        }),
-    );
-    paths.insert(
         "/v1/tools".to_owned(),
         json!({
             "get": {
@@ -393,6 +325,10 @@ pub fn openapi_spec(public_url: Option<&str>, allow_trial_registration: bool) ->
             "post": {
                 "operationId": "mcpJsonRpc",
                 "summary": "MCP 2025-06-18 Streamable HTTP JSON-RPC 2.0 endpoint (initialize, ping, tools/list, tools/call, resources/list, resources/read, prompts/list, prompts/get)",
+                "parameters": [
+                    {"name": "MCP-Protocol-Version", "in": "header", "schema": {"const": PROTOCOL_VERSION}, "description": "Send the negotiated version after initialize; omission is accepted for legacy clients."},
+                    {"name": "Origin", "in": "header", "schema": {"type": "string"}, "description": "If sent, must match an allowed server origin."}
+                ],
                 "requestBody": {
                     "required": true,
                     "content": {
@@ -413,7 +349,9 @@ pub fn openapi_spec(public_url: Option<&str>, allow_trial_registration: bool) ->
                 "responses": {
                     "200": { "description": "JSON-RPC 2.0 response" },
                     "202": { "description": "Notification accepted" },
-                    "401": { "description": "Authentication required" }
+                    "400": { "description": "Invalid or unsupported MCP-Protocol-Version" },
+                    "401": { "description": "Authentication required" },
+                    "403": { "description": "Origin not allowed" }
                 }
             }
         }),
@@ -450,7 +388,7 @@ pub fn openapi_spec(public_url: Option<&str>, allow_trial_registration: bool) ->
                             "description": "Structured ToolResult (check ok, summary, findings, next_actions, recovery_hint, metadata)",
                             "content": {
                                 "application/json": {
-                                    "schema": { "$ref": "#/components/schemas/ToolResult" }
+                                    "schema": tool["outputSchema"]
                                 }
                             }
                         },
@@ -468,6 +406,11 @@ pub fn openapi_spec(public_url: Option<&str>, allow_trial_registration: bool) ->
                     "description": "Supply the key here or as idempotency_key in the request body. If both are present they must match. Duplicate headers are not allowed.",
                     "schema": input_schema["properties"]["idempotency_key"]
                 }]);
+            }
+            if name == "part.preflight" {
+                let mut shortcut = path.clone();
+                shortcut["post"]["operationId"] = json!("preflightPartShortcut");
+                paths.insert("/v1/preflight".to_owned(), shortcut);
             }
             paths.insert(format!("/v1/tools/{name}"), path);
         }
@@ -492,21 +435,6 @@ pub fn openapi_spec(public_url: Option<&str>, allow_trial_registration: bool) ->
                 "BearerAuth": {
                     "type": "http",
                     "scheme": "bearer"
-                }
-            },
-            "schemas": {
-                "ToolResult": {
-                    "type": "object",
-                    "properties": {
-                        "ok": { "type": "boolean" },
-                        "summary": { "type": "string" },
-                        "artifacts": { "type": "array", "items": { "type": "string" } },
-                        "findings": { "type": "array", "items": { "type": "string" } },
-                        "next_actions": { "type": "array", "items": { "type": "string" } },
-                        "recovery_hint": { "type": ["string", "null"] },
-                        "metadata": { "type": "object" }
-                    },
-                    "required": ["ok", "summary", "artifacts", "findings", "next_actions", "metadata"]
                 }
             }
         },
@@ -533,7 +461,7 @@ pub fn llms_txt(hub: &Hub, public_url: Option<&str>, allow_trial_registration: b
     };
     let onboarding_line = if allow_trial_registration {
         format!(
-            "- Instant self-onboarding (no human required): POST {base}/oauth/register with `{{\"client_name\": \"your-agent\"}}` to mint an isolated $0-mandate trial bearer token immediately.\n"
+            "- Proprietary trial onboarding (not OAuth): POST {base}/v1/tokens/trial with `{{\"client_name\": \"your-agent\"}}` to mint an isolated $0-mandate trial bearer token.\n"
         )
     } else {
         String::new()
@@ -545,7 +473,6 @@ pub fn llms_txt(hub: &Hub, public_url: Option<&str>, allow_trial_registration: b
          \n\
          ## Discovery & Public Endpoints (No Auth Required)\n\
          - Discovery manifest: {base}/.well-known/mcp.json\n\
-         - OAuth 2.1 Protected Resource metadata: {base}/.well-known/oauth-protected-resource\n\
          - OpenAPI 3.1 schema: {base}/v1/openapi.json\n\
          - Live shop capabilities: {base}/v1/capabilities\n\
          - Readiness probe: {base}/readyz\n\

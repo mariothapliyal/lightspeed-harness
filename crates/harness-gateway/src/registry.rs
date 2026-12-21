@@ -4,7 +4,8 @@ use std::sync::OnceLock;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use harness_core::hub::refusal as hub_refusal;
 use harness_core::order::{
-    DeliveryDetails, EvidenceLevel, HandoffContent, OrderCommand, OrderStatus,
+    validate_idempotency_key, DeliveryDetails, EvidenceLevel, HandoffContent, OrderCommand,
+    OrderStatus,
 };
 use harness_core::requirement::{RequirementContent, Source};
 use harness_core::shop::ServiceTier;
@@ -12,6 +13,9 @@ use harness_core::{
     ActorId, Command, Context, Digest, Error, Hub, PartId, Role, TenantId, ToolResult,
 };
 use serde_json::{json, Map, Value};
+
+#[path = "tool_output.rs"]
+mod output;
 
 /// Maximum raw artifact size returned inline by `artifact.get` (4 MiB).
 const MAX_INLINE_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
@@ -144,6 +148,7 @@ fn build_tools_json(role: Role) -> Value {
                     "name": tool.name,
                     "description": tool.description,
                     "inputSchema": tool.schema,
+                    "outputSchema": output::tool_result(tool.name),
                     "annotations": tool_annotations(tool),
                 })
             })
@@ -411,6 +416,22 @@ impl<'a> Args<'a> {
             .ok_or_else(|| invalid(format!("Missing argument {key:?}")))
     }
 
+    fn idempotency_key(&self) -> ArgsResult<String> {
+        let key = self.text("idempotency_key")?;
+        validate_idempotency_key(key).map_err(invalid)?;
+        Ok(key.to_owned())
+    }
+
+    fn bounded_text(&self, key: &str, max: usize) -> ArgsResult<String> {
+        let value = self.text(key)?;
+        if value.trim().is_empty() || value.len() > max {
+            return Err(invalid(format!(
+                "Argument {key:?} must be nonblank and at most {max} UTF-8 bytes"
+            )));
+        }
+        Ok(value.to_owned())
+    }
+
     fn part(&self) -> ArgsResult<PartId> {
         PartId::parse(self.text("part")?).map_err(invalid)
     }
@@ -499,9 +520,16 @@ fn requirement_schema() -> Value {
     ]})
 }
 
-fn source_schema() -> Value {
+fn source_schema(recorded: bool) -> Value {
+    let mut stated = vec![
+        ("from", json!({"const": "stated"}), true),
+        ("text", field::text(), true),
+    ];
+    if recorded {
+        stated.push(("by", field::name(), true));
+    }
     json!({"oneOf": [
-        schema(&[("from", json!({"const": "stated"}), true), ("text", json!({"type": "string"}), true)]),
+        schema(&stated),
         schema(&[
             ("from", json!({"const": "artifact"}), true),
             ("artifact", json!({"type": "string", "pattern": "^[0-9a-f]{64}$"}), true),
@@ -512,9 +540,41 @@ fn source_schema() -> Value {
     ]})
 }
 
+fn delivery_schema(method_required: bool) -> Value {
+    use harness_core::order::{MAX_DESTINATION_LEN, MAX_REFERENCE_LEN};
+    use harness_core::state::MAX_FIELD_LEN;
+    let optional_text = |max| {
+        let text = field::bounded_text(max);
+        if method_required {
+            text
+        } else {
+            json!({"anyOf": [text, {"type": "null"}]})
+        }
+    };
+    schema(&[
+        ("recipient", field::bounded_text(MAX_FIELD_LEN), true),
+        (
+            "method",
+            json!({"type": "string", "enum": ["courier", "pickup", "freight"], "default": "courier"}),
+            method_required,
+        ),
+        (
+            "destination",
+            field::bounded_text(MAX_DESTINATION_LEN),
+            true,
+        ),
+        (
+            "customer_reference",
+            optional_text(MAX_REFERENCE_LEN),
+            false,
+        ),
+        ("notes", optional_text(MAX_FIELD_LEN * 4), false),
+    ])
+}
+
 fn add_requirement(args: &Args<'_>, actor: &ActorId) -> ArgsResult<Command> {
     let source_value = args.value("source")?;
-    let source_schema = source_schema();
+    let source_schema = source_schema(false);
     let source = match source_value.get("from").and_then(Value::as_str) {
         Some("stated") => {
             let source = Args::new(source_value, &source_schema["oneOf"][0])?;
@@ -824,18 +884,26 @@ fn registry() -> &'static [Tool] {
                     ("parent", digest(), false),
                     (
                         "artifacts",
-                        json!({"type": "object", "additionalProperties": digest()}),
+                        json!({"type": "object", "minProperties": 1, "maxProperties": harness_core::state::MAX_REVISION_ARTIFACTS, "additionalProperties": digest()}),
                         true,
                     ),
                     ("material", text(), false),
                     ("quantity", count(), false),
                     (
                         "units",
-                        json!({"type": "object", "additionalProperties": text()}),
+                        json!({"type": "object", "additionalProperties": field::unit()}),
                         false,
                     ),
                 ],
                 |a, _| {
+                    let artifacts: BTreeMap<String, Digest> =
+                        serde_json::from_value(a.value("artifacts")?.clone()).map_err(invalid)?;
+                    if artifacts.is_empty() || artifacts.len() > harness_core::state::MAX_REVISION_ARTIFACTS {
+                        return Err(invalid(format!(
+                            "Argument 'artifacts' must have 1 to {} entries",
+                            harness_core::state::MAX_REVISION_ARTIFACTS
+                        )));
+                    }
                     Ok(Command::CreateRevision {
                         part: a.part()?,
                         parent: a
@@ -843,8 +911,7 @@ fn registry() -> &'static [Tool] {
                             .map(Digest::parse)
                             .transpose()
                             .map_err(invalid)?,
-                        artifacts: serde_json::from_value(a.value("artifacts")?.clone())
-                            .map_err(invalid)?,
+                        artifacts,
                         material: a.maybe_text("material")?.map(str::to_owned),
                         quantity: a.quantity()?,
                         units: a
@@ -865,7 +932,7 @@ fn registry() -> &'static [Tool] {
                     ("part", name(), true),
                     ("feature", text(), false),
                     ("requirement", requirement_schema(), true),
-                    ("source", source_schema(), true),
+                    ("source", source_schema(false), true),
                 ],
                 add_requirement,
             ),
@@ -970,7 +1037,7 @@ fn registry() -> &'static [Tool] {
                     ("media_type", text(), false),
                     ("material", text(), true),
                     ("quantity", count(), true),
-                    ("unit", text(), false),
+                    ("unit", field::unit(), false),
                 ],
                 |a, _| {
                     let declared_unit = a
@@ -995,7 +1062,7 @@ fn registry() -> &'static [Tool] {
                 "submit_quote",
                 "Single-commit atomic CAD submission. Retry the same tenant-local idempotency key and payload to recover the original quote; use a new key for a new submission. Writes nothing if blocked.",
                 &[
-                    ("idempotency_key", text(), true),
+                    ("idempotency_key", field::idempotency_key(), true),
                     ("part", name(), true),
                     ("name", text(), false),
                     (
@@ -1007,7 +1074,7 @@ fn registry() -> &'static [Tool] {
                     ("file_name", text(), false),
                     ("material", text(), true),
                     ("quantity", count(), true),
-                    ("unit", text(), false),
+                    ("unit", field::unit(), false),
                     (
                         "service_tier",
                         json!({"type": "string", "enum": ["standard", "expedite"]}),
@@ -1032,7 +1099,7 @@ fn registry() -> &'static [Tool] {
                         .quantity()?
                         .ok_or_else(|| invalid("quantity is required"))?;
                     Ok(Command::SubmitQuote {
-                        idempotency_key: a.text("idempotency_key")?.to_owned(),
+                        idempotency_key: a.idempotency_key()?,
                         part: a.part()?,
                         name: a.maybe_text("name")?.map(str::to_owned),
                         bytes: a.bytes("bytes_base64")?,
@@ -1116,26 +1183,8 @@ fn registry() -> &'static [Tool] {
                 "Accept a valid quote as an idempotent ordering intent and check mandate coverage.",
                 &[
                     ("quote", digest(), true),
-                    (
-                        "idempotency_key",
-                        json!({"type": "string", "minLength": 1, "maxLength": 128}),
-                        true,
-                    ),
-                    (
-                        "delivery",
-                        schema(&[
-                            ("recipient", text(), true),
-                            (
-                                "method",
-                                json!({"type": "string", "enum": ["courier", "pickup", "freight"]}),
-                                false,
-                            ),
-                            ("destination", text(), true),
-                            ("customer_reference", text(), false),
-                            ("notes", text(), false),
-                        ]),
-                        true,
-                    ),
+                    ("idempotency_key", field::idempotency_key(), true),
+                    ("delivery", delivery_schema(false), true),
                     (
                         "evidence_level",
                         json!({
@@ -1148,6 +1197,7 @@ fn registry() -> &'static [Tool] {
                 |a, _| {
                     let delivery: DeliveryDetails =
                         serde_json::from_value(a.value("delivery")?.clone()).map_err(invalid)?;
+                    delivery.validate().map_err(invalid)?;
                     let evidence_level = a
                         .maybe_text("evidence_level")?
                         .map(EvidenceLevel::parse)
@@ -1156,7 +1206,7 @@ fn registry() -> &'static [Tool] {
                         .unwrap_or_default();
                     Ok(Command::Order(OrderCommand::RecordIntent {
                         quote: a.digest("quote")?,
-                        idempotency_key: a.text("idempotency_key")?.to_owned(),
+                        idempotency_key: a.idempotency_key()?,
                         delivery,
                         evidence_level,
                     }))
@@ -1177,11 +1227,11 @@ fn registry() -> &'static [Tool] {
                 "order.cancel",
                 "order.cancel",
                 "Cancel an order before production begins.",
-                &[("order", digest(), true), ("reason", text(), true)],
+                &[("order", digest(), true), ("reason", field::bounded_text(harness_core::state::MAX_FIELD_LEN * 4), true)],
                 |a, _| {
                     Ok(Command::Order(OrderCommand::Cancel {
                         order: a.digest("order")?,
-                        reason: a.text("reason")?.to_owned(),
+                        reason: a.bounded_text("reason", harness_core::state::MAX_FIELD_LEN * 4)?,
                     }))
                 },
             ),
@@ -1204,14 +1254,7 @@ fn registry() -> &'static [Tool] {
                     ("part", name(), false),
                     (
                         "status",
-                        json!({
-                            "type": "string",
-                            "enum": [
-                                "intent_recorded", "confirmed", "scheduled",
-                                "in_production", "quality_check", "on_hold",
-                                "dispatched", "delivered", "cancelled"
-                            ]
-                        }),
+                        output::order_status(),
                         false,
                     ),
                     (
@@ -1238,8 +1281,8 @@ fn registry() -> &'static [Tool] {
                 "handoff.request",
                 "Record a structured human handoff or approval escalation with linked part/revision/quote/order context.",
                 &[
-                    ("topic", text(), true),
-                    ("summary", text(), true),
+                    ("topic", field::bounded_text(harness_core::order::MAX_TOPIC_LEN), true),
+                    ("summary", field::bounded_text(harness_core::state::MAX_FIELD_LEN * 4), true),
                     ("part", name(), false),
                     ("revision", digest(), false),
                     ("quote", digest(), false),
@@ -1254,8 +1297,8 @@ fn registry() -> &'static [Tool] {
                     };
                     Ok(Command::Order(OrderCommand::RequestHandoff {
                         content: HandoffContent {
-                            topic: a.text("topic")?.to_owned(),
-                            summary: a.text("summary")?.to_owned(),
+                            topic: a.bounded_text("topic", harness_core::order::MAX_TOPIC_LEN)?,
+                            summary: a.bounded_text("summary", harness_core::state::MAX_FIELD_LEN * 4)?,
                             part: a.maybe_part()?,
                             revision: maybe_digest("revision")?,
                             quote: maybe_digest("quote")?,
@@ -1287,6 +1330,18 @@ pub(crate) mod field {
 
     pub(crate) fn text() -> Value {
         json!({"type": "string"})
+    }
+
+    pub(super) fn bounded_text(max: usize) -> Value {
+        json!({"type": "string", "minLength": 1, "maxLength": max, "pattern": "\\S", "description": format!("Nonblank; at most {max} UTF-8 bytes."), "x-maxUtf8Bytes": max})
+    }
+
+    pub(super) fn idempotency_key() -> Value {
+        json!({"type": "string", "minLength": 1, "maxLength": harness_core::order::MAX_IDEMPOTENCY_KEY_LEN, "pattern": "^[!-~]+$", "description": "Tenant-local key made of visible ASCII characters; whitespace is not permitted."})
+    }
+
+    pub(super) fn unit() -> Value {
+        json!({"type": "string", "enum": harness_core::LengthUnit::ALL})
     }
 
     pub(crate) fn name() -> Value {

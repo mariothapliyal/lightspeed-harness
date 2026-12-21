@@ -776,6 +776,7 @@ class McpStreamableHttpCaller(_ToolCaller):
         super().__init__("mcp-http")
         self.http = _KeepAliveHttpClient(base_url, token)
         self._id = 0
+        self._protocol_version: str | None = None
 
     def _rpc(self, method: str, params: dict[str, Any] | None = None, *, notify: bool = False) -> dict[str, Any] | None:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
@@ -784,7 +785,10 @@ class McpStreamableHttpCaller(_ToolCaller):
             payload["id"] = self._id
         if params is not None:
             payload["params"] = params
-        status, headers, raw = self.http.request("POST", "/mcp", body=payload, auth=True)
+        request_headers = {"Accept": "application/json, text/event-stream"}
+        if self._protocol_version is not None:
+            request_headers["MCP-Protocol-Version"] = self._protocol_version
+        status, headers, raw = self.http.request("POST", "/mcp", body=payload, extra_headers=request_headers)
         self.latencies_ms = list(self.http.latencies_ms)
         if notify:
             if status != 202:
@@ -803,6 +807,9 @@ class McpStreamableHttpCaller(_ToolCaller):
                 "clientInfo": {"name": "lightspeed-mcp-http-bench", "version": "1.0"},
             },
         )
+        self._protocol_version = (init or {}).get("result", {}).get("protocolVersion")
+        if self._protocol_version != "2025-06-18":
+            raise RuntimeError(f"Unsupported negotiated MCP version: {self._protocol_version}")
         self._rpc("notifications/initialized", notify=True)
         res_list = self._rpc("resources/list", {})
         caps_res = self._rpc("resources/read", {"uri": "lightspeed://capabilities"})
@@ -1258,8 +1265,8 @@ def run_zero_onboarding_trial_task(
     task: ConversionTask,
 ) -> tuple[TaskOutcome, str]:
     """Open-internet cold-start agent with ZERO pre-shared bearer token:
-    discovers `/.well-known/oauth-protected-resource`, self-registers a fresh
-    isolated `trial-*` tenant ($0 mandate) via `POST /oauth/register`, runs
+    discovers `/.well-known/mcp.json`, self-registers a fresh isolated
+    `trial-*` tenant ($0 mandate) via proprietary `POST /v1/tokens/trial`, runs
     `POST /v1/preflight` to fix DFM blockers with zero event writes, commits
     atomically via `quote.submit`, records `order.intent`, confirms `$0`
     mandate refuses autonomous confirmation, and escalates via `handoff.request`.
@@ -1275,15 +1282,20 @@ def run_zero_onboarding_trial_task(
     caller: HttpDiscoveryCaller | None = None
     trial_tenant = ""
     try:
-        st_prm, _, b_prm = anon.request("GET", "/.well-known/oauth-protected-resource", auth=False)
+        st_discovery, _, b_discovery = anon.request("GET", "/.well-known/mcp.json", auth=False)
+        manifest = json.loads(b_discovery) if st_discovery == 200 else {}
+        trial_endpoint = manifest.get("authentication", {}).get("proprietary_trial_token_endpoint")
+        if not trial_endpoint:
+            outcome.failure_reason = f"Proprietary trial endpoint not advertised: discovery={st_discovery}"
+            return outcome, trial_tenant
         st_reg, _, b_reg = anon.request(
             "POST",
-            "/oauth/register",
+            urllib.parse.urlsplit(trial_endpoint).path,
             body={"client_name": "Fresh Open-Internet Engineering Agent"},
             auth=False,
         )
-        if st_prm != 200 or st_reg != 201:
-            outcome.failure_reason = f"OAuth trial onboarding failed: prm={st_prm} reg={st_reg}"
+        if st_reg != 201:
+            outcome.failure_reason = f"Proprietary trial onboarding failed: registration={st_reg}"
             return outcome, trial_tenant
         reg = json.loads(b_reg)
         trial_token = reg["access_token"]
