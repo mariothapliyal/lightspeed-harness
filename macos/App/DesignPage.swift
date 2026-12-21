@@ -172,7 +172,8 @@ private struct DesignWorkspace: View {
         guard editor.session == session else { return }
         if let source, let document = active["document_id"]?.string,
            let revision = imported["revision"]?.int, active["revision"]?.int == revision {
-            editor.record(.init(outputs: source.outputs, materials: source.materials, results: source.results),
+            editor.record(.init(outputs: source.outputs, baseRevisions: source.baseRevisions,
+                                materials: source.materials, results: source.results),
                           for: document)
         }
     }
@@ -208,18 +209,21 @@ private struct DesignWorkspace: View {
             outputs[name] = source?.outputs[name] ?? "design-\(UUID().uuidString.lowercased())"
         }
         let mapping = outputs
+        let baseRevisions = (source?.baseRevisions ?? [:]).filter { mapping[$0.key] != nil }
         let materials = (source?.materials ?? [:]).filter { mapping[$0.key] != nil }
         let reply = await store.perform("design-submit", "Rebuilding design") { client in
-            try client.submitDesign(text, outputs: mapping, materials: materials, worker: worker)
+            try client.submitDesign(text, outputs: mapping, baseRevisions: baseRevisions,
+                                    materials: materials, worker: worker)
         }
         guard let reply, editor.session == session else { return }
         let recorded = DesignOutput.summary(reply.metadata["outputs"])
+        let results = DesignResults(outputs: reply.metadata["outputs"], findings: reply.findings)
+        let savedBases = Dictionary(uniqueKeysWithValues: results.bodies.map { ($0.name, $0.revision) })
+        editor.record(.init(outputs: mapping, baseRevisions: savedBases, materials: materials, results: results),
+                      for: document)
         do {
             try await editor.refreshDocument()
             guard editor.session == session else { return }
-            editor.record(.init(outputs: mapping, materials: materials,
-                                results: DesignResults(outputs: reply.metadata["outputs"], findings: reply.findings)),
-                          for: document)
             let after = try await editor.request("document.revision")
             guard editor.session == session else { return }
             guard after["document_id"]?.string == document else {
@@ -259,6 +263,7 @@ private struct DesignEditorView: NSViewRepresentable {
 final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     struct Record {
         let outputs: [String: String]
+        let baseRevisions: [String: String]
         let materials: [String: String]
         let results: DesignResults
     }

@@ -546,6 +546,53 @@ fn no_named_person_decision_is_a_gateway_tool() {
 }
 
 #[test]
+fn design_submit_requires_a_base_and_rejects_a_stale_multi_output_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    let identity = Identity::staff(tenant("lightspeed"), ActorId::parse("agent-1").unwrap());
+    let submit = |arguments: &Value| call(&hub, &identity, "design.submit", arguments);
+    let mut args = json!({
+        "outputs": {"plate": "plate"},
+        "exact_outputs": {"plate": STANDARD.encode(b"first geometry")},
+    });
+    assert!(
+        matches!(submit(&args), Err(CallError::InvalidArguments(message))
+        if message.contains("base_revisions"))
+    );
+    args["base_revisions"] = json!({"plate": "not-a-digest"});
+    assert!(
+        matches!(submit(&args), Err(CallError::InvalidArguments(message))
+        if message.contains("base_revisions"))
+    );
+    args["base_revisions"] = json!({"plate": null});
+    let first = submit(&args).unwrap();
+    assert!(first.ok, "{first:#?}");
+    let base = &first.metadata["outputs"]["plate"]["revision"];
+    args["base_revisions"]["plate"] = base.clone();
+    args["exact_outputs"]["plate"] = json!(STANDARD.encode(b"new geometry"));
+    let second = submit(&args).unwrap();
+    assert!(second.ok, "{second:#?}");
+    let current = &second.metadata["outputs"]["plate"]["revision"];
+    let before = hub.state(&tenant("lightspeed")).unwrap();
+
+    args["outputs"]["lid"] = json!("lid");
+    args["base_revisions"]["lid"] = Value::Null;
+    args["exact_outputs"]["lid"] = json!(STANDARD.encode(b"never stored"));
+    let refused = submit(&args).unwrap();
+    assert!(!refused.ok, "{refused:#?}");
+    assert_eq!(&refused.metadata["current_revision"], current);
+    assert!(refused
+        .summary
+        .contains("stale base revision for output plate"));
+    assert!(refused.summary.contains(current.as_str().unwrap()));
+    assert!(refused
+        .recovery_hint
+        .unwrap()
+        .contains("reconcile your edits"));
+    assert_eq!(hub.state(&tenant("lightspeed")).unwrap(), before);
+}
+
+#[test]
 fn every_staff_tool_refuses_missing_and_unknown_arguments_before_the_hub() {
     let dir = tempfile::tempdir().unwrap();
     let hub = Hub::open(dir.path());

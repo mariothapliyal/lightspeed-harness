@@ -1,7 +1,7 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Steps D1 through D3 built; D4 planned
-last_updated_utc: "2026-12-20"
+status: Steps D1 through D4.0 built; remaining D4 planned
+last_updated_utc: "2026-12-21"
 ---
 
 # Design tab: SolidCraft inside the Mac app
@@ -39,8 +39,10 @@ The packaging script downloads both zip files to a build cache, checks both hash
 
 1. Asks the editor for the design with `document.export` (`{name, revision, dirty, format: "json", text}`) and for its body names.
 2. Writes `text` as the one file of a source folder, and a submission spec whose outputs use the worker's naming rule. A valid hub output name stays unchanged. Otherwise, replace runs outside ASCII letters, digits, `_` and `-` with one underscore, trim leading and trailing underscores, and cap at 64 characters. An empty result becomes `Body`. For example, `Body1 (2)` becomes `Body1_2`. Output names already recorded for this design keep their parts; each new name gets a new part.
-3. Runs `lsh design submit <spec> --source <folder>` with the bundled design worker. Two bodies that map to the same output name, ignoring case, are refused before export. The hub rebuilds the design with the pinned `solidcraft-cli`, refuses it if the rebuild fails, and records each body as a new revision of its part. The save result lists the names the hub recorded; a refusal is shown in the hub's words.
+3. Runs `lsh design submit <spec> --source <folder>` with the bundled design worker. Two bodies that map to the same output name, ignoring case, are refused before export. The hub rebuilds the design with the pinned `solidcraft-cli`, refuses it if the rebuild fails, and records each body's part revision. An unchanged save can reuse a revision that already has a mesh cross-check; a changed design needs its own checks. The save result lists the names the hub recorded; a refusal is shown in the hub's words.
 4. Only when the hub has recorded it, tells the editor with `document.saved`, so the design counts as saved from there. If editing continued during the rebuild, a refusal from the editor leaves those newer edits unsaved.
+
+The spec's required `base_revisions` map gives the revision the document was opened or last saved from for each output, or `null` for an output whose part has no revisions. A derived revision that retains the design source and geometry can also carry through a sibling's material or mesh cross-check revisions already present when opened. The hub checks the bases together before rebuilding. If any part has moved on, the hub names its current revision and refuses the entire save. The editor keeps your edits; preserve them separately, open the current revision, and reconcile your changes before saving again.
 
 If SolidCraft reports the same document ID for two open copies, Harness drops that ID's part links for the rest of the editor session. Subsequent saves create new parts even after one copy closes.
 
@@ -67,7 +69,8 @@ SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interf
 | D1 | The design worker takes a design saved as JSON (what `document.export` gives) as a design, and accepts the pinned macOS `solidcraft-cli` beside the Linux one | `python/workers/solidcraft_worker.py` | Built |
 | D2 | Bundle the pinned web build and CLI in the app; the Design tab with New, Open from a revision and Save to harness | `scripts/build_mac_app.sh`, `macos/App/DesignPage.swift`, `macos/Harness.swift` | Built |
 | D3 | The results panel beside the editor | `macos/App/` | Built |
-| D4 | Agents working on the same design: SolidCraft's agent chat or MCP with the hub's design tools | Plan to follow | Not started |
+| D4.0 | Refuse design saves based on stale part revisions | `design.submit`, CLI and gateway, Design tab | Built |
+| Remaining D4 | Agents working on the same design: SolidCraft's agent chat or MCP with the hub's design tools | Plan to follow | Not started |
 
 D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and dark, with `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
 

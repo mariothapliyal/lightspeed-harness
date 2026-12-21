@@ -95,11 +95,49 @@ impl Lsh {
     }
 
     fn spec(&self) -> String {
+        self.spec_with_base(&Value::Null)
+    }
+
+    fn spec_with_base(&self, base: &Value) -> String {
         self.write(
             "spec.json",
-            &json!({ "entry": "main.py", "outputs": { "plate": "plate" } }).to_string(),
+            &json!({ "entry": "main.py", "outputs": { "plate": "plate" },
+                     "base_revisions": { "plate": base } })
+            .to_string(),
         )
     }
+}
+
+#[test]
+fn exact_design_saves_require_a_base_and_report_the_current_revision_on_conflict() {
+    let lsh = Lsh::new();
+    let mut content = json!({"outputs": {"plate": "plate"}});
+    let plate = format!("plate={}", fixture().display());
+    let block = format!("plate={}", fixture().with_file_name("block.step").display());
+    let submit = |content: &Value, geometry: &str| {
+        let spec = lsh.write("exact.json", &content.to_string());
+        lsh.run(None, &["design", "submit", &spec, "--exact", geometry])
+    };
+    let (code, missing) = submit(&content, &plate);
+    assert_eq!(code, 1, "{missing:#}");
+    assert!(missing["summary"]
+        .as_str()
+        .unwrap()
+        .contains("base_revisions"));
+    content["base_revisions"] = json!({"plate": null});
+    let (code, first) = submit(&content, &plate);
+    assert_eq!(code, 0, "{first:#}");
+    let (_, before) = lsh.run(None, &["state"]);
+    let current = &first["metadata"]["outputs"]["plate"]["revision"];
+    let (code, stale) = submit(&content, &block);
+    assert_eq!(code, 1, "{stale:#}");
+    assert_eq!(&stale["metadata"]["current_revision"], current);
+    assert!(stale["recovery_hint"]
+        .as_str()
+        .unwrap()
+        .contains("reconcile your edits"));
+    let (_, after) = lsh.run(None, &["state"]);
+    assert_eq!(before, after);
 }
 
 #[test]
@@ -155,6 +193,7 @@ fn a_script_is_rebuilt_by_the_declared_worker_and_checked_again() {
     assert!(!state.to_string().contains(".hidden"));
 
     // A copy of the output that differs from the rebuild is refused.
+    lsh.spec_with_base(&submitted["metadata"]["outputs"]["plate"]["revision"]);
     let forged = lsh.write("forged.step", "not what the worker made");
     lsh.write("src/main.py", "# changed, so this is a new submission\n");
     let (code, _) = lsh.run(
@@ -171,7 +210,7 @@ fn a_script_is_rebuilt_by_the_declared_worker_and_checked_again() {
     );
     assert_eq!(code, 1);
     let honest = format!("plate={}", fixture().display());
-    let (code, _) = lsh.run(
+    let (code, second) = lsh.run(
         Some(&worker),
         &[
             "design", "submit", &spec, "--source", &source, "--claim", &honest,
@@ -185,6 +224,7 @@ fn a_script_is_rebuilt_by_the_declared_worker_and_checked_again() {
         &format!("{copy}date +%s%N >> \"$1/out/plate.step\"; echo $$ >> \"$1/out/plate.step\"\n"),
     );
     lsh.write("src/main.py", "# third\n");
+    lsh.spec_with_base(&second["metadata"]["outputs"]["plate"]["revision"]);
     let (code, third) = lsh.run(
         Some(&drifting),
         &["design", "submit", &spec, "--source", &source],
@@ -306,7 +346,9 @@ fn a_failing_slow_or_misdeclared_worker_is_refused_with_its_reason() {
     // Exact geometry needs no worker.
     let exact = lsh.write(
         "exact.json",
-        &json!({ "outputs": { "plate": "plate" } }).to_string(),
+        &json!({ "outputs": { "plate": "plate" },
+                 "base_revisions": { "plate": taken["metadata"]["outputs"]["plate"]["revision"] } })
+        .to_string(),
     );
     let (code, taken) = lsh.run(
         None,
@@ -865,11 +907,14 @@ fn a_process_left_running_by_a_sandboxed_worker_cannot_swap_its_outputs() {
             &["design", "submit", &spec, "--source", &lsh.path("src")],
         );
         match code {
-            0 => assert_eq!(
-                submitted["metadata"]["outputs"]["plate"]["measured"]["bbox_mm"],
-                json!(["100", "60", "10"]),
-                "{submitted:#}"
-            ),
+            0 => {
+                assert_eq!(
+                    submitted["metadata"]["outputs"]["plate"]["measured"]["bbox_mm"],
+                    json!(["100", "60", "10"]),
+                    "{submitted:#}"
+                );
+                lsh.spec_with_base(&submitted["metadata"]["outputs"]["plate"]["revision"]);
+            }
             _ => assert!(
                 // A copy caught half written is the worker's own bytes, not
                 // another file's: the hub refuses bytes that are not STEP, or
@@ -1058,6 +1103,7 @@ fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
         );
     }
     // Declared under `read`, that folder is opened, and the program runs.
+    let spec = lsh.spec_with_base(&submitted["metadata"]["outputs"]["plate"]["revision"]);
     let declaration = lsh.write(
         "tool.json",
         &json!({
@@ -1123,7 +1169,8 @@ fn an_assembly_worker_run_as_a_process_reports_facts_the_hub_judges() {
         |worker: Option<&str>, args: &[&str]| lsh.run_with("--assembly-worker", worker, &[], args);
     let exact = lsh.write(
         "exact.json",
-        &json!({ "outputs": { "plate": "plate" } }).to_string(),
+        &json!({ "outputs": { "plate": "plate" }, "base_revisions": { "plate": null } })
+            .to_string(),
     );
     let (_, taken) = run(
         None,

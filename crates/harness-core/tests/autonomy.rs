@@ -101,6 +101,13 @@ fn refused_writes_nothing(hub: &Hub, result: &ToolResult, needle: &str, before: 
 }
 
 fn submit(hub: &Hub, who: &str, part: &str, text: &str) -> ToolResult {
+    let id = PartId::parse(part).unwrap();
+    let state = hub.state(&actor(who).tenant).unwrap();
+    let base = state
+        .parts
+        .get(&id)
+        .and_then(|part| part.revisions.last())
+        .cloned();
     product(
         hub,
         who,
@@ -113,7 +120,8 @@ fn submit(hub: &Hub, who: &str, part: &str, text: &str) -> ToolResult {
                 entry: format!("{part}.py"),
             },
             parameters: BTreeMap::new(),
-            outputs: BTreeMap::from([(part.to_owned(), PartId::parse(part).unwrap())]),
+            outputs: BTreeMap::from([(part.to_owned(), id)]),
+            base_revisions: BTreeMap::from([(part.to_owned(), base)]),
             materials: BTreeMap::from([(part.to_owned(), "6061-T6".to_owned())]),
             predictions: BTreeMap::new(),
             claimed: BTreeMap::new(),
