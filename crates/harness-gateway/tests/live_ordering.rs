@@ -14,11 +14,13 @@ use std::thread;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use harness_core::auth::{AuthCommand, AuthRole};
 use harness_core::order::{OrderCommand, OrderMandateContent, OrderStatus};
 use harness_core::shop::{
-    CuttingTool, ExpediteOption, LeadTimeSchedule, MachineProfile, MaterialPrice, PriceBook,
+    CuttingTool, ExpediteOption, LeadTimeSchedule, MachineProfile, MaterialPrice,
+    PhysicsPricingConfig, PriceBook,
 };
-use harness_core::{ActorId, Command, Context, Digest, Hub, Role, TenantId};
+use harness_core::{ActorId, Command, Context, Digest, Hub, Role, SetupId, TenantId};
 use harness_gateway::http::{Credentials, HttpConfig, HttpServer};
 use harness_geometry::LocalGeometryWorker;
 use serde_json::{json, Value};
@@ -26,6 +28,7 @@ use serde_json::{json, Value};
 const AL: &str = "6061-T6";
 const PLATE: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/plate_with_hole.step");
 const BLIND: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/blind_hole.step");
+const THIN_WALL: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/thin_wall.step");
 const START_MS: u64 = 1_766_188_800_000; // 2025-12-20T00:00:00Z (Saturday) -> clean UTC weekday tests
 
 struct FixedClock(Arc<AtomicU64>);
@@ -64,6 +67,10 @@ fn setup_hub(root: &Path, clock: Arc<AtomicU64>) -> Hub {
             diameter_mm: 20.0,
             reach_mm: 25.0,
         }],
+        min_wall_thickness_mm: None,
+        min_floor_thickness_mm: None,
+        max_thin_aspect_ratio: None,
+        setup_id: None,
     };
     let book = PriceBook {
         materials: BTreeMap::from([(
@@ -92,6 +99,7 @@ fn setup_hub(root: &Path, clock: Arc<AtomicU64>) -> Hub {
                 queue_bypass_basis_points: 10_000,
             }),
         }),
+        physics_pricing: None,
     };
     assert!(
         hub.execute(
@@ -740,6 +748,693 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
         hub.verify(&tenant("pro")).unwrap();
         hub.verify(&tenant("hobby")).unwrap();
 
+        bg.join().unwrap();
+    });
+}
+
+#[test]
+fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = Hub::with_clock(dir.path(), Box::new(FixedClock(Arc::clone(&clock))))
+        .with_geometry(Box::new(LocalGeometryWorker))
+        .with_shop(tenant("shop"));
+    let profile = MachineProfile {
+        name: "mill".to_owned(),
+        travel_mm: [180.0, 140.0, 80.0],
+        materials: BTreeSet::from([AL.to_owned()]),
+        tools: vec![CuttingTool {
+            diameter_mm: 20.0,
+            reach_mm: 25.0,
+        }],
+        min_wall_thickness_mm: Some(2.0),
+        min_floor_thickness_mm: Some(2.0),
+        max_thin_aspect_ratio: Some(6.0),
+        setup_id: Some(SetupId::parse("haas-vf2-vice").unwrap()),
+    };
+    let book = PriceBook {
+        materials: BTreeMap::from([(
+            AL.to_owned(),
+            MaterialPrice {
+                density_kg_m3: 2700.0,
+                price_per_kg_cents: 1000,
+                removal_rate_mm3_min: 1000.0,
+            },
+        )]),
+        machine_rate_cents_per_hour: BTreeMap::from([("mill".to_owned(), 6000)]),
+        setup_cents: 2500,
+        per_hole_minutes: 1.0,
+        stock_allowance_mm_per_side: 1.0,
+        gst_basis_points: 1500,
+        validity_days: 7,
+        lead_time: Some(LeadTimeSchedule {
+            handling_business_days: 2,
+            available_hours_per_business_day: 8.0,
+            default_material_lead_days: 2,
+            material_lead_days: BTreeMap::from([(AL.to_owned(), 0)]),
+            queue_buffer_business_days: 1,
+            expedite: Some(ExpediteOption {
+                price_multiplier_basis_points: 13_500,
+                handling_business_days: 1,
+                queue_bypass_basis_points: 10_000,
+            }),
+        }),
+        physics_pricing: Some(PhysicsPricingConfig {
+            finishing_area_mm2_per_min: 10_000.0,
+            drilling_feed_mm_per_min: 60.0,
+            tool_change_minutes: 0.5,
+            thin_section_finish_factor_bps: 15_000,
+        }),
+    };
+    assert!(
+        hub.execute(
+            &staff("shop", "mario"),
+            Command::DeclareMachineProfile { content: profile }
+        )
+        .ok
+    );
+    assert!(
+        hub.execute(
+            &staff("shop", "mario"),
+            Command::DeclarePriceBook { content: book }
+        )
+        .ok
+    );
+    assert!(
+        hub.execute(
+            &staff("pro", "mario"),
+            Command::Order(OrderCommand::DeclareMandate {
+                content: OrderMandateContent {
+                    max_order_ex_gst_cents: 500_000,
+                    max_quantity: Some(100),
+                    allowed_materials: None,
+                    allowed_actors: None,
+                    min_evidence_level: None,
+                    expires_at_ms: None,
+                    active: true,
+                    note: Some("Autonomous pro mandate".to_owned()),
+                },
+            })
+        )
+        .ok
+    );
+
+    let creds =
+        Credentials::from_json(br#"{"pro-tok": {"tenant": "pro", "actor": "agent"}}"#).unwrap();
+    let server = HttpServer::bind("127.0.0.1:0", &hub, creds).unwrap();
+    let addr = server.local_addr().unwrap();
+
+    thread::scope(|scope| {
+        let bg = scope.spawn(|| {
+            for _ in 0..10 {
+                assert!(server.serve_next(Duration::from_secs(5)).unwrap());
+            }
+        });
+
+        // 0. STL meshes MUST be refused by both POST /v1/preflight and quote.submit (never bypass DFM!).
+        let stl_bytes = include_bytes!("../../harness-geometry/tests/fixtures/plate_with_hole.stl");
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/preflight",
+            Some("pro-tok"),
+            &[],
+            Some(&json!({
+                "bytes_base64": STANDARD.encode(stl_bytes),
+                "media_type": "model/stl",
+                "material": AL,
+                "quantity": 2,
+                "unit": "mm"
+            })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["ok"], false);
+
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/quote.submit",
+            Some("pro-tok"),
+            &[],
+            Some(&json!({
+                "part": "stl-bypass",
+                "bytes_base64": STANDARD.encode(stl_bytes),
+                "media_type": "model/stl",
+                "material": AL,
+                "quantity": 2,
+                "unit": "mm"
+            })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["ok"], false);
+        assert_eq!(hub.state(&tenant("pro")).unwrap().seq, 1);
+
+        // 1. POST /v1/preflight on a real thin-wall STEP triggers 3D ThickenSection DFM finding with ZERO events written!
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/preflight",
+            Some("pro-tok"),
+            &[],
+            Some(&json!({
+                "bytes_base64": STANDARD.encode(THIN_WALL),
+                "material": AL,
+                "quantity": 2
+            })),
+        );
+        assert_eq!(st, 200, "{raw}");
+        let thin_pf: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(thin_pf["ok"], true);
+        assert_eq!(thin_pf["metadata"]["passed"], false);
+        let findings = thin_pf["metadata"]["profiles"]["mill"]["findings"]
+            .as_array()
+            .unwrap();
+        assert!(
+            findings.iter().any(|f| f["issue"]["kind"] == "thin_wall"),
+            "{thin_pf:#}"
+        );
+        assert!(
+            findings.iter().any(|f| {
+                f["remediation"]["fixes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|fx| fx["kind"] == "thicken_section")
+            }),
+            "{thin_pf:#}"
+        );
+        assert_eq!(
+            hub.state(&tenant("pro")).unwrap().seq,
+            1, // Only the mandate event; preflight wrote ZERO events!
+        );
+
+        // 2. POST /v1/preflight on blocked blind-hole STEP also writes ZERO events.
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/preflight",
+            Some("pro-tok"),
+            &[],
+            Some(&json!({
+                "bytes_base64": STANDARD.encode(BLIND),
+                "material": AL,
+                "quantity": 2
+            })),
+        );
+        assert_eq!(st, 200);
+        let blind_pf: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(blind_pf["metadata"]["passed"], false);
+        assert_eq!(hub.state(&tenant("pro")).unwrap().seq, 1);
+
+        // 3. quote.submit on blocked STEP refuses AND writes ZERO events (atomic).
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/quote.submit",
+            Some("pro-tok"),
+            &[],
+            Some(&json!({
+                "part": "bracket",
+                "bytes_base64": STANDARD.encode(BLIND),
+                "material": AL,
+                "quantity": 2
+            })),
+        );
+        assert_eq!(st, 200);
+        let blocked_sub: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(blocked_sub["ok"], false);
+        assert_eq!(hub.state(&tenant("pro")).unwrap().seq, 1);
+
+        // 4. part.preflight on valid PLATE returns both standard & expedite estimates with physics pricing and ZERO writes!
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/part.preflight",
+            Some("pro-tok"),
+            &[],
+            Some(&json!({
+                "bytes_base64": STANDARD.encode(PLATE),
+                "material": AL,
+                "quantity": 4
+            })),
+        );
+        assert_eq!(st, 200);
+        let ok_pf: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(ok_pf["ok"], true);
+        assert_eq!(ok_pf["metadata"]["passed"], true);
+        assert!(
+            ok_pf["metadata"]["estimates"]["standard"]["price"]["total"]["ex_gst_cents"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            ok_pf["metadata"]["estimates"]["expedite"]["price"]["total"]["ex_gst_cents"]
+                .as_i64()
+                .unwrap()
+                > ok_pf["metadata"]["estimates"]["standard"]["price"]["total"]["ex_gst_cents"]
+                    .as_i64()
+                    .unwrap()
+        );
+        assert_eq!(hub.state(&tenant("pro")).unwrap().seq, 1);
+
+        // 5. Turn 2: quote.submit persists part + artifact + revision + inspection + DFM + quote in ONE commit!
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/quote.submit",
+            Some("pro-tok"),
+            &[],
+            Some(&json!({
+                "part": "fast-bracket",
+                "name": "Fast Bracket",
+                "bytes_base64": STANDARD.encode(PLATE),
+                "file_name": "fast-bracket.step",
+                "material": AL,
+                "quantity": 4,
+                "service_tier": "expedite"
+            })),
+        );
+        assert_eq!(st, 200, "{raw}");
+        let sub: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(sub["ok"], true, "{sub:#}");
+        assert_eq!(sub["metadata"]["status"], "valid");
+        let quote_id = sub["metadata"]["quote"].as_str().unwrap().to_owned();
+        assert_eq!(
+            sub["metadata"]["record"]["price"]["total"]["ex_gst_cents"],
+            ok_pf["metadata"]["estimates"]["expedite"]["price"]["total"]["ex_gst_cents"]
+        );
+
+        // 6. Turn 3: order.intent -> order.confirm queues the job AND auto-drafts the shop CAM job!
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/order.intent",
+            Some("pro-tok"),
+            &[],
+            Some(&json!({
+                "quote": quote_id,
+                "idempotency_key": "fast-3-turn-1",
+                "delivery": {
+                    "recipient": "Skunkworks Lab",
+                    "method": "courier",
+                    "destination": "Auckland"
+                }
+            })),
+        );
+        assert_eq!(st, 200);
+        let intent: Value = serde_json::from_str(&raw).unwrap();
+        let order_id = intent["metadata"]["order"].as_str().unwrap().to_owned();
+
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/order.confirm",
+            Some("pro-tok"),
+            &[],
+            Some(&json!({"order": order_id})),
+        );
+        assert_eq!(st, 200);
+        let conf: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(conf["metadata"]["status"], "confirmed");
+
+        // 7. Customer gateway MUST NOT expose order.job_draft!
+        let (st, _, _) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/order.job_draft",
+            Some("pro-tok"),
+            &[],
+            Some(&json!({"order": order_id})),
+        );
+        assert_eq!(st, 404);
+
+        // 8. Shop staff reads the auto-drafted CAM job brief & canonical lightspeed-job-draft-1 JSON!
+        let order_digest = Digest::parse(&order_id).unwrap();
+        let draft_res = hub.execute(
+            &staff("shop", "mario"),
+            Command::Order(OrderCommand::JobDraft {
+                order: order_digest,
+            }),
+        );
+        assert!(draft_res.ok, "{draft_res:#?}");
+        assert_eq!(draft_res.metadata["job_brief"]["setup_id"], "haas-vf2-vice");
+        assert_eq!(draft_res.metadata["job_brief"]["hole_count"], 1);
+        let draft_val = &draft_res.metadata["draft"];
+        assert_eq!(draft_val["format"], "lightspeed-job-draft-1");
+        assert_eq!(draft_val["values"]["part"], "fast-bracket");
+        assert!(draft_val["values"]["job_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("order-"));
+        assert_eq!(draft_val["values"]["setup"], "shop:haas-vf2-vice");
+        assert_eq!(draft_val["values"]["material"], "none");
+        let ops = draft_val["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["values"]["kind"], "drill");
+        assert_eq!(ops[0]["values"]["retract"], "rapid");
+        assert_eq!(ops[0]["rows"][0].as_array().unwrap().len(), 2);
+        // Round-trip deserialize directly into canonical `job::editor::Draft`!
+        let parsed_draft: harness_core::job::editor::Draft =
+            serde_json::from_value(draft_val.clone()).unwrap();
+        assert_eq!(parsed_draft.format, harness_core::job::editor::DRAFT_FORMAT);
+        assert_eq!(parsed_draft.operations.len(), 1);
+        assert_eq!(parsed_draft.operations[0].rows[0].len(), 2);
+
+        hub.verify(&tenant("shop")).unwrap();
+        hub.verify(&tenant("pro")).unwrap();
+        bg.join().unwrap();
+    });
+}
+
+#[test]
+fn zero_friction_oauth_trial_onboarding_and_live_token_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+
+    // A. Verify /oauth/register returns 403 Forbidden when allow_trial_registration is false!
+    {
+        let disabled_srv = HttpServer::bind_with_config(
+            "127.0.0.1:0",
+            &hub,
+            Credentials::empty(),
+            HttpConfig {
+                allow_trial_registration: false,
+                ..HttpConfig::default()
+            },
+        )
+        .unwrap();
+        let d_addr = disabled_srv.local_addr().unwrap();
+        thread::scope(|scope| {
+            let bg = scope.spawn(|| {
+                assert!(disabled_srv.serve_next(Duration::from_secs(5)).unwrap());
+            });
+            let (st, _, raw) = http_raw(
+                d_addr,
+                "POST",
+                "/oauth/register",
+                None,
+                &[],
+                Some(&json!({"client_name": "Blocked Client"})),
+            );
+            assert_eq!(st, 403, "{raw}");
+            bg.join().unwrap();
+        });
+    }
+
+    // A2. Verify /oauth/register enforces 4 KiB body cap (413), returns 400 on bad client_name, and clamps expires_in.
+    {
+        let clamp_srv = HttpServer::bind_with_config(
+            "127.0.0.1:0",
+            &hub,
+            Credentials::empty(),
+            HttpConfig {
+                allow_trial_registration: true,
+                trial_registrations_per_minute: 10,
+                trial_ttl_ms: 999 * 86_400_000, // exceeds 30-day cap -> must clamp!
+                ..HttpConfig::default()
+            },
+        )
+        .unwrap();
+        let c_addr = clamp_srv.local_addr().unwrap();
+        thread::scope(|scope| {
+            let bg = scope.spawn(|| {
+                for _ in 0..3 {
+                    assert!(clamp_srv.serve_next(Duration::from_secs(5)).unwrap());
+                }
+            });
+            let (st_big, _, _) = http_raw(
+                c_addr,
+                "POST",
+                "/oauth/register",
+                None,
+                &[],
+                Some(&json!({"client_name": "x".repeat(5000)})),
+            );
+            assert_eq!(st_big, 413);
+
+            let (st_bad, _, _) = http_raw(
+                c_addr,
+                "POST",
+                "/oauth/register",
+                None,
+                &[],
+                Some(&json!({"client_name": "bad\ncontrol"})),
+            );
+            assert_eq!(st_bad, 400);
+
+            let (st_clamped, _, raw_clamped) = http_raw(
+                c_addr,
+                "POST",
+                "/oauth/register",
+                None,
+                &[],
+                Some(&json!({"client_name": "Clamped Client"})),
+            );
+            assert_eq!(st_clamped, 201, "{raw_clamped}");
+            let clamped: Value = serde_json::from_str(&raw_clamped).unwrap();
+            assert_eq!(
+                clamped["expires_in"].as_u64().unwrap(),
+                harness_core::auth::MAX_TRIAL_TTL_MS / 1000
+            );
+            bg.join().unwrap();
+        });
+    }
+
+    // B. Start server with Credentials::empty() and allow_trial_registration = true, limit = 2/min.
+    let server = HttpServer::bind_with_config(
+        "127.0.0.1:0",
+        &hub,
+        Credentials::empty(),
+        HttpConfig {
+            public_url: Some("https://api.lightspeed.example".to_owned()),
+            allow_trial_registration: true,
+            trial_registrations_per_minute: 2,
+            ..HttpConfig::default()
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+
+    thread::scope(|scope| {
+        let bg = scope.spawn(|| {
+            for _ in 0..13 {
+                assert!(server.serve_next(Duration::from_secs(5)).unwrap());
+            }
+        });
+
+        // 1. RFC 9728 + RFC 8414 discovery endpoints require no auth.
+        let (st, _, raw) = http_raw(
+            addr,
+            "GET",
+            "/.well-known/oauth-protected-resource",
+            None,
+            &[],
+            None,
+        );
+        assert_eq!(st, 200);
+        let prm: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            prm["registration_endpoint"],
+            "https://api.lightspeed.example/oauth/register"
+        );
+
+        let (st, _, raw) = http_raw(
+            addr,
+            "GET",
+            "/.well-known/oauth-authorization-server",
+            None,
+            &[],
+            None,
+        );
+        assert_eq!(st, 200);
+        let asm: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            asm["registration_endpoint"],
+            "https://api.lightspeed.example/oauth/register"
+        );
+        assert_eq!(asm["trial_registration_enabled"], true);
+
+        // 2. Self-onboard via POST /oauth/register -> 201 Created, isolated trial-* tenant, $0 mandate.
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(&json!({"client_name": "Fresh Open-Internet Agent"})),
+        );
+        assert_eq!(st, 201, "{raw}");
+        let reg: Value = serde_json::from_str(&raw).unwrap();
+        let trial_token = reg["access_token"].as_str().unwrap().to_owned();
+        let trial_tenant = reg["tenant"].as_str().unwrap().to_owned();
+        assert!(trial_token.starts_with("lsh_trial_"));
+        assert!(trial_tenant.starts_with("trial-"));
+        assert_eq!(reg["token_type"], "Bearer");
+        assert_eq!(reg["trial"], true);
+        assert_eq!(reg["mandate_limit_ex_gst_cents"], 0);
+
+        // 3. Use trial token immediately (ZERO restart) for preflight -> quote.submit -> order.intent -> confirm refused -> handoff!
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/preflight",
+            Some(&trial_token),
+            &[],
+            Some(&json!({
+                "bytes_base64": STANDARD.encode(PLATE),
+                "material": AL,
+                "quantity": 1
+            })),
+        );
+        assert_eq!(st, 200, "{raw}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap()["metadata"]["passed"],
+            true
+        );
+
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/quote.submit",
+            Some(&trial_token),
+            &[],
+            Some(&json!({
+                "part": "trial-plate",
+                "bytes_base64": STANDARD.encode(PLATE),
+                "material": AL,
+                "quantity": 1
+            })),
+        );
+        assert_eq!(st, 200, "{raw}");
+        let sub: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(sub["ok"], true);
+        let quote_id = sub["metadata"]["quote"].as_str().unwrap().to_owned();
+
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/order.intent",
+            Some(&trial_token),
+            &[],
+            Some(&json!({
+                "quote": quote_id,
+                "idempotency_key": "trial-intent-1",
+                "delivery": {
+                    "recipient": "Trial Maker",
+                    "method": "pickup",
+                    "destination": "Auckland"
+                }
+            })),
+        );
+        assert_eq!(st, 200, "{raw}");
+        let intent: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(intent["metadata"]["mandate_evaluation"]["covered"], false);
+        let order_id = intent["metadata"]["order"].as_str().unwrap().to_owned();
+
+        // Trial tenant MUST be refused on order.confirm ($0 mandate)!
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/order.confirm",
+            Some(&trial_token),
+            &[],
+            Some(&json!({"order": order_id})),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["ok"], false);
+
+        // Trial tenant MUST NOT see staff tools!
+        let (st, _, _) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/product.create",
+            Some(&trial_token),
+            &[],
+            Some(&json!({"product": "p1", "name": "Nope"})),
+        );
+        assert_eq!(st, 404);
+
+        // Trial tenant escalates cleanly via handoff.request!
+        let (st, _, raw) = http_raw(
+            addr,
+            "POST",
+            "/v1/tools/handoff.request",
+            Some(&trial_token),
+            &[],
+            Some(&json!({
+                "topic": "order_approval",
+                "summary": "Please review and confirm trial order",
+                "order": order_id
+            })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["ok"], true);
+
+        // 4. Rate limit on trial registration: 2nd succeeds (201), 3rd returns 429 Too Many Requests!
+        let (st2, _, _) = http_raw(
+            addr,
+            "POST",
+            "/v1/tokens/trial",
+            None,
+            &[],
+            Some(&json!({"client_name": "Trial 2"})),
+        );
+        assert_eq!(st2, 201);
+        let (st3, hdrs3, _) = http_raw(
+            addr,
+            "POST",
+            "/v1/tokens/trial",
+            None,
+            &[],
+            Some(&json!({"client_name": "Trial 3"})),
+        );
+        assert_eq!(st3, 429);
+        assert!(hdrs3.contains_key("retry-after"));
+
+        // 5. Staff mints a hub-backed token for "pro" -> works IMMEDIATELY with zero restart -> revoke -> 401 IMMEDIATELY!
+        let issued = hub
+            .issue_gateway_token(
+                actor("mario"),
+                tenant("pro"),
+                actor("hot-agent"),
+                AuthRole::Customer,
+                Some("Hot Reload Client".to_owned()),
+                None,
+            )
+            .unwrap();
+        let (st_ok, _, _) = http_raw(
+            addr,
+            "GET",
+            "/v1/tools",
+            Some(&issued.access_token),
+            &[],
+            None,
+        );
+        assert_eq!(st_ok, 200);
+
+        let revoked = hub.execute(
+            &staff("shop", "mario"),
+            Command::Auth(AuthCommand::RevokeToken {
+                token_id: issued.token_id.clone(),
+                reason: "Compromised laptop".to_owned(),
+            }),
+        );
+        assert!(revoked.ok, "{revoked:#?}");
+
+        let (st_revoked, _, _) = http_raw(
+            addr,
+            "GET",
+            "/v1/tools",
+            Some(&issued.access_token),
+            &[],
+            None,
+        );
+        assert_eq!(st_revoked, 401);
+
+        hub.verify(&tenant("shop")).unwrap();
+        hub.verify(&tenant(&trial_tenant)).unwrap();
         bg.join().unwrap();
     });
 }

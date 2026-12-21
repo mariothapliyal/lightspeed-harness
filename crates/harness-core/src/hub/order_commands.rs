@@ -1,15 +1,19 @@
+use std::collections::BTreeMap;
+
 use serde_json::json;
 
 use super::shop_commands::quote_status;
-use super::{Context, Hub, Plan, Role};
+use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK};
 use crate::error::{Error, Result};
 use crate::event::EventKind;
-use crate::ids::{Digest, TenantId};
+use crate::ids::{Digest, JobId, TenantId};
+use crate::job::editor::{Draft, DraftItem, DRAFT_FORMAT, NEW_JOB_VALUES};
 use crate::order::{
     evaluate_mandate, validate_idempotency_key, OrderCommand, OrderEvent, OrderIntentContent,
-    OrderRecord, OrderStatus, ShopQueueEntry,
+    OrderRecord, OrderStatus, ShopJobBrief, ShopQueueEntry,
 };
 use crate::result::ToolResult;
+use crate::shop::{required_reach, MachineProfile, PartShape, PriceBook};
 use crate::state::{statement, TenantState};
 
 type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
@@ -80,14 +84,187 @@ fn order_detail_result(summary: String, record: &OrderRecord) -> Result<ToolResu
     Ok(result)
 }
 
+type OrderJobDraft = (Option<ShopJobBrief>, Option<(String, Vec<u8>)>);
+
 /// Optional shop-queue synchronization event to append to the shop tenant after
 /// a customer order commits.
 pub(super) enum ShopQueueSync {
-    Add(ShopQueueEntry),
-    Update { order: Digest, status: OrderStatus },
+    Add {
+        entry: Box<ShopQueueEntry>,
+        draft_bytes: Option<(String, Vec<u8>)>,
+    },
+    Update {
+        order: Digest,
+        status: OrderStatus,
+    },
+}
+
+fn mm_to_um(mm: f64) -> u64 {
+    if !mm.is_finite() || mm <= 0.0 {
+        0
+    } else {
+        (mm * 1000.0).round() as u64
+    }
 }
 
 impl Hub {
+    /// Builds a deterministic shop-floor CAM brief (`ShopJobBrief`) and a
+    /// pre-populated `lightspeed-job-draft-1` JSON payload from the confirmed
+    /// order's inspected geometry and the shop's selected machine profile.
+    fn build_order_job_draft(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        order: &Digest,
+        record: &OrderRecord,
+    ) -> Result<OrderJobDraft> {
+        let Some((shop_tenant, shop_state)) = shop else {
+            return Ok((None, None));
+        };
+        let Some(inspect_ev) = state.latest_check(&record.content.revision, INSPECT_CHECK) else {
+            return Ok((None, None));
+        };
+        if !inspect_ev.passed {
+            return Ok((None, None));
+        }
+        // Mesh inspections omit holes and thin sections; never auto-draft CAM from a mesh.
+        if inspect_ev
+            .inputs
+            .first()
+            .and_then(|d| state.artifacts.get(d))
+            .is_some_and(|a| super::shop_commands::is_mesh_media_type(&a.media_type))
+        {
+            return Ok((None, None));
+        }
+        let Ok(inspect_bytes) = self.artifacts.get(&context.tenant, &inspect_ev.report) else {
+            return Ok((None, None));
+        };
+        let Ok(report) = serde_json::from_slice::<InspectionReport>(&inspect_bytes) else {
+            return Ok((None, None));
+        };
+        let Ok(shape) = PartShape::from_report(&report.primary) else {
+            return Ok((None, None));
+        };
+        let allowance = shop_state
+            .price_book
+            .as_ref()
+            .and_then(|d| self.artifacts.get(shop_tenant, d).ok())
+            .and_then(|b| serde_json::from_slice::<PriceBook>(&b).ok())
+            .map_or(0.0, |book| book.stock_allowance_mm_per_side);
+        let setup_id = shop_state
+            .machine_profiles
+            .get(&record.content.profile_name)
+            .and_then(|d| self.artifacts.get(shop_tenant, d).ok())
+            .and_then(|b| serde_json::from_slice::<MachineProfile>(&b).ok())
+            .and_then(|profile| profile.setup_id);
+
+        let stock_mm = shape.stock_mm(allowance);
+        let short_id: String = order.as_str().chars().take(12).collect();
+        let suggested_job_id = JobId::parse(&format!("order-{short_id}"))?;
+
+        let mut values: BTreeMap<String, String> = NEW_JOB_VALUES
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        values.insert("job_id".to_owned(), suggested_job_id.as_str().to_owned());
+        values.insert("part".to_owned(), record.content.part.as_str().to_owned());
+        values.insert(
+            "revision".to_owned(),
+            record.content.revision.as_str().to_owned(),
+        );
+        if let Some(sid) = &setup_id {
+            values.insert("setup".to_owned(), format!("shop:{}", sid.as_str()));
+        }
+        let matched_material = shop_state
+            .jobs
+            .material_forces
+            .iter()
+            .find(|(_, rec)| rec.spec.material == record.content.material)
+            .map(|(id, _)| format!("shop:{}", id.as_str()));
+        values.insert(
+            "material".to_owned(),
+            matched_material.unwrap_or_else(|| "none".to_owned()),
+        );
+
+        // Group Z-aligned holes by (diameter_0.01mm, bottom_z_0.01mm) into native
+        // `job::editor` 2-column `["X", "Y"]` drill operations, bounded by MAX_DRAFT_ROWS.
+        type HoleGroupMap = BTreeMap<(i64, i64), (f64, Vec<Vec<String>>)>;
+        let mut hole_groups: HoleGroupMap = BTreeMap::new();
+        for hole in &shape.holes {
+            if hole.axis_direction[2].abs() < 0.99 {
+                continue;
+            }
+            let z_bottom = if hole.axis_direction[2] >= 0.0 {
+                hole.axis_origin_mm[2]
+            } else {
+                hole.axis_origin_mm[2] - hole.length_mm
+            };
+            let key = (
+                (hole.diameter_mm * 100.0).round() as i64,
+                (z_bottom * 100.0).round() as i64,
+            );
+            let entry = hole_groups
+                .entry(key)
+                .or_insert_with(|| (z_bottom, Vec::new()));
+            if entry.1.len() < crate::job::editor::MAX_DRAFT_ROWS {
+                entry.1.push(vec![
+                    format!("{:.3}", hole.axis_origin_mm[0]),
+                    format!("{:.3}", hole.axis_origin_mm[1]),
+                ]);
+            }
+        }
+        let mut operations = Vec::new();
+        for (idx, ((diam_hundredths, _), (z_bottom, rows))) in hole_groups.into_iter().enumerate() {
+            let mut op_values = BTreeMap::new();
+            op_values.insert(
+                "id".to_owned(),
+                format!("drill-{}-d{}", idx + 1, diam_hundredths),
+            );
+            op_values.insert("kind".to_owned(), "drill".to_owned());
+            op_values.insert("bottom_z".to_owned(), format!("{z_bottom:.3}"));
+            op_values.insert("retract".to_owned(), "rapid".to_owned());
+            operations.push(DraftItem {
+                values: op_values,
+                rows,
+            });
+        }
+        let draft = Draft {
+            format: DRAFT_FORMAT.to_owned(),
+            from: None,
+            values,
+            fixtures: Vec::new(),
+            tools: Vec::new(),
+            operations,
+        };
+        let draft_bytes = serde_json::to_vec_pretty(&draft)?;
+        let draft_digest = Digest::of(&draft_bytes);
+        let file_name = format!("{}.draft.json", suggested_job_id.as_str());
+
+        let min_hole_diameter_um = shape.holes.iter().map(|h| mm_to_um(h.diameter_mm)).min();
+        let max_hole_reach_um = shape
+            .holes
+            .iter()
+            .map(|h| mm_to_um(required_reach(h, &shape.holes)))
+            .max();
+        let brief = ShopJobBrief {
+            suggested_job_id,
+            part: record.content.part.clone(),
+            revision: record.content.revision.clone(),
+            material: record.content.material.clone(),
+            quantity: record.content.quantity,
+            setup_id,
+            stock_um: stock_mm.map(mm_to_um),
+            part_bbox_um: shape.bbox_mm.map(mm_to_um),
+            hole_count: shape.holes.len() as u32,
+            min_hole_diameter_um,
+            max_hole_reach_um,
+            thin_section_count: shape.thin_sections.len() as u32,
+            draft_artifact: Some(draft_digest),
+        };
+        Ok((Some(brief), Some((file_name, draft_bytes))))
+    }
+
     /// Executes an ordering command that may synchronize the shop's live
     /// production queue under dual tenant locks (`lock_pair`), keeping
     /// cross-tenant locking deadlock-free and atomic with quoting.
@@ -148,39 +325,43 @@ impl Hub {
             let result = self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan)?;
             (result, queue_sync)
         };
-        // Synchronize the shop's non-IP production queue while still holding the shop lock.
+        // Synchronize the shop's production queue + auto-drafted job artifact while holding the shop lock.
         if let (Some(sync), Some(shop_writer)) = (queue_sync, shop_lock.as_ref()) {
             let shop_slot = self.slot(shop)?;
             let mut cached = Self::lock(&shop_slot)?;
             let shop_state = self.loaded(&mut cached, shop)?;
-            let event = match sync {
-                ShopQueueSync::Add(entry) => {
-                    if shop_state.orders.shop_queue.contains_key(&entry.order) {
-                        None
-                    } else {
-                        Some(EventKind::Order {
-                            record: OrderEvent::ShopQueueAdded { entry },
-                        })
+            let mut shop_plan = Plan::new(ToolResult::success(""));
+            match sync {
+                ShopQueueSync::Add { entry, draft_bytes } => {
+                    if !shop_state.orders.shop_queue.contains_key(&entry.order) {
+                        if let Some((file_name, bytes)) = draft_bytes {
+                            let _ = shop_plan.add_artifact(
+                                shop_state,
+                                bytes,
+                                "application/json",
+                                &file_name,
+                            );
+                        }
+                        shop_plan = shop_plan.event(EventKind::Order {
+                            record: OrderEvent::ShopQueueAdded { entry: *entry },
+                        });
                     }
                 }
                 ShopQueueSync::Update { order, status } => {
                     if shop_state.orders.shop_queue.contains_key(&order) {
-                        Some(EventKind::Order {
+                        shop_plan = shop_plan.event(EventKind::Order {
                             record: OrderEvent::ShopQueueUpdated { order, status },
-                        })
-                    } else {
-                        None
+                        });
                     }
                 }
-            };
-            if let Some(kind) = event {
+            }
+            if !shop_plan.kinds.is_empty() {
                 let shop_ctx = Context {
                     tenant: shop.clone(),
                     actor: context.actor.clone(),
                     role: Role::Staff,
                     run: None,
                 };
-                let shop_plan = Plan::new(ToolResult::success("")).event(kind);
                 let _ = self.commit_plan(&mut cached, &shop_ctx, shop_writer, at_ms, shop_plan)?;
             }
         }
@@ -202,10 +383,14 @@ impl Hub {
         if let Some(sync) = queue_sync {
             if shop.is_some_and(|(shop_id, _)| shop_id == &context.tenant) {
                 match sync {
-                    ShopQueueSync::Add(entry) => {
+                    ShopQueueSync::Add { entry, draft_bytes } => {
                         if !state.orders.shop_queue.contains_key(&entry.order) {
+                            if let Some((file_name, bytes)) = draft_bytes {
+                                let _ =
+                                    plan.add_artifact(state, bytes, "application/json", &file_name);
+                            }
                             plan = plan.event(EventKind::Order {
-                                record: OrderEvent::ShopQueueAdded { entry },
+                                record: OrderEvent::ShopQueueAdded { entry: *entry },
                             });
                         }
                     }
@@ -532,6 +717,8 @@ impl Hub {
                     serde_json::to_value(&record.content.lead_time)?,
                 )
                 .next("Run order.get to track production milestones and dispatch tracking.");
+                let (job_brief, draft_bytes) =
+                    self.build_order_job_draft(context, state, shop, &order, record)?;
                 let queue_entry = ShopQueueEntry {
                     order: order.clone(),
                     customer: context.tenant.clone(),
@@ -542,6 +729,7 @@ impl Hub {
                     status: OrderStatus::Confirmed,
                     queued_at_ms: now_ms,
                     updated_at_ms: now_ms,
+                    job_brief,
                 };
                 let plan = Plan::new(result).event(EventKind::Order {
                     record: OrderEvent::OrderConfirmed {
@@ -550,7 +738,13 @@ impl Hub {
                         committed_ship_at_ms,
                     },
                 });
-                Ok((plan, Some(ShopQueueSync::Add(queue_entry))))
+                Ok((
+                    plan,
+                    Some(ShopQueueSync::Add {
+                        entry: Box::new(queue_entry),
+                        draft_bytes,
+                    }),
+                ))
             }
             OrderCommand::Cancel { order, reason } => {
                 statement("cancellation reason", &reason)?;
@@ -763,6 +957,52 @@ impl Hub {
                     serde_json::to_value(&by_profile)?,
                 )
                 .meta("entries", serde_json::to_value(&active_entries)?);
+                Ok((Plan::new(result), None))
+            }
+            OrderCommand::JobDraft { order } => {
+                if context.role != Role::Staff || via_gateway {
+                    return Ok((
+                        refused(
+                            "Reading a shop CAM job draft is restricted to authorised staff on the hub.",
+                            "Ask shop staff to run lsh order job-draft <order> on the shop tenant.",
+                        ),
+                        None,
+                    ));
+                }
+                let entry = state
+                    .orders
+                    .shop_queue
+                    .get(&order)
+                    .ok_or_else(|| Error::not_found("queued order", &order))?;
+                let Some(brief) = &entry.job_brief else {
+                    return Ok((
+                        refused(
+                            format!("Order {order} has no auto-drafted CAM job brief."),
+                            "Inspect the order in lsh order queue or create a job manually with lsh job draft.",
+                        ),
+                        None,
+                    ));
+                };
+                let draft_json = match &brief.draft_artifact {
+                    Some(digest) => {
+                        let bytes = self.artifacts.get(&context.tenant, digest)?;
+                        Some(serde_json::from_slice::<serde_json::Value>(&bytes)?)
+                    }
+                    None => None,
+                };
+                let result = ToolResult::success(format!(
+                    "Loaded auto-drafted CAM job brief {} for order {order} ({} x {} in {}, {} hole(s)).",
+                    brief.suggested_job_id,
+                    brief.quantity,
+                    brief.part,
+                    brief.material,
+                    brief.hole_count
+                ))
+                .meta("order", order.as_str())
+                .meta("customer", entry.customer.as_str())
+                .meta("profile_name", entry.profile_name.as_str())
+                .meta("job_brief", serde_json::to_value(brief)?)
+                .meta("draft", draft_json);
                 Ok((Plan::new(result), None))
             }
             OrderCommand::RequestHandoff { content } => {

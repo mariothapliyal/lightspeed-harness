@@ -1,5 +1,6 @@
 //! `lsh`: a command-line client for the harness hub. Prints each result as JSON.
 
+mod auth;
 mod job;
 mod job_check;
 mod order;
@@ -251,6 +252,9 @@ enum Action {
     /// Manage customer orders, spending mandates, fulfillment, shop queue and handoffs.
     #[command(subcommand)]
     Order(order::Action),
+    /// Manage hub-backed gateway bearer credentials (issue, revoke, list; zero-downtime).
+    #[command(subcommand)]
+    Auth(auth::Action),
     /// Serve MCP tools over stdio for the configured tenant and actor, as a customer.
     ServeMcp {
         /// Serve as Lightspeed staff, which adds the product development tools.
@@ -261,9 +265,10 @@ enum Action {
     ServeHttp {
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
-        /// JSON mapping of bearer tokens to tenant, actor and, for staff, "role": "staff".
+        /// Optional JSON mapping of static bearer tokens to tenant, actor and, for staff, "role": "staff".
+        /// Hub-backed tokens (`lsh auth issue`) and trial tokens also authenticate live when --shop is set.
         #[arg(long)]
-        credentials: PathBuf,
+        credentials: Option<PathBuf>,
         /// Maximum HTTP request body size, in bytes.
         #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
         max_body_bytes: u64,
@@ -279,6 +284,16 @@ enum Action {
         /// Emit structured JSON access logs (without tokens) to stderr.
         #[arg(long)]
         access_log: bool,
+        /// Enable unauthenticated MCP OAuth 2.1 Dynamic Client Registration (POST /oauth/register)
+        /// minting isolated $0-mandate trial credentials.
+        #[arg(long)]
+        allow_trial_registration: bool,
+        /// Rate limit for POST /oauth/register across all callers (requests per minute).
+        #[arg(long, default_value_t = 30)]
+        trial_registrations_per_minute: u32,
+        /// Lifetime in hours for self-registered trial tokens.
+        #[arg(long, default_value_t = 24)]
+        trial_ttl_hours: u64,
     },
     /// Show the tenant's current state.
     State,
@@ -2127,6 +2142,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             b: Digest::parse(&b)?,
         },
         Action::Order(action) => return order::request(action),
+        Action::Auth(action) => auth::to_command(action)?,
         Action::ServeMcp { .. } | Action::ServeHttp { .. } => {
             return Err(Error::invalid(
                 "command",
@@ -2372,21 +2388,63 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         rate_limit_per_minute,
         public_url,
         access_log,
+        allow_trial_registration,
+        trial_registrations_per_minute,
+        trial_ttl_hours,
     } = &cli.action
     {
-        let raw = read_bounded("credentials", credentials, MAX_CONFIG_BYTES)?;
-        let credentials = Credentials::from_json(&raw)?;
+        let credentials = match credentials {
+            Some(path) => {
+                let raw = read_bounded("credentials", path, MAX_CONFIG_BYTES)?;
+                Credentials::from_json(&raw)?
+            }
+            None => {
+                if hub.shop().is_none() {
+                    return Err(Error::invalid(
+                        "credentials",
+                        "pass --credentials <file>, or configure --shop to authenticate hub-issued / trial tokens",
+                    ));
+                }
+                Credentials::empty()
+            }
+        };
+        if *allow_trial_registration && hub.shop().is_none() {
+            return Err(Error::invalid(
+                "allow-trial-registration",
+                "--allow-trial-registration requires --shop <tenant>",
+            ));
+        }
         // Customer tenants only, as before: the shop's commands run no design
         // or assembly source, and a token for the shop is refused below.
-        let tenants = credentials.tenant_count();
+        // Trial registration or pure hub-backed auth (no static credentials)
+        // serves arbitrary tenants and therefore forbids unsandboxed workers.
+        // When a single-tenant static credentials file is used alongside an
+        // unsandboxed worker, hub-backed tokens are disabled so a second
+        // tenant can never authenticate to that worker.
+        let allow_hub_tokens = !(unsandboxed_design || unsandboxed_assembly)
+            || *allow_trial_registration
+            || credentials.tenant_count() == 0;
+        let tenants = if *allow_trial_registration || credentials.tenant_count() == 0 {
+            credentials.tenant_count().max(2)
+        } else {
+            credentials.tenant_count()
+        };
         check_shared_design_worker(tenants, unsandboxed_design)?;
         check_shared_assembly_worker(tenants, unsandboxed_assembly)?;
+        let trial_ttl_ms = (*trial_ttl_hours)
+            .max(1)
+            .checked_mul(3_600_000)
+            .ok_or_else(|| Error::invalid("trial-ttl-hours", "trial lifetime overflowed"))?;
         let config = HttpConfig {
             max_body_bytes: *max_body_bytes,
             max_workers: *max_workers,
             rate_limit_per_minute: *rate_limit_per_minute,
             public_url: public_url.clone(),
             access_log: *access_log,
+            allow_trial_registration: *allow_trial_registration,
+            trial_registrations_per_minute: *trial_registrations_per_minute,
+            trial_ttl_ms,
+            allow_hub_tokens,
         };
         let server = HttpServer::bind_with_config(bind, &hub, credentials, config)?;
         let address = server.local_addr()?;
@@ -2404,6 +2462,31 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             .as_deref()
             .ok_or_else(|| Error::invalid("actor", "set --actor or LSH_ACTOR"))?,
     )?;
+    if let Action::Auth(auth::Action::Issue {
+        for_tenant,
+        for_actor,
+        role,
+        client_name,
+        ttl_hours,
+    }) = cli.action
+    {
+        if hub.shop() != Some(&tenant) {
+            return Err(Error::invalid(
+                "tenant",
+                "lsh auth issue must run against the configured --shop tenant",
+            ));
+        }
+        return auth::run_issue(
+            &hub,
+            actor,
+            &for_tenant,
+            &for_actor,
+            &role,
+            client_name,
+            ttl_hours,
+        )
+        .map(Some);
+    }
     if let Action::ServeMcp { staff } = cli.action {
         if hub.shop() == Some(&tenant) {
             return Err(Error::invalid(

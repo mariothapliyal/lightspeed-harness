@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::geometry::{Feature, FeatureKind, GeometryReport};
-use crate::ids::{Digest, TenantId};
+use crate::geometry::{Feature, FeatureKind, GeometryReport, SectionKind, ThinSection};
+use crate::ids::{Digest, SetupId, TenantId};
 
 pub const DFM_CHECK: &str = "dfm.check";
 pub(crate) const DAY_MS: u64 = 86_400_000;
@@ -28,6 +28,18 @@ pub struct MachineProfile {
     pub travel_mm: [f64; 3],
     pub materials: BTreeSet<String>,
     pub tools: Vec<CuttingTool>,
+    /// Optional minimum machinable vertical wall thickness in mm (checked against inspected thin_sections).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wall_thickness_mm: Option<f64>,
+    /// Optional minimum machinable horizontal floor thickness in mm (checked against inspected thin_sections).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_floor_thickness_mm: Option<f64>,
+    /// Optional maximum thin-section governing span-to-thickness ratio (chatter/deflection guard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_thin_aspect_ratio: Option<f64>,
+    /// Optional link to a declared shop machine setup (`job.declare_setup`) for auto-drafted CAM jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_id: Option<SetupId>,
 }
 
 fn positive(value: f64) -> bool {
@@ -63,6 +75,15 @@ impl MachineProfile {
             return Err(Error::invalid(
                 "machine profile",
                 "declare tools with positive, finite diameter and reach in mm",
+            ));
+        }
+        if self.min_wall_thickness_mm.is_some_and(|v| !positive(v))
+            || self.min_floor_thickness_mm.is_some_and(|v| !positive(v))
+            || self.max_thin_aspect_ratio.is_some_and(|v| !positive(v))
+        {
+            return Err(Error::invalid(
+                "machine profile",
+                "thin-section limits and aspect ratio must be positive and finite",
             ));
         }
         Ok(())
@@ -319,6 +340,48 @@ pub fn estimate_lead_time(
     })
 }
 
+/// Optional physics-backed cycle-time parameters declared on [`PriceBook`].
+/// When present, machining time includes surface finishing passes over the
+/// inspected B-rep area, depth-integrated axial drilling feed, tool-change
+/// overhead by distinct bore diameters, and chatter-safe finishing slowdown
+/// when thin walls or floors are present.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicsPricingConfig {
+    /// Surface finishing sweep rate in mm^2 per minute over the inspected B-rep surface area.
+    pub finishing_area_mm2_per_min: f64,
+    /// Axial drilling feed rate in mm per minute integrated over actual hole lengths.
+    pub drilling_feed_mm_per_min: f64,
+    /// Spindle tool-change overhead in minutes per tool (rough/finish + distinct hole diameters).
+    #[serde(default)]
+    pub tool_change_minutes: f64,
+    /// Multiplier applied to surface finishing time in basis points when thin walls/floors exist
+    /// (e.g. 12500 = 1.25x finishing time to avoid deflection/chatter; must be >= 10000).
+    #[serde(default = "default_thin_section_factor_bps")]
+    pub thin_section_finish_factor_bps: u32,
+}
+
+fn default_thin_section_factor_bps() -> u32 {
+    10_000
+}
+
+impl PhysicsPricingConfig {
+    pub fn validate(&self) -> Result<()> {
+        if micro(self.finishing_area_mm2_per_min).is_none_or(|v| v == 0)
+            || micro(self.drilling_feed_mm_per_min).is_none_or(|v| v == 0)
+            || micro(self.tool_change_minutes).is_none()
+            || self.thin_section_finish_factor_bps < 10_000
+            || self.thin_section_finish_factor_bps > 100_000
+        {
+            return Err(Error::invalid(
+                "physics pricing",
+                "declare positive finishing/drilling rates, nonnegative tool_change_minutes, and thin_section_finish_factor_bps in 10000..=100000",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriceBook {
@@ -331,6 +394,8 @@ pub struct PriceBook {
     pub validity_days: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_time: Option<LeadTimeSchedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics_pricing: Option<PhysicsPricingConfig>,
 }
 
 impl PriceBook {
@@ -366,6 +431,9 @@ impl PriceBook {
         if let Some(lead_time) = &self.lead_time {
             lead_time.validate()?;
         }
+        if let Some(physics) = &self.physics_pricing {
+            physics.validate()?;
+        }
         Ok(())
     }
 }
@@ -384,6 +452,8 @@ pub enum DfmIssue {
     Material,
     HoleDiameter,
     HoleReach,
+    ThinWall,
+    ThinFloor,
 }
 
 /// A concrete, machine-readable CAD or material change that resolves a DFM blocker.
@@ -411,6 +481,12 @@ pub enum DfmFix {
     },
     ChangeMaterial {
         allowed_materials: Vec<String>,
+        note: String,
+    },
+    ThickenSection {
+        section_kind: String,
+        min_thickness_mm: f64,
+        centre_mm: [f64; 3],
         note: String,
     },
 }
@@ -463,7 +539,9 @@ pub struct DfmReport {
 pub(crate) struct PartShape {
     pub bbox_mm: [f64; 3],
     pub volume_mm3: f64,
+    pub area_mm2: f64,
     pub holes: Vec<Feature>,
+    pub thin_sections: Vec<ThinSection>,
 }
 
 impl PartShape {
@@ -478,20 +556,31 @@ impl PartShape {
             .filter(|f| f.kind == FeatureKind::Hole)
             .cloned()
             .collect();
+        let thin_ok = report.thin_sections.iter().all(|s| {
+            positive(s.thickness_mm)
+                && positive(s.span_mm[0])
+                && positive(s.span_mm[1])
+                && s.centre_mm.iter().all(|v| v.is_finite())
+                && s.normal.iter().all(|v| v.is_finite())
+        });
         let sizes_ok = positive(m.volume_mm3)
+            && positive(m.area_mm2)
+            && thin_ok
             && holes
                 .iter()
                 .all(|f| positive(f.diameter_mm) && positive(f.length_mm));
         let Some(bbox_mm) = report.bbox_size_mm().filter(|_| sizes_ok) else {
             return Err(Error::invalid(
                 "geometry inspection",
-                "part size, volume and hole sizes must be positive and finite",
+                "part size, volume, hole sizes and thin sections must be positive and finite",
             ));
         };
         Ok(Self {
             bbox_mm,
             volume_mm3: m.volume_mm3,
+            area_mm2: m.area_mm2,
             holes,
+            thin_sections: report.thin_sections.clone(),
         }
         .normalize_bores())
     }
@@ -504,7 +593,9 @@ impl PartShape {
         let mut adjusted = Self {
             bbox_mm: self.bbox_mm,
             volume_mm3: self.volume_mm3,
+            area_mm2: self.area_mm2,
             holes: self.holes.clone(),
+            thin_sections: self.thin_sections.clone(),
         };
         if let Some(hole) = adjusted.holes.iter_mut().find(|h| h.id == id) {
             let volume = |d: f64, l: f64| PI * (d / 2.0).powi(2) * l;
@@ -864,7 +955,85 @@ pub(crate) fn profile_check(
             Some(_) => {}
         }
     }
+    for section in &shape.thin_sections {
+        let (kind_label, issue, min_limit) = match section.kind {
+            SectionKind::Wall => ("wall", DfmIssue::ThinWall, profile.min_wall_thickness_mm),
+            SectionKind::Floor => ("floor", DfmIssue::ThinFloor, profile.min_floor_thickness_mm),
+        };
+        let governing_span = thin_section_governing_span_mm(section);
+        let aspect_required_mm = profile
+            .max_thin_aspect_ratio
+            .filter(|&ratio| positive(ratio) && governing_span > 0.0)
+            .map(|ratio| governing_span / ratio);
+        let required_mm = match (min_limit, aspect_required_mm) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(limit_mm) = required_mm {
+            if !fits(limit_mm, section.thickness_mm) {
+                let c = section.centre_mm;
+                let fix_note = format!(
+                    "Thicken {kind_label} {} centred at ({:.2}, {:.2}, {:.2}) mm from {:.3} mm to at least {:.3} mm.",
+                    section.id, c[0], c[1], c[2], section.thickness_mm, limit_mm
+                );
+                block(
+                    &section.id,
+                    issue,
+                    format!(
+                        "Thin {kind_label} {} is {:.3} mm thick (span {:.2} x {:.2} mm), below the {:.3} mm limit on {}. {fix_note}",
+                        section.id,
+                        section.thickness_mm,
+                        section.span_mm[0],
+                        section.span_mm[1],
+                        limit_mm,
+                        profile.name
+                    ),
+                    DfmRemediation {
+                        measured_mm: Some(section.thickness_mm),
+                        limit_mm: Some(limit_mm),
+                        axis_origin_mm: Some(c),
+                        axis_direction: Some(section.normal),
+                        through: None,
+                        fixes: vec![DfmFix::ThickenSection {
+                            section_kind: kind_label.to_owned(),
+                            min_thickness_mm: limit_mm,
+                            centre_mm: c,
+                            note: fix_note,
+                        }],
+                    },
+                );
+            }
+        }
+    }
     findings
+}
+
+/// Governing unsupported span for a thin section, matching
+/// `crates/harness-geometry/src/brep/sections.rs`:
+/// - Held along one direction only (cantilevered fin/wall or strut): span along that held direction.
+/// - Held along both directions (bounded wall/floor): shorter span.
+/// - Held nowhere: longer span if slender across both directions (`long >= 8 * max(short, thickness)`), else shorter span.
+pub fn thin_section_governing_span_mm(section: &ThinSection) -> f64 {
+    const SLENDER: f64 = 8.0;
+    let spans = section.span_mm;
+    if !spans[0].is_finite() || !spans[1].is_finite() || !section.thickness_mm.is_finite() {
+        return 0.0;
+    }
+    let held = section.attached.map(|ends| ends[0] || ends[1]);
+    let governing = match held {
+        [true, false] => spans[0],
+        [false, true] => spans[1],
+        [false, false] => {
+            let (long, short) = (spans[0].max(spans[1]), spans[0].min(spans[1]));
+            if long >= SLENDER * short.max(section.thickness_mm) {
+                long
+            } else {
+                short
+            }
+        }
+        [true, true] => spans[0].min(spans[1]),
+    };
+    governing.max(0.0)
 }
 
 #[cfg(test)]
@@ -994,6 +1163,10 @@ mod reach_tests {
                 diameter_mm: 8.0,
                 reach_mm: 5.0,
             }],
+            min_wall_thickness_mm: None,
+            min_floor_thickness_mm: None,
+            max_thin_aspect_ratio: None,
+            setup_id: None,
         };
         assert!(profile_check(&shape, Some("steel"), &profile, 0.0).is_empty());
         assert_eq!(shape.holes.len(), 1);
@@ -1025,7 +1198,9 @@ mod reach_tests {
         let mut shape = PartShape {
             bbox_mm: [20.0, 20.0, 8.0],
             volume_mm3: 3000.0,
+            area_mm2: 1440.0,
             holes: vec![wide, pilot],
+            thin_sections: Vec::new(),
         };
         let profile = MachineProfile {
             name: "mill".to_owned(),
@@ -1035,6 +1210,10 @@ mod reach_tests {
                 diameter_mm: 3.0,
                 reach_mm: 4.0,
             }],
+            min_wall_thickness_mm: None,
+            min_floor_thickness_mm: None,
+            max_thin_aspect_ratio: None,
+            setup_id: None,
         };
         let findings = profile_check(&shape, Some("steel"), &profile, 0.0);
         assert_eq!(findings.len(), 1);
@@ -1176,11 +1355,48 @@ fn price_from_inputs(
             .checked_mul(u128::from(material.price_per_kg_cents))?,
         MICRO * MICRO * 1_000_000_000,
     )?;
-    let time_micro = round_ratio(
+    let mut time_micro = round_ratio(
         removed_micro.checked_mul(MICRO)?,
         micro(material.removal_rate_mm3_min)?,
     )?
     .checked_add(micro(book.per_hole_minutes)?.checked_mul(shape.holes.len() as u128)?)?;
+    if let Some(physics) = &book.physics_pricing {
+        let area_micro = micro(shape.area_mm2)?;
+        let base_finish = round_ratio(
+            area_micro.checked_mul(MICRO)?,
+            micro(physics.finishing_area_mm2_per_min)?,
+        )?;
+        let finish_micro =
+            if shape.thin_sections.is_empty() || physics.thin_section_finish_factor_bps == 10_000 {
+                base_finish
+            } else {
+                round_ratio(
+                    base_finish.checked_mul(u128::from(physics.thin_section_finish_factor_bps))?,
+                    10_000,
+                )?
+            };
+        let mut total_drill_len = 0.0_f64;
+        let mut distinct_diameters: BTreeSet<u64> = BTreeSet::new();
+        for hole in &shape.holes {
+            total_drill_len += hole.length_mm;
+            // Quantize to 0.01 mm so identical-nominal bores share one drill tool change.
+            distinct_diameters.insert((hole.diameter_mm * 100.0).round() as u64);
+        }
+        let drill_micro = if total_drill_len > 0.0 {
+            round_ratio(
+                micro(total_drill_len)?.checked_mul(MICRO)?,
+                micro(physics.drilling_feed_mm_per_min)?,
+            )?
+        } else {
+            0
+        };
+        let tool_changes = 1_u128.saturating_add(distinct_diameters.len() as u128);
+        let change_micro = micro(physics.tool_change_minutes)?.checked_mul(tool_changes)?;
+        time_micro = time_micro
+            .checked_add(finish_micro)?
+            .checked_add(drill_micro)?
+            .checked_add(change_micro)?;
+    }
     let base_machining_per_part = cents(time_micro.checked_mul(u128::from(rate))?, 60 * MICRO)?;
     let scale = |amount: i64| -> Option<i64> {
         if multiplier_bps == 10_000 {
@@ -1372,6 +1588,7 @@ mod lead_time_and_remediation_tests {
         let shape = PartShape {
             bbox_mm: [70.0, 50.0, 28.0],
             volume_mm3: 90_000.0,
+            area_mm2: 14_000.0,
             holes: vec![Feature {
                 id: "hole_1".to_owned(),
                 kind: FeatureKind::Hole,
@@ -1381,6 +1598,7 @@ mod lead_time_and_remediation_tests {
                 axis_origin_mm: [10.0, -5.0, 4.0],
                 axis_direction: [0.0, 0.0, 1.0],
             }],
+            thin_sections: Vec::new(),
         };
         let profile = MachineProfile {
             name: "mill".to_owned(),
@@ -1396,6 +1614,10 @@ mod lead_time_and_remediation_tests {
                     reach_mm: 30.0,
                 },
             ],
+            min_wall_thickness_mm: None,
+            min_floor_thickness_mm: None,
+            max_thin_aspect_ratio: None,
+            setup_id: None,
         };
         let findings = profile_check(&shape, Some("6061-T6"), &profile, 1.0);
         assert_eq!(findings.len(), 1);
@@ -1415,5 +1637,90 @@ mod lead_time_and_remediation_tests {
             .fixes
             .iter()
             .any(|f| matches!(f, DfmFix::ConvertToThroughHole { required_reach_mm, .. } if (*required_reach_mm - 12.0).abs() < 1e-9)));
+    }
+
+    #[test]
+    fn thin_wall_and_floor_dfm_emit_3d_remediation_and_physics_pricing_scales_time() {
+        let thin_wall = ThinSection {
+            id: "wall_1".to_owned(),
+            kind: SectionKind::Wall,
+            thickness_mm: 0.6,
+            span_mm: [30.0, 15.0],
+            centre_mm: [12.0, 0.0, 7.5],
+            normal: [1.0, 0.0, 0.0],
+            span_directions: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            attached: [[true, true], [true, false]],
+            middle_mm: None,
+        };
+        let shape_thin = PartShape {
+            bbox_mm: [60.0, 40.0, 15.0],
+            volume_mm3: 30_000.0,
+            area_mm2: 12_000.0,
+            holes: vec![Feature {
+                id: "hole_1".to_owned(),
+                kind: FeatureKind::Hole,
+                diameter_mm: 8.0,
+                length_mm: 15.0,
+                through: Some(true),
+                axis_origin_mm: [0.0, 0.0, 0.0],
+                axis_direction: [0.0, 0.0, 1.0],
+            }],
+            thin_sections: vec![thin_wall],
+        };
+        let profile = MachineProfile {
+            name: "mill".to_owned(),
+            travel_mm: [200.0, 200.0, 100.0],
+            materials: BTreeSet::from(["6061-T6".to_owned()]),
+            tools: vec![CuttingTool {
+                diameter_mm: 8.0,
+                reach_mm: 20.0,
+            }],
+            min_wall_thickness_mm: Some(1.0),
+            min_floor_thickness_mm: Some(1.2),
+            max_thin_aspect_ratio: Some(10.0),
+            setup_id: None,
+        };
+        let findings = profile_check(&shape_thin, Some("6061-T6"), &profile, 1.0);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].issue, DfmIssue::ThinWall);
+        let rem = findings[0].remediation.as_ref().unwrap();
+        assert_eq!(rem.axis_origin_mm, Some([12.0, 0.0, 7.5]));
+        // Governing span is 15.0 mm / aspect 10.0 = 1.5 mm > 1.0 mm min_wall_thickness_mm!
+        assert_eq!(rem.limit_mm, Some(1.5));
+        assert!(matches!(
+            &rem.fixes[0],
+            DfmFix::ThickenSection { section_kind, min_thickness_mm, .. }
+                if section_kind == "wall" && (*min_thickness_mm - 1.5).abs() < 1e-9
+        ));
+
+        let base_book = PriceBook {
+            materials: BTreeMap::from([(
+                "6061-T6".to_owned(),
+                MaterialPrice {
+                    density_kg_m3: 2700.0,
+                    price_per_kg_cents: 1200,
+                    removal_rate_mm3_min: 5000.0,
+                },
+            )]),
+            machine_rate_cents_per_hour: BTreeMap::from([("mill".to_owned(), 9000)]),
+            setup_cents: 2500,
+            per_hole_minutes: 0.5,
+            stock_allowance_mm_per_side: 1.0,
+            gst_basis_points: 1500,
+            validity_days: 7,
+            lead_time: None,
+            physics_pricing: None,
+        };
+        let mut phys_book = base_book.clone();
+        phys_book.physics_pricing = Some(PhysicsPricingConfig {
+            finishing_area_mm2_per_min: 6000.0,
+            drilling_feed_mm_per_min: 60.0,
+            tool_change_minutes: 0.5,
+            thin_section_finish_factor_bps: 15_000,
+        });
+        let p_mrr = price(&shape_thin, "6061-T6", "mill", &base_book, 1).unwrap();
+        let p_phys = price(&shape_thin, "6061-T6", "mill", &phys_book, 1).unwrap();
+        assert!(p_phys.machining_micro_minutes_per_part > p_mrr.machining_micro_minutes_per_part);
+        assert!(p_phys.total.ex_gst_cents > p_mrr.total.ex_gst_cents);
     }
 }

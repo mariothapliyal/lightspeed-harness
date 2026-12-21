@@ -1,0 +1,121 @@
+---
+title: "Harness: 3-turn preflight, zero-friction onboarding and physics-grounded quotes"
+status: Current
+last_updated_utc: "2026-12-20"
+---
+
+# 3-turn preflight, zero-friction onboarding and physics-grounded quotes
+
+## Purpose
+
+This specification covers three high-impact upgrades built on top of [live ordering and agent conversion](24-live-ordering-and-agent-conversion.md):
+
+1. **3-turn autonomous conversion** via stateless, zero-commit `part.preflight` (`POST /v1/preflight`) and single-commit atomic `quote.submit`.
+2. **Zero-friction agent self-onboarding and live credential management** via append-only hub-backed credentials (`lsh auth`), zero-restart hot reload, and opt-in MCP OAuth 2.1 Dynamic Client Registration (`POST /oauth/register`, `POST /v1/tokens/trial`).
+3. **Quote-to-spindle physics and auto-drafted shop CAM jobs** via 3D thin-wall/thin-floor DFM checks, optional physics-based cycle-time pricing (`PhysicsPricingConfig`), and deterministic `lightspeed-job-draft-1` CAM job briefs stored in the shop tenant on `order.confirm` (`lsh order job-draft`).
+
+All three preserve the harness's core invariants: one contract for every caller from hobbyist to industry professional, append-only hash-chained event logs verifiable by `lsh verify`, tenant isolation, NZD pricing shown ex GST first with incl GST alongside, and zero G-code or shop-internal leakage on customer routes.
+
+## 1. 3-turn agent conversion (`part.preflight` and `quote.submit`)
+
+### Problem addressed
+
+The granular Phase 2 workflow (`part.create` → `file.attach` → `revision.create` → `geometry.inspect` → `dfm.check` → `quote.request` → `order.intent` → `order.confirm`) requires 8+ authenticated tool calls before the first quote—and writes permanent artifacts and events for every exploratory CAD revision that fails DFM.
+
+### `part.preflight` (`Command::PreflightPart`, `POST /v1/preflight`)
+
+Implemented in `crates/harness-core/src/hub/shop_commands.rs` (`Hub::plan_preflight_part`) and exposed as both an MCP/REST tool (`part.preflight`, marked `readOnlyHint: true`, `idempotentHint: true`) and a direct HTTP shortcut (`POST /v1/preflight`):
+
+- Runs `harness-geometry` inspection, full DFM checks (holes, travel, material, thin walls and thin floors with 3D `remediation` coordinates), and multi-tier NZD price + live queue-aware lead-time previews (`standard` and `expedite`) **entirely in memory**.
+- **Zero-commit, zero-fsync**: writes zero artifacts and zero events to disk (`committed: false`), so an agent can iterate CAD geometry locally without polluting its tenant event log or paying disk fsync latency.
+- Returns `passed`, `geometry_valid`, `measurements`, `features`, `thin_sections`, `capable_profiles`, `profiles` (per-profile findings and 3D remediation), and `estimates` (ex GST first with incl GST alongside and live business-day lead times).
+
+### `quote.submit` (`Command::SubmitQuote`)
+
+Implemented in `crates/harness-core/src/hub/shop_commands.rs` (`Hub::plan_submit_quote`):
+
+- Atomically creates the part (if new), attaches the STEP artifact, creates the next immutable revision (linking to the latest revision as `parent` if the part already exists), runs and records geometry inspection and DFM evidence, and records a binding NZD quote (`standard` or `expedite` tier) in **one single tenant commit** under the tenant lock.
+- **All-or-nothing**: if geometry inspection fails, DFM is blocked, or open requirements/questions prevent quoting, `quote.submit` refuses cleanly and **writes nothing** to disk.
+- Every emitted event (`PartCreated`, `ArtifactAdded`, `RevisionCreated`, `EvidenceRecorded` for inspection and DFM, `QuoteRecorded`) is standard, append-only, and replays identically under `lsh verify`.
+
+The granular tools (`part.create`, `file.attach`, `revision.create`, `geometry.inspect`, `dfm.check`, `quote.request`) remain available for multi-file cross-checks and explicit requirement workflows.
+
+## 2. Zero-friction onboarding and hub-backed credentials
+
+### Append-only hub-backed credentials (`crates/harness-core/src/auth.rs`)
+
+Static JSON credential files (`--credentials`) require a server restart to add, rotate, or revoke keys. Hub-backed credentials store token metadata in the shop tenant's append-only event log (`EventKind::Auth`, `AuthEvent::TokenIssued` / `AuthEvent::TokenRevoked`):
+
+- **No plaintext secrets on disk**: only the SHA-256 hash of the bearer token (`token_hash = SHA-256(access_token)`) and a derived `token_id` are ever stored in events; `lsh auth list` returns metadata only and never prints secrets.
+- **Cryptographic entropy with zero new dependencies**: tokens (`lsh_live_<64 hex>` or `lsh_trial_<64 hex>`) are generated from OS CSPRNG (`/dev/urandom`).
+- **Zero-downtime hot reload**: `HttpServer::authenticate` checks optional static credentials first, then calls `Hub::authenticate_token`, which reads the incrementally cached shop `TenantState` (auto-syncing cross-process log deltas via `TailRead::Delta`). Newly issued tokens work immediately, and revoked or expired tokens return HTTP `401 Unauthorized` immediately with zero restart.
+- **Operator CLI (`lsh auth`)**:
+  - `lsh auth issue --for-tenant <tenant> --for-actor <actor> [--role customer|staff] [--client-name <name>] [--ttl-hours <h>]` (prints `access_token` once; must run on the `--shop` tenant; refuses issuing a credential for the shop tenant itself).
+  - `lsh auth list [--for-tenant <tenant>] [--active-only]` (metadata only; never returns secrets).
+  - `lsh auth revoke <token_id> --reason <reason>` (appends `AuthEvent::TokenRevoked`).
+- All `auth.*` commands are strictly kept off the customer and staff gateway registries (`crates/harness-gateway/tests/product.rs`).
+
+### Opt-in MCP OAuth 2.1 Dynamic Client Registration
+
+To let fresh open-internet agents discover and try Lightspeed with zero manual key provisioning, `lsh serve-http` supports:
+
+- `GET /.well-known/oauth-protected-resource` (RFC 9728 Protected Resource Metadata)
+- `GET /.well-known/oauth-authorization-server` (RFC 8414 Authorization Server Metadata)
+- `POST /oauth/register` and `POST /v1/tokens/trial`
+
+Security boundaries:
+
+- **Opt-in by default**: disabled unless `lsh serve-http` is launched with `--allow-trial-registration` (otherwise returns HTTP `403 Forbidden`).
+- **Isolated `$0`-mandate trial tenants**: each registration mints a unique `trial-<16 hex>` tenant with `Role::Customer`, a bounded TTL (`--trial-ttl-hours`, default 24 hours, clamped to 60 seconds–30 days), and the default `$0` NZD ex GST autonomous spending mandate. Active trial tokens are capped separately from operator-issued credentials so expired or revoked trials can never exhaust staff token issuance. A trial agent can run `part.preflight`, `quote.submit`, `order.intent`, and `handoff.request` immediately, can never confirm an order autonomously without human approval, can never see staff tools, and can never read another tenant's data.
+- **Dedicated registration rate limit and tight body cap**: `--trial-registrations-per-minute` (default 30) enforces a token bucket returning `429 Too Many Requests` + `Retry-After`, and unauthenticated registration payloads are capped at 4 KiB.
+- **Optional `--credentials`**: `lsh serve-http` can now run purely on hub-backed credentials (and/or `--allow-trial-registration`) without a static credentials file, and enforces multi-tenant sandboxing guards whenever `--shop`, trial registration, or multi-tenant credentials are active.
+
+## 3. Quote-to-spindle physics and auto-drafted shop CAM jobs
+
+### Thin-wall and thin-floor 3D DFM checks
+
+`MachineProfile` (`crates/harness-core/src/shop.rs`) gains optional shop-declared structural limits and setup linkage:
+
+- `min_wall_thickness_mm: Option<f64>`
+- `min_floor_thickness_mm: Option<f64>`
+- `max_thin_aspect_ratio: Option<f64>` (checks `governing_span / thickness` matching `harness-geometry`'s attachment-aware span rule—cantilever span for one-edge-held fins/walls, shorter span for two-direction-held panels, slender length for free bars—raising the required minimum thickness when a tall wall or wide floor would chatter or deflect)
+- `setup_id: Option<SetupId>` (links the quoting machine profile to a declared shop CAM setup)
+
+When configured, `profile_check` evaluates every `ThinSection` already measured by `harness-geometry` (`crates/harness-geometry`), emitting `DfmIssue::ThinWall` or `DfmIssue::ThinFloor` with 3D `DfmRemediation` (`axis_origin_mm` = section centre, `axis_direction` = section normal, `measured_mm`, `limit_mm`, and `DfmFix::ThickenSection`). `Options::propose` likewise emits `Change::ThickenSection`. Both `part.preflight` and `quote.submit` reject triangle-mesh media types (`model/stl`, `application/sla`, `model/x.stl-binary`) because mesh inspections omit holes and thin sections.
+
+### Physics-based cycle-time pricing (`PhysicsPricingConfig`)
+
+`PriceBook` gains an optional `physics_pricing: Option<PhysicsPricingConfig>`:
+
+- `finishing_area_mm2_per_min`: surface finishing coverage rate applied to the measured B-rep `area_mm2`
+- `drilling_feed_mm_per_min`: axial drilling feed rate integrated over the actual depth (`length_mm`) of every detected hole
+- `tool_change_minutes`: overhead per distinct hole diameter (rounded to 0.01 mm) beyond the base roughing/finishing tool
+- `thin_section_finish_factor_bps`: basis-point multiplier (≥ 10,000, e.g. `15000` = 1.5×) slowing finishing time when thin walls or floors are present
+
+When `physics_pricing` is `None`, the exact legacy volumetric MRR + per-hole pricing formula is preserved bit-for-bit.
+
+### Auto-drafted shop CAM jobs (`lsh order job-draft`)
+
+When `order.confirm` commits an order into the shop tenant's production queue (`crates/harness-core/src/hub/order_commands.rs`, `Hub::build_order_job_draft`), the hub automatically builds and stores inside the shop tenant commit:
+
+- A `ShopJobBrief` attached to `ShopQueueEntry` (suggested `JobId`, linked `setup_id`, exact stock envelope in micrometres `stock_um`, hole count, material, quantity, and digest of the stored draft JSON artifact).
+- A canonical `lightspeed-job-draft-1` JSON artifact (`crates/harness-core/src/job/editor.rs::Draft`) using the native job editor schema (`job_id`, `part`, `revision`, linked `setup` as `shop:<setup_id>`, matched `material` force record or `none`, and Z-aligned holes grouped by diameter and bottom Z into 2-column `[X, Y]` drill operations bounded by `MAX_DRAFT_ROWS`).
+
+Shop staff inspect the draft via `lsh order job-draft <order>` (`OrderCommand::JobDraft`). This command is strictly staff-only on the hub and never exposed on the customer or staff gateway.
+
+## Verification
+
+- Rust unit and integration tests:
+  - `crates/harness-core/src/shop.rs`: thin-wall/floor 3D DFM checks, aspect-ratio limits, and `PhysicsPricingConfig` cycle-time scaling.
+  - `crates/harness-gateway/tests/live_ordering.rs`: end-to-end tests for `POST /v1/preflight` (real `thin_wall.step` and `blind_hole.step` with zero event writes), atomic `quote.submit`, `order.confirm` → `OrderCommand::JobDraft`, RFC 9728/8414 OAuth discovery, `POST /oauth/register` (`403` when disabled, `201` when enabled, `429` when rate-limited), `$0` trial mandate enforcement, and zero-restart token issuance and revocation.
+  - `crates/harness-gateway/tests/product.rs`: verifies `order.job_draft`, `auth.issue_token`, `auth.revoke_token`, and `auth.list_tokens` are never registered on the gateway.
+  - `crates/harness-cli/tests/order.rs`: verifies `lsh auth issue|list|revoke`, `lsh order job-draft`, and `lsh serve-http --allow-trial-registration` without `--credentials`.
+- Python conversion benchmark (`python/lightspeed_agent/agent_conversion.py`, `python/tests/test_agent_conversion.py`):
+  - `test_fast_path_3_turn_conversion_cuts_tool_calls_and_auto_drafts_shop_job`: proves a blocked CAD task completes end-to-end (discover → `part.preflight` blocked → fix → `part.preflight` pass → `quote.submit` → `order.intent` → `order.confirm` → verified `lightspeed-job-draft-1`) in 5 tool calls (down from 15–16).
+  - `test_zero_onboarding_open_internet_trial_agent_converts_without_pre_shared_token`: proves a cold-start agent with zero pre-shared token discovers OAuth metadata, self-registers a `trial-*` tenant, fixes DFM blockers via `POST /v1/preflight`, submits a binding quote, records `order.intent`, hits the `$0` mandate guard on `order.confirm`, escalates via `handoff.request`, and passes `lsh verify` on both `shop` and the trial tenant.
+
+## Limits of proof
+
+- Automated conversion runs used deterministic zero-knowledge reference agents locally against loopback `lsh serve-http` and `lsh serve-mcp`; no live external LLM API (`openai`, `anthropic`, `gemini`) was invoked, and `lsh serve-http` has not been run behind a public internet-facing TLS reverse proxy.
+- `POST /oauth/register` issues an immediate isolated `$0`-mandate trial bearer token rather than implementing interactive human browser OAuth authorization-code consent screens or payment-processor settlement.
+- Auto-drafted `lightspeed-job-draft-1` drafts pre-populate machine, setup, stock envelope, material, and hole drill geometry for shop staff review; they do not bypass cutter selection, workholding checks, or the CAM release gate (`lsh job gate` / `lsh job export`), which still require explicit staff sign-off before any G-code is released.

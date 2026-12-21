@@ -128,6 +128,9 @@ pub struct TenantState {
     /// Customer orders, mandates, fulfillment milestones, shop queue and handoffs.
     #[serde(default, skip_serializing_if = "OrderState::is_empty")]
     pub orders: OrderState,
+    /// Hub-backed gateway credentials (stored in the shop tenant; hashes only).
+    #[serde(default, skip_serializing_if = "crate::auth::AuthState::is_empty")]
+    pub auth: crate::auth::AuthState,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -243,6 +246,14 @@ impl TenantState {
             EventKind::Tooling { record } => ToolingState::check_limits(record)?,
             EventKind::Job { record } => JobState::check_limits(record)?,
             EventKind::Order { record } => OrderState::check_limits(record)?,
+            EventKind::Auth { record } => match record {
+                crate::auth::AuthEvent::TokenIssued { client_name, .. } => {
+                    crate::auth::validate_client_name(client_name.as_deref())?;
+                }
+                crate::auth::AuthEvent::TokenRevoked { reason, .. } => {
+                    statement("revocation reason", reason)?;
+                }
+            },
         }
         Ok(())
     }
@@ -435,6 +446,7 @@ impl TenantState {
             EventKind::Tooling { record } => self.tooling.check(record, &self.tooling_env())?,
             EventKind::Job { record } => self.jobs.check(record, &self.job_env())?,
             EventKind::Order { record } => self.orders.check(record, &self.quotes)?,
+            EventKind::Auth { record } => self.auth.check(record)?,
         }
         Ok(())
     }
@@ -756,6 +768,7 @@ impl TenantState {
                 self.jobs.apply(record, &env, actor, at_ms)?;
             }
             EventKind::Order { record } => self.orders.apply(record, actor, at_ms)?,
+            EventKind::Auth { record } => self.auth.apply(record, actor, at_ms)?,
         }
         Ok(())
     }

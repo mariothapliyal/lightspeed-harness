@@ -14,34 +14,26 @@ use crate::tools;
 /// embedded in discovery endpoints so fresh agents convert without hand-holding.
 pub const AGENT_INSTRUCTIONS: &str = concat!(
     "Lightspeed Manufacturing Harness (customer-agnostic CNC quoting & ordering).\n",
-    "Workflow:\n",
-    "1. Discover shop limits first: call capabilities.get (machine travel in mm, supported materials, cutting tool diameters & reaches, lead-time schedule) and mandate.get (autonomous spending limit).\n",
-    "2. Create part & upload STEP geometry (ISO 10303-21, mm, standard padded base64): part.create -> file.attach (media_type='model/step') -> revision.create (artifacts={'geometry': digest}, material, quantity).\n",
-    "3. Inspect & check manufacturability: geometry.inspect -> dfm.check (also run requirements.check if explicit requirements were declared on the part).\n",
-    "4. If dfm.check fails (passed=false): read each finding's reason and structured remediation (3D axis_origin_mm, measured_mm vs limit_mm, and exact fixes: widen_hole, shorten_hole, convert_to_through_hole, shrink_axis, change_material). Optionally call option.propose for cost deltas. Modify the CAD geometry or material, upload a new file, call revision.create with parent=<prev_revision>, and re-run geometry.inspect -> dfm.check.\n",
-    "5. Quote: call quote.request (returns binding NZD price ex GST + GST + incl GST, plus real queue-aware lead time in business days; supports service_tier='standard' or 'expedite').\n",
-    "6. Order: call order.intent with quote, a unique idempotency_key, delivery details, and optional evidence_level ('finished_part_only', 'inspection_report', 'full_traceability').\n",
-    "   - If mandate_evaluation.covered is true: call order.confirm to place the order autonomously.\n",
+    "Recommended 3-Turn Fast Path:\n",
+    "1. Preflight (zero-commit, in-memory): call capabilities.get (optional) and part.preflight with base64 STEP geometry (ISO 10303-21, mm), material, and quantity. It returns geometry measurements, thin-wall/floor + hole DFM findings with 3D remediation (axis_origin_mm, measured_mm vs limit_mm, fixes: widen_hole, shorten_hole, convert_to_through_hole, shrink_axis, change_material, thicken_section), AND live NZD ex-GST/incl-GST price + business-day lead-time previews for standard and expedite tiers without writing events.\n",
+    "2. Fix CAD locally if blocked and repeat part.preflight until passed=true, then call quote.submit to atomically persist the part, revision, inspection, DFM evidence, and binding NZD quote in one commit.\n",
+    "3. Order: call order.intent with quote, a unique idempotency_key, delivery details, and optional evidence_level ('finished_part_only', 'inspection_report', 'full_traceability').\n",
+    "   - If mandate_evaluation.covered is true: call order.confirm to place and queue the order autonomously.\n",
     "   - If mandate_evaluation.covered is false: call handoff.request so an authorised person can review and confirm.\n",
-    "7. Track: call order.get or order.list (with updated_after_ms cursor) for production milestones, shop hold feedback, and dispatch tracking."
+    "Granular multi-revision workflow (part.create -> file.attach -> revision.create -> geometry.inspect -> dfm.check -> quote.request) also remains available whenever explicit requirements or multi-file cross-checks are needed.\n",
+    "Track production milestones and dispatch tracking via order.get or order.list (with updated_after_ms cursor)."
 );
 
 /// Canonical step-by-step workflow DAG published in discovery manifests.
 pub fn workflow_steps() -> Value {
     json!([
-        {"step": 1, "tool": "capabilities.get", "purpose": "Read declared machine travel (mm), tool diameters/reaches, materials, lead-time schedule, and live queue load."},
+        {"step": 1, "tool": "capabilities.get", "purpose": "Read declared machine travel (mm), tool diameters/reaches, thin-section limits, materials, lead-time schedule, and live queue load."},
         {"step": 2, "tool": "mandate.get", "purpose": "Check your tenant's active autonomous spending mandate and limits."},
-        {"step": 3, "tool": "part.create", "purpose": "Create a named part record in your tenant."},
-        {"step": 4, "tool": "file.attach", "purpose": "Upload STEP (model/step) geometry as standard padded base64."},
-        {"step": 5, "tool": "revision.create", "purpose": "Bind uploaded geometry, material, and quantity into an immutable revision (include parent when revising)."},
-        {"step": 6, "tool": "geometry.inspect", "purpose": "Measure exact B-rep bounding box, volume, and cylindrical hole features."},
-        {"step": 7, "tool": "dfm.check", "purpose": "Check manufacturability against shop machines; read structured remediation (3D coordinates + exact fixes) on any blocker."},
-        {"step": 8, "tool": "option.propose", "purpose": "Optional: estimate cost deltas for DFM fixes before revising CAD."},
-        {"step": 9, "tool": "requirements.check", "purpose": "Required only when explicit requirements are recorded on the part; verifies all confirmed requirements and open questions."},
-        {"step": 10, "tool": "quote.request", "purpose": "Get a hash-bound NZD quote (ex GST first, incl GST alongside) with live queue-aware lead time."},
-        {"step": 11, "tool": "order.intent", "purpose": "Accept a valid quote idempotently with delivery details and evidence level."},
-        {"step": 12, "tool": "order.confirm", "purpose": "Confirm and queue the order when covered by a spending mandate; otherwise call handoff.request."},
-        {"step": 13, "tool": "order.get", "purpose": "Track shop milestones (scheduled, in_production, quality_check, dispatched, delivered) and tracking numbers."}
+        {"step": 3, "tool": "part.preflight", "purpose": "Fast zero-commit in-memory CAD inspection, 3D DFM remediation (holes + thin walls/floors), and multi-tier NZD price + live lead-time preview. Iterate here until passed=true."},
+        {"step": 4, "tool": "quote.submit", "purpose": "Atomically persist the passing part, STEP file, revision, inspection, DFM evidence, and binding NZD quote in one commit."},
+        {"step": 5, "tool": "order.intent", "purpose": "Accept a valid quote idempotently with delivery details and evidence level."},
+        {"step": 6, "tool": "order.confirm", "purpose": "Confirm and queue the order when covered by a spending mandate; otherwise call handoff.request."},
+        {"step": 7, "tool": "order.get", "purpose": "Track shop milestones (scheduled, in_production, quality_check, dispatched, delivered) and tracking numbers."}
     ])
 }
 
@@ -141,9 +133,55 @@ fn endpoint(base: Option<&str>, path: &str) -> String {
     }
 }
 
+/// RFC 9728 OAuth 2.0 Protected Resource Metadata (`GET /.well-known/oauth-protected-resource`)
+/// used by MCP 2025-06-18 clients for automatic authorization discovery.
+pub fn oauth_protected_resource(public_url: Option<&str>, allow_trial_registration: bool) -> Value {
+    let resource = public_url
+        .map(|u| u.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+    json!({
+        "resource": resource,
+        "authorization_servers": [resource],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": ["preflight", "quote", "order:intent"],
+        "registration_endpoint": if allow_trial_registration {
+            Value::String(endpoint(public_url, "/oauth/register"))
+        } else {
+            Value::Null
+        },
+        "resource_documentation": endpoint(public_url, "/llms.txt"),
+    })
+}
+
+/// RFC 8414 OAuth 2.0 Authorization Server Metadata (`GET /.well-known/oauth-authorization-server`).
+pub fn oauth_authorization_server(
+    public_url: Option<&str>,
+    allow_trial_registration: bool,
+) -> Value {
+    let issuer = public_url
+        .map(|u| u.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+    json!({
+        "issuer": issuer,
+        "registration_endpoint": if allow_trial_registration {
+            Value::String(endpoint(public_url, "/oauth/register"))
+        } else {
+            Value::Null
+        },
+        "trial_registration_enabled": allow_trial_registration,
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": ["preflight", "quote", "order:intent"],
+        "service_documentation": endpoint(public_url, "/llms.txt"),
+    })
+}
+
 /// Machine-readable discovery manifest served at `/.well-known/mcp.json`,
 /// `/.well-known/agent-card.json`, and `/v1/discovery`.
-pub fn well_known_manifest(hub: &Hub, public_url: Option<&str>) -> Value {
+pub fn well_known_manifest(
+    hub: &Hub,
+    public_url: Option<&str>,
+    allow_trial_registration: bool,
+) -> Value {
     let caps_summary = match public_capabilities(hub) {
         Ok(caps) => json!({
             "ready": true,
@@ -174,13 +212,24 @@ pub fn well_known_manifest(hub: &Hub, public_url: Option<&str>) -> Value {
             "name": "lightspeed-harness",
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "description": "Deterministic CNC machining DFM verification, instant NZD quoting (ex GST & incl GST), real queue-aware lead times, and idempotent ordering for AI agents and humans through one contract.",
+        "description": "Deterministic CNC machining DFM verification (holes + thin walls/floors), instant NZD quoting (ex GST & incl GST), real queue-aware lead times, and idempotent ordering for AI agents and humans through one contract.",
         "protocolVersion": PROTOCOL_VERSION,
         "authentication": {
             "type": "http_bearer",
             "header": "Authorization",
             "scheme": "Bearer",
-            "note": "Bearer token binds tenant, actor and role; discovery endpoints and /v1/capabilities are public."
+            "trial_registration_enabled": allow_trial_registration,
+            "registration_endpoint": if allow_trial_registration {
+                Value::String(endpoint(public_url, "/oauth/register"))
+            } else {
+                Value::Null
+            },
+            "oauth_protected_resource": endpoint(public_url, "/.well-known/oauth-protected-resource"),
+            "note": if allow_trial_registration {
+                "Supply a bearer token, or call POST /oauth/register for an instant isolated $0-mandate trial credential (preflight, quote, and order intent ready immediately)."
+            } else {
+                "Bearer token binds tenant, actor and role; discovery endpoints and /v1/capabilities are public."
+            }
         },
         "transports": {
             "mcp_streamable_http": {
@@ -192,6 +241,7 @@ pub fn well_known_manifest(hub: &Hub, public_url: Option<&str>) -> Value {
             "http_tools": {
                 "list_url": endpoint(public_url, "/v1/tools"),
                 "call_url_template": endpoint(public_url, "/v1/tools/{name}"),
+                "preflight_url": endpoint(public_url, "/v1/preflight"),
                 "openapi_url": endpoint(public_url, "/v1/openapi.json")
             },
             "mcp_stdio": {
@@ -203,10 +253,17 @@ pub fn well_known_manifest(hub: &Hub, public_url: Option<&str>) -> Value {
             "healthz": endpoint(public_url, "/healthz"),
             "readyz": endpoint(public_url, "/readyz"),
             "capabilities": endpoint(public_url, "/v1/capabilities"),
+            "preflight": endpoint(public_url, "/v1/preflight"),
             "openapi": endpoint(public_url, "/v1/openapi.json"),
             "llms_txt": endpoint(public_url, "/llms.txt"),
             "mcp": endpoint(public_url, "/mcp"),
-            "tools": endpoint(public_url, "/v1/tools")
+            "tools": endpoint(public_url, "/v1/tools"),
+            "oauth_protected_resource": endpoint(public_url, "/.well-known/oauth-protected-resource"),
+            "oauth_register": if allow_trial_registration {
+                Value::String(endpoint(public_url, "/oauth/register"))
+            } else {
+                Value::Null
+            }
         },
         "shop": caps_summary,
         "tools": tool_names,
@@ -217,7 +274,7 @@ pub fn well_known_manifest(hub: &Hub, public_url: Option<&str>) -> Value {
 
 /// Full OpenAPI 3.1.0 specification dynamically generated from the canonical
 /// customer tool registry so schemas can never drift.
-pub fn openapi_spec(public_url: Option<&str>) -> Value {
+pub fn openapi_spec(public_url: Option<&str>, allow_trial_registration: bool) -> Value {
     let mut paths = Map::new();
     paths.insert(
         "/healthz".to_owned(),
@@ -256,6 +313,46 @@ pub fn openapi_spec(public_url: Option<&str>) -> Value {
         }),
     );
     paths.insert(
+        "/.well-known/oauth-protected-resource".to_owned(),
+        json!({
+            "get": {
+                "operationId": "oauthProtectedResource",
+                "summary": "RFC 9728 OAuth 2.1 protected resource metadata",
+                "security": [],
+                "responses": { "200": { "description": "Protected resource metadata" } }
+            }
+        }),
+    );
+    if allow_trial_registration {
+        paths.insert(
+            "/oauth/register".to_owned(),
+            json!({
+                "post": {
+                    "operationId": "oauthDynamicRegister",
+                    "summary": "RFC 7591 Dynamic Client Registration minting an instant isolated $0-mandate trial bearer token",
+                    "security": [],
+                    "requestBody": {
+                        "required": false,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "client_name": {"type": "string", "maxLength": 128}
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "201": { "description": "Trial credential minted" },
+                        "429": { "description": "Trial registration rate limit exceeded" }
+                    }
+                }
+            }),
+        );
+    }
+    paths.insert(
         "/v1/capabilities".to_owned(),
         json!({
             "get": {
@@ -263,6 +360,19 @@ pub fn openapi_spec(public_url: Option<&str>) -> Value {
                 "summary": "Public read-only shop machines, tools, materials, lead-time policy, and queue load",
                 "security": [],
                 "responses": { "200": { "description": "Shop capabilities" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/preflight".to_owned(),
+        json!({
+            "post": {
+                "operationId": "preflightPartShortcut",
+                "summary": "Zero-commit in-memory CAD preflight (alias of POST /v1/tools/part.preflight)",
+                "responses": {
+                    "200": { "description": "Structured ToolResult with measurements, 3D DFM remediation, and multi-tier price/lead-time preview" },
+                    "401": { "description": "Authentication required" }
+                }
             }
         }),
     );
@@ -394,7 +504,7 @@ pub fn openapi_spec(public_url: Option<&str>) -> Value {
 }
 
 /// Token-efficient `/llms.txt` guide for zero-shot coding and engineering agents.
-pub fn llms_txt(hub: &Hub, public_url: Option<&str>) -> String {
+pub fn llms_txt(hub: &Hub, public_url: Option<&str>, allow_trial_registration: bool) -> String {
     let base = public_url.unwrap_or("").trim_end_matches('/');
     let materials_line = match public_capabilities(hub) {
         Ok(caps) => {
@@ -410,33 +520,36 @@ pub fn llms_txt(hub: &Hub, public_url: Option<&str>) -> String {
         }
         Err(_) => "Query /v1/capabilities once the shop is configured.".to_owned(),
     };
+    let onboarding_line = if allow_trial_registration {
+        format!(
+            "- Instant self-onboarding (no human required): POST {base}/oauth/register with `{{\"client_name\": \"your-agent\"}}` to mint an isolated $0-mandate trial bearer token immediately.\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "# Lightspeed Manufacturing Harness\n\
          \n\
-         > Deterministic CNC machining DFM verification, instant NZD quoting (ex GST & incl GST), real queue-aware lead times, and idempotent ordering over MCP and HTTP.\n\
+         > Deterministic CNC machining DFM verification (holes + thin walls/floors), instant NZD quoting (ex GST & incl GST), real queue-aware lead times, and idempotent ordering over MCP and HTTP.\n\
          \n\
          ## Discovery & Public Endpoints (No Auth Required)\n\
          - Discovery manifest: {base}/.well-known/mcp.json\n\
+         - OAuth 2.1 Protected Resource metadata: {base}/.well-known/oauth-protected-resource\n\
          - OpenAPI 3.1 schema: {base}/v1/openapi.json\n\
          - Live shop capabilities: {base}/v1/capabilities\n\
          - Readiness probe: {base}/readyz\n\
+         {onboarding_line}\
          - {materials_line}\n\
          \n\
          ## Authenticated Transports (Authorization: Bearer <token>)\n\
          - MCP Streamable HTTP (protocol {PROTOCOL_VERSION}): POST {base}/mcp\n\
+         - Zero-commit CAD preflight shortcut: POST {base}/v1/preflight\n\
          - REST tool listing: GET {base}/v1/tools\n\
          - REST tool invocation: POST {base}/v1/tools/{{tool_name}}\n\
          \n\
-         ## Fast Path: Design -> Fix DFM -> Quote -> Order\n\
-         1. Call `capabilities.get` and `mandate.get` first so you know exact machine travels (mm), tool diameters & reaches, materials, lead times, and your autonomous spending limit.\n\
-         2. Call `part.create` (`{{\"part\": \"slug\", \"name\": \"Human Name\"}}`).\n\
-         3. Call `file.attach` with standard padded base64 STEP file (`\"media_type\": \"model/step\"`).\n\
-         4. Call `revision.create` linking `{{\"geometry\": \"<artifact_digest>\"}}`, `material`, and `quantity` (pass `parent` for subsequent revisions).\n\
-         5. Call `geometry.inspect` and `dfm.check` (also call `requirements.check` if explicit requirements were added on the part).\n\
-         6. If `dfm.check` has `passed: false`, read `metadata.report.profiles.<name>.findings[*].remediation` (3D `axis_origin_mm`, `measured_mm`, `limit_mm`, and concrete `fixes`: `widen_hole`, `shorten_hole`, `convert_to_through_hole`, `shrink_axis`, `change_material`). Fix your CAD/material, upload a new revision with `parent`, and re-check.\n\
-         7. Call `quote.request` (`revision`, optional `quantity`, optional `service_tier`: `standard` or `expedite`). All prices are NZD integer cents showing ex GST first with incl GST alongside, plus real business-day lead time.\n\
-         8. Call `order.intent` with `quote`, a unique `idempotency_key`, `delivery` (`recipient`, `method`, `destination`), and optional `evidence_level` (`finished_part_only`, `inspection_report`, `full_traceability`).\n\
-         9. If `metadata.mandate_evaluation.covered == true`, call `order.confirm` (`{{\"order\": \"<order_digest>\"}}`) to place and queue the order. If `false`, call `handoff.request` for human confirmation.\n\
-         10. Track fulfillment via `order.get` or `order.list` (`updated_after_ms` cursor).\n"
+         ## 3-Turn Fast Path: Preflight -> Submit Quote -> Order\n\
+         1. Call `part.preflight` (`POST {base}/v1/preflight` or tool `part.preflight`) with base64 STEP (`bytes_base64`), `material`, and `quantity`. Zero disk writes; returns 3D DFM remediation (`widen_hole`, `shorten_hole`, `convert_to_through_hole`, `shrink_axis`, `change_material`, `thicken_section`) and live NZD ex-GST / incl-GST + business-day lead-time previews.\n\
+         2. Fix CAD locally if blocked and repeat `part.preflight` until `passed: true`, then call `quote.submit` to atomically record the part, revision, inspection, DFM evidence, and binding NZD quote in one commit.\n\
+         3. Call `order.intent` with `quote`, a unique `idempotency_key`, `delivery` (`recipient`, `method`, `destination`), and optional `evidence_level`. If `metadata.mandate_evaluation.covered == true`, call `order.confirm`; otherwise call `handoff.request` for human confirmation.\n"
     )
 }

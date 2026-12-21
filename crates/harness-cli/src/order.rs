@@ -80,6 +80,8 @@ pub(super) enum Action {
     },
     /// Inspect the shop's live production queue and committed backlog by profile (staff only).
     Queue,
+    /// Read the auto-drafted CAM job brief and `lightspeed-job-draft-1` JSON for a confirmed order (staff only).
+    JobDraft { order: String },
     /// Record a structured human handoff request.
     Handoff {
         #[arg(long)]
@@ -181,6 +183,9 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
             action_required,
         },
         Action::Queue => OrderCommand::ShopQueue,
+        Action::JobDraft { order } => OrderCommand::JobDraft {
+            order: Digest::parse(&order)?,
+        },
         Action::Handoff {
             topic,
             summary,

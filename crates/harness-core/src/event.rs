@@ -103,6 +103,10 @@ pub enum EventKind {
     Order {
         record: OrderEvent,
     },
+    /// A record of gateway credential issuance or revocation.
+    Auth {
+        record: crate::auth::AuthEvent,
+    },
 }
 
 /// The run attempt associated with a command's events.

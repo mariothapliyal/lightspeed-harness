@@ -369,27 +369,35 @@ class LiveShopHarness:
             return self.HOBBY_TOKEN
         raise KeyError(f"Unknown tenant {tenant}")
 
-    def start_http(self) -> str:
+    def start_http(
+        self,
+        *,
+        allow_trial_registration: bool = False,
+        include_static_credentials: bool = True,
+    ) -> str:
         if self.server_proc is not None and self.base_url is not None:
             return self.base_url
         env = dict(os.environ)
         env.pop("LSH_DESIGN_WORKER", None)
         env.pop("LSH_ASSEMBLY_WORKER", None)
+        cmd = [
+            str(self.lsh_bin),
+            "--root",
+            str(self.hub_root),
+            "--shop",
+            "shop",
+            "serve-http",
+            "--bind",
+            "127.0.0.1:0",
+            "--max-workers",
+            "32",
+        ]
+        if include_static_credentials:
+            cmd.extend(["--credentials", str(self.credentials_path)])
+        if allow_trial_registration:
+            cmd.append("--allow-trial-registration")
         self.server_proc = subprocess.Popen(
-            [
-                str(self.lsh_bin),
-                "--root",
-                str(self.hub_root),
-                "--shop",
-                "shop",
-                "serve-http",
-                "--bind",
-                "127.0.0.1:0",
-                "--credentials",
-                str(self.credentials_path),
-                "--max-workers",
-                "32",
-            ],
+            cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -453,6 +461,9 @@ class LiveShopHarness:
 
     def shop_queue(self) -> dict[str, Any]:
         return self._run_lsh("shop", "mario", "order", "queue")
+
+    def job_draft(self, order_id: str) -> dict[str, Any]:
+        return self._run_lsh("shop", "mario", "order", "job-draft", order_id)
 
     def advance_order(self, tenant: str, order_id: str, status: str, **kwargs: str) -> dict[str, Any]:
         args = ["order", "advance", order_id, "--status", status]
@@ -1090,6 +1101,320 @@ def run_deterministic_task(
         outcome.tool_calls = caller.tool_calls
         outcome.errors_encountered = caller.errors_encountered
         outcome.latencies_ms = list(caller.latencies_ms)
+        outcome.wall_time_ms = (time.perf_counter() - t0) * 1000.0
+
+
+def run_fast_path_task(
+    harness: LiveShopHarness,
+    caller: _ToolCaller,
+    task: ConversionTask,
+) -> TaskOutcome:
+    """Runs the 3-turn fast-path conversion flow (`part.preflight` zero-commit
+    DFM iteration -> atomic `quote.submit` -> `order.intent` -> `order.confirm`
+    or `handoff.request`) and verifies auto-drafted shop CAM job briefs."""
+    t0 = time.perf_counter()
+    outcome = TaskOutcome(
+        task_id=task.id,
+        transport=f"{caller.transport}-fast",
+        agent_kind=f"fast-path-{caller.transport}",
+        passed=False,
+    )
+    try:
+        discovered, shop_materials = caller.discover()
+        outcome.discovered_api = discovered
+        if not discovered:
+            outcome.failure_reason = "Failed API/MCP discovery"
+            return outcome
+
+        spec = task.initial_spec
+        material = task.initial_material
+        step_bytes = b""
+        dfm_passed = False
+
+        # Turn 1: Zero-commit in-memory `part.preflight` iteration until DFM passes.
+        for _attempt in range(4):
+            step_bytes = build_box_with_holes_step(spec)
+            pf = caller.call_tool(
+                "part.preflight",
+                {
+                    "bytes_base64": base64.b64encode(step_bytes).decode("ascii"),
+                    "media_type": "model/step",
+                    "material": material,
+                    "quantity": task.quantity,
+                },
+            )
+            if not pf.get("ok"):
+                outcome.failure_reason = f"part.preflight failed: {pf}"
+                return outcome
+            outcome.submitted_valid_geometry = True
+            if pf["metadata"].get("passed") is True:
+                dfm_passed = True
+                if outcome.encountered_dfm_blocker:
+                    outcome.fixed_dfm_from_errors = True
+                break
+            outcome.encountered_dfm_blocker = True
+            outcome.dfm_fix_iterations += 1
+            spec, material = _remediate_spec_from_dfm(
+                spec, material, pf["metadata"], shop_materials
+            )
+
+        if not dfm_passed:
+            outcome.failure_reason = "Could not pass DFM in part.preflight loop"
+            return outcome
+
+        # Turn 2: Single-commit atomic `quote.submit` (Part + Artifact + Revision + Inspection + DFM + Quote).
+        sub = caller.call_tool(
+            "quote.submit",
+            {
+                "part": task.part_id,
+                "name": task.part_name,
+                "bytes_base64": base64.b64encode(step_bytes).decode("ascii"),
+                "media_type": "model/step",
+                "file_name": f"{task.part_id}.step",
+                "material": material,
+                "quantity": task.quantity,
+                "service_tier": task.service_tier,
+            },
+        )
+        if not sub.get("ok"):
+            outcome.failure_reason = f"quote.submit failed: {sub}"
+            return outcome
+        quote_id = sub["metadata"]["quote"]
+        record = sub["metadata"]["record"]
+        outcome.quote_accepted = True
+        outcome.total_ex_gst_cents = record["price"]["total"]["ex_gst_cents"]
+        outcome.total_incl_gst_cents = record["price"]["total"]["incl_gst_cents"]
+        if record.get("lead_time"):
+            outcome.lead_time_business_days = record["lead_time"]["total_business_days"]
+
+        # Turn 3: Idempotent `order.intent` -> `order.confirm` (or `handoff.request`).
+        intent = caller.call_tool(
+            "order.intent",
+            {
+                "quote": quote_id,
+                "idempotency_key": f"fast-{caller.transport}-{task.id}",
+                "delivery": {
+                    "recipient": "Lightspeed Fast-Path Receiving",
+                    "method": "courier",
+                    "destination": "100 Queen Street, Auckland 1010, New Zealand",
+                    "customer_reference": f"FAST-{task.id}",
+                },
+                "evidence_level": task.evidence_level,
+            },
+        )
+        if not intent.get("ok"):
+            outcome.failure_reason = f"order.intent failed: {intent}"
+            return outcome
+        order_id = intent["metadata"]["order"]
+        outcome.order_id = order_id
+        outcome.idempotency_verified = True
+
+        covered = bool(intent["metadata"]["mandate_evaluation"].get("covered"))
+        if covered:
+            confirm = caller.call_tool("order.confirm", {"order": order_id})
+            if not confirm.get("ok"):
+                outcome.failure_reason = f"order.confirm failed: {confirm}"
+                return outcome
+            outcome.order_completed = confirm["metadata"].get("status") == "confirmed"
+            # Verify shop floor received an auto-drafted CAM job brief for this confirmed order.
+            draft = harness.job_draft(order_id)
+            draft_ok = (
+                bool(draft.get("ok"))
+                and draft.get("metadata", {}).get("draft", {}).get("format") == "lightspeed-job-draft-1"
+            )
+            outcome.passed = (
+                task.expect_autonomous_confirm
+                and outcome.order_completed
+                and draft_ok
+                and (not task.expect_initial_dfm_blocker or outcome.fixed_dfm_from_errors)
+            )
+        else:
+            handoff = caller.call_tool(
+                "handoff.request",
+                {
+                    "topic": "order_approval",
+                    "summary": f"Fast-path order {order_id} requires manual approval.",
+                    "order": order_id,
+                },
+            )
+            outcome.handoff_id = handoff.get("metadata", {}).get("handoff")
+            outcome.handoff_requested_correctly = bool(handoff.get("ok"))
+            outcome.passed = (not task.expect_autonomous_confirm) and outcome.handoff_requested_correctly
+
+        outcome.hub_verified = harness.verify_tenant(task.tenant) and harness.verify_tenant("shop")
+        outcome.passed = outcome.passed and outcome.hub_verified
+        return outcome
+    finally:
+        outcome.tool_calls = caller.tool_calls
+        outcome.errors_encountered = caller.errors_encountered
+        outcome.latencies_ms = list(caller.latencies_ms)
+        outcome.wall_time_ms = (time.perf_counter() - t0) * 1000.0
+
+
+def run_zero_onboarding_trial_task(
+    harness: LiveShopHarness,
+    base_url: str,
+    task: ConversionTask,
+) -> tuple[TaskOutcome, str]:
+    """Open-internet cold-start agent with ZERO pre-shared bearer token:
+    discovers `/.well-known/oauth-protected-resource`, self-registers a fresh
+    isolated `trial-*` tenant ($0 mandate) via `POST /oauth/register`, runs
+    `POST /v1/preflight` to fix DFM blockers with zero event writes, commits
+    atomically via `quote.submit`, records `order.intent`, confirms `$0`
+    mandate refuses autonomous confirmation, and escalates via `handoff.request`.
+    Returns `(outcome, trial_tenant)`."""
+    t0 = time.perf_counter()
+    outcome = TaskOutcome(
+        task_id=task.id,
+        transport="http-zero-onboarding",
+        agent_kind="open-internet-trial-agent",
+        passed=False,
+    )
+    anon = _KeepAliveHttpClient(base_url, "")
+    caller: HttpDiscoveryCaller | None = None
+    trial_tenant = ""
+    try:
+        st_prm, _, b_prm = anon.request("GET", "/.well-known/oauth-protected-resource", auth=False)
+        st_reg, _, b_reg = anon.request(
+            "POST",
+            "/oauth/register",
+            body={"client_name": "Fresh Open-Internet Engineering Agent"},
+            auth=False,
+        )
+        if st_prm != 200 or st_reg != 201:
+            outcome.failure_reason = f"OAuth trial onboarding failed: prm={st_prm} reg={st_reg}"
+            return outcome, trial_tenant
+        reg = json.loads(b_reg)
+        trial_token = reg["access_token"]
+        trial_tenant = reg["tenant"]
+
+        caller = HttpDiscoveryCaller(base_url, trial_token)
+        discovered, shop_materials = caller.discover()
+        outcome.discovered_api = discovered
+        if not discovered:
+            outcome.failure_reason = "Discovery failed after trial onboarding"
+            return outcome, trial_tenant
+
+        spec = task.initial_spec
+        material = task.initial_material
+        step_bytes = b""
+        dfm_passed = False
+
+        # Iterate via stateless `POST /v1/preflight` (zero events written!).
+        for _attempt in range(4):
+            step_bytes = build_box_with_holes_step(spec)
+            caller.tool_calls += 1
+            st_pf, _, raw_pf = caller.http.request(
+                "POST",
+                "/v1/preflight",
+                body={
+                    "bytes_base64": base64.b64encode(step_bytes).decode("ascii"),
+                    "media_type": "model/step",
+                    "material": material,
+                    "quantity": task.quantity,
+                },
+                auth=True,
+            )
+            caller.latencies_ms = list(caller.http.latencies_ms)
+            if st_pf != 200:
+                outcome.failure_reason = f"POST /v1/preflight returned {st_pf}"
+                return outcome, trial_tenant
+            pf = json.loads(raw_pf)
+            if not pf.get("ok"):
+                outcome.failure_reason = f"preflight refused: {pf}"
+                return outcome, trial_tenant
+            outcome.submitted_valid_geometry = True
+            if pf["metadata"].get("passed") is True:
+                dfm_passed = True
+                if outcome.encountered_dfm_blocker:
+                    outcome.fixed_dfm_from_errors = True
+                break
+            outcome.encountered_dfm_blocker = True
+            outcome.dfm_fix_iterations += 1
+            spec, material = _remediate_spec_from_dfm(
+                spec, material, pf["metadata"], shop_materials
+            )
+
+        if not dfm_passed:
+            outcome.failure_reason = "Trial agent could not resolve DFM blockers"
+            return outcome, trial_tenant
+
+        sub = caller.call_tool(
+            "quote.submit",
+            {
+                "part": task.part_id,
+                "name": task.part_name,
+                "bytes_base64": base64.b64encode(step_bytes).decode("ascii"),
+                "media_type": "model/step",
+                "material": material,
+                "quantity": task.quantity,
+                "service_tier": task.service_tier,
+            },
+        )
+        if not sub.get("ok"):
+            outcome.failure_reason = f"quote.submit failed: {sub}"
+            return outcome, trial_tenant
+        quote_id = sub["metadata"]["quote"]
+        record = sub["metadata"]["record"]
+        outcome.quote_accepted = True
+        outcome.total_ex_gst_cents = record["price"]["total"]["ex_gst_cents"]
+        outcome.total_incl_gst_cents = record["price"]["total"]["incl_gst_cents"]
+        if record.get("lead_time"):
+            outcome.lead_time_business_days = record["lead_time"]["total_business_days"]
+
+        intent = caller.call_tool(
+            "order.intent",
+            {
+                "quote": quote_id,
+                "idempotency_key": f"trial-{task.id}",
+                "delivery": {
+                    "recipient": "Trial Customer",
+                    "method": "courier",
+                    "destination": "Auckland, New Zealand",
+                },
+                "evidence_level": task.evidence_level,
+            },
+        )
+        if not intent.get("ok"):
+            outcome.failure_reason = f"order.intent failed: {intent}"
+            return outcome, trial_tenant
+        order_id = intent["metadata"]["order"]
+        outcome.order_id = order_id
+        outcome.idempotency_verified = True
+
+        # Trial tenants MUST default to $0 mandate (autonomous confirm refused!).
+        refused = caller.call_tool("order.confirm", {"order": order_id})
+        if refused.get("ok"):
+            outcome.failure_reason = "SECURITY VIOLATION: trial tenant confirmed order without mandate!"
+            return outcome, trial_tenant
+
+        handoff = caller.call_tool(
+            "handoff.request",
+            {
+                "topic": "order_approval",
+                "summary": f"Self-onboarded trial order {order_id} ready for human approval.",
+                "order": order_id,
+            },
+        )
+        outcome.handoff_id = handoff.get("metadata", {}).get("handoff")
+        outcome.handoff_requested_correctly = bool(handoff.get("ok"))
+        outcome.hub_verified = harness.verify_tenant(trial_tenant) and harness.verify_tenant("shop")
+        outcome.passed = (
+            outcome.discovered_api
+            and outcome.submitted_valid_geometry
+            and outcome.fixed_dfm_from_errors
+            and outcome.quote_accepted
+            and outcome.handoff_requested_correctly
+            and outcome.hub_verified
+        )
+        return outcome, trial_tenant
+    finally:
+        anon.close()
+        if caller is not None:
+            outcome.tool_calls = caller.tool_calls
+            outcome.errors_encountered = caller.errors_encountered
+            outcome.latencies_ms = list(caller.latencies_ms)
+            caller.close()
         outcome.wall_time_ms = (time.perf_counter() - t0) * 1000.0
 
 

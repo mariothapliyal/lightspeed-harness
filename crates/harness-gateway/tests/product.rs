@@ -55,7 +55,11 @@ const NEVER_TOOLS: &[&str] = &[
     "order.declare_mandate",
     "order.advance",
     "order.queue",
+    "order.job_draft",
     "handoff.resolve",
+    "auth.issue_token",
+    "auth.revoke_token",
+    "auth.list_tokens",
 ];
 
 const STAFF_TOOLS: &[&str] = &[

@@ -84,6 +84,7 @@ fn tool_annotations(tool: &Tool) -> Value {
         || matches!(
             tool.name,
             "capabilities.get"
+                | "part.preflight"
                 | "geometry.summary"
                 | "quote.get"
                 | "quote.compare"
@@ -946,6 +947,92 @@ fn registry() -> &'static [Tool] {
                 |a, _| {
                     Ok(Command::ProposeOptions {
                         revision: a.digest("revision")?,
+                    })
+                },
+            ),
+            tool(
+                "part.preflight",
+                "preflight_part",
+                "Zero-commit in-memory CAD preflight: inspect STEP geometry, run DFM with 3D remediation (holes + thin walls/floors), and preview NZD prices and live queue-aware lead times for standard and expedite tiers without writing events.",
+                &[
+                    (
+                        "bytes_base64",
+                        json!({"type": "string", "contentEncoding": "base64"}),
+                        true,
+                    ),
+                    ("media_type", text(), false),
+                    ("material", text(), true),
+                    ("quantity", count(), true),
+                    ("unit", text(), false),
+                ],
+                |a, _| {
+                    let declared_unit = a
+                        .maybe_text("unit")?
+                        .map(|u| serde_json::from_value(Value::String(u.to_owned())))
+                        .transpose()
+                        .map_err(invalid)?;
+                    let quantity = a
+                        .quantity()?
+                        .ok_or_else(|| invalid("quantity is required"))?;
+                    Ok(Command::PreflightPart {
+                        bytes: a.bytes("bytes_base64")?,
+                        media_type: a.maybe_text("media_type")?.unwrap_or("model/step").to_owned(),
+                        material: a.text("material")?.to_owned(),
+                        quantity,
+                        declared_unit,
+                    })
+                },
+            ),
+            tool(
+                "quote.submit",
+                "submit_quote",
+                "Single-commit atomic CAD submission: creates the part (if new), attaches STEP geometry, records revision + inspection + DFM evidence, and issues a binding NZD quote with live lead time in one transaction. Writes nothing if blocked.",
+                &[
+                    ("part", name(), true),
+                    ("name", text(), false),
+                    (
+                        "bytes_base64",
+                        json!({"type": "string", "contentEncoding": "base64"}),
+                        true,
+                    ),
+                    ("media_type", text(), false),
+                    ("file_name", text(), false),
+                    ("material", text(), true),
+                    ("quantity", count(), true),
+                    ("unit", text(), false),
+                    (
+                        "service_tier",
+                        json!({"type": "string", "enum": ["standard", "expedite"]}),
+                        false,
+                    ),
+                ],
+                |a, _| {
+                    let declared_unit = a
+                        .maybe_text("unit")?
+                        .map(|u| serde_json::from_value(Value::String(u.to_owned())))
+                        .transpose()
+                        .map_err(invalid)?;
+                    let service_tier = a
+                        .maybe_text("service_tier")?
+                        .map(|t| match t {
+                            "standard" => Ok(ServiceTier::Standard),
+                            "expedite" => Ok(ServiceTier::Expedite),
+                            _ => Err(invalid("service_tier must be 'standard' or 'expedite'")),
+                        })
+                        .transpose()?;
+                    let quantity = a
+                        .quantity()?
+                        .ok_or_else(|| invalid("quantity is required"))?;
+                    Ok(Command::SubmitQuote {
+                        part: a.part()?,
+                        name: a.maybe_text("name")?.map(str::to_owned),
+                        bytes: a.bytes("bytes_base64")?,
+                        media_type: a.maybe_text("media_type")?.unwrap_or("model/step").to_owned(),
+                        file_name: a.maybe_text("file_name")?.map(str::to_owned),
+                        material: a.text("material")?.to_owned(),
+                        quantity,
+                        declared_unit,
+                        service_tier,
                     })
                 },
             ),

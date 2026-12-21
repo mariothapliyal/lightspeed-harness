@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use harness_core::auth::{AuthRole, DEFAULT_TRIAL_TTL_MS};
 use harness_core::{ActorId, Digest, Error, Hub, TenantId, ToolResult};
 use serde_json::{json, Value};
 
@@ -27,6 +28,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// still takes in before it closes the connection.
 const LINGER: Duration = Duration::from_millis(250);
 const LINGER_BYTES: usize = 1024 * 1024;
+const DEFAULT_TRIAL_REGISTRATIONS_PER_MINUTE: u32 = 30;
 
 /// Configuration for [`HttpServer`].
 #[derive(Clone, Debug)]
@@ -40,6 +42,17 @@ pub struct HttpConfig {
     pub public_url: Option<String>,
     /// Emit structured JSON access logs (without tokens) to stderr.
     pub access_log: bool,
+    /// Allow unauthenticated MCP OAuth 2.1 Dynamic Client Registration
+    /// (`POST /oauth/register`) minting isolated `$0`-mandate trial tokens.
+    pub allow_trial_registration: bool,
+    /// Rate limit for `POST /oauth/register` across all callers (default 30/min).
+    pub trial_registrations_per_minute: u32,
+    /// Expiration TTL for self-registered trial tokens in milliseconds.
+    pub trial_ttl_ms: u64,
+    /// Whether to authenticate bearer tokens against the hub's append-only
+    /// auth registry (`lsh auth issue`). Disabled automatically when a
+    /// single-tenant server runs an unsandboxed design/assembly worker.
+    pub allow_hub_tokens: bool,
 }
 
 impl Default for HttpConfig {
@@ -50,6 +63,10 @@ impl Default for HttpConfig {
             rate_limit_per_minute: None,
             public_url: None,
             access_log: false,
+            allow_trial_registration: false,
+            trial_registrations_per_minute: DEFAULT_TRIAL_REGISTRATIONS_PER_MINUTE,
+            trial_ttl_ms: DEFAULT_TRIAL_TTL_MS,
+            allow_hub_tokens: true,
         }
     }
 }
@@ -173,6 +190,12 @@ impl Credentials {
         Ok(Self(entries))
     }
 
+    /// An empty static credential map for servers using hub-backed tokens or
+    /// dynamic trial registration exclusively.
+    pub fn empty() -> Self {
+        Self(BTreeMap::new())
+    }
+
     /// How many tenants the tokens belong to.
     pub fn tenant_count(&self) -> usize {
         self.0
@@ -186,15 +209,17 @@ impl Credentials {
         self.0.values().any(|identity| identity.tenant() == tenant)
     }
 
-    fn identify(&self, headers: &[httparse::Header<'_>]) -> Option<(Digest, &Identity)> {
-        let (scheme, token) = header(headers, "Authorization").ok()??.split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case("Bearer") {
-            return None;
-        }
-        let digest = Digest::of(token.as_bytes());
-        let identity = self.0.get(&digest)?;
-        Some((digest, identity))
+    fn identify(&self, digest: &Digest) -> Option<Identity> {
+        self.0.get(digest).cloned()
     }
+}
+
+fn extract_bearer_digest(headers: &[httparse::Header<'_>]) -> Option<Digest> {
+    let (scheme, token) = header(headers, "Authorization").ok()??.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Bearer") || token.is_empty() {
+        return None;
+    }
+    Some(Digest::of(token.as_bytes()))
 }
 
 pub struct HttpServer<'a> {
@@ -203,6 +228,7 @@ pub struct HttpServer<'a> {
     credentials: Credentials,
     config: HttpConfig,
     rate_limiter: Option<RateLimiter>,
+    trial_limiter: RateLimiter,
     request_counter: AtomicU64,
 }
 
@@ -261,14 +287,40 @@ impl<'a> HttpServer<'a> {
             .rate_limit_per_minute
             .filter(|&limit| limit > 0)
             .map(RateLimiter::new);
+        let trial_limiter = RateLimiter::new(config.trial_registrations_per_minute.max(1));
         Ok(Self {
             listener,
             hub,
             credentials,
             config,
             rate_limiter,
+            trial_limiter,
             request_counter: AtomicU64::new(1),
         })
+    }
+
+    /// Resolves a bearer token against static credentials first, then against
+    /// the hub's live append-only auth registry (hot-reloaded via `TailRead::Delta`).
+    fn authenticate(&self, headers: &[httparse::Header<'_>]) -> Option<(Digest, Identity)> {
+        let digest = extract_bearer_digest(headers)?;
+        if let Some(identity) = self.credentials.identify(&digest) {
+            return Some((digest, identity));
+        }
+        if !self.config.allow_hub_tokens {
+            return None;
+        }
+        let record = self.hub.authenticate_token(&digest).ok().flatten()?;
+        if self.hub.shop() == Some(&record.tenant) {
+            return None;
+        }
+        if record.trial && record.role != AuthRole::Customer {
+            return None;
+        }
+        let identity = match record.role {
+            AuthRole::Customer => Identity::new(record.tenant, record.actor),
+            AuthRole::Staff => Identity::staff(record.tenant, record.actor),
+        };
+        Some((digest, identity))
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -607,14 +659,20 @@ impl<'a> HttpServer<'a> {
         reader: &mut BufReader<RequestReader>,
         headers: &[httparse::Header<'_>],
     ) -> Result<Vec<u8>, HttpResponse> {
+        self.read_body_with_limit(reader, headers, self.config.max_body_bytes)
+    }
+
+    fn read_body_with_limit(
+        &self,
+        reader: &mut BufReader<RequestReader>,
+        headers: &[httparse::Header<'_>],
+        max_body_bytes: u64,
+    ) -> Result<Vec<u8>, HttpResponse> {
         let too_large = || {
             HttpResponse::from_tuple(refusal(
                 413,
                 "Request body is too large.",
-                &format!(
-                    "Send no more than {} bytes of JSON.",
-                    self.config.max_body_bytes
-                ),
+                &format!("Send no more than {max_body_bytes} bytes of JSON."),
             ))
             .unconsumed()
         };
@@ -628,7 +686,7 @@ impl<'a> HttpServer<'a> {
             (None, None) => (0, false),
             (Some(len), None) if !len.is_empty() && len.bytes().all(|b| b.is_ascii_digit()) => {
                 match len.parse::<u64>() {
-                    Ok(len) if len <= self.config.max_body_bytes => (len, false),
+                    Ok(len) if len <= max_body_bytes => (len, false),
                     _ => return Err(too_large()),
                 }
             }
@@ -658,7 +716,7 @@ impl<'a> HttpServer<'a> {
         }
         let mut body = Vec::new();
         let read = if chunked {
-            read_chunks(reader, &mut body, self.config.max_body_bytes)
+            read_chunks(reader, &mut body, max_body_bytes)
         } else {
             read_bytes(reader, &mut body, length)
         };
@@ -669,8 +727,15 @@ impl<'a> HttpServer<'a> {
         }
     }
 
-    fn route_public(&self, method: &str, path: &str) -> Option<HttpResponse> {
+    fn route_public(
+        &self,
+        reader: &mut BufReader<RequestReader>,
+        method: &str,
+        path: &str,
+        headers: &[httparse::Header<'_>],
+    ) -> Option<HttpResponse> {
         let public_url = self.config.public_url.as_deref();
+        let allow_trial = self.config.allow_trial_registration;
         match path {
             "/healthz" => {
                 if method == "GET" {
@@ -699,7 +764,7 @@ impl<'a> HttpServer<'a> {
                 if method == "GET" {
                     Some(HttpResponse::new(
                         200,
-                        discovery::well_known_manifest(self.hub, public_url),
+                        discovery::well_known_manifest(self.hub, public_url, allow_trial),
                     ))
                 } else {
                     Some(HttpResponse::method_not_allowed(
@@ -709,9 +774,146 @@ impl<'a> HttpServer<'a> {
                     ))
                 }
             }
+            "/.well-known/oauth-protected-resource" => {
+                if method == "GET" {
+                    Some(HttpResponse::new(
+                        200,
+                        discovery::oauth_protected_resource(public_url, allow_trial),
+                    ))
+                } else {
+                    Some(HttpResponse::method_not_allowed(
+                        "GET",
+                        "OAuth protected resource metadata requires GET.",
+                        "Send GET /.well-known/oauth-protected-resource.",
+                    ))
+                }
+            }
+            "/.well-known/oauth-authorization-server" => {
+                if method == "GET" {
+                    Some(HttpResponse::new(
+                        200,
+                        discovery::oauth_authorization_server(public_url, allow_trial),
+                    ))
+                } else {
+                    Some(HttpResponse::method_not_allowed(
+                        "GET",
+                        "OAuth authorization server metadata requires GET.",
+                        "Send GET /.well-known/oauth-authorization-server.",
+                    ))
+                }
+            }
+            "/oauth/register" | "/v1/tokens/trial" => {
+                if method != "POST" {
+                    return Some(
+                        HttpResponse::method_not_allowed(
+                            "POST",
+                            "Dynamic client registration requires POST.",
+                            "Send POST /oauth/register with an optional JSON body {\"client_name\": \"...\"}.",
+                        )
+                        .unconsumed(),
+                    );
+                }
+                if !allow_trial {
+                    return Some(
+                        HttpResponse::from_tuple(refusal(
+                            403,
+                            "Dynamic trial registration is disabled on this server.",
+                            "Request a bearer credential from shop staff, or launch serve-http with --allow-trial-registration.",
+                        ))
+                        .unconsumed(),
+                    );
+                }
+                let global_bucket = Digest::of(b"oauth-trial-registration");
+                if let Err(retry_after) = self.trial_limiter.allow(&global_bucket) {
+                    let mut resp = HttpResponse::from_tuple(refusal(
+                        429,
+                        "Trial registration rate limit exceeded.",
+                        &format!("Retry after {retry_after} second(s)."),
+                    ))
+                    .unconsumed();
+                    resp.retry_after = Some(retry_after);
+                    return Some(resp);
+                }
+                // Tight 4 KiB cap on unauthenticated dynamic registration payloads.
+                const MAX_TRIAL_REGISTER_BODY_BYTES: u64 = 4096;
+                let body = match self.read_body_with_limit(
+                    reader,
+                    headers,
+                    MAX_TRIAL_REGISTER_BODY_BYTES.min(self.config.max_body_bytes),
+                ) {
+                    Ok(body) => body,
+                    Err(resp) => return Some(resp),
+                };
+                let client_name = if body.iter().all(u8::is_ascii_whitespace) {
+                    None
+                } else {
+                    match serde_json::from_slice::<Value>(&body) {
+                        Ok(Value::Object(map)) => match map.get("client_name") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(s)) => Some(s.clone()),
+                            Some(_) => {
+                                return Some(HttpResponse::from_tuple(refusal(
+                                    400,
+                                    "client_name must be a string.",
+                                    "Send {\"client_name\": \"your-agent-name\"} or an empty object.",
+                                )));
+                            }
+                        },
+                        _ => {
+                            return Some(HttpResponse::from_tuple(refusal(
+                                400,
+                                "Invalid JSON body.",
+                                "Send a JSON object such as {\"client_name\": \"my-agent\"}.",
+                            )));
+                        }
+                    }
+                };
+                let clean_name =
+                    match harness_core::auth::validate_client_name(client_name.as_deref()) {
+                        Ok(name) => name,
+                        Err(err) => {
+                            return Some(HttpResponse::from_tuple(refusal(
+                                400,
+                                &format!("Invalid client_name: {err}"),
+                                "Provide a printable client_name up to 128 characters, or omit it.",
+                            )));
+                        }
+                    };
+                let effective_ttl_ms =
+                    harness_core::auth::clamp_trial_ttl_ms(self.config.trial_ttl_ms);
+                match self.hub.issue_trial_token(clean_name, effective_ttl_ms) {
+                    Ok(issued) => Some(HttpResponse::new(
+                        201,
+                        json!({
+                            "client_id": issued.token_id,
+                            "access_token": issued.access_token,
+                            "token_type": "Bearer",
+                            "expires_in": effective_ttl_ms / 1000,
+                            "expires_at_ms": issued.expires_at_ms,
+                            "tenant": issued.tenant,
+                            "actor": issued.actor,
+                            "trial": true,
+                            "mandate_limit_ex_gst_cents": 0,
+                            "scope": "preflight quote order:intent",
+                            "next_steps": [
+                                "Use Authorization: Bearer <access_token> on POST /mcp, POST /v1/preflight, or POST /v1/tools/{name}.",
+                                "This isolated trial tenant defaults to $0 autonomous spend: you can preflight, quote, and record order.intent immediately, then call handoff.request for human confirmation."
+                            ]
+                        }),
+                    )),
+                    Err(err) => Some(HttpResponse::from_tuple(refusal(
+                        503,
+                        &format!("Could not mint trial credential: {err}"),
+                        "Ensure the server is configured with a shop tenant.",
+                    ))),
+                }
+            }
             "/v1/openapi.json" => {
                 if method == "GET" {
-                    Some(HttpResponse::new(200, discovery::openapi_spec(public_url)))
+                    Some(HttpResponse::new(
+                        200,
+                        discovery::openapi_spec(public_url, allow_trial),
+                    ))
                 } else {
                     Some(HttpResponse::method_not_allowed(
                         "GET",
@@ -724,7 +926,7 @@ impl<'a> HttpServer<'a> {
                 if method == "GET" {
                     Some(HttpResponse::plain_text(
                         200,
-                        discovery::llms_txt(self.hub, public_url),
+                        discovery::llms_txt(self.hub, public_url, allow_trial),
                     ))
                 } else {
                     Some(HttpResponse::method_not_allowed(
@@ -763,17 +965,18 @@ impl<'a> HttpServer<'a> {
         path: &str,
         headers: &[httparse::Header<'_>],
     ) -> (HttpResponse, Option<String>, Option<String>) {
-        if let Some(public_resp) = self.route_public(method, path) {
+        if let Some(public_resp) = self.route_public(reader, method, path, headers) {
             return (public_resp, None, None);
         }
-        let Some((token_digest, identity)) = self.credentials.identify(headers) else {
+        let Some((token_digest, identity)) = self.authenticate(headers) else {
+            let hint = if self.config.allow_trial_registration {
+                "Supply a valid bearer token, call POST /oauth/register for an instant trial token, or inspect GET /.well-known/mcp.json."
+            } else {
+                "Supply a valid bearer token, or inspect public discovery at GET /.well-known/mcp.json."
+            };
             return (
-                HttpResponse::from_tuple(refusal(
-                    401,
-                    "Authentication required.",
-                    "Supply a valid bearer token, or inspect public discovery at GET /.well-known/mcp.json.",
-                ))
-                .unconsumed(),
+                HttpResponse::from_tuple(refusal(401, "Authentication required.", hint))
+                    .unconsumed(),
                 None,
                 None,
             );
@@ -823,7 +1026,7 @@ impl<'a> HttpServer<'a> {
                     );
                 }
             };
-            let resp = match mcp::handle_request(self.hub, identity, &request) {
+            let resp = match mcp::handle_request(self.hub, &identity, &request) {
                 Ok(Some(reply)) => HttpResponse::new(200, reply).with_mcp_protocol(),
                 Ok(None) => HttpResponse::empty(202).with_mcp_protocol(),
                 Err(err) => HttpResponse::from_tuple(refusal(
@@ -853,20 +1056,25 @@ impl<'a> HttpServer<'a> {
                 actor,
             );
         }
-        let Some(name) = path
-            .strip_prefix("/v1/tools/")
-            .filter(|name| !name.is_empty() && !name.contains('/'))
-        else {
-            return (
-                HttpResponse::from_tuple(refusal(
-                    404,
-                    "Route not found.",
-                    "Use GET /.well-known/mcp.json, GET /v1/tools, POST /v1/tools/{name}, or POST /mcp.",
-                ))
-                .unconsumed(),
-                tenant,
-                actor,
-            );
+        let name = if path == "/v1/preflight" {
+            "part.preflight"
+        } else {
+            let Some(name) = path
+                .strip_prefix("/v1/tools/")
+                .filter(|name| !name.is_empty() && !name.contains('/'))
+            else {
+                return (
+                    HttpResponse::from_tuple(refusal(
+                        404,
+                        "Route not found.",
+                        "Use GET /.well-known/mcp.json, POST /v1/preflight, GET /v1/tools, POST /v1/tools/{name}, or POST /mcp.",
+                    ))
+                    .unconsumed(),
+                    tenant,
+                    actor,
+                );
+            };
+            name
         };
         if method != "POST" {
             return (
@@ -934,7 +1142,7 @@ impl<'a> HttpServer<'a> {
                 }
             }
         }
-        let resp = match call(self.hub, identity, name, &arguments) {
+        let resp = match call(self.hub, &identity, name, &arguments) {
             Ok(result) => HttpResponse::new(200, json!(result)),
             Err(CallError::Internal(result)) => HttpResponse::new(500, json!(result)),
             Err(CallError::UnknownTool) => HttpResponse::from_tuple(refusal(
@@ -1300,9 +1508,11 @@ fn read_chunks(reader: &mut impl BufRead, body: &mut Vec<u8>, limit: u64) -> Res
 fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",

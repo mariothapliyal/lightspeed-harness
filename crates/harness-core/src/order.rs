@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{ActorId, Digest, JobId, PartId, TenantId};
+use crate::ids::{ActorId, Digest, JobId, PartId, SetupId, TenantId};
 use crate::shop::{LeadTimeEstimate, PriceBreakdown, ServiceTier};
 use crate::state::{check_text, nonblank, statement, MAX_FIELD_LEN};
 
@@ -34,6 +34,7 @@ pub const COMMAND_KINDS: &[&str] = &[
     "order.list",
     "order.advance",
     "order.queue",
+    "order.job_draft",
     "handoff.request",
     "handoff.list",
     "handoff.resolve",
@@ -527,6 +528,35 @@ impl OrderRecord {
     }
 }
 
+/// Auto-drafted shop-floor CAM brief generated when a customer order confirms.
+/// Stored strictly inside the shop tenant alongside an optional
+/// `lightspeed-job-draft-1` artifact ready to open in `lsh job draft` or the
+/// Mac app Job Editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShopJobBrief {
+    pub suggested_job_id: JobId,
+    pub part: PartId,
+    pub revision: Digest,
+    pub material: String,
+    pub quantity: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_id: Option<SetupId>,
+    /// Stock envelope X/Y/Z in micrometres (part bounding box + 2 * stock allowance).
+    pub stock_um: [u64; 3],
+    /// Finished part bounding box X/Y/Z in micrometres.
+    pub part_bbox_um: [u64; 3],
+    pub hole_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_hole_diameter_um: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hole_reach_um: Option<u64>,
+    #[serde(default)]
+    pub thin_section_count: u32,
+    /// Shop-tenant artifact digest holding the pre-filled `lightspeed-job-draft-1` JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_artifact: Option<Digest>,
+}
+
 /// Non-IP scheduling entry stored in the shop tenant's event log so live
 /// machine queue load updates automatically as real orders confirm, ship or cancel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -541,6 +571,8 @@ pub struct ShopQueueEntry {
     pub status: OrderStatus,
     pub queued_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_brief: Option<ShopJobBrief>,
 }
 
 /// Recorded human escalation / handoff request.
@@ -685,6 +717,9 @@ pub enum OrderCommand {
     },
     /// Staff reads the shop's live production queue and committed backlog by profile.
     ShopQueue,
+    /// Staff reads the auto-drafted CAM job brief and `lightspeed-job-draft-1`
+    /// artifact prepared for a confirmed order.
+    JobDraft { order: Digest },
     /// Customer or agent records a structured human handoff / escalation request.
     RequestHandoff { content: HandoffContent },
     /// List recorded handoffs in this tenant.
@@ -705,6 +740,7 @@ impl OrderCommand {
             Self::List { .. } => "order.list",
             Self::Advance { .. } => "order.advance",
             Self::ShopQueue => "order.queue",
+            Self::JobDraft { .. } => "order.job_draft",
             Self::RequestHandoff { .. } => "handoff.request",
             Self::ListHandoffs { .. } => "handoff.list",
             Self::ResolveHandoff { .. } => "handoff.resolve",
@@ -718,6 +754,7 @@ impl OrderCommand {
                 | Self::Get { .. }
                 | Self::List { .. }
                 | Self::ShopQueue
+                | Self::JobDraft { .. }
                 | Self::ListHandoffs { .. }
         )
     }

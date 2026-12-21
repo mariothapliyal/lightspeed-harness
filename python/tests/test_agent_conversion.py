@@ -170,6 +170,49 @@ class AgentConversionSuiteTests(unittest.TestCase):
                 allow_live_model=False,
             )
 
+    def test_fast_path_3_turn_conversion_cuts_tool_calls_and_auto_drafts_shop_job(self) -> None:
+        from lightspeed_agent.agent_conversion import run_fast_path_task
+
+        with LiveShopHarness() as harness:
+            base_url = harness.start_http()
+            caller = HttpDiscoveryCaller(base_url, harness.token_for("pro-buyer"))
+            try:
+                outcome = run_fast_path_task(harness, caller, CONVERSION_TASKS[0])
+                self.assertTrue(outcome.passed, outcome.to_dict())
+                self.assertTrue(outcome.encountered_dfm_blocker)
+                self.assertTrue(outcome.fixed_dfm_from_errors)
+                self.assertTrue(outcome.order_completed)
+                # 2 preflight calls (blocked + fixed) + quote.submit + order.intent + order.confirm = 5 tool calls!
+                self.assertLessEqual(outcome.tool_calls, 5, outcome.to_dict())
+                assert outcome.order_id is not None
+                draft = harness.job_draft(outcome.order_id)
+                self.assertTrue(draft["ok"], draft)
+                self.assertEqual(draft["metadata"]["draft"]["format"], "lightspeed-job-draft-1")
+                self.assertEqual(draft["metadata"]["job_brief"]["hole_count"], 1)
+            finally:
+                caller.close()
+
+    def test_zero_onboarding_open_internet_trial_agent_converts_without_pre_shared_token(self) -> None:
+        from lightspeed_agent.agent_conversion import run_zero_onboarding_trial_task
+
+        with LiveShopHarness() as harness:
+            # Start HTTP server with NO static credentials file at all!
+            base_url = harness.start_http(
+                allow_trial_registration=True,
+                include_static_credentials=False,
+            )
+            outcome, trial_tenant = run_zero_onboarding_trial_task(
+                harness, base_url, CONVERSION_TASKS[0]
+            )
+            self.assertTrue(outcome.passed, outcome.to_dict())
+            self.assertTrue(trial_tenant.startswith("trial-"), trial_tenant)
+            self.assertTrue(outcome.encountered_dfm_blocker)
+            self.assertTrue(outcome.fixed_dfm_from_errors)
+            self.assertTrue(outcome.handoff_requested_correctly)
+            self.assertFalse(outcome.order_completed)
+            self.assertTrue(outcome.hub_verified)
+
 
 if __name__ == "__main__":
     unittest.main()
+

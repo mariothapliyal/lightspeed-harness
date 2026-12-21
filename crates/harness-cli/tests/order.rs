@@ -402,3 +402,322 @@ fn lsh_order_cli_lifecycle_and_live_serve_http_flags() {
         "https://live.lightspeed.nz/mcp"
     );
 }
+
+#[test]
+fn lsh_order_job_draft_auth_lifecycle_and_trial_http_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("hub");
+
+    let profile_path = dir.path().join("mill.json");
+    std::fs::write(
+        &profile_path,
+        json!({
+            "name": "mill",
+            "travel_mm": [180, 140, 80],
+            "materials": ["6061-T6"],
+            "tools": [{"diameter_mm": 20, "reach_mm": 25}],
+            "min_wall_thickness_mm": 1.5,
+            "min_floor_thickness_mm": 1.5,
+            "max_thin_aspect_ratio": 8.0,
+            "setup_id": "mill-vice-1"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let book_path = dir.path().join("prices.json");
+    std::fs::write(
+        &book_path,
+        json!({
+            "materials": {
+                "6061-T6": {
+                    "density_kg_m3": 2700,
+                    "price_per_kg_cents": 1000,
+                    "removal_rate_mm3_min": 1000
+                }
+            },
+            "machine_rate_cents_per_hour": {"mill": 6000},
+            "setup_cents": 2500,
+            "per_hole_minutes": 1.0,
+            "stock_allowance_mm_per_side": 1.0,
+            "gst_basis_points": 1500,
+            "validity_days": 7,
+            "physics_pricing": {
+                "finishing_area_mm2_per_min": 12000.0,
+                "drilling_feed_mm_per_min": 80.0,
+                "tool_change_minutes": 0.5,
+                "thin_section_finish_factor_bps": 15000
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mandate_path = dir.path().join("mandate.json");
+    std::fs::write(
+        &mandate_path,
+        json!({
+            "max_order_ex_gst_cents": 500000,
+            "max_quantity": 50,
+            "active": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        run_json({
+            let mut c = lsh(&root, "shop");
+            c.arg("declare-machine-profile").arg(&profile_path);
+            c
+        })["ok"],
+        true
+    );
+    assert_eq!(
+        run_json({
+            let mut c = lsh(&root, "shop");
+            c.arg("declare-price-book").arg(&book_path);
+            c
+        })["ok"],
+        true
+    );
+    assert_eq!(
+        run_json({
+            let mut c = lsh(&root, "buyer");
+            c.args(["order", "declare-mandate"]).arg(&mandate_path);
+            c
+        })["ok"],
+        true
+    );
+
+    // 1. Issue a hub-backed gateway credential, list it, and verify it works with NO static credentials file.
+    let issued = run_json({
+        let mut c = lsh(&root, "shop");
+        c.args([
+            "auth",
+            "issue",
+            "--for-tenant",
+            "buyer",
+            "--for-actor",
+            "live-agent",
+            "--role",
+            "customer",
+            "--client-name",
+            "Buyer CAD Bot",
+            "--ttl-hours",
+            "24",
+        ]);
+        c
+    });
+    assert_eq!(issued["ok"], true, "{issued}");
+    let access_token = issued["access_token"].as_str().unwrap().to_owned();
+    let token_id = issued["token_id"].as_str().unwrap().to_owned();
+    assert!(access_token.starts_with("lsh_live_"));
+
+    let listed_tokens = run_json({
+        let mut c = lsh(&root, "shop");
+        c.args(["auth", "list", "--active-only"]);
+        c
+    });
+    assert_eq!(
+        listed_tokens["metadata"]["tokens"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // Secret must never appear in auth list output!
+    assert!(!listed_tokens.to_string().contains(&access_token));
+
+    // 2. Start `lsh serve-http` with NO `--credentials` flag and `--allow-trial-registration`!
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lsh"))
+        .arg("--root")
+        .arg(&root)
+        .args([
+            "serve-http",
+            "--shop",
+            "shop",
+            "--bind",
+            "127.0.0.1:0",
+            "--allow-trial-registration",
+            "--public-url",
+            "https://live.lightspeed.nz",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut ready_line = String::new();
+    stderr.read_line(&mut ready_line).unwrap();
+    let address = ready_line
+        .trim()
+        .strip_prefix("Listening on http://")
+        .unwrap()
+        .to_owned();
+
+    let http_call = |method: &str, path: &str, token: Option<&str>, body: Option<&Value>| {
+        let mut stream = TcpStream::connect(&address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let payload = body
+            .map(|b| serde_json::to_vec(b).unwrap())
+            .unwrap_or_default();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n"
+        )
+        .unwrap();
+        if let Some(tok) = token {
+            write!(stream, "Authorization: Bearer {tok}\r\n").unwrap();
+        }
+        if body.is_some() {
+            write!(
+                stream,
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            )
+            .unwrap();
+        }
+        write!(stream, "\r\n").unwrap();
+        if !payload.is_empty() {
+            stream.write_all(&payload).unwrap();
+        }
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (head, body_str) = raw.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, serde_json::from_str::<Value>(body_str).unwrap())
+    };
+
+    // OAuth 2.1 Protected Resource Metadata + Dynamic Trial Registration.
+    let (st_oauth, oauth_meta) =
+        http_call("GET", "/.well-known/oauth-protected-resource", None, None);
+    assert_eq!(st_oauth, 200);
+    assert_eq!(
+        oauth_meta["registration_endpoint"],
+        "https://live.lightspeed.nz/oauth/register"
+    );
+    let (st_reg, trial_reg) = http_call(
+        "POST",
+        "/oauth/register",
+        None,
+        Some(&json!({"client_name": "Zero Onboarding CLI Agent"})),
+    );
+    assert_eq!(st_reg, 201, "{trial_reg}");
+    let trial_tok = trial_reg["access_token"].as_str().unwrap().to_owned();
+    assert!(trial_tok.starts_with("lsh_trial_"));
+
+    // Use the hub-backed buyer token for 3-turn fast path: quote.submit -> order.intent -> order.confirm.
+    let step_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        include_bytes!("../../harness-geometry/tests/fixtures/plate_with_hole.step"),
+    );
+    // Exercise the self-onboarded trial token on quote.submit too (verifying its isolated tenant log below).
+    let (st_trial_sub, trial_sub) = http_call(
+        "POST",
+        "/v1/tools/quote.submit",
+        Some(&trial_tok),
+        Some(&json!({
+            "part": "trial-plate",
+            "bytes_base64": step_b64,
+            "material": "6061-T6",
+            "quantity": 1
+        })),
+    );
+    assert_eq!(st_trial_sub, 200, "{trial_sub}");
+    assert_eq!(trial_sub["ok"], true, "{trial_sub}");
+
+    let (st_sub, submitted) = http_call(
+        "POST",
+        "/v1/tools/quote.submit",
+        Some(&access_token),
+        Some(&json!({
+            "part": "fast-plate",
+            "name": "Fast Plate",
+            "bytes_base64": step_b64,
+            "material": "6061-T6",
+            "quantity": 3
+        })),
+    );
+    assert_eq!(st_sub, 200, "{submitted}");
+    assert_eq!(submitted["ok"], true, "{submitted}");
+    let quote_id = submitted["metadata"]["quote"].as_str().unwrap().to_owned();
+
+    let (st_int, intent) = http_call(
+        "POST",
+        "/v1/tools/order.intent",
+        Some(&access_token),
+        Some(&json!({
+            "quote": quote_id,
+            "idempotency_key": "fast-cli-order-1",
+            "delivery": {
+                "recipient": "Buyer Receiving",
+                "method": "courier",
+                "destination": "1 Queen St, Auckland"
+            }
+        })),
+    );
+    assert_eq!(st_int, 200, "{intent}");
+    let order_id = intent["metadata"]["order"].as_str().unwrap().to_owned();
+
+    let (st_conf, confirmed) = http_call(
+        "POST",
+        "/v1/tools/order.confirm",
+        Some(&access_token),
+        Some(&json!({"order": order_id})),
+    );
+    assert_eq!(st_conf, 200, "{confirmed}");
+    assert_eq!(confirmed["metadata"]["status"], "confirmed");
+
+    // 3. Shop staff reads the auto-drafted CAM job brief & draft JSON via `lsh order job-draft <order>`!
+    let job_draft = run_json({
+        let mut c = lsh(&root, "shop");
+        c.args(["order", "job-draft", &order_id]);
+        c
+    });
+    assert_eq!(job_draft["ok"], true, "{job_draft}");
+    assert_eq!(
+        job_draft["metadata"]["job_brief"]["setup_id"],
+        "mill-vice-1"
+    );
+    assert_eq!(job_draft["metadata"]["job_brief"]["hole_count"], 1);
+    assert_eq!(
+        job_draft["metadata"]["draft"]["format"],
+        "lightspeed-job-draft-1"
+    );
+    assert_eq!(
+        job_draft["metadata"]["draft"]["values"]["setup"],
+        "shop:mill-vice-1"
+    );
+
+    // 4. Revoke the buyer token via CLI and verify ZERO-RESTART immediate 401 rejection on the live HTTP server!
+    let revoked = run_json({
+        let mut c = lsh(&root, "shop");
+        c.args(["auth", "revoke", &token_id, "--reason", "Key rotated"]);
+        c
+    });
+    assert_eq!(revoked["ok"], true, "{revoked}");
+    let (st_after_revoke, _) = http_call("GET", "/v1/tools", Some(&access_token), None);
+    assert_eq!(st_after_revoke, 401);
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // 5. Verify all tenant logs replay cleanly!
+    for tenant in ["shop", "buyer", trial_reg["tenant"].as_str().unwrap()] {
+        let verified = run_json({
+            let mut c = lsh(&root, tenant);
+            c.arg("verify");
+            c
+        });
+        assert!(verified["seq"].as_u64().unwrap() > 0);
+    }
+}

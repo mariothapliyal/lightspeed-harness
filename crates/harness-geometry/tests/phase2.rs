@@ -96,6 +96,10 @@ fn profile(name: &str, travel_mm: [f64; 3], diameter_mm: f64, reach_mm: f64) -> 
             diameter_mm,
             reach_mm,
         }],
+        min_wall_thickness_mm: None,
+        min_floor_thickness_mm: None,
+        max_thin_aspect_ratio: None,
+        setup_id: None,
     }
 }
 
@@ -134,6 +138,7 @@ fn book() -> PriceBook {
         gst_basis_points: 1500,
         validity_days: 2,
         lead_time: None,
+        physics_pricing: None,
     }
 }
 

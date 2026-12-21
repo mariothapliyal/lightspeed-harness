@@ -30,6 +30,7 @@
 
 pub mod artifact;
 pub mod assembly;
+pub mod auth;
 pub mod autonomy;
 pub mod build;
 pub mod canonical;
