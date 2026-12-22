@@ -487,6 +487,83 @@ fn a_changed_quantity_is_quoted_once_the_old_requirement_is_withdrawn() {
     shop.verify();
 }
 
+fn get_quote(quote: &Digest) -> Command {
+    Command::GetQuote {
+        quote: quote.clone(),
+    }
+}
+
+/// A tolerance, a thread, a question or a confirmation added after the price
+/// was given is not in the price, so the quote is void and cannot be ordered.
+#[test]
+fn a_quote_is_void_once_the_parts_requirements_or_questions_change() {
+    let thread = || RequirementKind::Thread {
+        designation: "M6".to_owned(),
+    };
+    type Change = fn(&Shop, &Digest);
+    let changes: [(&str, Change); 4] = [
+        ("a claim", |shop, _| {
+            shop.require(
+                RequirementKind::Material {
+                    spec: "316L".to_owned(),
+                },
+                None,
+                false,
+            );
+        }),
+        ("a confirmed requirement", |shop, _| {
+            shop.require(RequirementKind::Quantity { count: 1 }, None, true);
+        }),
+        ("a withdrawal", |shop, thread| {
+            ok(shop.staff("acme", withdraw(thread)));
+        }),
+        ("a question", |shop, _| {
+            ok(shop.staff(
+                "acme",
+                Command::RaiseQuestion {
+                    content: harness_core::requirement::QuestionContent {
+                        part: plate(),
+                        text: "Which edges are deburred?".to_owned(),
+                        source: Source::Stated {
+                            by: ActorId::parse("sam").unwrap(),
+                            text: "the drawing does not say".to_owned(),
+                        },
+                    },
+                },
+            ));
+        }),
+    ];
+    for (what, change) in changes {
+        let shop = Shop::new();
+        shop.create_plate();
+        let held = shop.require(thread(), None, true);
+        let quote = digest(
+            &ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+            "quote",
+        );
+        let order = digest(&ok(shop.agent("acme", intent(&quote, "o"))), "order");
+        let before = ok(shop.agent("acme", get_quote(&quote)));
+        assert_eq!(before.metadata["status"], "valid");
+        change(&shop, &held);
+        let after = ok(shop.agent("acme", get_quote(&quote)));
+        assert_eq!(after.metadata["status"], "void", "{what}");
+        assert!(
+            after.findings[0].contains("requirements or questions have changed"),
+            "{what}: {after:#?}"
+        );
+        for command in [intent(&quote, "o2"), confirm(&order)] {
+            let answer = refused(shop.staff("acme", command));
+            assert!(
+                answer
+                    .summary
+                    .contains("requirements or questions have changed"),
+                "{what}: {answer:#?}"
+            );
+        }
+        shop.verify();
+    }
+}
+
 /// Sixty plates are 1,201 minutes on the mill: three days. Each expedite order
 /// waits for the expedite work already queued, and goes ahead of the rest.
 #[test]

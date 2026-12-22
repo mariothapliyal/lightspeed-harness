@@ -1276,7 +1276,8 @@ fn design_context_returns_full_part_state_and_scopes_to_requested_revision() {
     assert_eq!(ctx.metadata["dfm_findings"], json!([]));
     assert_eq!(ctx.metadata["open_questions"].as_array().unwrap().len(), 1);
     assert_eq!(ctx.metadata["current_quote"]["quote"], quote_id.as_str());
-    assert_eq!(ctx.metadata["current_quote"]["status"], "valid");
+    // The question was raised after the quote, so the price never saw it.
+    assert_eq!(ctx.metadata["current_quote"]["status"], "void");
 
     let fc = ctx.metadata["fieldcraft_results"].as_array().unwrap();
     assert_eq!(fc.len(), 1);

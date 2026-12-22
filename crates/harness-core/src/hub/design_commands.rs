@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 
-use super::shop_commands::{profile_required, quote_status, shop_required, StepPreflightOutcome};
+use super::shop_commands::{profile_required, quote_standing, shop_required, StepPreflightOutcome};
 use super::{Context, Hub, InspectionReport, Plan, INSPECT_CHECK, STEP_MEDIA_TYPE};
 
 pub(super) type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
@@ -843,7 +843,7 @@ impl Hub {
                     continue;
                 }
                 let status = if shop.is_some() {
-                    quote_status(state, shop, quote_content, now_ms)?
+                    quote_standing(state, shop, quote_content, now_ms)?.status
                 } else {
                     "unknown"
                 };

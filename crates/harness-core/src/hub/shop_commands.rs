@@ -633,6 +633,7 @@ impl Hub {
                 book.lead_time.as_ref().map(LeadTimeSchedule::calendar).unwrap_or_default(),
             ));
         }
+        let requirements = state.requirements_digest(&content.part)?;
         let content = QuoteContent {
             revision,
             shop: tenant.clone(),
@@ -646,9 +647,10 @@ impl Hub {
             open_questions: Vec::new(),
             price,
             lead_time,
+            requirements: Some(requirements),
         };
         let quote = content.id()?;
-        let result = quote_result(&quote, &content, "valid")?;
+        let result = quote_result(&quote, &content, &Standing::valid())?;
         let plan = Plan::new(result);
         Ok(if state.quotes.contains_key(&quote) {
             plan
@@ -1328,6 +1330,7 @@ impl Hub {
             open_questions: Vec::new(),
             price: price_breakdown,
             lead_time,
+            requirements: Some(state.requirements_digest(&part)?),
         };
         let quote_id = quote_content.id()?;
         if !state.quotes.contains_key(&quote_id) {
@@ -1345,7 +1348,7 @@ impl Hub {
             EvidenceLevel::FinishedPartOnly,
             now_ms,
         );
-        let mut result = quote_result(&quote_id, &quote_content, "valid")?
+        let mut result = quote_result(&quote_id, &quote_content, &Standing::valid())?
             .meta("part", part.as_str())
             .meta("revision", rev_digest.as_str())
             .meta("geometry_artifact", geom_digest.as_str())
@@ -1373,8 +1376,8 @@ impl Hub {
         now_ms: u64,
     ) -> Result<Plan> {
         let content = find_quote(state, quote)?;
-        let status = quote_status(state, shop, content, now_ms)?;
-        Ok(Plan::new(quote_result(quote, content, status)?))
+        let standing = quote_standing(state, shop, content, now_ms)?;
+        Ok(Plan::new(quote_result(quote, content, &standing)?))
     }
 
     pub(super) fn plan_compare_quotes(
@@ -1389,8 +1392,8 @@ impl Hub {
         let to = find_quote(state, b)?;
         Ok(Plan::new(ToolResult::success("Compared both quotes: the deltas show B minus A.")
             .meta("currency", "NZD")
-            .meta("a", json!({ "quote": a, "status": quote_status(state, shop, from, now_ms)?, "price": from.price }))
-            .meta("b", json!({ "quote": b, "status": quote_status(state, shop, to, now_ms)?, "price": to.price }))
+            .meta("a", json!({ "quote": a, "status": quote_standing(state, shop, from, now_ms)?.status, "price": from.price }))
+            .meta("b", json!({ "quote": b, "status": quote_standing(state, shop, to, now_ms)?.status, "price": to.price }))
             .meta("deltas", serde_json::to_value(from.price.compare(&to.price)?)?)
             .meta("quantity_delta", i64::from(to.price.quantity) - i64::from(from.price.quantity))))
     }
@@ -1456,49 +1459,115 @@ fn find_quote<'a>(state: &'a TenantState, quote: &Digest) -> Result<&'a QuoteCon
         .ok_or_else(|| Error::not_found("quote", quote))
 }
 
-/// Whether the price book and machine profile a quote was priced from are
-/// still the shop's.
-fn shop_current(shop: ShopRef<'_>, quote: &QuoteContent) -> bool {
-    shop.is_some_and(|(tenant, shop)| {
-        tenant == &quote.shop
-            && shop.price_book.as_ref() == Some(&quote.price_book)
-            && shop.machine_profiles.get(&quote.profile_name) == Some(&quote.profile)
-    })
+/// Why a quote no longer matches what the shop declares, if it does not.
+fn shop_change(shop: ShopRef<'_>, quote: &QuoteContent) -> Option<&'static str> {
+    let Some((_, shop)) = shop.filter(|(tenant, _)| *tenant == &quote.shop) else {
+        return Some("it was given by another shop");
+    };
+    if shop.price_book.as_ref() != Some(&quote.price_book) {
+        Some("the shop has declared a new price book since")
+    } else if shop.machine_profiles.get(&quote.profile_name) != Some(&quote.profile) {
+        Some("the shop has changed the machine it was priced on since")
+    } else {
+        None
+    }
+}
+
+/// Whether the part's requirements and questions are as they were when it
+/// was priced. A quote from before they were recorded in it needed every
+/// requirement confirmed and no question open, so one that is not is new.
+fn requirements_change(
+    state: &TenantState,
+    part: &PartId,
+    quote: &QuoteContent,
+) -> Result<Option<&'static str>> {
+    let changed = match &quote.requirements {
+        Some(priced) => priced != &state.requirements_digest(part)?,
+        None => {
+            state.open_questions(part).next().is_some()
+                || state
+                    .requirements_of(part)
+                    .any(|(_, record)| record.confirmed_by.is_none())
+        }
+    };
+    Ok(changed.then_some("the part's requirements or questions have changed since"))
 }
 
 /// Whether a quote counts for a product line that pins its exact part
-/// revision: as `quote_status` "valid", except that a newer revision of the
-/// part does not void it.
+/// revision: as [`quote_standing`] "valid", except that a newer revision of
+/// the part does not void it.
 pub(super) fn quote_usable_for_product(
     state: &TenantState,
     shop: ShopRef<'_>,
     quote: &QuoteContent,
     now: u64,
 ) -> Result<bool> {
-    requested_revision(state, &quote.revision)?;
-    Ok(shop_current(shop, quote) && now < quote.expires_at_ms)
+    let revision = requested_revision(state, &quote.revision)?;
+    Ok(shop_change(shop, quote).is_none()
+        && requirements_change(state, &revision.part, quote)?.is_none()
+        && now < quote.expires_at_ms)
 }
 
-pub(super) fn quote_status(
+/// Whether a quote can still be ordered, and why not.
+pub(super) struct Standing {
+    /// "valid", "expired" or "void".
+    pub status: &'static str,
+    /// Why, unless it is valid.
+    pub reason: Option<&'static str>,
+}
+
+impl Standing {
+    fn valid() -> Self {
+        Self {
+            status: "valid",
+            reason: None,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.status == "valid"
+    }
+
+    /// "void: the shop has ... since", for a refusal.
+    pub fn text(&self) -> String {
+        match self.reason {
+            Some(reason) => format!("{}: {reason}", self.status),
+            None => self.status.to_owned(),
+        }
+    }
+}
+
+pub(super) fn quote_standing(
     state: &TenantState,
     shop: ShopRef<'_>,
     quote: &QuoteContent,
     now: u64,
-) -> Result<&'static str> {
+) -> Result<Standing> {
     let revision = requested_revision(state, &quote.revision)?;
-    let shop_current = shop_current(shop, quote);
-    Ok(
-        if !current_revision(state, &quote.revision, revision) || !shop_current {
-            "void"
-        } else if now >= quote.expires_at_ms {
-            "expired"
-        } else {
-            "valid"
-        },
-    )
+    let void = if !current_revision(state, &quote.revision, revision) {
+        Some("the part has a newer revision")
+    } else if let Some(reason) = shop_change(shop, quote) {
+        Some(reason)
+    } else {
+        requirements_change(state, &revision.part, quote)?
+    };
+    Ok(if let Some(reason) = void {
+        Standing {
+            status: "void",
+            reason: Some(reason),
+        }
+    } else if now >= quote.expires_at_ms {
+        Standing {
+            status: "expired",
+            reason: Some("its validity period is over"),
+        }
+    } else {
+        Standing::valid()
+    })
 }
 
-fn quote_result(quote: &Digest, content: &QuoteContent, status: &str) -> Result<ToolResult> {
+fn quote_result(quote: &Digest, content: &QuoteContent, standing: &Standing) -> Result<ToolResult> {
+    let status = standing.status;
     let total = content.price.total;
     let lead_suffix = content.lead_time.as_ref().map_or_else(String::new, |lt| {
         format!(
@@ -1514,7 +1583,14 @@ fn quote_result(quote: &Digest, content: &QuoteContent, status: &str) -> Result<
     .meta("quote", quote.as_str())
     .meta("status", status)
     .meta("record", serde_json::to_value(content)?);
-    if status == "valid" {
+    if let Some(reason) = standing.reason {
+        result
+            .findings
+            .push(format!("This quote is {status}: {reason}."));
+        result = result.meta("reason", reason).next(
+            "Request a fresh quote for the part's latest revision; this one cannot be ordered.",
+        );
+    } else {
         result = result.next(
             "Run order.intent with a unique idempotency key to accept this quote, or compare_quotes to compare alternatives.",
         );

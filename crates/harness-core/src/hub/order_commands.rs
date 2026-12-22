@@ -5,7 +5,7 @@ use std::ops::Bound;
 use serde_json::json;
 
 use super::person_keys::{Given, Try};
-use super::shop_commands::quote_status;
+use super::shop_commands::quote_standing;
 use super::shop_index::{KeptCustomer, ShopQueueCache};
 use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK};
 use crate::error::{Error, Result};
@@ -1009,11 +1009,14 @@ impl Hub {
                 let Some(quote_content) = state.quotes.get(&quote) else {
                     return Err(Error::not_found("quote", &quote));
                 };
-                let status = quote_status(state, shop, quote_content, now_ms)?;
-                if status != "valid" {
+                let standing = quote_standing(state, shop, quote_content, now_ms)?;
+                if !standing.is_valid() {
                     return Ok((
                         refused(
-                            format!("Quote {quote} is {status} and cannot be ordered."),
+                            format!(
+                                "Quote {quote} cannot be ordered. It is {}.",
+                                standing.text()
+                            ),
                             "Run quote.request on the part's latest checked revision to obtain a fresh valid quote.",
                         ),
                         None,
@@ -1131,13 +1134,14 @@ impl Hub {
                 let Some(quote_content) = state.quotes.get(&record.content.quote) else {
                     return Err(Error::not_found("quote", &record.content.quote));
                 };
-                let qstatus = quote_status(state, shop, quote_content, now_ms)?;
-                if qstatus != "valid" {
+                let standing = quote_standing(state, shop, quote_content, now_ms)?;
+                if !standing.is_valid() {
                     return Ok((
                         refused(
                             format!(
-                                "Cannot confirm order {order}: bound quote {} is now {qstatus}.",
-                                record.content.quote
+                                "Cannot confirm order {order}. Its quote {} is now {}.",
+                                record.content.quote,
+                                standing.text()
                             ),
                             "Run quote.request on the latest revision and submit a new order.intent.",
                         ),

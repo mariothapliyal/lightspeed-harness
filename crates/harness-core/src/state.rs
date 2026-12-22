@@ -817,6 +817,37 @@ impl TenantState {
             .filter(move |(_, record)| &record.content.part == part)
     }
 
+    /// The digest of what applies to a part beside its revision: each
+    /// requirement, whether it is confirmed and for which feature, and each
+    /// question with its answer. A quote holds it, so a change voids the quote.
+    pub fn requirements_digest(&self, part: &PartId) -> Result<Digest> {
+        let requirements: Vec<_> = self
+            .requirements_of(part)
+            .map(|(id, record)| {
+                serde_json::json!({
+                    "requirement": id,
+                    "confirmed": record.confirmed_by.is_some(),
+                    "feature": record.feature,
+                })
+            })
+            .collect();
+        let questions: Vec<_> = self
+            .questions
+            .iter()
+            .filter(|(_, record)| &record.content.part == part)
+            .map(|(id, record)| {
+                serde_json::json!({
+                    "question": id,
+                    "answer": record.answer.as_ref().map(|answer| &answer.text),
+                })
+            })
+            .collect();
+        crate::canonical::digest(&serde_json::json!({
+            "requirements": requirements,
+            "questions": questions,
+        }))
+    }
+
     /// Questions about a part that nobody has answered yet.
     pub fn open_questions<'a>(
         &'a self,

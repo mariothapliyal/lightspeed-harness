@@ -1368,6 +1368,11 @@ pub struct QuoteContent {
     pub price: PriceBreakdown,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_time: Option<LeadTimeEstimate>,
+    /// What the part's requirements and questions were when it was priced
+    /// (`TenantState::requirements_digest`). Quotes from before this was
+    /// recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<Digest>,
 }
 
 impl QuoteContent {

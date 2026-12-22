@@ -167,7 +167,7 @@ fn quote_record() -> Value {
         json!({"revision": digest(), "shop": name(), "profile_name": text(), "profile": digest(),
         "price_book": digest(), "dfm_evidence": digest(), "created_at_ms": unsigned(),
         "expires_at_ms": unsigned(), "assumptions": array(text()), "open_questions": array(digest()),
-        "price": price(), "lead_time": lead_time()}),
+        "price": price(), "lead_time": lead_time(), "requirements": digest()}),
     )
 }
 
@@ -277,7 +277,7 @@ fn metadata(tool: &str) -> Option<Value> {
             "passed": flag(), "geometry_valid": flag(), "report": geometry_report(), "profiles": dfm_checks()})
         }
         "quote.request" | "quote.get" => {
-            json!({"quote": digest(), "status": quote_status(), "record": quote_record()})
+            json!({"quote": digest(), "status": quote_status(), "reason": text(), "record": quote_record()})
         }
         "quote.compare" => {
             let quote =
