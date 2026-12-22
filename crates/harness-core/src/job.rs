@@ -32,6 +32,7 @@ pub mod records;
 pub mod release;
 pub mod release_gate;
 pub mod reports;
+pub mod requirements;
 pub mod setup;
 pub mod sheet;
 pub mod stock;

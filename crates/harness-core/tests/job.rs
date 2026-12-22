@@ -3630,6 +3630,7 @@ fn with_no_records_the_gate_names_each_missing_one_and_offers_to_declare_it() {
         [
             ("machine_material".to_owned(), "not_checked".to_owned()),
             ("cutting_material".to_owned(), "not_checked".to_owned()),
+            ("part_material".to_owned(), "not_checked".to_owned()),
             ("stock_size".to_owned(), "not_checked".to_owned()),
         ]
     );
@@ -4182,11 +4183,13 @@ fn the_stock_material_must_be_one_the_machine_takes_and_the_one_cut() {
     );
     let read = case.gate();
     assert_eq!(
-        the_failed_check(&read),
-        (
-            "machine_material".to_owned(),
-            "Stock material 7075-T6 is not one shop machine mill-1 takes (6061-T6).".to_owned()
-        )
+        check(&read, "machine_material")["text"],
+        "Stock material 7075-T6 is not one shop machine mill-1 takes (6061-T6)."
+    );
+    // The part is to be 6061-T6, so the stock is not the part's either.
+    assert_eq!(
+        checks_not_passed(&read),
+        ["machine_material", "part_material"].map(|name| (name.to_owned(), "failed".to_owned()))
     );
     assert_eq!(check(&read, "cutting_material")["state"], "passed");
 
@@ -4544,6 +4547,209 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
         .unwrap()
         .iter()
         .all(|entry| entry["action"] != "inspect_geometry"));
+}
+
+/// A requirement of part bracket, confirmed by mario.
+fn requires(hub: &Hub, requirement: Value) -> Digest {
+    let added = ok(hub.execute(
+        &staff("acme"),
+        Command::AddRequirement {
+            content: serde_json::from_value(json!({"part": "bracket", "requirement": requirement,
+                "source": {"from": "stated", "by": "mario", "text": "the order"}}))
+            .unwrap(),
+        },
+    ));
+    let id = Digest::parse(added.metadata["requirement"].as_str().unwrap()).unwrap();
+    ok(hub.execute(
+        &staff("acme"),
+        Command::ConfirmRequirement {
+            requirement: id.clone(),
+            feature: None,
+        },
+    ));
+    id
+}
+
+fn check_requirements(case: &Case) {
+    ok(case.hub.execute(
+        &staff("acme"),
+        Command::CheckRequirements {
+            revision: case.revision.clone(),
+        },
+    ));
+}
+
+/// The state and text of the check "Requirements met".
+fn requirements_met(case: &Case) -> (String, String) {
+    let read = case.gate();
+    let found = check(&read, "requirements_met");
+    (
+        found["state"].as_str().unwrap().to_owned(),
+        found["text"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[test]
+fn a_part_that_does_not_meet_its_requirements_is_not_released() {
+    let case = Case::sample();
+    // No requirement at all passes, and says so.
+    assert_eq!(
+        requirements_met(&case),
+        (
+            "passed".to_owned(),
+            "Part bracket has no recorded requirement, so there is nothing to check it against."
+                .to_owned()
+        )
+    );
+    requires(&case.hub, json!({"kind": "material", "spec": "6061-t6"}));
+    let (state, text) = requirements_met(&case);
+    assert_eq!(state, "failed");
+    assert!(
+        text.starts_with(
+            "Part bracket has 1 requirement(s), and none was checked against this revision. Run it with lsh check-requirements"
+        ),
+        "{text}"
+    );
+    check_requirements(&case);
+    assert_eq!(requirements_met(&case).0, "passed");
+    // A requirement recorded after the check: the check does not count, even
+    // one the part would meet.
+    requires(&case.hub, json!({"kind": "quantity", "count": 1}));
+    let (state, text) = requirements_met(&case);
+    assert_eq!(state, "failed");
+    assert!(text.contains("older than the newest requirement"), "{text}");
+    check_requirements(&case);
+    assert_eq!(requirements_met(&case).0, "passed");
+    requires(&case.hub, json!({"kind": "material", "spec": "Ti-6Al-4V"}));
+    check_requirements(&case);
+    ok(approve_again(&case));
+    case.export_refused("Requirements met: The part does not meet 1 of its requirements. material Ti-6Al-4V: the revision's material is 6061-T6, not Ti-6Al-4V.");
+}
+
+/// Another named person approves the case's result as it is now.
+fn approve_again(case: &Case) -> ToolResult {
+    policy(&case.hub, &["mario", "ana"]);
+    approve(&case.hub, &as_actor("ana", "acme"), &case.id)
+}
+
+#[test]
+fn a_requirement_the_hub_cannot_check_is_named_to_whoever_approves_and_runs_the_job() {
+    let case = Case::sample();
+    requires(&case.hub, json!({"kind": "thread", "designation": "M6"}));
+    requires(
+        &case.hub,
+        json!({"kind": "note", "text": "Break all edges"}),
+    );
+    check_requirements(&case);
+    let (state, text) = requirements_met(&case);
+    assert_eq!(state, "passed", "{text}");
+    for part in [
+        "The hub can check none of part bracket's requirements.",
+        "so whoever approves the release covers them",
+        "thread M6: the geometry does not carry this",
+        "note \"Break all edges\": the geometry does not carry this",
+    ] {
+        assert!(text.contains(part), "{part:?} not in {text}");
+    }
+    let approved = ok(approve_again(&case));
+    assert_eq!(approved.findings.len(), 2, "{:#?}", approved.findings);
+    assert!(
+        approved.findings.iter().any(|f| f.starts_with(
+            "The hub cannot check this requirement, so your approval covers it: thread M6"
+        )),
+        "{:#?}",
+        approved.findings
+    );
+    ok(export(&case.hub, &case.id));
+    let sheet = sheet(&case.hub, &case.id).metadata["sheet"].clone();
+    let listed = sheet["requirements_not_checked"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    let machine = sheet["at_the_machine"].as_array().unwrap();
+    assert_eq!(machine.len(), 7);
+    assert!(
+        machine.iter().any(|line| line
+            .as_str()
+            .unwrap()
+            .starts_with("Check this requirement of the part; the hub could not: thread M6")),
+        "{machine:#?}"
+    );
+}
+
+#[test]
+fn an_answer_after_the_requirements_check_means_checking_again() {
+    let case = Case::sample();
+    requires(&case.hub, json!({"kind": "material", "spec": "6061-T6"}));
+    check_requirements(&case);
+    let raised = ok(case.hub.execute(
+        &staff("acme"),
+        Command::RaiseQuestion {
+            content: serde_json::from_value(json!({"part": "bracket", "text": "Which face is A?",
+                "source": {"from": "stated", "by": "mario", "text": "the drawing"}}))
+            .unwrap(),
+        },
+    ));
+    // While it is open, condition 1 names it.
+    assert_eq!(requirements_met(&case).0, "not_checked");
+    ok(case.hub.execute(
+        &staff("acme"),
+        Command::AnswerQuestion {
+            question: Digest::parse(raised.metadata["question"].as_str().unwrap()).unwrap(),
+            answer: "The top".into(),
+        },
+    ));
+    assert!(requirements_met(&case)
+        .1
+        .contains("older than the newest requirement"));
+    // The order is the log's, so another hub reading it says the same.
+    let hub = hub_with(case._dir.path(), &case.engine);
+    assert_eq!(
+        check(&gate(&hub, &case.id), "requirements_met")["state"],
+        "failed"
+    );
+    check_requirements(&case);
+    assert_eq!(requirements_met(&case).0, "passed");
+}
+
+#[test]
+fn the_stock_must_be_of_the_material_the_part_is_to_be_made_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _) = gate_ready(dir.path());
+    shop_records(&hub, stock_spec());
+    let revision = revised(&hub, "bracket", "316L");
+    inspect(&hub, &revision);
+    let id = released_ready(&hub, &wrap(manifest(&revision), one_tool()));
+    let read = gate(&hub, &id);
+    assert_eq!(
+        the_failed_check(&read),
+        (
+            "part_material".to_owned(),
+            "The part's revision is to be made of 316L, and stock record bar-6061 is 6061-T6. Make a job version with stock of the part's material, or record a revision with the right one.".to_owned()
+        )
+    );
+    export_refused(
+        &hub,
+        &id,
+        "Part material: The part's revision is to be made of 316L",
+    );
+}
+
+/// The next revision of `part`, the same file in another material.
+fn revised(hub: &Hub, part: &str, material: &str) -> Digest {
+    let state = hub.state(&tenant("acme")).unwrap();
+    let part = PartId::parse(part).unwrap();
+    let parent = state.parts[&part].revisions.last().unwrap().clone();
+    let result = ok(hub.execute(
+        &staff("acme"),
+        Command::CreateRevision {
+            part,
+            artifacts: state.revisions[&parent].artifacts.clone(),
+            parent: Some(parent),
+            material: Some(material.into()),
+            quantity: Some(1),
+            units: BTreeMap::new(),
+        },
+    ));
+    Digest::parse(result.metadata["revision"].as_str().unwrap()).unwrap()
 }
 
 #[test]

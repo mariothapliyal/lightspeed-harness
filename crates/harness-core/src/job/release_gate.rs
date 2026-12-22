@@ -20,6 +20,7 @@ use super::release::{
     AutonomyPolicy, FindingAcceptance, GateFailure, GeometryCheckEvidence, QualificationRecord,
     ReleaseApproval, RevisionClearanceEvidence, ShopInventoryRecords, CONDITIONS,
 };
+use super::requirements;
 use super::stock::{part_size_agreement, size_agreement, StockRecord};
 use super::toolpath::envelope_corners;
 use super::{library_change_text, tool_check, JobFile, NO_SHOP};
@@ -131,6 +132,8 @@ pub struct Evaluation {
     /// The latest geometry inspection of the revision, by id, and whether
     /// it passed; none when the revision was never inspected.
     inspection: Option<(Digest, bool)>,
+    /// The part's requirements the hub could not check, in words.
+    not_checked: Vec<String>,
 }
 
 impl Evaluation {
@@ -267,6 +270,14 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         )
     });
 
+    let requirements = requirements::read(state, content, read.artifact);
+    checks.push(Check {
+        check: "requirements_met",
+        title: "Requirements met",
+        state: requirements.state,
+        text: requirements.text,
+    });
+
     let mut profile = None;
     checks.push(match (machine, read.shop) {
         (None, _) => Check::failed(
@@ -358,6 +369,7 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
     checks.push(travel_check(&facts));
     checks.push(machine_material_check(env, &facts));
     checks.push(cutting_material_check(env, &facts));
+    checks.push(part_material_check(env, &facts));
     checks.push(stock_size_check(env, &facts));
     checks.push(part_size_check(read, &facts, &manifest));
 
@@ -406,6 +418,7 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         not_run,
         program: posted.map(|(made, _)| made),
         inspection: facts.inspection.clone(),
+        not_checked: requirements.not_checked,
         summary,
         machine: machine.map(str::to_owned),
     })
@@ -678,6 +691,53 @@ fn cutting_material_check(env: &GateEnv, facts: &Facts) -> Check {
             TITLE,
             format!(
                 "The manifest's cutting material is {name}, and stock record {id} is {}.",
+                stock.spec.material
+            ),
+        ),
+    }
+}
+
+/// Whether the stock is what the part is to be made of. Compared as
+/// `requirements.check` compares a material requirement with the revision:
+/// as text, blind to case and outer spaces.
+fn part_material_check(env: &GateEnv, facts: &Facts) -> Check {
+    const CHECK: &str = "part_material";
+    const TITLE: &str = "Part material";
+    let id = &facts.summary.stock_record_id;
+    let revision = &facts.content.revision;
+    let wanted = env
+        .read
+        .state
+        .revisions
+        .get(revision)
+        .and_then(|found| found.material.as_deref());
+    let Some(wanted) = wanted else {
+        return Check::passed(
+            CHECK,
+            TITLE,
+            "The part's revision names no material, so there is nothing to compare the stock with.",
+        );
+    };
+    match facts.stock {
+        None => Check::not_checked(CHECK, TITLE, no_stock_text(env, id)),
+        Some(stock)
+            if stock
+                .spec
+                .material
+                .trim()
+                .eq_ignore_ascii_case(wanted.trim()) =>
+        {
+            Check::passed(
+                CHECK,
+                TITLE,
+                format!("The part is to be {wanted}, stock record {id}'s material."),
+            )
+        }
+        Some(stock) => Check::failed(
+            CHECK,
+            TITLE,
+            format!(
+                "The part's revision is to be made of {wanted}, and stock record {id} is {}. Make a job version with stock of the part's material, or record a revision with the right one.",
                 stock.spec.material
             ),
         ),
@@ -1249,6 +1309,8 @@ pub fn answer(
         .meta("not_run", evaluation.not_run.clone())
         .meta("approvals", reads::approvals_value(read, content))
         .meta("acceptances", acceptances)
+        // The part's requirements no check covers, so an approval does.
+        .meta("requirements_not_checked", evaluation.not_checked.clone())
         .meta("qualification", qualification)
         .meta("allowed", allowed)
         // A fact about the reader: whether the sourcing policy names them.

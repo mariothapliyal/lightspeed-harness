@@ -238,3 +238,70 @@ fn an_inspection_of_another_file_of_the_revision_does_not_count() {
         "Part size: The inspected part, 42 by 30 by 10 mm, does not fit",
     );
 }
+
+#[test]
+fn a_part_whose_own_requirement_is_not_met_is_not_released() {
+    let lsh = Lsh::new();
+    let (revision, result) = passing(&lsh);
+    let order = lsh.root.path().join("order.txt");
+    let said = "Material: Ti-6Al-4V grade 5";
+    std::fs::write(&order, said).unwrap();
+    let args = [
+        "add-artifact",
+        order.to_str().unwrap(),
+        "--media-type",
+        "text/plain",
+    ];
+    let order = lsh.ok("acme", &args)["artifacts"][0].clone();
+    let end = said.len().to_string();
+    let added = lsh.ok(
+        "acme",
+        &[
+            "add-file-requirement",
+            "plate",
+            order.as_str().unwrap(),
+            "--start",
+            "0",
+            "--end",
+            &end,
+            "--excerpt",
+            said,
+            "--requirement",
+            r#"{"kind": "material", "spec": "Ti-6Al-4V grade 5"}"#,
+        ],
+    );
+    let requirement = added["metadata"]["requirement"].as_str().unwrap();
+    lsh.ok("acme", &["confirm-requirement", requirement]);
+    assert!(needed(&gate(&lsh, &result))
+        .iter()
+        .any(|line| line.contains("none was checked against this revision")));
+    // The check records that it is not met, and the gate reads that.
+    let (code, _) = lsh.run("acme", &["check-requirements", &revision]);
+    assert_eq!(code, 3);
+    let lines = needed(&gate(&lsh, &result));
+    assert!(
+        lines[0].contains("The part does not meet 1 of its requirements. material Ti-6Al-4V grade 5: the revision's material is 6061-T6, not Ti-6Al-4V grade 5"),
+        "{lines:#?}"
+    );
+    let out = lsh.root.path().join("wrong.nc");
+    let args = ["job", "export", &result, "--out", out.to_str().unwrap()];
+    assert_eq!(lsh.run("acme", &args).0, 1);
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_part_in_another_material_than_the_stock_is_not_released() {
+    let lsh = Lsh::new();
+    shop_for_release(&lsh);
+    let revision = plate_revision(&lsh, "316L", &fixture("job-plate.step"), &[]);
+    approvers(&lsh, &["mario"]);
+    lsh.ok("acme", &["inspect-geometry", &revision]);
+    let result = import_and_run_file(&lsh, &release_job("plate-op1", &revision));
+    qualify_all(&lsh, &result);
+    lsh.ok("acme", &["job", "approve", &result]);
+    refused_for(
+        &lsh,
+        &result,
+        "Part material: The part's revision is to be made of 316L, and stock record stock-al6061-40x30x12 is 6061-T6.",
+    );
+}

@@ -443,6 +443,13 @@ pub fn build(
             release.map_or_else(|| "Not released".to_owned(), |r| r.digest.to_string()),
         ),
     ];
+    let not_checked = super::requirements::read(env.state, content, env.artifact).not_checked;
+    let mut at_the_machine: Vec<String> = AT_THE_MACHINE.iter().map(ToString::to_string).collect();
+    at_the_machine.extend(
+        not_checked.iter().map(|found| {
+            format!("Check this requirement of the part; the hub could not: {found}.")
+        }),
+    );
     let sheet = json!({
         "format": SHEET_FORMAT,
         "released": release.is_some(),
@@ -464,7 +471,9 @@ pub fn build(
         "tools_changed": changed,
         "operations": engine["operations"],
         "time": engine["time"],
-        "at_the_machine": AT_THE_MACHINE,
+        // The part's requirements no check of the hub covers.
+        "requirements_not_checked": not_checked,
+        "at_the_machine": at_the_machine,
         "footer": footer_rows,
         "engine": content.engine,
         "sheet_engine": cam.revision(),

@@ -15,6 +15,7 @@ use crate::event::EventKind;
 use crate::ids::{ActorId, Digest, TenantId};
 use crate::job::qualified::{self, QualifiedEnv};
 use crate::job::records::{not_named, ACCEPT_FINDING, APPROVE_RELEASE, RECORD_QUALIFICATION};
+use crate::job::requirements;
 use crate::job::{
     FindingCounts, JobCommand, JobEvent, PipelineResult, QUALIFICATION_STEPS,
     QUALIFY_BEFORE_PHASE_5,
@@ -152,6 +153,15 @@ impl Hub {
                 .meta("by", actor.as_str())
                 .next("The approval holds for this manifest and program only. A new run with a changed manifest needs approving again.");
                 reply.findings = still_open(open_counts(state, content));
+                // What the approval covers that no check does.
+                let artifact = |digest: &Digest| self.stored_report(context, state, digest);
+                let requirements = requirements::read(state, content, &artifact);
+                reply.findings.extend(
+                    requirements
+                        .not_checked
+                        .iter()
+                        .map(|found| format!("The hub cannot check this requirement, so your approval covers it: {found}.")),
+                );
                 Ok(Plan::new(reply).event(EventKind::Job { record }))
             }
             JobCommand::Qualify {
