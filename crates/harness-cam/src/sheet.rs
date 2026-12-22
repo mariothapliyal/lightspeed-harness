@@ -11,8 +11,8 @@ use harness_kinematics::{Side, Vec3};
 use serde_json::{json, Value};
 
 use crate::manifest::{
-    DataSourceKind, DeclaredBodyFrame, DrillRetract, FixtureDeclaration, JobManifest,
-    MillingDirection, OperationDeclaration, StockBlankShape, Strategy3Axis,
+    tool_relative_direction, DataSourceKind, DeclaredBodyFrame, DrillRetract, FixtureDeclaration,
+    JobManifest, MillingDirection, OperationDeclaration, StockBlankShape, Strategy3Axis,
 };
 use crate::plan::{PlannedJob, PlannedOperation};
 
@@ -24,6 +24,20 @@ const SAME_MM: f64 = 1e-9;
 pub(crate) fn num(value: f64) -> String {
     let text = format!("{value:.3}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" {
+        "0".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// A number as the program writes it at `decimals`, no trailing zeros.
+fn posted(value: f64, decimals: u8) -> String {
+    let text = format!("{value:.*}", usize::from(decimals));
+    let text = match text.contains('.') {
+        true => text.trim_end_matches('0').trim_end_matches('.'),
+        false => &text,
+    };
     if text == "-0" {
         "0".to_owned()
     } else {
@@ -87,7 +101,8 @@ fn area_text(min: [f64; 2], max: [f64; 2]) -> String {
     )
 }
 
-/// Where the planned work offset is given: the machine, or the table at rotary zero.
+/// The frame the planned work offset is given in, as a word and in words:
+/// the one the setup's gauge line is given in, or the table's at rotary zero.
 fn offset_frame(manifest: &JobManifest) -> (&'static str, &'static str) {
     if manifest
         .machine_profile
@@ -95,9 +110,82 @@ fn offset_frame(manifest: &JobManifest) -> (&'static str, &'static str) {
         .iter()
         .any(|axis| axis.side == Side::Table)
     {
-        ("table", "table coordinates at rotary zero")
+        ("table", "the table's frame at rotary zero")
     } else {
-        ("machine", "machine coordinates")
+        ("machine", "the machine's frame")
+    }
+}
+
+/// What ties that frame to the machine. It is not the controller's machine
+/// position unless the gauge line is at zero, so the sheet says where it is.
+fn frame_note(manifest: &JobManifest) -> String {
+    format!(
+        "{}, where the gauge line is at {} when every axis reads 0",
+        offset_frame(manifest).1,
+        point_text(point(manifest.machine_profile.spindle_nose_mm))
+    )
+}
+
+/// The values the controller's work offset register must hold, so that each
+/// programmed position with its tool length offset puts the axes where the
+/// plan has them; or why they are not one number per axis.
+///
+/// With every rotary at zero the tip is at `gauge line - H + q`, for axis
+/// positions `q` that move the tool along +X, +Y and +Z, and the part point
+/// `p` at `origin + p`. The controller moves to `register + p + H`, so the
+/// register is `origin - gauge line` on each axis.
+fn register(manifest: &JobManifest) -> std::result::Result<[f64; 3], String> {
+    let origin = point(manifest.work_offset.origin_mm);
+    let gauge = point(manifest.machine_profile.spindle_nose_mm);
+    let mut values = [0.0; 3];
+    for (index, name) in AXES.into_iter().enumerate() {
+        let axis = manifest
+            .machine_profile
+            .linear
+            .iter()
+            .find(|axis| axis.name == name)
+            .ok_or_else(|| format!("the machine profile has no linear axis named {name}"))?;
+        let moves = point(tool_relative_direction(axis));
+        let along = (0..3).all(|k| {
+            let expected = if k == index { 1.0 } else { 0.0 };
+            (moves[k] - expected).abs() <= SAME_MM
+        });
+        if !along {
+            return Err(format!(
+                "axis {name} moves the tool along {} relative to the work, not +{name}",
+                direction_text(tool_relative_direction(axis))
+            ));
+        }
+        values[index] = origin[index] - gauge[index];
+    }
+    Ok(values)
+}
+
+/// The register for the sheet: its values, their words and what they assume.
+fn register_value(manifest: &JobManifest) -> Value {
+    let dialect = &manifest.dialect;
+    let code = &dialect.work_coordinate_code;
+    match register(manifest) {
+        Ok(values) => {
+            let number = |value: f64| posted(value, dialect.linear_decimals);
+            json!({
+                "code": code,
+                "values": values.map(mm),
+                "text": format!(
+                    "{code} X {} Y {} Z {} mm",
+                    number(values[0]),
+                    number(values[1]),
+                    number(values[2])
+                ),
+                "assumes": "The controller reads each axis position as the setup declares its travel; each tool length offset H is that tool's length from the gauge line to its tip, entered as a positive number; and no other shift, such as G52, G92 or an external offset, is in force.",
+            })
+        }
+        Err(why) => json!({
+            "code": code,
+            "values": null,
+            "text": format!("Not given: {why}, so no one number per axis puts the work zero there."),
+            "assumes": null,
+        }),
     }
 }
 
@@ -176,7 +264,7 @@ fn fixture(manifest: &JobManifest, fixture: &FixtureDeclaration) -> Value {
         }
         DeclaredBodyFrame::Machine => (
             Value::Null,
-            "Given in machine coordinates. Not converted.".to_owned(),
+            "Given in the machine's frame. Not converted.".to_owned(),
         ),
         _ => (
             Value::Null,
@@ -496,22 +584,30 @@ pub(crate) fn sheet(resolved: &[u8], manifest: &JobManifest, plan: &PlannedJob) 
         ));
     }
     let (stock, part_origin) = stock(manifest);
-    let (offset_word, offset_text) = offset_frame(manifest);
+    let (offset_word, _) = offset_frame(manifest);
     let offset = &manifest.work_offset;
     let origin = point(offset.origin_mm);
+    let register = register_value(manifest);
     let work_zero = json!({
         "code": manifest.dialect.work_coordinate_code,
+        // What the controller must hold, apart from where the part is.
+        "register": register,
         "frame": offset_word,
-        "frame_text": offset_text,
+        "frame_text": frame_note(manifest),
         "origin": origin.map(mm),
         "origin_text": point_text(origin),
+        "place_text": format!(
+            "The part origin is planned at {}, measured in {}.",
+            point_text(origin),
+            frame_note(manifest)
+        ),
         "x_axis": point(offset.x_axis),
         "x_axis_text": direction_text(offset.x_axis),
         "z_axis": point(offset.z_axis),
         "z_axis_text": direction_text(offset.z_axis),
         "part_origin": part_origin,
         "rule": format!(
-            "Probe {} and compare it with the planned offset above. If they differ, do not run: run the job again with the measured offset, because travel and collisions were verified for the planned one.",
+            "Probe {0} and compare the controller's {0} register with the values above. If they differ, do not run: run the job again with the measured offset, because travel and collisions were verified for the planned one.",
             manifest.dialect.work_coordinate_code
         ),
     });

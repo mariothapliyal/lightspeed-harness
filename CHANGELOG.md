@@ -6,6 +6,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Machining
 
+- The setup sheet prints what the controller's G54 to G59 register must hold, and says what the figure assumes. Before, it printed the part origin's place in the machine's own frame as "machine coordinates", which differs from the register by the gauge line's position: 90 mm in Z on the sample machine.
 - A program is not released for a part whose own requirements check failed, is missing or is out of date, or from stock of another material than the part's revision names. Requirements the hub cannot check, such as a thread or a finish, are named to the approver and on the setup sheet.
 - The ISO post refuses a work offset that turns the part's axes, and a rotary axis away from zero; the independent reader refuses both too. Before, a turned offset was posted as a plain shift, so the program cut in the wrong place.
 - More than one tool in a job needs tool length compensation, or the job is refused.

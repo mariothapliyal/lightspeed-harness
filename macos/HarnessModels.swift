@@ -4556,13 +4556,22 @@ struct JobSetupSheet: Sendable, Equatable {
         self.stockRows = stockRows
         let zero = sheet["work_zero"] ?? .null
         let frame = zero["frame_text"]?.string
-        workZeroRows = [
-            SheetRow(label: "Work offset", value: JobText.of(zero["code"])),
+        var workZeroRows = [SheetRow(label: "Work offset", value: JobText.of(zero["code"]))]
+        // What the controller must hold, apart from where the part is. A sheet stored before the
+        // hub gave it has neither row.
+        if let register = zero["register"]?["text"]?.string {
+            workZeroRows.append(SheetRow(label: "Controller register", value: register))
+        }
+        if let assumes = zero["register"]?["assumes"]?.string {
+            workZeroRows.append(SheetRow(label: "Register assumes", value: assumes))
+        }
+        workZeroRows += [
             SheetRow(label: "Planned origin", value: JobText.of(zero["origin_text"]) + (frame.map { ", in \($0)" } ?? "")),
             SheetRow(label: "Part X axis", value: JobText.of(zero["x_axis_text"])),
             SheetRow(label: "Part Z axis", value: JobText.of(zero["z_axis_text"])),
             SheetRow(label: "Part origin", value: JobText.of(zero["part_origin"]?["text"])),
         ]
+        self.workZeroRows = workZeroRows
         workZeroRule = JobText.of(zero["rule"])
         fixtures = (sheet["fixtures"]?.array ?? []).map(SheetFixture.init(json:))
         tools = (sheet["tools"]?.array ?? []).map(SheetTool.init(json:))

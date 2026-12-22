@@ -585,18 +585,27 @@ fn the_setup_sheet_has_the_fixture_jobs_stock_work_zero_fixtures_tools_and_opera
     assert_eq!(stock["inner_text"], Value::Null);
     assert_eq!(sheet["cutting_material"], "6061-T6");
 
-    // Work zero: G54 at the identity offset, in machine coordinates, and
-    // the part origin on the stock's lower corner.
+    // Work zero: what G54 must hold, the gauge line's 90 mm below the
+    // planned origin; the origin's own place, with what it is measured from;
+    // and the part origin on the stock's lower corner.
     let zero = &sheet["work_zero"];
     assert_eq!(zero["code"], "G54");
     assert_eq!(zero["frame"], "machine");
-    assert_eq!(zero["frame_text"], "machine coordinates");
+    assert_eq!(zero["register"]["text"], "G54 X 0 Y 0 Z -90 mm");
+    assert!(zero["register"]["assumes"]
+        .as_str()
+        .unwrap()
+        .contains("each tool length offset H is that tool's length from the gauge line"));
+    assert_eq!(
+        zero["place_text"],
+        "The part origin is planned at X 0 Y 0 Z 0 mm, measured in the machine's frame, where the gauge line is at X 0 Y 0 Z 90 mm when every axis reads 0."
+    );
     assert_eq!(zero["origin_text"], "X 0 Y 0 Z 0 mm");
     assert_eq!(zero["x_axis_text"], "(1, 0, 0)");
     assert_eq!(zero["z_axis_text"], "(0, 0, 1)");
     assert!(
         zero["rule"].as_str().unwrap().starts_with(
-            "Probe G54 and compare it with the planned offset above. If they differ, do not run"
+            "Probe G54 and compare the controller's G54 register with the values above. If they differ, do not run"
         ),
         "{zero:#}"
     );
@@ -701,7 +710,7 @@ fn a_part_frame_fixture_is_converted_through_the_work_offset_and_others_are_name
     assert!(jaw["converted_text"]
         .as_str()
         .unwrap()
-        .starts_with("In machine coordinates through the planned work offset"));
+        .starts_with("In the machine's frame through the planned work offset"));
     assert_eq!(sheet["work_zero"]["origin_text"], "X 20 Y 10 Z -5 mm");
     assert_eq!(sheet["work_zero"]["x_axis_text"], "(1, 0, 0)");
 
@@ -710,7 +719,7 @@ fn a_part_frame_fixture_is_converted_through_the_work_offset_and_others_are_name
     assert_eq!(stop["converted"], Value::Null);
     assert_eq!(
         stop["converted_text"],
-        "Given in machine coordinates. Not converted."
+        "Given in the machine's frame. Not converted."
     );
     let guard = &fixtures[3];
     assert_eq!(guard["frame_text"], "Head, on the linear axes");
@@ -719,6 +728,70 @@ fn a_part_frame_fixture_is_converted_through_the_work_offset_and_others_are_name
         .as_str()
         .unwrap()
         .starts_with("Not converted: this frame moves with a machine axis"));
+}
+
+#[test]
+fn the_register_on_the_sheet_puts_every_axis_where_the_plan_has_it() {
+    for (gauge_line, origin, text) in [
+        // The sample machine, and one whose axes read 0 with the spindle
+        // over the middle of its table.
+        (
+            Vec3(0.0, 0.0, 90.0),
+            Vec3(12.5, -7.25, 4.0),
+            "G54 X 12.5 Y -7.25 Z -86 mm",
+        ),
+        (
+            Vec3(150.0, 100.0, 412.5),
+            Vec3(130.0, 95.125, 330.0),
+            "G54 X -20 Y -4.875 Z -82.5 mm",
+        ),
+    ] {
+        let mut manifest = library_manifest(fixture_revision());
+        manifest.machine_profile.spindle_nose_mm = gauge_line;
+        manifest.work_offset.origin_mm = origin;
+        let (resolved, plan_bytes, plan) = planned(&job_file(&manifest));
+        let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+        let register = &sheet["work_zero"]["register"];
+        assert_eq!(register["text"], text);
+        let value = |axis: usize| register["values"][axis]["value"].as_f64().unwrap();
+        // What the operator enters for the tool: its measured length.
+        let offset_h = sheet["tools"][0]["measured_gauge_length"]["value"]
+            .as_f64()
+            .unwrap();
+        let mut compared = 0;
+        for op in &plan.operations {
+            for mv in op.moves.iter().filter(|mv| !mv.machine_retract) {
+                // The program's words are the tip in part coordinates.
+                let word = [
+                    mv.end_part_tip_mm.0,
+                    mv.end_part_tip_mm.1,
+                    mv.end_part_tip_mm.2,
+                ];
+                for axis in 0..3 {
+                    let length = if axis == 2 { offset_h } else { 0.0 };
+                    let controller = value(axis) + word[axis] + length;
+                    let planned = mv.end_joints.linear_mm[axis];
+                    assert!(
+                        (controller - planned).abs() < 1e-9,
+                        "{} move {} axis {axis}: {controller} against {planned}",
+                        op.operation_id,
+                        mv.index
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 90, "{compared}");
+    }
+    // An axis that runs the other way has no one register value.
+    let mut manifest = library_manifest(fixture_revision());
+    manifest.machine_profile.linear[0].direction = Vec3(1.0, 0.0, 0.0);
+    let (resolved, plan_bytes, _) = planned(&job_file(&manifest));
+    let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+    assert_eq!(
+        sheet["work_zero"]["register"]["text"],
+        "Not given: axis X moves the tool along (-1, 0, 0) relative to the work, not +X, so no one number per axis puts the work zero there."
+    );
 }
 
 #[test]

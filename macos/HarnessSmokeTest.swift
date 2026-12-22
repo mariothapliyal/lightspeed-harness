@@ -2611,7 +2611,8 @@ struct HarnessSmokeTest {
                      && sheet.header.contains { $0.label == "Release" && $0.value == "Not released: do not run" }
                      && sheet.stockRows.contains { $0.label == "Size" && $0.value == "40 by 30 by 12 mm" }
                      && sheet.stockRows.contains { $0.label == "Cutting material" && $0.value == "6061-T6" }
-                     && sheet.workZeroRows.contains { $0.label == "Planned origin" && $0.value == "X 0 Y 0 Z 0 mm, in machine coordinates" }
+                     && sheet.workZeroRows.contains { $0.label == "Planned origin" && $0.value == "X 0 Y 0 Z 0 mm, in the machine's frame, where the gauge line is at X 0 Y 0 Z 90 mm when every axis reads 0" }
+                     && sheet.workZeroRows.contains { $0.label == "Controller register" && $0.value == "G54 X 0 Y 0 Z -90 mm" }
                      && sheet.workZeroRule.hasPrefix("Probe G54")
                      && sheet.fixtures.map(\.id) == ["vise-jaw-front", "vise-jaw-rear"]
                      && sheet.fixtures.first?.minText == "X -5 Y -12 Z -5 mm"

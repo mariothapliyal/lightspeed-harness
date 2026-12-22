@@ -123,10 +123,12 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         "77ba41c75cb480b85924999ba70be57865fc258643e922851a885ccafeac5d06",
     ),
     // The profile a qualification step is keyed to carries a digest of every
-    // controller setting but the work coordinate. No output of a run changes.
+    // controller setting but the work coordinate. The setup sheet prints what
+    // the controller's work offset register must hold. No output of a run
+    // changes.
     (
         15,
-        "620a40e3390bba24ddf0493d9f2fb0de18e24adfe9055f54caf8920f8900027e",
+        "d61fa2510b7928c41c8ceaf95e036b64f5851a22732593568752a2d720169cf6",
     ),
 ];
 
