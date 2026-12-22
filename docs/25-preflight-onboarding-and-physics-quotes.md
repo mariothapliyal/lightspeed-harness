@@ -1,7 +1,7 @@
 ---
 title: "Harness: 3-turn preflight, zero-friction onboarding and physics-grounded quotes"
 status: Current
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # 3-turn preflight, zero-friction onboarding and physics-grounded quotes
@@ -69,8 +69,11 @@ Security boundaries:
 - **Opt-in by default**: disabled unless `lsh serve-http` is launched with `--allow-trial-registration` (otherwise returns HTTP `403 Forbidden`).
 - **Isolated `$0`-mandate trial tenants**: each registration mints a unique `trial-<16 hex>` tenant with `Role::Customer`, a bounded TTL (`--trial-ttl-hours`, default 24 hours, clamped to 60 seconds–30 days), and the default `$0` NZD ex GST autonomous spending mandate. Active trial tokens are capped separately from operator-issued credentials so expired or revoked trials can never exhaust staff token issuance. A trial agent can run `part.preflight`, `quote.submit`, `order.intent`, and `handoff.request` immediately, can never confirm an order autonomously without human approval, can never see staff tools, and can never read another tenant's data.
 - **Dedicated registration rate limit and tight body cap**: `--trial-registrations-per-minute` (default 30) enforces a token bucket returning `429 Too Many Requests` + `Retry-After`, and unauthenticated registration payloads are capped at 4 KiB.
+- **Sign-ups limited per client address**: one client address may sign up `--trial-registrations-per-address-per-hour` times an hour (default 5). An IPv6 client is counted by its /64. The address is checked first, so one caller cannot use up the shared per-minute limit. That limit stays as a ceiling on all sign-ups together. Behind a reverse proxy, name it with `--trusted-proxy`: the client address is then the last entry of the proxy's `X-Forwarded-For`. Without it, every client has the proxy's address and shares one limit.
+- **Limits on each trial token**: a trial token may make `--trial-rate-limit-per-minute` calls a minute (default 60), whatever `--rate-limit-per-minute` says. A trial tenant may store `--trial-storage-quota-mib` (default 16 MiB), counting its log and its artifacts. Once it has stored that much, a tool that writes is refused and nothing is changed; tools that only read still work. The check runs before a call, so one call can take a tenant past the limit by at most one request body. A trial request body may be no larger than the quota.
+- **Idle trial state let go of**: a trial tenant's state is dropped from memory 10 minutes after its last call. It is read again from its log on the next call.
 - **Separate trial credential retention**: new trial credentials live in a bounded store outside the shop event log. Expired credentials stop authenticating immediately and are pruned on the next issuance; revocation removes the trial credential immediately. The separate [trial audit file](12-security-tenancy-observability.md) retains up to 1,000 issuance and revocation entries, independently of credential pruning. Neither operation deletes the trial tenant's work or rewrites historical shop events. Previously recorded credentials still obey their original expiry and revocation rules.
-- **Optional `--credentials`**: `lsh serve-http` can now run purely on hub-backed credentials (and/or `--allow-trial-registration`) without a static credentials file, and enforces multi-tenant sandboxing guards whenever `--shop`, trial registration, or multi-tenant credentials are active.
+- **Optional `--credentials`**: `lsh serve-http` can now run purely on hub-backed credentials (and/or `--allow-trial-registration`) without a static credentials file, and enforces multi-tenant sandboxing guards whenever `--shop`, trial registration, or multi-tenant credentials are active. It also refuses any worker declared `"sandbox": "none"` unless given `--allow-unsandboxed-workers`, which is for local development only.
 
 ## 3. Quote-to-spindle physics and auto-drafted shop CAM jobs
 
@@ -112,6 +115,7 @@ Shop staff inspect the draft via `lsh order job-draft <order> --customer <tenant
 - Rust unit and integration tests:
   - `crates/harness-core/src/shop.rs`: thin-wall/floor 3D DFM checks, aspect-ratio limits, and `PhysicsPricingConfig` cycle-time scaling.
   - `crates/harness-gateway/tests/live_ordering.rs`: end-to-end tests for `POST /v1/preflight` (real `thin_wall.step` and `blind_hole.step` with zero event writes), atomic `quote.submit`, `order.confirm` → `OrderCommand::JobDraft`, MCP header validation, proprietary `POST /v1/tokens/trial` (`403` when disabled, `201` when enabled, `429` when rate-limited), `$0` trial mandate enforcement, and zero-restart token issuance and revocation.
+  - `crates/harness-gateway/tests/trial_limits.rs`: sign-ups limited per address with the shared limit behind them, a trial token's call limit, storage quota and expiry by default, and an idle trial tenant's state let go of.
   - `crates/harness-gateway/tests/product.rs`: verifies `order.job_draft`, `auth.issue_token`, `auth.revoke_token`, and `auth.list_tokens` are never registered on the gateway.
   - `crates/harness-cli/tests/order.rs`: verifies `lsh auth issue|list|revoke`, `lsh order job-draft`, and `lsh serve-http --allow-trial-registration` without `--credentials`.
 - Python conversion benchmark (`python/lightspeed_agent/agent_conversion.py`, `python/tests/test_agent_conversion.py`):

@@ -394,6 +394,17 @@ impl FsEventLog {
         }
     }
 
+    /// The bytes of the tenant's log up to `end`: each whole segment before
+    /// it, and its own segment up to its offset.
+    pub(crate) fn bytes_to(&self, tenant: &TenantId, end: LogPosition) -> Result<u64> {
+        let mut bytes = end.offset;
+        for segment in 0..end.segment {
+            let length = fs::metadata(self.segment_path(tenant, segment))?.len();
+            bytes = bytes.saturating_add(length);
+        }
+        Ok(bytes)
+    }
+
     fn head_path(&self, tenant: &TenantId) -> PathBuf {
         self.root.join(tenant.as_str()).join("events.head")
     }

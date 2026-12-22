@@ -115,4 +115,4 @@ D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and d
 - **Source files.** Save submits one design JSON file. Linked files are not embedded by the browser export API and are not copied by the tab.
 - **App size.** The web build is 260 MB of WebAssembly and the macOS `solidcraft-cli` is about 360 MB, so the app grows by about 620 MB before compression.
 - **The worker needs Python 3.** The design worker is a Python script. On a Mac that means `/usr/bin/python3`, which needs Apple's command line tools.
-- **The worker is not a sandbox.** The declaration says `"sandbox": "none"`, as on Linux. A design saved as JSON is evaluated as it is, like a `.sc` design: only command scripts are screened for file names outside the source tree. The app is one person's, on their own Mac.
+- **The worker is not a sandbox.** The declaration says `"sandbox": "none"`. A design saved as JSON is evaluated as it is, like a `.sc` design: only command scripts are screened for file names outside the source tree. The app is one person's, on their own Mac.

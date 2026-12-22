@@ -1,7 +1,7 @@
 ---
 title: "Harness: live ordering, lead times and agent conversion"
 status: Current
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # Live ordering, lead times and agent conversion
@@ -110,7 +110,13 @@ Both `lsh serve-mcp` (newline-delimited JSON-RPC over stdio) and `POST /mcp` on 
   - `GET /v1/capabilities` (declared machine profiles, tools, materials, lead-time schedule, and active queue load)
 - **Performance and operational flags**:
   - HTTP/1.1 persistent keep-alive (up to 64 requests per connection when requested via `Connection: keep-alive`), `TCP_NODELAY`, and single-buffer header+body writes to eliminate TCP Delayed ACK stalls
+  - A connection stays open only when the request's body, if it has one, was read to its end. A route that does not read a body closes the connection after its answer, so bytes in that body are never read as a second request.
+  - A request is refused with `400` and its connection closed when it gives both `Content-Length` and `Transfer-Encoding`, gives either one twice, gives a length that is not plain digits, or uses any transfer coding but `chunked` (and `chunked` only on HTTP/1.1). Every route checks this, public ones too.
   - `--max-workers <N>` (default 64), `--rate-limit-per-minute <N>` (per-token token bucket returning `429 Too Many Requests` + `Retry-After`)
+  - `--max-workers` is also the most connections open at once. One client address may hold at most `--max-connections-per-address <N>` of them (default 8; an IPv6 client is counted by its /64). A connection past either limit is answered `503` with `Retry-After: 1` and closed at once, so the accept loop never waits on it.
+  - A request's head must arrive within 5 seconds of the server starting to wait for it, and the whole request within 10 seconds. A kept-alive connection idle for 5 seconds is closed. A connection that sends no complete head in time is answered `408` and closed, and its place goes to the next one.
+  - `--trusted-proxy <IP>` (repeatable) names a reverse proxy in front of the server. Its connections carry many clients, so they count only towards `--max-workers`, not the per-address limit. The proxy should limit connections per client itself. For its requests, the client address used by the trial sign-up limit is the last entry of `X-Forwarded-For`. From any other peer that header is ignored.
+  - With `--allow-trial-registration`, sign-ups are limited per client address and each trial token has a call limit and a storage quota ([trial limits](25-preflight-onboarding-and-physics-quotes.md#opt-in-proprietary-trial-onboarding)).
   - `--public-url <URL>` to advertise external HTTPS URLs behind a reverse proxy
   - `X-Request-Id` (echoed or generated), `X-Response-Time-Ms`, and optional `--access-log` (JSON lines on stderr, never logging bearer tokens)
 
@@ -124,11 +130,14 @@ lsh --root /var/lib/lightspeed/hub --shop shop serve-http \
   --credentials /etc/lightspeed/credentials.json \
   --public-url https://api.lightspeed.example \
   --max-workers 64 \
+  --trusted-proxy 127.0.0.1 \
   --rate-limit-per-minute 300 \
   --access-log
 ```
 
-Configure the reverse proxy to forward `Host`, `Authorization`, `Idempotency-Key`, `X-Request-Id`, and `Connection: keep-alive` to `http://127.0.0.1:8080`.
+Configure the reverse proxy to forward `Host`, `Authorization`, `Idempotency-Key`, `X-Request-Id`, and `Connection: keep-alive` to `http://127.0.0.1:8080`, and to append the client's address to `X-Forwarded-For`. Without `--trusted-proxy`, every connection from the proxy counts against one address, so at most 8 run at once. Let the proxy read each request in full before it forwards it (nginx does by default), so slow clients hold the proxy's connections, not the server's.
+
+`lsh serve-http` runs a design or assembly worker only in a sandbox. It refuses to start when a worker is declared `"sandbox": "none"`. `--allow-unsandboxed-workers` lets such a worker run, for local development only. With more than one tenant it is refused even then.
 
 ## Agent discoverability and conversion suite
 

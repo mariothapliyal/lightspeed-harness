@@ -27,6 +27,9 @@ pub struct Identity {
     tenant: TenantId,
     actor: ActorId,
     role: Role,
+    /// The most the tenant may have stored, in bytes, before a call that
+    /// writes is refused. `None`: no limit.
+    storage_quota: Option<u64>,
 }
 
 impl Identity {
@@ -36,6 +39,7 @@ impl Identity {
             tenant,
             actor,
             role: Role::Customer,
+            storage_quota: None,
         }
     }
 
@@ -45,7 +49,16 @@ impl Identity {
             tenant,
             actor,
             role: Role::Staff,
+            storage_quota: None,
         }
+    }
+
+    /// The same identity, whose calls that write are refused once its
+    /// tenant has stored `bytes`. A call is checked before it runs, so one
+    /// call can take the tenant past the limit; the next is refused.
+    pub fn with_storage_quota(mut self, bytes: u64) -> Self {
+        self.storage_quota = Some(bytes);
+        self
     }
 
     pub fn tenant(&self) -> &TenantId {
@@ -243,6 +256,11 @@ pub fn call(
         ToolAction::Command(build) => {
             let command = build(&args, &identity.actor)?;
             runs_its_command(tool, &command)?;
+            if !command.is_read_only() {
+                if let Some(refused) = over_quota(hub, identity)? {
+                    return Ok(refused);
+                }
+            }
             map_hub_result(hub.try_execute_via_gateway(
                 &Context {
                     tenant: identity.tenant.clone(),
@@ -282,6 +300,27 @@ fn runs_its_command(tool: &Tool, command: &Command) -> Result<(), CallError> {
             "Tool {} does not run {}",
             tool.name, tool.hub_name
         )))
+    }
+}
+
+/// A refusal when the caller's tenant has stored as much as its identity's
+/// quota allows.
+fn over_quota(hub: &Hub, identity: &Identity) -> Result<Option<ToolResult>, CallError> {
+    let Some(quota) = identity.storage_quota else {
+        return Ok(None);
+    };
+    match hub.stored_bytes(&identity.tenant) {
+        Ok(stored) if stored >= quota => Ok(Some(ToolResult::refusal(
+            format!(
+                "Refused: this tenant has stored {stored} bytes, which reaches its limit of {quota} bytes. Nothing was changed."
+            ),
+            "Tools that only read still work. Ask Lightspeed for a full account to store more.",
+        ))),
+        Ok(_) => Ok(None),
+        Err(error) => Err(CallError::Internal(Box::new(ToolResult::refusal(
+            format!("Refused: the tenant's stored size could not be read: {error}"),
+            "This is a fault on the server, not in the request. Nothing was changed.",
+        )))),
     }
 }
 

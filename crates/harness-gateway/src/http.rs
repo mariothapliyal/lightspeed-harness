@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,16 +19,31 @@ use crate::{call, has_tool, tools_for, CallError, Identity, MAX_REQUEST_BYTES};
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = MAX_REQUEST_BYTES;
 pub const DEFAULT_MAX_WORKERS: usize = 64;
+/// How many connections one client address may hold open at once.
+pub const DEFAULT_MAX_CONNECTIONS_PER_ADDRESS: usize = 8;
 #[cfg(test)]
 const MAX_WORKERS: usize = 16;
 const MAX_HEAD_BYTES: u64 = 16 * 1024;
 const MAX_KEEPALIVE_REQUESTS: usize = 64;
+/// How long a whole request, head and body, may take to arrive.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request's head may take to arrive, counted from when the
+/// server starts waiting for it. On a kept-alive connection this is also
+/// how long the connection may sit idle between requests.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 /// After answering, how long and how much of an unread request the server
 /// still takes in before it closes the connection.
 const LINGER: Duration = Duration::from_millis(250);
 const LINGER_BYTES: usize = 1024 * 1024;
 const DEFAULT_TRIAL_REGISTRATIONS_PER_MINUTE: u32 = 30;
+/// Trial sign-ups one client address may make in an hour.
+pub const DEFAULT_TRIAL_REGISTRATIONS_PER_ADDRESS_PER_HOUR: u32 = 5;
+/// Calls a trial token may make in a minute.
+pub const DEFAULT_TRIAL_RATE_LIMIT_PER_MINUTE: u32 = 60;
+/// What a trial tenant may store, in bytes, before calls that write are refused.
+pub const DEFAULT_TRIAL_STORAGE_QUOTA_BYTES: u64 = 16 * 1024 * 1024;
+/// How long a trial tenant's state stays in memory after its last call.
+const TRIAL_IDLE_EVICTION: Duration = Duration::from_secs(10 * 60);
 
 fn mcp_origin_authority<'a>(scheme: &str, authority: &'a str) -> Option<&'a str> {
     let default_port = match scheme {
@@ -59,14 +74,38 @@ pub struct HttpConfig {
     /// Allow proprietary trial onboarding (`POST /v1/tokens/trial`) minting
     /// isolated `$0`-mandate trial tokens.
     pub allow_trial_registration: bool,
-    /// Rate limit for `POST /v1/tokens/trial` across all callers (default 30/min).
+    /// Rate limit for `POST /v1/tokens/trial` across all callers (default
+    /// 30/min): a ceiling behind the per-address limit.
     pub trial_registrations_per_minute: u32,
+    /// Trial sign-ups one client address may make in an hour (default 5).
+    /// An IPv6 client is counted by its /64.
+    pub trial_registrations_per_address_per_hour: u32,
+    /// Calls one trial token may make in a minute (default 60), whatever
+    /// `rate_limit_per_minute` says.
+    pub trial_rate_limit_per_minute: u32,
+    /// What a trial tenant may store, in bytes (default 16 MiB). A call that
+    /// writes is refused once the tenant has stored this much, and a trial
+    /// request body may be no larger.
+    pub trial_storage_quota_bytes: u64,
+    /// How long a trial tenant's state stays in memory after its last call.
+    pub trial_idle_eviction: Duration,
     /// Expiration TTL for self-registered trial tokens in milliseconds.
     pub trial_ttl_ms: u64,
     /// Whether to authenticate bearer tokens against the hub's append-only
     /// auth registry (`lsh auth issue`). Disabled automatically when a
     /// single-tenant server runs an unsandboxed design/assembly worker.
     pub allow_hub_tokens: bool,
+    /// How many connections one client address may hold open at once. An
+    /// IPv6 client is counted by its /64 network. A trusted proxy's own
+    /// connections count only towards `max_workers`.
+    pub max_connections_per_address: usize,
+    /// Addresses of reverse proxies in front of the server. Their
+    /// connections are not limited per address, since they carry many
+    /// clients' requests.
+    pub trusted_proxies: Vec<IpAddr>,
+    /// How long a request's head may take to arrive, and how long a kept-alive
+    /// connection may sit idle.
+    pub header_timeout: Duration,
 }
 
 impl Default for HttpConfig {
@@ -79,8 +118,16 @@ impl Default for HttpConfig {
             access_log: false,
             allow_trial_registration: false,
             trial_registrations_per_minute: DEFAULT_TRIAL_REGISTRATIONS_PER_MINUTE,
+            trial_registrations_per_address_per_hour:
+                DEFAULT_TRIAL_REGISTRATIONS_PER_ADDRESS_PER_HOUR,
+            trial_rate_limit_per_minute: DEFAULT_TRIAL_RATE_LIMIT_PER_MINUTE,
+            trial_storage_quota_bytes: DEFAULT_TRIAL_STORAGE_QUOTA_BYTES,
+            trial_idle_eviction: TRIAL_IDLE_EVICTION,
             trial_ttl_ms: DEFAULT_TRIAL_TTL_MS,
             allow_hub_tokens: true,
+            max_connections_per_address: DEFAULT_MAX_CONNECTIONS_PER_ADDRESS,
+            trusted_proxies: Vec::new(),
+            header_timeout: HEADER_TIMEOUT,
         }
     }
 }
@@ -90,32 +137,62 @@ struct TokenBucket {
     last_refill: Instant,
 }
 
-struct RateLimiter {
+/// A token bucket for each key: `capacity` calls at once, refilled evenly
+/// over `period`.
+struct RateLimiter<K> {
     capacity: f64,
     refill_per_sec: f64,
-    buckets: Mutex<HashMap<Digest, TokenBucket>>,
+    buckets: Mutex<Buckets<K>>,
 }
 
-impl RateLimiter {
-    fn new(per_minute: u32) -> Self {
-        let cap = f64::from(per_minute.max(1));
+struct Buckets<K> {
+    map: HashMap<K, TokenBucket>,
+    /// When the map grows to this many keys, keys whose buckets have
+    /// refilled are dropped: a full bucket is the same as a new one.
+    prune_at: usize,
+}
+
+/// The fewest keys a limiter holds before it drops refilled buckets.
+const PRUNE_AT: usize = 1024;
+
+impl<K: std::hash::Hash + Eq + Clone> RateLimiter<K> {
+    fn per_minute(count: u32) -> Self {
+        Self::new(count, Duration::from_secs(60))
+    }
+
+    fn new(capacity: u32, period: Duration) -> Self {
+        let capacity = f64::from(capacity.max(1));
         Self {
-            capacity: cap,
-            refill_per_sec: cap / 60.0,
-            buckets: Mutex::new(HashMap::new()),
+            capacity,
+            refill_per_sec: capacity / period.as_secs_f64().max(1.0),
+            buckets: Mutex::new(Buckets {
+                map: HashMap::new(),
+                prune_at: PRUNE_AT,
+            }),
         }
     }
 
     /// Returns `Ok(())` if a token was consumed, or `Err(retry_after_secs)` when limited.
-    fn allow(&self, key: &Digest) -> Result<(), u64> {
+    fn allow(&self, key: &K) -> Result<(), u64> {
         let now = Instant::now();
-        let Ok(mut map) = self.buckets.lock() else {
-            return Ok(());
-        };
-        let bucket = map.entry(key.clone()).or_insert_with(|| TokenBucket {
-            tokens: self.capacity,
-            last_refill: now,
-        });
+        // Nothing that holds the lock can panic, so a poisoned lock still
+        // holds correct buckets.
+        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        if buckets.map.len() >= buckets.prune_at {
+            let (capacity, rate) = (self.capacity, self.refill_per_sec);
+            buckets.map.retain(|_, bucket| {
+                let elapsed = now.saturating_duration_since(bucket.last_refill);
+                bucket.tokens + elapsed.as_secs_f64() * rate < capacity
+            });
+            buckets.prune_at = buckets.map.len().saturating_mul(2).max(PRUNE_AT);
+        }
+        let bucket = buckets
+            .map
+            .entry(key.clone())
+            .or_insert_with(|| TokenBucket {
+                tokens: self.capacity,
+                last_refill: now,
+            });
         let elapsed = now
             .saturating_duration_since(bucket.last_refill)
             .as_secs_f64();
@@ -129,6 +206,15 @@ impl RateLimiter {
             let wait_secs = (needed / self.refill_per_sec).ceil().max(1.0) as u64;
             Err(wait_secs)
         }
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> usize {
+        self.buckets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .len()
     }
 }
 
@@ -241,9 +327,29 @@ pub struct HttpServer<'a> {
     hub: &'a Hub,
     credentials: Credentials,
     config: HttpConfig,
-    rate_limiter: Option<RateLimiter>,
-    trial_limiter: RateLimiter,
+    rate_limiter: Option<RateLimiter<Digest>>,
+    /// Trial sign-ups from all addresses together.
+    trial_limiter: RateLimiter<()>,
+    /// Trial sign-ups by client address.
+    trial_address_limiter: RateLimiter<IpAddr>,
+    /// Calls by trial token.
+    trial_call_limiter: RateLimiter<Digest>,
+    /// When each trial tenant last made a call, and when idle ones were last
+    /// let go of.
+    trial_activity: Mutex<TrialActivity>,
     request_counter: AtomicU64,
+}
+
+struct TrialActivity {
+    last_call: HashMap<TenantId, Instant>,
+    last_sweep: Instant,
+}
+
+/// Who a bearer token names.
+struct Caller {
+    digest: Digest,
+    identity: Identity,
+    trial: bool,
 }
 
 impl<'a> HttpServer<'a> {
@@ -286,6 +392,17 @@ impl<'a> HttpServer<'a> {
                 "invalid HTTP worker limit",
             ));
         }
+        if config.max_connections_per_address == 0
+            || config.header_timeout.is_zero()
+            || config.trial_registrations_per_address_per_hour == 0
+            || config.trial_rate_limit_per_minute == 0
+            || config.trial_storage_quota_bytes == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP connection limit, header timeout or trial limit",
+            ));
+        }
         if let Some(shop) = hub.shop() {
             if credentials.has_tenant(shop) {
                 return Err(io::Error::new(
@@ -300,8 +417,13 @@ impl<'a> HttpServer<'a> {
         let rate_limiter = config
             .rate_limit_per_minute
             .filter(|&limit| limit > 0)
-            .map(RateLimiter::new);
-        let trial_limiter = RateLimiter::new(config.trial_registrations_per_minute.max(1));
+            .map(RateLimiter::per_minute);
+        let trial_limiter = RateLimiter::per_minute(config.trial_registrations_per_minute);
+        let trial_address_limiter = RateLimiter::new(
+            config.trial_registrations_per_address_per_hour,
+            Duration::from_secs(3600),
+        );
+        let trial_call_limiter = RateLimiter::per_minute(config.trial_rate_limit_per_minute);
         Ok(Self {
             listener,
             hub,
@@ -309,16 +431,26 @@ impl<'a> HttpServer<'a> {
             config,
             rate_limiter,
             trial_limiter,
+            trial_address_limiter,
+            trial_call_limiter,
+            trial_activity: Mutex::new(TrialActivity {
+                last_call: HashMap::new(),
+                last_sweep: Instant::now(),
+            }),
             request_counter: AtomicU64::new(1),
         })
     }
 
     /// Resolves a bearer token against static credentials first, then against
     /// the hub's live append-only auth registry (hot-reloaded via `TailRead::Delta`).
-    fn authenticate(&self, headers: &[httparse::Header<'_>]) -> Option<(Digest, Identity)> {
+    fn authenticate(&self, headers: &[httparse::Header<'_>]) -> Option<Caller> {
         let digest = extract_bearer_digest(headers)?;
         if let Some(identity) = self.credentials.identify(&digest) {
-            return Some((digest, identity));
+            return Some(Caller {
+                digest,
+                identity,
+                trial: false,
+            });
         }
         if !self.config.allow_hub_tokens {
             return None;
@@ -334,7 +466,60 @@ impl<'a> HttpServer<'a> {
             AuthRole::Customer => Identity::new(record.tenant, record.actor),
             AuthRole::Staff => Identity::staff(record.tenant, record.actor),
         };
-        Some((digest, identity))
+        let identity = if record.trial {
+            identity.with_storage_quota(self.config.trial_storage_quota_bytes)
+        } else {
+            identity
+        };
+        Some(Caller {
+            digest,
+            identity,
+            trial: record.trial,
+        })
+    }
+
+    /// Notes a trial tenant's call, and lets go of the state of trial
+    /// tenants idle for `trial_idle_eviction`. Looked over at most once a
+    /// minute (more often when the eviction time is shorter).
+    fn note_trial_call(&self, tenant: Option<&TenantId>) {
+        let now = Instant::now();
+        let idle = self.config.trial_idle_eviction;
+        let mut activity = self
+            .trial_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(tenant) = tenant {
+            activity.last_call.insert(tenant.clone(), now);
+        }
+        if now.saturating_duration_since(activity.last_sweep) < idle.min(Duration::from_secs(60)) {
+            return;
+        }
+        activity.last_sweep = now;
+        // A tenant still in use is kept, and looked at again next time.
+        activity.last_call.retain(|tenant, last| {
+            now.saturating_duration_since(*last) < idle || !self.hub.release_cached_state(tenant)
+        });
+    }
+
+    /// The client's address: the peer's, or, when the peer is a trusted
+    /// proxy, the last address in its `X-Forwarded-For` (the one the proxy
+    /// saw). A missing or unreadable header leaves the proxy's own address.
+    fn client_address(&self, peer: IpAddr, headers: &[httparse::Header<'_>]) -> IpAddr {
+        let peer = canonical(peer);
+        let trusted = self
+            .config
+            .trusted_proxies
+            .iter()
+            .any(|proxy| canonical(*proxy) == peer);
+        if !trusted {
+            return peer;
+        }
+        header(headers, "X-Forwarded-For")
+            .ok()
+            .flatten()
+            .and_then(|list| list.rsplit(',').next())
+            .and_then(|last| last.trim().parse::<IpAddr>().ok())
+            .map_or(peer, canonical)
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -350,27 +535,66 @@ impl<'a> HttpServer<'a> {
         connections: impl IntoIterator<Item = io::Result<TcpStream>>,
         limit: usize,
     ) -> io::Result<()> {
-        let active = AtomicUsize::new(0);
+        let addressed = connections.into_iter().map(|connection| {
+            connection.and_then(|stream| {
+                let peer = stream.peer_addr()?.ip();
+                Ok((stream, peer))
+            })
+        });
+        self.serve_addressed(addressed, limit)
+    }
+
+    /// Serves connections, each with the address it came from. At most
+    /// `limit` are open at once, and at most `max_connections_per_address`
+    /// from one client address; any more are answered 503 and closed at
+    /// once, so the accept loop never waits on them.
+    fn serve_addressed(
+        &self,
+        connections: impl IntoIterator<Item = io::Result<(TcpStream, IpAddr)>>,
+        limit: usize,
+    ) -> io::Result<()> {
+        let admission = Admission::new(limit, self.config.max_connections_per_address);
         thread::scope(|scope| {
             for connection in connections {
-                let stream = match connection {
-                    Ok(stream) => stream,
-                    Err(error) if is_transient_accept_error(&error) => {
+                let (stream, peer) = match connection {
+                    Ok(connection) => connection,
+                    // A connection already gone before its address was read
+                    // is dropped like a transient accept error.
+                    Err(error)
+                        if is_transient_accept_error(&error)
+                            || error.kind() == io::ErrorKind::NotConnected =>
+                    {
                         thread::sleep(Duration::from_millis(10));
                         continue;
                     }
                     Err(error) => return Err(error),
                 };
-                dispatch(stream, &active, limit, |stream, slot| {
+                let limited = self.connection_key(peer);
+                dispatch(stream, &admission, limited, |stream, slot| {
                     thread::Builder::new().spawn_scoped(scope, move || {
                         let _slot = slot;
-                        self.respond(stream);
+                        self.respond(stream, peer);
                     })?;
                     Ok(())
                 });
             }
             Ok(())
         })
+    }
+
+    /// The key a connection from `peer` is counted under, or `None` for a
+    /// trusted proxy, whose connections count only towards the total.
+    fn connection_key(&self, peer: IpAddr) -> Option<IpAddr> {
+        let peer = canonical(peer);
+        if self
+            .config
+            .trusted_proxies
+            .iter()
+            .any(|proxy| canonical(*proxy) == peer)
+        {
+            return None;
+        }
+        Some(address_key(peer))
     }
 
     /// Handles at most one connection; do not call concurrently with `serve`.
@@ -400,25 +624,30 @@ impl<'a> HttpServer<'a> {
         }
     }
 
-    fn respond(&self, stream: TcpStream) {
-        self.respond_connection(stream, true);
+    fn respond(&self, stream: TcpStream, peer: IpAddr) {
+        self.respond_connection(stream, peer, true);
     }
 
     fn respond_before(&self, stream: TcpStream, deadline: Instant) {
-        self.respond_single(stream, deadline);
+        let Ok(peer) = stream.peer_addr() else {
+            return;
+        };
+        self.respond_single(stream, peer.ip(), deadline);
     }
 
-    fn respond_single(&self, stream: TcpStream, deadline: Instant) {
+    fn respond_single(&self, stream: TcpStream, peer: IpAddr, deadline: Instant) {
         if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
             return;
         }
         let mut reader = BufReader::new(RequestReader {
             stream,
             deadline,
+            head_deadline: None,
             expired: false,
+            body_read: false,
         });
         let started = Instant::now();
-        let outcome = self.read_request(&mut reader, false, false);
+        let outcome = self.read_request(&mut reader, peer, false, false);
         let expired = reader.get_ref().expired;
         let stream = &mut reader.get_mut().stream;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -453,7 +682,7 @@ impl<'a> HttpServer<'a> {
         }
     }
 
-    fn respond_connection(&self, stream: TcpStream, allow_keep_alive: bool) {
+    fn respond_connection(&self, stream: TcpStream, peer: IpAddr, allow_keep_alive: bool) {
         let _ = stream.set_nodelay(true);
         if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
             return;
@@ -461,7 +690,9 @@ impl<'a> HttpServer<'a> {
         let mut reader = BufReader::new(RequestReader {
             stream,
             deadline: Instant::now() + IO_TIMEOUT,
+            head_deadline: None,
             expired: false,
+            body_read: false,
         });
         let mut served = 0_usize;
         let mut last_expired = false;
@@ -470,7 +701,7 @@ impl<'a> HttpServer<'a> {
             reader.get_mut().expired = false;
             let started = Instant::now();
             let can_keep_alive = allow_keep_alive && served + 1 < MAX_KEEPALIVE_REQUESTS;
-            let outcome = self.read_request(&mut reader, can_keep_alive, served > 0);
+            let outcome = self.read_request(&mut reader, peer, can_keep_alive, served > 0);
             let expired = reader.get_ref().expired;
             last_expired = expired;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -496,7 +727,7 @@ impl<'a> HttpServer<'a> {
                 // Clean EOF on idle keep-alive socket.
                 break;
             };
-            let keep_alive = handled.response.keep_alive;
+            let keep_alive = handled.response.keep_alive.is_some();
             let stream = &mut reader.get_mut().stream;
             if write_http_response(
                 stream,
@@ -557,9 +788,13 @@ impl<'a> HttpServer<'a> {
     fn read_request(
         &self,
         reader: &mut BufReader<RequestReader>,
+        peer: IpAddr,
         allow_keep_alive: bool,
         allow_clean_eof: bool,
     ) -> Option<HandledRequest> {
+        // The head must arrive within the header timeout; the body then has
+        // what is left of the whole request's deadline.
+        reader.get_mut().head_deadline = Some(Instant::now() + self.config.header_timeout);
         let mut head = Vec::new();
         loop {
             let start = head.len();
@@ -594,6 +829,7 @@ impl<'a> HttpServer<'a> {
                 }
             }
         }
+        reader.get_mut().head_deadline = None;
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut request = httparse::Request::new(&mut headers);
         match request.parse(&head) {
@@ -644,6 +880,24 @@ impl<'a> HttpServer<'a> {
             ));
         };
         let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
+        // The body's length must be read one way only. A request that names
+        // it two ways, or in a way this server does not read, is refused and
+        // its connection closed: a proxy in front may have read it the other
+        // way, and the rest of the stream can no longer be trusted.
+        let framing = match framing(request.headers) {
+            Ok(Framing::Chunked) if request.version != Some(1) => None,
+            Ok(framing) => Some(framing),
+            Err(()) => None,
+        };
+        let Some(framing) = framing else {
+            return Some(HandledRequest::anonymous(
+                request_id,
+                method,
+                path,
+                HttpResponse::from_tuple(bad_request()),
+            ));
+        };
+        reader.get_mut().body_read = false;
         let client_wants_keep_alive = header(request.headers, "Connection")
             .ok()
             .flatten()
@@ -653,10 +907,15 @@ impl<'a> HttpServer<'a> {
             });
         let wants_keep_alive =
             allow_keep_alive && request.version == Some(1) && client_wants_keep_alive;
-        let (mut response, tenant, actor) = self.route(reader, method, path, request.headers);
-        // Only keep the socket alive when the full request was cleanly handled without 4xx/5xx errors.
-        if wants_keep_alive && response.status < 400 && response.body_consumed {
-            response.keep_alive = true;
+        let client = self.client_address(peer, request.headers);
+        let (mut response, tenant, actor) =
+            self.route(reader, client, method, path, request.headers);
+        // The socket stays open only for a request handled without an error
+        // whose body, if it had one, was read to its end. A body a route did
+        // not read is never parsed as the next request: the connection closes.
+        let body_done = framing == Framing::Empty || reader.get_ref().body_read;
+        if wants_keep_alive && response.status < 400 && body_done {
+            response.keep_alive = Some(self.config.header_timeout.as_secs().max(1));
         }
         Some(HandledRequest {
             request_id,
@@ -666,14 +925,6 @@ impl<'a> HttpServer<'a> {
             actor,
             response,
         })
-    }
-
-    fn read_body(
-        &self,
-        reader: &mut BufReader<RequestReader>,
-        headers: &[httparse::Header<'_>],
-    ) -> Result<Vec<u8>, HttpResponse> {
-        self.read_body_with_limit(reader, headers, self.config.max_body_bytes)
     }
 
     fn read_body_with_limit(
@@ -688,24 +939,13 @@ impl<'a> HttpServer<'a> {
                 "Request body is too large.",
                 &format!("Send no more than {max_body_bytes} bytes of JSON."),
             ))
-            .unconsumed()
         };
-        let Ok(length) = header(headers, "Content-Length") else {
-            return Err(HttpResponse::from_tuple(bad_request()).unconsumed());
-        };
-        let Ok(transfer) = header(headers, "Transfer-Encoding") else {
-            return Err(HttpResponse::from_tuple(bad_request()).unconsumed());
-        };
-        let (length, chunked) = match (length, transfer) {
-            (None, None) => (0, false),
-            (Some(len), None) if !len.is_empty() && len.bytes().all(|b| b.is_ascii_digit()) => {
-                match len.parse::<u64>() {
-                    Ok(len) if len <= max_body_bytes => (len, false),
-                    _ => return Err(too_large()),
-                }
-            }
-            (None, Some(encoding)) if encoding.eq_ignore_ascii_case("chunked") => (0, true),
-            _ => return Err(HttpResponse::from_tuple(bad_request()).unconsumed()),
+        let (length, chunked) = match framing(headers) {
+            Ok(Framing::Empty) => (0, false),
+            Ok(Framing::Length(length)) if length <= max_body_bytes => (length, false),
+            Ok(Framing::Length(_)) => return Err(too_large()),
+            Ok(Framing::Chunked) => (0, true),
+            Err(()) => return Err(HttpResponse::from_tuple(bad_request())),
         };
         match header(headers, "Expect") {
             Ok(None) => {}
@@ -716,7 +956,7 @@ impl<'a> HttpServer<'a> {
                     .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                     .is_err()
                 {
-                    return Err(HttpResponse::from_tuple(bad_request()).unconsumed());
+                    return Err(HttpResponse::from_tuple(bad_request()));
                 }
             }
             _ => {
@@ -724,8 +964,7 @@ impl<'a> HttpServer<'a> {
                     417,
                     "Unsupported expectation.",
                     "Use Expect: 100-continue or omit the header.",
-                ))
-                .unconsumed());
+                )));
             }
         }
         let mut body = Vec::new();
@@ -735,15 +974,19 @@ impl<'a> HttpServer<'a> {
             read_bytes(reader, &mut body, length)
         };
         match read {
-            Ok(()) => Ok(body),
+            Ok(()) => {
+                reader.get_mut().body_read = true;
+                Ok(body)
+            }
             Err(BodyError::TooLarge) => Err(too_large()),
-            Err(BodyError::Invalid) => Err(HttpResponse::from_tuple(bad_request()).unconsumed()),
+            Err(BodyError::Invalid) => Err(HttpResponse::from_tuple(bad_request())),
         }
     }
 
     fn route_public(
         &self,
         reader: &mut BufReader<RequestReader>,
+        client: IpAddr,
         method: &str,
         path: &str,
         headers: &[httparse::Header<'_>],
@@ -791,14 +1034,11 @@ impl<'a> HttpServer<'a> {
             "/.well-known/oauth-protected-resource"
             | "/.well-known/oauth-protected-resource/mcp"
             | "/.well-known/oauth-authorization-server"
-            | "/oauth/register" => Some(
-                HttpResponse::from_tuple(refusal(
-                    404,
-                    "OAuth is not provided by this server.",
-                    "See GET /.well-known/mcp.json for bearer credential options.",
-                ))
-                .unconsumed(),
-            ),
+            | "/oauth/register" => Some(HttpResponse::from_tuple(refusal(
+                404,
+                "OAuth is not provided by this server.",
+                "See GET /.well-known/mcp.json for bearer credential options.",
+            ))),
             "/v1/tokens/trial" => {
                 if method != "POST" {
                     return Some(
@@ -806,8 +1046,7 @@ impl<'a> HttpServer<'a> {
                             "POST",
                             "Trial token issuance requires POST.",
                             "Send POST /v1/tokens/trial with an optional JSON body {\"client_name\": \"...\"}.",
-                        )
-                        .unconsumed(),
+                        ),
                     );
                 }
                 if !allow_trial {
@@ -816,18 +1055,27 @@ impl<'a> HttpServer<'a> {
                             403,
                             "Trial token issuance is disabled on this server.",
                             "Request a bearer credential from shop staff, or launch serve-http with --allow-trial-registration.",
-                        ))
-                        .unconsumed(),
+                        )),
                     );
                 }
-                let global_bucket = Digest::of(b"trial-token-issuance");
-                if let Err(retry_after) = self.trial_limiter.allow(&global_bucket) {
+                // Each address has its own limit, so one caller cannot use up
+                // the sign-ups of all others; the shared limit stays behind it
+                // as a ceiling on all sign-ups together.
+                let limited = self
+                    .trial_address_limiter
+                    .allow(&address_key(client))
+                    .map_err(|retry_after| (retry_after, "from this address "))
+                    .and_then(|()| {
+                        self.trial_limiter
+                            .allow(&())
+                            .map_err(|retry_after| (retry_after, ""))
+                    });
+                if let Err((retry_after, whose)) = limited {
                     let mut resp = HttpResponse::from_tuple(refusal(
                         429,
-                        "Trial registration rate limit exceeded.",
+                        &format!("Trial registration rate limit {whose}exceeded."),
                         &format!("Retry after {retry_after} second(s)."),
-                    ))
-                    .unconsumed();
+                    ));
                     resp.retry_after = Some(retry_after);
                     return Some(resp);
                 }
@@ -988,6 +1236,7 @@ impl<'a> HttpServer<'a> {
     fn route(
         &self,
         reader: &mut BufReader<RequestReader>,
+        client: IpAddr,
         method: &str,
         path: &str,
         headers: &[httparse::Header<'_>],
@@ -1002,8 +1251,7 @@ impl<'a> HttpServer<'a> {
                         403,
                         "MCP request Origin is not allowed.",
                         "Omit Origin for non-browser clients or use the server's allowed origin.",
-                    ))
-                    .unconsumed(),
+                    )),
                     None,
                     None,
                 );
@@ -1017,39 +1265,59 @@ impl<'a> HttpServer<'a> {
                         400,
                         "Invalid or unsupported MCP-Protocol-Version header.",
                         "Send one MCP-Protocol-Version: 2025-06-18 header after initialization.",
-                    ))
-                    .unconsumed(),
+                    )),
                     None,
                     None,
                 );
             }
         }
-        if let Some(public_resp) = self.route_public(reader, method, path, headers) {
+        if let Some(public_resp) = self.route_public(reader, client, method, path, headers) {
             return (public_resp, None, None);
         }
-        let Some((token_digest, identity)) = self.authenticate(headers) else {
+        // Idle trial tenants are let go of whoever calls, so memory is
+        // given back even when trial callers stop.
+        let caller = self.authenticate(headers);
+        self.note_trial_call(
+            caller
+                .as_ref()
+                .filter(|caller| caller.trial)
+                .map(|caller| caller.identity.tenant()),
+        );
+        let Some(Caller {
+            digest: token_digest,
+            identity,
+            trial,
+        }) = caller
+        else {
             let hint = if self.config.allow_trial_registration {
                 "Supply a valid bearer token, call POST /v1/tokens/trial for a proprietary trial token, or inspect GET /.well-known/mcp.json."
             } else {
                 "Supply a valid bearer token, or inspect public discovery at GET /.well-known/mcp.json."
             };
             return (
-                HttpResponse::from_tuple(refusal(401, "Authentication required.", hint))
-                    .unconsumed(),
+                HttpResponse::from_tuple(refusal(401, "Authentication required.", hint)),
                 None,
                 None,
             );
         };
         let tenant = Some(identity.tenant().as_str().to_owned());
         let actor = Some(identity.actor().as_str().to_owned());
-        if let Some(limiter) = &self.rate_limiter {
+        // A trial request may be no larger than everything a trial may store.
+        let body_limit = if trial {
+            self.config
+                .max_body_bytes
+                .min(self.config.trial_storage_quota_bytes)
+        } else {
+            self.config.max_body_bytes
+        };
+        let trial_limit = trial.then_some(&self.trial_call_limiter);
+        for limiter in self.rate_limiter.iter().chain(trial_limit) {
             if let Err(retry_after) = limiter.allow(&token_digest) {
                 let mut resp = HttpResponse::from_tuple(refusal(
                     429,
                     "Rate limit exceeded for this credential.",
                     &format!("Retry after {retry_after} second(s)."),
-                ))
-                .unconsumed();
+                ));
                 resp.retry_after = Some(retry_after);
                 return (resp, tenant, actor);
             }
@@ -1061,13 +1329,12 @@ impl<'a> HttpServer<'a> {
                         "POST",
                         "MCP Streamable HTTP requests require POST.",
                         "Send a POST /mcp JSON-RPC 2.0 request with Authorization: Bearer <token>.",
-                    )
-                    .unconsumed(),
+                    ),
                     tenant,
                     actor,
                 );
             }
-            let body = match self.read_body(reader, headers) {
+            let body = match self.read_body_with_limit(reader, headers, body_limit) {
                 Ok(body) => body,
                 Err(resp) => return (resp, tenant, actor),
             };
@@ -1109,8 +1376,7 @@ impl<'a> HttpServer<'a> {
                     "GET",
                     "Listing tools requires GET.",
                     "Send GET /v1/tools.",
-                )
-                .unconsumed(),
+                ),
                 tenant,
                 actor,
             );
@@ -1127,8 +1393,7 @@ impl<'a> HttpServer<'a> {
                         404,
                         "Route not found.",
                         "Use GET /.well-known/mcp.json, POST /v1/preflight, GET /v1/tools, POST /v1/tools/{name}, or POST /mcp.",
-                    ))
-                    .unconsumed(),
+                    )),
                     tenant,
                     actor,
                 );
@@ -1141,8 +1406,7 @@ impl<'a> HttpServer<'a> {
                     "POST",
                     "Tool calls require POST.",
                     "Send a POST request with a JSON object.",
-                )
-                .unconsumed(),
+                ),
                 tenant,
                 actor,
             );
@@ -1153,13 +1417,12 @@ impl<'a> HttpServer<'a> {
                     404,
                     "Unknown tool.",
                     "List the available tools with GET /v1/tools.",
-                ))
-                .unconsumed(),
+                )),
                 tenant,
                 actor,
             );
         }
-        let body = match self.read_body(reader, headers) {
+        let body = match self.read_body_with_limit(reader, headers, body_limit) {
             Ok(body) => body,
             Err(resp) => return (resp, tenant, actor),
         };
@@ -1270,8 +1533,8 @@ struct HttpResponse {
     allow: Option<&'static str>,
     retry_after: Option<u64>,
     mcp_protocol: bool,
-    keep_alive: bool,
-    body_consumed: bool,
+    /// Seconds an idle kept-alive connection stays open; `None` closes it.
+    keep_alive: Option<u64>,
     body: ResponseBody,
 }
 
@@ -1282,8 +1545,7 @@ impl HttpResponse {
             allow: None,
             retry_after: None,
             mcp_protocol: false,
-            keep_alive: false,
-            body_consumed: true,
+            keep_alive: None,
             body: ResponseBody::Json(body),
         }
     }
@@ -1294,8 +1556,7 @@ impl HttpResponse {
             allow: None,
             retry_after: None,
             mcp_protocol: false,
-            keep_alive: false,
-            body_consumed: true,
+            keep_alive: None,
             body: ResponseBody::Text(text),
         }
     }
@@ -1306,19 +1567,13 @@ impl HttpResponse {
             allow: None,
             retry_after: None,
             mcp_protocol: false,
-            keep_alive: false,
-            body_consumed: true,
+            keep_alive: None,
             body: ResponseBody::Empty,
         }
     }
 
     fn with_mcp_protocol(mut self) -> Self {
         self.mcp_protocol = true;
-        self
-    }
-
-    fn unconsumed(mut self) -> Self {
-        self.body_consumed = false;
         self
     }
 
@@ -1333,8 +1588,7 @@ impl HttpResponse {
             allow: Some(allow),
             retry_after: None,
             mcp_protocol: false,
-            keep_alive: false,
-            body_consumed: true,
+            keep_alive: None,
             body: ResponseBody::Json(body),
         }
     }
@@ -1375,13 +1629,54 @@ fn is_transient_accept_error(error: &io::Error) -> bool {
 
 struct RequestReader {
     stream: TcpStream,
+    /// When the whole request must have arrived.
     deadline: Instant,
+    /// While the head is read, when it must have arrived.
+    head_deadline: Option<Instant>,
     expired: bool,
+    /// Whether the current request's body has been read to its end.
+    body_read: bool,
+}
+
+/// How a request says the length of its body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    /// No body: neither header, or `Content-Length: 0`.
+    Empty,
+    Length(u64),
+    Chunked,
+}
+
+/// Reads the body framing from the headers. Refused (`Err`): both
+/// `Content-Length` and `Transfer-Encoding`, either header twice, a length
+/// that is not plain digits, and any transfer coding but `chunked` alone.
+fn framing(headers: &[httparse::Header<'_>]) -> Result<Framing, ()> {
+    match (
+        header(headers, "Content-Length")?,
+        header(headers, "Transfer-Encoding")?,
+    ) {
+        (None, None) => Ok(Framing::Empty),
+        (Some(length), None)
+            if !length.is_empty() && length.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            // All digits, so only a number too large for u64 fails: it is
+            // larger than any limit, and refused as too large if read.
+            match length.parse::<u64>().unwrap_or(u64::MAX) {
+                0 => Ok(Framing::Empty),
+                length => Ok(Framing::Length(length)),
+            }
+        }
+        (None, Some(coding)) if coding.eq_ignore_ascii_case("chunked") => Ok(Framing::Chunked),
+        _ => Err(()),
+    }
 }
 
 impl RequestReader {
     fn remaining(&mut self) -> io::Result<Duration> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let deadline = self
+            .head_deadline
+            .map_or(self.deadline, |head| head.min(self.deadline));
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             self.expired = true;
             Err(io::Error::new(
@@ -1411,54 +1706,148 @@ impl Read for RequestReader {
     }
 }
 
-struct Slot<'a>(&'a AtomicUsize);
+/// The connections open now, in all and by client address. A connection
+/// comes in only while both counts are under their limits.
+struct Admission {
+    total: usize,
+    per_address: usize,
+    open: Mutex<(usize, HashMap<IpAddr, usize>)>,
+}
 
-impl<'a> Slot<'a> {
-    fn acquire(active: &'a AtomicUsize, limit: usize) -> Option<Self> {
-        let mut count = active.load(Ordering::Relaxed);
-        while count < limit {
-            match active.compare_exchange_weak(
-                count,
-                count + 1,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(Self(active)),
-                Err(actual) => count = actual,
-            }
+/// Why a connection was not let in.
+#[derive(Debug, PartialEq, Eq)]
+enum Refused {
+    /// Every connection the server takes is in use.
+    Busy,
+    /// The client's address holds as many connections as it may.
+    Address,
+}
+
+impl Admission {
+    fn new(total: usize, per_address: usize) -> Self {
+        Self {
+            total,
+            per_address,
+            open: Mutex::new((0, HashMap::new())),
         }
-        None
     }
+
+    fn counts(&self) -> MutexGuard<'_, (usize, HashMap<IpAddr, usize>)> {
+        // Nothing that holds the lock can panic, so a poisoned lock still
+        // holds correct counts.
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes a place for a connection counted under `address` (`None`: a
+    /// trusted proxy, counted only in the total).
+    fn admit(&self, address: Option<IpAddr>) -> Result<Slot<'_>, Refused> {
+        let mut counts = self.counts();
+        let (total, by_address) = &mut *counts;
+        if *total >= self.total {
+            return Err(Refused::Busy);
+        }
+        if let Some(address) = address {
+            let held = by_address.entry(address).or_insert(0);
+            if *held >= self.per_address {
+                return Err(Refused::Address);
+            }
+            *held += 1;
+        }
+        *total += 1;
+        Ok(Slot {
+            admission: self,
+            address,
+        })
+    }
+}
+
+/// A connection's place, given back when it closes.
+struct Slot<'a> {
+    admission: &'a Admission,
+    address: Option<IpAddr>,
 }
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        let mut counts = self.admission.counts();
+        let (total, by_address) = &mut *counts;
+        *total = total.saturating_sub(1);
+        if let Some(address) = self.address {
+            if let Some(held) = by_address.get_mut(&address) {
+                *held = held.saturating_sub(1);
+                if *held == 0 {
+                    by_address.remove(&address);
+                }
+            }
+        }
     }
 }
 
+/// The key a client address is limited under: the address itself, or for
+/// IPv6 its /64 network, since one IPv6 client usually holds a whole /64.
+fn address_key(address: IpAddr) -> IpAddr {
+    match canonical(address) {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
+}
+
+/// The address a client is known by: an IPv4 address written as IPv6 is
+/// read as IPv4.
+fn canonical(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
+        IpAddr::V4(_) => address,
+    }
+}
+
+/// Lets a connection in and starts its handler, or answers 503 at once. The
+/// answer is written without waiting: a client that does not read it cannot
+/// hold up the accept loop.
 fn dispatch<'a>(
     mut stream: TcpStream,
-    active: &'a AtomicUsize,
-    limit: usize,
+    admission: &'a Admission,
+    address: Option<IpAddr>,
     launch: impl FnOnce(TcpStream, Slot<'a>) -> io::Result<()>,
 ) {
-    if let Some(slot) = Slot::acquire(active, limit) {
-        if stream
-            .try_clone()
-            .and_then(|worker_stream| launch(worker_stream, slot))
-            .is_ok()
-        {
-            return;
+    let (status, body) = match admission.admit(address) {
+        Ok(slot) => {
+            if stream
+                .try_clone()
+                .and_then(|worker_stream| launch(worker_stream, slot))
+                .is_ok()
+            {
+                return;
+            }
+            refusal(503, "HTTP service is busy.", "Retry the request later.")
         }
+        Err(Refused::Busy) => refusal(503, "HTTP service is busy.", "Retry the request later."),
+        Err(Refused::Address) => refusal(
+            503,
+            "Too many open connections from this address.",
+            &format!(
+                "Close idle connections and retry; one address may hold {} at once.",
+                admission.per_address
+            ),
+        ),
+    };
+    if stream.set_nonblocking(true).is_err() {
+        return;
     }
-    let (status, body) = refusal(503, "HTTP service is busy.", "Retry the request later.");
-    if stream
-        .set_write_timeout(Some(Duration::from_millis(100)))
-        .is_ok()
-    {
-        let _ = write_response(&mut stream, status, None, &body);
-        let _ = stream.shutdown(Shutdown::Write);
+    let mut response = HttpResponse::new(status, body);
+    response.retry_after = Some(1);
+    let _ = write_http_response(&mut stream, &response, None, 0.0);
+    let _ = stream.shutdown(Shutdown::Write);
+    // What the client has already sent is taken in, without waiting, so that
+    // closing does not reset the connection and lose the answer.
+    let mut scratch = [0_u8; 8 * 1024];
+    for _ in 0..8 {
+        if !matches!(stream.read(&mut scratch), Ok(count) if count > 0) {
+            break;
+        }
     }
 }
 
@@ -1627,10 +2016,11 @@ fn write_http_response(
     let req_id_header = request_id
         .map(|id| format!("X-Request-Id: {id}\r\n"))
         .unwrap_or_default();
-    let connection = if response.keep_alive {
-        "Connection: keep-alive\r\nKeep-Alive: timeout=10, max=64\r\n"
-    } else {
-        "Connection: close\r\n"
+    let connection = match response.keep_alive {
+        Some(idle) => {
+            format!("Connection: keep-alive\r\nKeep-Alive: timeout={idle}, max={MAX_KEEPALIVE_REQUESTS}\r\n")
+        }
+        None => "Connection: close\r\n".to_owned(),
     };
     let (content_type, body_bytes): (Option<&str>, Vec<u8>) = match &response.body {
         ResponseBody::Json(value) => (
@@ -1652,21 +2042,6 @@ fn write_http_response(
     wire.extend_from_slice(&body_bytes);
     stream.write_all(&wire)?;
     Ok(())
-}
-
-fn write_response(
-    stream: &mut TcpStream,
-    status: u16,
-    allow: Option<&str>,
-    body: &Value,
-) -> io::Result<()> {
-    let mut resp = HttpResponse::new(status, body.clone());
-    resp.allow = allow.map(|a| match a {
-        "GET" => "GET",
-        "POST" => "POST",
-        _ => "",
-    });
-    write_http_response(stream, &resp, None, 0.0)
 }
 
 fn bad_request() -> (u16, Value) {
@@ -1964,7 +2339,9 @@ mod tests {
         let mut reader = BufReader::new(RequestReader {
             stream,
             deadline: Instant::now() + Duration::from_secs(2),
+            head_deadline: None,
             expired: false,
+            body_read: false,
         });
         assert_eq!(reader.fill_buf().unwrap(), body);
         reader.get_mut().deadline = Instant::now();
@@ -1980,7 +2357,14 @@ mod tests {
                 value: length.as_bytes(),
             },
         ];
-        let (response, _, _) = server.route(&mut reader, "POST", "/v1/tools/part.create", &headers);
+        let client = IpAddr::from([127, 0, 0, 1]);
+        let (response, _, _) = server.route(
+            &mut reader,
+            client,
+            "POST",
+            "/v1/tools/part.create",
+            &headers,
+        );
         assert_eq!(response.status, 200);
         let ResponseBody::Json(json_body) = response.body else {
             panic!("expected JSON response");
@@ -2091,23 +2475,212 @@ mod tests {
         let hub = Hub::open(dir.path());
         let server = server(&hub);
         let address = server.local_addr().unwrap();
-        let active = AtomicUsize::new(0);
+        let admission = Admission::new(1, 1);
+        let peer = IpAddr::from([203, 0, 113, 7]);
+        let client = Some(peer);
         let mut failed = send(address, "GET /v1/tools", "\r\n");
-        dispatch(server.listener.accept().unwrap().0, &active, 1, |_, _| {
-            Err(io::Error::other("spawn failed"))
-        });
+        dispatch(
+            server.listener.accept().unwrap().0,
+            &admission,
+            client,
+            |_, _| Err(io::Error::other("spawn failed")),
+        );
         assert_eq!(status(&mut failed), 503);
         let mut next = send(address, "GET /v1/tools", "\r\n");
         dispatch(
             server.listener.accept().unwrap().0,
-            &active,
-            1,
+            &admission,
+            client,
             |stream, _slot| {
-                server.respond(stream);
+                server.respond(stream, peer);
                 Ok(())
             },
         );
         assert_eq!(status(&mut next), 200);
+        assert_eq!(*admission.counts(), (0, HashMap::new()));
+    }
+
+    /// One address holds at most its share of connections, a trusted proxy
+    /// only the total, and an IPv6 client is counted by its /64.
+    #[test]
+    fn connections_are_limited_in_all_and_by_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let mut server = server(&hub);
+        server.config.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
+        let key = |text: &str| server.connection_key(text.parse().unwrap());
+        assert_eq!(key("127.0.0.1"), None);
+        assert_eq!(key("::ffff:127.0.0.1"), None);
+        assert_eq!(key("::ffff:192.0.2.1"), key("192.0.2.1"));
+        assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+
+        let admission = Admission::new(4, 2);
+        let a = key("192.0.2.1");
+        let b = key("2001:db8:1:2::1");
+        let first = admission.admit(a).unwrap();
+        let _second = admission.admit(a).unwrap();
+        assert_eq!(admission.admit(a).err(), Some(Refused::Address));
+        let _other = admission.admit(b).unwrap();
+        let _proxied = admission.admit(key("127.0.0.1")).unwrap();
+        assert_eq!(admission.admit(b).err(), Some(Refused::Busy));
+        drop(first);
+        assert!(admission.admit(a).is_ok());
+    }
+
+    /// `X-Forwarded-For` names the client only when a trusted proxy sent it,
+    /// and only its last entry, which that proxy wrote, is read.
+    #[test]
+    fn a_forwarded_address_is_believed_only_from_a_trusted_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let mut server = server(&hub);
+        server.config.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
+        let client = |peer: &str, forwarded: &str| {
+            let headers = [httparse::Header {
+                name: "X-Forwarded-For",
+                value: forwarded.as_bytes(),
+            }];
+            server
+                .client_address(peer.parse().unwrap(), &headers)
+                .to_string()
+        };
+        assert_eq!(client("192.0.2.1", "198.51.100.7"), "192.0.2.1");
+        assert_eq!(client("127.0.0.1", "198.51.100.7"), "198.51.100.7");
+        assert_eq!(
+            client("::ffff:127.0.0.1", "203.0.113.5, 198.51.100.7"),
+            "198.51.100.7"
+        );
+        assert_eq!(client("127.0.0.1", "::ffff:198.51.100.7"), "198.51.100.7");
+        assert_eq!(client("127.0.0.1", "not an address"), "127.0.0.1");
+    }
+
+    /// A limiter keyed by caller does not grow without end: once it holds
+    /// many keys, the ones whose buckets have refilled are dropped, and a
+    /// key still limited stays limited.
+    #[test]
+    fn a_rate_limiter_drops_refilled_buckets() {
+        let limiter = RateLimiter::new(1, Duration::from_secs(1));
+        let last = PRUNE_AT - 1;
+        for key in 0..last {
+            assert!(limiter.allow(&key).is_ok());
+        }
+        assert!(limiter.allow(&0).is_err());
+        thread::sleep(Duration::from_millis(1100));
+        assert!(limiter.allow(&last).is_ok());
+        assert_eq!(limiter.keys(), PRUNE_AT);
+        assert!(limiter.allow(&PRUNE_AT).is_ok());
+        assert_eq!(limiter.keys(), 2);
+        assert!(limiter.allow(&last).is_err());
+    }
+
+    /// Many stalled connections from one address fill only that address's
+    /// share: the rest are refused at once, and a request from another
+    /// address is answered while they wait.
+    #[test]
+    fn stalled_connections_from_one_address_do_not_shut_out_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        let stalled_count = 70;
+        let attacker = IpAddr::from([203, 0, 113, 7]);
+        let client = IpAddr::from([198, 51, 100, 9]);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let incoming = server
+                    .listener
+                    .incoming()
+                    .take(stalled_count + 1)
+                    .enumerate()
+                    .map(|(index, connection)| {
+                        let from = if index < stalled_count {
+                            attacker
+                        } else {
+                            client
+                        };
+                        connection.map(|stream| (stream, from))
+                    });
+                server.serve_addressed(incoming, MAX_WORKERS).unwrap()
+            });
+            let started = Instant::now();
+            let mut stalled: Vec<BufReader<TcpStream>> = (0..stalled_count)
+                .map(|_| {
+                    let socket = TcpStream::connect(address).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    BufReader::new(socket)
+                })
+                .collect();
+            assert_eq!(status(&mut send(address, "GET /v1/tools", "\r\n")), 200);
+            assert!(
+                started.elapsed() < HEADER_TIMEOUT,
+                "answered only after the stalled connections timed out"
+            );
+            // The address's share is held; every connection past it was
+            // refused at once.
+            let refused = stalled
+                .iter_mut()
+                .skip(DEFAULT_MAX_CONNECTIONS_PER_ADDRESS)
+                .map(status)
+                .filter(|&code| code == 503)
+                .count();
+            assert_eq!(refused, stalled_count - DEFAULT_MAX_CONNECTIONS_PER_ADDRESS);
+            // Closing them ends the held handlers without waiting out the timeout.
+            drop(stalled);
+        });
+    }
+
+    /// A connection that sends no complete head within the header timeout is
+    /// answered 408 and closed, and its place goes to the next one.
+    #[test]
+    fn a_stalled_head_is_closed_after_the_header_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let mut server = server(&hub);
+        server.config.max_connections_per_address = 2;
+        server.config.header_timeout = Duration::from_millis(300);
+        let address = server.local_addr().unwrap();
+        // Every status is read without panicking, so a failure ends the test
+        // rather than leaving the server waiting for its fourth connection.
+        let answer = |reader: &mut BufReader<TcpStream>| {
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let mut rest = String::new();
+            let _ = reader.read_to_string(&mut rest);
+            line
+        };
+        let (refused, timed_out, later) = thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(server.listener.incoming().take(4), MAX_WORKERS)
+                    .unwrap()
+            });
+            let mut stalled: Vec<BufReader<TcpStream>> = (0..2)
+                .map(|_| {
+                    let mut socket = TcpStream::connect(address).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    // Half a head, trickled no further.
+                    socket.write_all(b"GET /v1/tools HTTP/1.1\r\n").unwrap();
+                    BufReader::new(socket)
+                })
+                .collect();
+            let refused = answer(&mut send(address, "GET /v1/tools", "\r\n"));
+            let timed_out: Vec<String> = stalled.iter_mut().map(answer).collect();
+            drop(stalled);
+            // The handler gives its place back just after it closes.
+            thread::sleep(Duration::from_millis(100));
+            let later = answer(&mut send(address, "GET /v1/tools", "\r\n"));
+            (refused, timed_out, later)
+        });
+        assert!(refused.starts_with("HTTP/1.1 503 "), "{refused}");
+        for line in timed_out {
+            assert!(line.starts_with("HTTP/1.1 408 "), "{line}");
+        }
+        assert!(later.starts_with("HTTP/1.1 200 "), "{later}");
     }
 
     fn send_raw(address: SocketAddr, raw: &str) -> String {
@@ -2372,6 +2945,140 @@ mod tests {
                 .collect()
         });
         assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    /// Behind a proxy that keeps its connection to the server open, a body
+    /// the server ignores must never be read as the next request: a request
+    /// hidden in it would be answered as if the proxy had sent it.
+    #[test]
+    fn a_request_hidden_in_an_ignored_body_is_never_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        let hidden = format!(
+            "GET /v1/tools HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer token\r\n\r\n"
+        );
+        let chunked = format!("{:x}\r\n{hidden}\r\n0\r\n\r\n", hidden.len());
+        let attempts = [
+            format!("Content-Length: {}\r\n\r\n{hidden}", hidden.len()),
+            format!("Transfer-Encoding: chunked\r\n\r\n{chunked}"),
+        ];
+        let answers: Vec<String> = thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(server.listener.incoming().take(attempts.len()), MAX_WORKERS)
+                    .unwrap()
+            });
+            attempts
+                .iter()
+                .map(|rest| {
+                    send_raw(
+                        address,
+                        &format!(
+                            "GET /healthz HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\n{rest}"
+                        ),
+                    )
+                })
+                .collect()
+        });
+        for answer in answers {
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            assert!(answer.contains("Connection: close\r\n"), "{answer}");
+            assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{answer}");
+            assert!(!answer.contains("\"tools\""), "{answer}");
+        }
+    }
+
+    /// A request whose body length can be read two ways, or not at all, is
+    /// refused and its connection closed, on every route.
+    #[test]
+    fn ambiguous_body_framing_is_refused_and_the_connection_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        let framings = [
+            "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "Transfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
+            "Transfer-Encoding: gzip, chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "Transfer-Encoding: identity\r\n\r\n{}",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            "Content-Length: 2, 2\r\n\r\n{}",
+            "Content-Length: +2\r\n\r\n{}",
+            "Content-Length: \r\n\r\n{}",
+        ];
+        let routes = ["GET /healthz", "POST /v1/tools/capabilities.get"];
+        let answers: Vec<(String, String)> = thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(
+                        server
+                            .listener
+                            .incoming()
+                            .take(framings.len() * routes.len() + 1),
+                        MAX_WORKERS,
+                    )
+                    .unwrap()
+            });
+            let mut answers = Vec::new();
+            for route in routes {
+                for framing in framings {
+                    let raw = format!(
+                        "{route} HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\nAuthorization: Bearer token\r\n{framing}GET /healthz HTTP/1.1\r\nHost: {address}\r\n\r\n"
+                    );
+                    answers.push((format!("{route} {framing:?}"), send_raw(address, &raw)));
+                }
+            }
+            // An HTTP/1.0 request cannot be chunked.
+            answers.push((
+                "HTTP/1.0 chunked".to_owned(),
+                send_raw(
+                    address,
+                    "POST /v1/tools/capabilities.get HTTP/1.0\r\nAuthorization: Bearer token\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                ),
+            ));
+            answers
+        });
+        for (sent, answer) in answers {
+            assert!(
+                answer.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{sent}: {answer}"
+            );
+            assert!(answer.contains("Connection: close\r\n"), "{sent}: {answer}");
+            assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{sent}: {answer}");
+        }
+    }
+
+    /// A body read to its end still lets the connection serve the next request.
+    #[test]
+    fn a_body_read_to_its_end_keeps_the_connection_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        let answer = thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(server.listener.incoming().take(1), MAX_WORKERS)
+                    .unwrap()
+            });
+            send_raw(
+                address,
+                &format!(
+                    "POST /v1/tools/capabilities.get HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\nAuthorization: Bearer token\r\nContent-Length: 2\r\n\r\n{{}}\
+                     POST /v1/tools/capabilities.get HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\nAuthorization: Bearer token\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n\
+                     GET /healthz HTTP/1.1\r\nHost: {address}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+            )
+        });
+        assert_eq!(answer.matches("HTTP/1.1 200 OK\r\n").count(), 3, "{answer}");
+        assert_eq!(
+            answer.matches("Connection: keep-alive\r\n").count(),
+            2,
+            "{answer}"
+        );
     }
 
     #[test]
