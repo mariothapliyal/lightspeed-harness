@@ -512,7 +512,11 @@ fn compute_cutting_summary(
                     feed_mm_min: down.feed_mm_min,
                     lip_angle_deg: lip_angle_deg(tool),
                 }
-                .power_kw(mat.kc1_1_n_mm2, mat.kienzle_mc)
+                .power_kw(
+                    mat.kc1_1_n_mm2,
+                    mat.kienzle_mc,
+                    mat.edge_force_n_per_mm.unwrap_or(0.0),
+                )
                 .map_err(map_cut)?;
             if summary.cutting_power_kw.is_none_or(|most| power_kw > most) {
                 summary.cutting_power_kw = Some(power_kw);

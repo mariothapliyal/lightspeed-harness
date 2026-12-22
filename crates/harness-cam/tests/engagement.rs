@@ -174,7 +174,8 @@ fn metal_already_cut_away_does_not_count() {
     assert_eq!(again.cutting_power_kw, None);
 }
 
-/// A drill's power is checked too, by the published formula.
+/// A drill's power is checked too, by the published formula, with the
+/// material's edge force on top.
 #[test]
 fn a_drill_is_checked_against_the_spindle() {
     let mut manifest = open_job(Strategy3Axis::Drill {
@@ -189,8 +190,17 @@ fn a_drill_is_checked_against_the_spindle() {
     let found = summary(&manifest);
     // 3 flutes at 300 mm/min and 10 000 rpm: 0.01 mm a flute, so kc is
     // 750 * 0.01^-0.23 = 2163.0, over 78.540 mm2 * 300 = 23.562 cm3/min.
+    // The material's 5 N/mm on three lips of 5 mm, at a mean arm of 2.5 mm,
+    // is 0.1875 N·m more at 10 000 rpm.
     let power = found.cutting_power_kw.unwrap();
-    assert!((power - 23.562 * 2163.0 / 60_000.0).abs() < 1e-4, "{power}");
+    let edge = 0.1875 * 2.0 * std::f64::consts::PI * 10_000.0 / 60_000.0;
+    assert!(
+        (power - 23.562 * 2163.0 / 60_000.0 - edge).abs() < 1e-4,
+        "{power}"
+    );
+    // The torque with it is over a limit the chip alone would pass.
+    let torque = found.spindle_torque_nm.unwrap();
+    assert!((torque - 0.9986).abs() < 1e-4, "{torque}");
     match found.power_cut {
         Some(WorstCut::Down { share, .. }) => assert_eq!(share, 1.0),
         other => panic!("{other:?}"),

@@ -608,7 +608,7 @@ fn a_tool_fed_straight_down_matches_the_drilling_formula() {
     };
     let kc = 1_800.0 * (0.1 * 59.0_f64.to_radians().sin()).powf(-0.25);
     let vc = std::f64::consts::PI * 10.0 * 3_000.0 / 1_000.0;
-    let power = drill.power_kw(1_800.0, 0.25).unwrap();
+    let power = drill.power_kw(1_800.0, 0.25, 0.0).unwrap();
     close(power, 0.2 * vc * 10.0 * kc / 240_000.0);
     // Mc = Pc * 30 000 / (pi * n).
     close(
@@ -620,8 +620,45 @@ fn a_tool_fed_straight_down_matches_the_drilling_formula() {
             lip_angle_deg: bad,
             ..drill
         };
-        assert!(bad.power_kw(1_800.0, 0.25).is_err());
+        assert!(bad.power_kw(1_800.0, 0.25, 0.0).is_err());
     }
+}
+
+/// The edge force of each lip acts at a mean arm of a quarter of the
+/// diameter, over the lip's own length. Torques worked by hand.
+#[test]
+fn the_edge_force_counts_in_drilling_and_plunging() {
+    for (diameter, flutes, rpm, feed, lip, chip_nm, edge_nm) in [
+        // A 3-flute end mill plunged: 3 lips * 5 N/mm * 5 mm * 2.5 mm.
+        (10.0, 3, 10_000.0, 300.0, 90.0, 0.811_1, 0.187_5),
+        // 118 degree drills: 2 * 5 * R * R / 2 / sin 59.
+        (5.0, 2, 10_000.0, 400.0, 59.0, 0.238_8, 0.036_46),
+        (3.0, 2, 8_000.0, 160.0, 59.0, 0.050_4, 0.013_12),
+    ] {
+        let cut = AxialCut {
+            tool_diameter_mm: diameter,
+            flutes,
+            spindle_rpm: rpm,
+            feed_mm_min: feed,
+            lip_angle_deg: lip,
+        };
+        let torque =
+            |edge| torque_at_power_n_m(cut.power_kw(750.0, 0.23, edge).unwrap(), rpm).unwrap();
+        assert!((torque(0.0) - chip_nm).abs() < 1e-4, "{}", torque(0.0));
+        let more = torque(5.0) - torque(0.0);
+        assert!((more - edge_nm).abs() < 1e-5, "{diameter}: {more}");
+    }
+    let cut = AxialCut {
+        tool_diameter_mm: 10.0,
+        flutes: 3,
+        spindle_rpm: 10_000.0,
+        feed_mm_min: 300.0,
+        lip_angle_deg: 90.0,
+    };
+    assert_eq!(
+        cut.power_kw(750.0, 0.23, -1.0),
+        Err(CuttingError::Negative("edge force"))
+    );
 }
 
 #[test]

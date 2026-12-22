@@ -409,24 +409,38 @@ pub struct AxialCut {
 }
 
 impl AxialCut {
-    /// Power at the cutting edge over the whole area under the tool, with the
-    /// specific cutting force at the chip thickness of one lip:
-    /// `h = feed / (flutes * rpm) * sin(lip angle)`. It equals the usual
-    /// drilling formula `Pc = fn * vc * D * kc / 240 000`.
-    pub fn power_kw(&self, kc1_1_n_mm2: f64, exponent_mc: f64) -> Result<f64, CuttingError> {
+    /// Power at the cutting edge over the whole area under the tool: the chip,
+    /// with the specific cutting force at the chip thickness of one lip, and
+    /// the edge force of every lip along its length.
+    ///
+    /// The chip is `h = feed / (flutes * rpm) * sin(lip angle)` thick, which
+    /// gives the usual drilling formula `Pc = fn * vc * D * kc / 240 000`. A lip
+    /// runs from the axis to the rim, `D / 2 / sin(lip angle)` long, so
+    /// `edge_force_n_per_mm` on it has a mean arm of `D / 4`. Pass 0 when the
+    /// material declares none.
+    pub fn power_kw(
+        &self,
+        kc1_1_n_mm2: f64,
+        exponent_mc: f64,
+        edge_force_n_per_mm: f64,
+    ) -> Result<f64, CuttingError> {
         let diameter = positive("tool diameter", self.tool_diameter_mm)?;
+        let edge = non_negative("edge force", edge_force_n_per_mm)?;
         let lip = positive("lip angle", self.lip_angle_deg)?;
         if lip > 90.0 {
             return Err(CuttingError::LipAngle);
         }
-        let chip =
-            chip_load_mm(self.feed_mm_min, self.flutes, self.spindle_rpm)? * lip.to_radians().sin();
+        let sin_lip = lip.to_radians().sin();
+        let chip = chip_load_mm(self.feed_mm_min, self.flutes, self.spindle_rpm)? * sin_lip;
         let kc = SpecificCuttingForce::kienzle(kc1_1_n_mm2, exponent_mc, chip)?;
         let rate = finite(
             "material removal rate",
             PI * diameter * diameter / 4.0 * self.feed_mm_min / 1000.0,
         )?;
-        cutting_power_kw(rate, kc)
+        let edge_torque_n_mm =
+            f64::from(self.flutes) * edge * diameter * diameter / (8.0 * sin_lip);
+        let edge_kw = edge_torque_n_mm * TAU * self.spindle_rpm / 60.0 / 1e6;
+        finite("cutting power", cutting_power_kw(rate, kc)? + edge_kw)
     }
 }
 
