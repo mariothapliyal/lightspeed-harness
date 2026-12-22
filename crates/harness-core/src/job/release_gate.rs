@@ -411,6 +411,20 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
     })
 }
 
+/// The acceptances of findings this result has. A rerun of one manifest
+/// under another engine may find or word things differently; what was
+/// accepted of the earlier run says nothing about this one, and must not
+/// keep it from being released.
+pub(crate) fn accepted_here<'a>(
+    state: &'a crate::state::TenantState,
+    content: &'a PipelineResult,
+) -> impl Iterator<Item = &'a super::Acceptance> {
+    state
+        .jobs
+        .acceptances_of(&content.manifest)
+        .filter(|found| content.findings.iter().any(|row| row.id == found.finding))
+}
+
 fn run_gate(
     read: &ReadEnv,
     cam: &dyn CamEngine,
@@ -500,33 +514,43 @@ fn engine_check(cam: &dyn CamEngine, facts: &Facts) -> Check {
     const TITLE: &str = "Engine unchanged";
     let current = cam.revision();
     let made = facts.content.engine;
-    if made == current {
-        Check::passed(
-            CHECK,
-            TITLE,
-            format!("Made by engine revision {current}, the one in force."),
-        )
-    } else if facts
+    // The latest recheck under the engine in force decides, whichever
+    // engine made the result: one that did not agree says the result does
+    // not reproduce, and an earlier one that agreed does not undo it.
+    let recheck = facts
         .record
         .rechecks
         .iter()
-        .any(|recheck| recheck.engine == current && recheck.agreed)
-    {
-        Check::passed(
+        .rev()
+        .find(|recheck| recheck.engine == current);
+    match (made == current, recheck) {
+        (true, Some(recheck)) if !recheck.agreed => Check::failed(
+            CHECK,
+            TITLE,
+            format!(
+                "The latest recheck under engine revision {current}, the one in force, did not agree: {} differed. The result does not reproduce here. Recheck it again; if it still differs, ask a person to look at the engine before anything is released.",
+                recheck.differed.join(", ")
+            ),
+        ),
+        (true, _) => Check::passed(
+            CHECK,
+            TITLE,
+            format!("Made by engine revision {current}, the one in force."),
+        ),
+        (false, Some(recheck)) if recheck.agreed => Check::passed(
             CHECK,
             TITLE,
             format!(
                 "Made by engine revision {made}; a recheck under revision {current}, the one in force, agreed."
             ),
-        )
-    } else {
-        Check::failed(
+        ),
+        (false, _) => Check::failed(
             CHECK,
             TITLE,
             format!(
                 "This result was made by an older engine (revision {made}; revision {current} is in force). Run the job again, or recheck it under the engine in force."
             ),
-        )
+        ),
     }
 }
 
@@ -819,9 +843,7 @@ fn build_evidence(
             }
         }
     }
-    let acceptances = state
-        .jobs
-        .acceptances_of(&content.manifest)
+    let acceptances = accepted_here(state, content)
         .map(|found| FindingAcceptance {
             tenant: tenant.clone(),
             manifest_digest: found.manifest.clone(),
@@ -1205,10 +1227,7 @@ pub fn answer(
     );
     let releases = releases_value(read, id);
     let (state, state_text) = headline(read, id, evaluation);
-    let acceptances: Vec<Value> = read
-        .state
-        .jobs
-        .acceptances_of(&content.manifest)
+    let acceptances: Vec<Value> = accepted_here(read.state, content)
         .map(|found| {
             json!({"finding": found.finding, "by": found.by, "at_ms": found.at_ms,
                    "reason": found.reason, "result": found.result})

@@ -389,8 +389,20 @@ fn stand_in_gate(input: &GateInput<'_>, wrong_release_digest: bool) -> Result<Ga
             detail: "not passed".into(),
         });
     }
-    // As the real gate: an acceptance of another manifest fails condition 4.
+    // As the real gate: an acceptance of another manifest, or of a finding
+    // the result does not have, fails condition 4.
     for acceptance in &e.acceptances {
+        let known = stage5["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["id"] == json!(acceptance.finding_id));
+        if !known {
+            failures.push(GateFailure::InvalidFindingAcceptance {
+                finding_id: acceptance.finding_id.clone(),
+                detail: "finding acceptance references an unknown finding_id".into(),
+            });
+        }
         if acceptance.manifest_digest != m {
             failures.push(GateFailure::StaleOrMismatchedHash {
                 condition: 4,
@@ -3757,6 +3769,20 @@ impl Case {
         gate(&self.hub, &self.id)
     }
 
+    /// Rechecks the result with an engine whose digests hold `salt`, then
+    /// puts the engine back as it was.
+    fn recheck(&self, salt: &str) {
+        self.engine.0.lock().unwrap().salt = salt.into();
+        let done = ok(job(
+            &self.hub,
+            JobCommand::Recheck {
+                result: self.id.clone(),
+            },
+        ));
+        self.engine.0.lock().unwrap().salt = String::new();
+        assert_eq!(done.metadata["agreed"], json!(salt.is_empty()));
+    }
+
     fn export_refused(&self, needle: &str) -> ToolResult {
         export_refused(&self.hub, &self.id, needle)
     }
@@ -4008,6 +4034,70 @@ fn a_result_of_an_older_engine_passes_only_after_a_recheck_under_the_new_one_agr
     // The same result exports once a recheck under the engine in force agreed.
     let released = ok(export(&case.hub, &case.id));
     assert_eq!(released.metadata["released"], true);
+    // A later recheck under it that does not agree undoes the earlier one.
+    case.recheck("another build");
+    assert_eq!(
+        the_failed_check(&case.gate()).1,
+        "This result was made by an older engine (revision 1; revision 2 is in force). Run the job again, or recheck it under the engine in force."
+    );
+}
+
+#[test]
+fn a_recheck_that_disagrees_under_the_engine_in_force_closes_the_gate_until_one_agrees() {
+    let case = Case::sample();
+    case.recheck("another build of revision 1");
+    case.export_refused("Engine unchanged: The latest recheck under engine revision 1, the one in force, did not agree: plan digest, verification digest, program digest");
+    case.recheck("");
+    assert_eq!(case.gate().metadata["passed"], true);
+    ok(export(&case.hub, &case.id));
+}
+
+#[test]
+fn an_acceptance_of_a_finding_a_rerun_words_differently_does_not_hold_the_rerun_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, revision) = gate_ready(dir.path());
+    shop_records(&hub, stock_spec());
+    let file = wrap(
+        set_with(&manifest(&revision), "/outcome", json!("findings")),
+        one_tool(),
+    );
+    ok(import(&hub, &file));
+    let first = result_id(&ok(run(&hub)));
+    qualify_all(&hub, &first);
+    let old = hub_finding(&hub, &first);
+    ok(accept(
+        &hub,
+        &staff("acme"),
+        &first,
+        &old,
+        "seen and agreed",
+    ));
+    ok(approve(&hub, &staff("acme"), &first));
+    assert_eq!(gate(&hub, &first).metadata["passed"], true);
+
+    // An engine update that gives the same finding of the same manifest
+    // another id, as a changed word does.
+    {
+        let mut script = engine.0.lock().unwrap();
+        script.revision = 2;
+        script.salt = "build-2".into();
+    }
+    let second = result_id(&ok(run(&hub)));
+    let content = |id: &Digest| {
+        hub.state(&tenant("acme")).unwrap().jobs.results[id]
+            .content
+            .clone()
+    };
+    assert_eq!(content(&first).manifest, content(&second).manifest);
+    let new = hub_finding(&hub, &second);
+    assert_ne!(old, new);
+    ok(accept(&hub, &staff("acme"), &second, &new, "seen again"));
+    ok(approve(&hub, &staff("acme"), &second));
+    let read = gate(&hub, &second);
+    assert_eq!(read.metadata["acceptances"].as_array().unwrap().len(), 1);
+    let given = engine.0.lock().unwrap().gates.last().unwrap().clone();
+    let given: Vec<&Digest> = given.acceptances.iter().map(|a| &a.finding_id).collect();
+    assert_eq!(given, [&new], "only what this result has reaches the gate");
 }
 
 #[test]

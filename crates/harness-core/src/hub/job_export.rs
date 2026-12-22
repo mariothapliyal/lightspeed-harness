@@ -198,9 +198,7 @@ impl Hub {
             .iter()
             .map(|(by, at)| ("approved", by, *at))
             .chain(
-                state
-                    .jobs
-                    .acceptances_of(&content.manifest)
+                release_gate::accepted_here(state, content)
                     .map(|found| ("accepted a finding", &found.by, found.at_ms)),
             )
             .filter(|(_, _, at)| *at > at_ms)
