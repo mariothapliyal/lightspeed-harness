@@ -134,10 +134,10 @@ class Cli(HubCase):
 
     def test_a_raising_trial_source_still_closes_the_attempt_and_run(self):
         code, out = self.run_plan(
-            {}, run={"id": "broken"}, trial_command=[sys.executable, "-c", "raise SystemExit(2)"],
+            {}, run={"id": "broken"}, trial_command=[sys.executable, "-c", "print('no JSON here')"],
         )
         self.assertEqual(code, 1)
-        self.assertIn("trial command exited 2", out["error"])
+        self.assertIn("did not print JSON", out["error"])
         self.assertEqual(out["run"]["outcome"], "incomplete")
         attempt, = self.hub.show_run("broken")["attempts"]["trial"]
         self.assertEqual(attempt["finish"]["outcome"], "failed")
@@ -171,12 +171,56 @@ class Cli(HubCase):
         self.assertEqual(out["conclusion"]["candidates"][0]["verdict"], "not_supported")
         self.assertEqual(self.hub.practices(), {})
 
-    def test_a_trial_command_that_fails_records_nothing_and_exits_1(self):
-        code, out = self.run_plan({"offset": [100], "adaptive": [80]})
-        self.assertEqual(code, 1)
-        self.assertIn("the trial command exited 1", out["error"])
-        self.assertEqual(len(self.hub.experiment("e1")["trials"]), 2)
-        self.assertIsNone(self.hub.experiment("e1")["conclusion"])
+    def test_a_tool_that_breaks_every_other_try_is_not_supported_however_often_the_plan_is_run(self):
+        tries = self.folder / "tries"
+        body = """
+import json, os, pathlib, sys
+request, tries = json.load(sys.stdin), pathlib.Path(sys.argv[1])
+if request["arm"] == "adaptive":
+    count = int(tries.read_text()) + 1 if tries.exists() else 1
+    tries.write_text(str(count))
+    if count % 2:
+        sys.exit("tool broke")
+pathlib.Path(os.environ["LSH_TRIAL_DIR"], "log").write_text(f"{request['arm']} {request['attempt']}")
+print(json.dumps({"truth": "simulated", "evidence": [{"path": "log", "media_type": "text/plain"}],
+                  "measurements": {"cycle_time_s": 100 if request["arm"] == "offset" else 80, "roughness_ra_um": 0.8}}))
+"""
+        command = [sys.executable, "-c", body, str(tries)]
+        for _ in range(4):
+            code, out = self.run_plan({}, trial_command=command)
+            if out.get("conclusion"):
+                break
+        self.assertEqual(code, 1, out)
+        candidate, = out["conclusion"]["candidates"]
+        self.assertEqual((candidate["verdict"], candidate["failed"]), ("not_supported", 1))
+        self.assertIsNone(out["promoted"])
+        failed = [t["outcome"]["reason"] for t in self.hub.experiment("e1")["trials"] if t["outcome"]["status"] == "failed"]
+        self.assertEqual(failed, ["the trial command exited 1: tool broke"])
+
+    def test_each_way_a_started_command_can_break_is_a_failed_trial(self):
+        self.trial_timeout = "2"
+        python = sys.executable
+        for name, command, reason in (
+            ("code", [python, "-c", "raise SystemExit(3)"], "the trial command exited 3"),
+            ("signal", [python, "-c", "import os; os.kill(os.getpid(), 9)"], "was ended by signal 9"),
+            ("slow", [python, "-c", "import time; time.sleep(30)"], "ran past 2 s"),
+            ("long", [python, "-c", "print('{\"truth\": \"simulated\", \"failed\": \"' + 'é' * 4000 + '\"}')"], "ééé"),
+        ):
+            with self.subTest(name=name):
+                code, out = self.run_plan({}, experiment=name, trial_command=command, max_attempts_per_arm=1)
+                self.assertEqual(code, 1, out)
+                self.assertNotIn("error", out)
+                trials = self.hub.experiment(name)["trials"]
+                self.assertEqual([t["outcome"]["status"] for t in trials], ["failed", "failed"])
+                self.assertIn(reason, trials[0]["outcome"]["reason"])
+
+    def test_a_command_that_never_started_records_nothing(self):
+        for name, command in (("missing", ["/no/such/program"]), ("shell", ["sh", "-c", "/no/such/program"])):
+            with self.subTest(name=name):
+                code, out = self.run_plan({}, experiment=name, trial_command=command)
+                self.assertEqual(code, 1)
+                self.assertIn("could not be started", out["error"])
+                self.assertEqual(self.hub.experiment(name)["trials"], [])
 
     def test_evidence_outside_the_trials_folder_is_not_stored(self):
         outside = self.evidence("not from this trial\n")
@@ -374,7 +418,7 @@ class Cli(HubCase):
         os.environ["LSH_SECRET_TOKEN"] = "super-secret"
         try:
             code, out = self.run_plan(
-                {}, run={"id": "scrubbed"}, trial_command=[sys.executable, "-c", env_check]
+                {}, run={"id": "scrubbed"}, trial_command=[sys.executable, "-c", env_check], max_attempts_per_arm=1
             )
         finally:
             for k, v in old_env.items():
@@ -383,8 +427,7 @@ class Cli(HubCase):
                 else:
                     os.environ[k] = v
         self.assertEqual(code, 1, out)
-        self.assertIn("trial command exited 3", out["error"])
-        attempt, = self.hub.show_run("scrubbed")["attempts"]["trial"]
+        attempt = self.hub.show_run("scrubbed")["attempts"]["trial"][0]
         self.assertIn("trial command exited 3", attempt["finish"]["reason"])
 
     @unittest.skipUnless(os.name == "posix", "process groups are a POSIX idea")

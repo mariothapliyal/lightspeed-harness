@@ -90,7 +90,7 @@ Every command goes through the hub and returns the standard result shape. A comm
 | `promote_practice` | `lsh research promote <id> --arm <arm> --practice <id> --statement <text>` | Not concluded, arm not supported, result already in force |
 | `retire_practice` | `lsh research retire <practice> --reason <text>` | Unknown or already retired |
 
-A failed trial is recorded with `--failed <reason>` and needs no measurements.
+A failed trial is recorded with `--failed <reason>` and needs no measurements. The plan-file runner records every try its trial command started: one that exits with another code than 0, is ended by a signal or runs past its time is a failed trial, so running the plan again cannot hide it.
 
 An experiment specification:
 

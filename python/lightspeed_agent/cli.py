@@ -9,8 +9,10 @@ request as JSON on standard input and prints the trial as JSON:
      "evidence": [{"path": "sim.log", "media_type": "text/plain"}]}
 
 or `{"truth": "measured", "failed": "tool broke"}`. Evidence paths are relative
-to the trial's folder. The runner prints one JSON report and exits 0 only if the hub
-concluded the experiment and any promotion asked for was made.
+to the trial's folder. A command that exits with another code than 0, is ended by a
+signal or runs past its time has made a try that failed, and is recorded as one. The
+runner prints one JSON report and exits 0 only if the hub concluded the experiment and
+any promotion asked for was made.
 """
 
 from __future__ import annotations
@@ -33,6 +35,8 @@ from .run_ledger import LedgerRunner
 PLAN_KEYS = {
     "experiment", "spec", "trial_command", "trial_env", "max_attempts_per_arm", "promote", "run", "tiers",
 }
+# What a shell exits with when it cannot run a program (126) or find it (127).
+_NOT_STARTED = (126, 127)
 TRIAL_KEYS = {"truth", "measurements", "evidence", "failed", "note"}
 _SAFE_TRIAL_ENV_KEYS = frozenset((
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPDIR", "TEMP", "TMP",
@@ -77,6 +81,11 @@ def command_source(
     allowed = dict(allowed or {})
 
     def run(request: TrialRequest) -> TrialOutput:
+        def broken(why: str) -> TrialOutput:
+            # The try was made, so it is a failed trial. Left out, a plan run again until it
+            # finished would show an arm that breaks every other time as one that never fails.
+            return TrialOutput(truth=request.truth, failed=_clipped(why))
+
         folder = Path(tempfile.mkdtemp(prefix=f"{request.arm}-{request.attempt}-", dir=work))
         try:
             done = run_program(
@@ -87,13 +96,18 @@ def command_source(
             )
         except OSError as error:
             raise RunnerError(f"the trial command could not be started: {error}") from error
-        except subprocess.TimeoutExpired as error:
-            raise RunnerError(
+        except subprocess.TimeoutExpired:
+            return broken(
                 f"the trial command ran past {timeout_s:g} s and was stopped, with everything it had started"
-            ) from error
+            )
         if done.returncode != 0:
             detail = redact(done.stderr.decode("utf-8", "replace").strip(), allowed.values())[-500:]
-            raise RunnerError(f"the trial command exited {done.returncode}: {detail}")
+            said = f": {detail}" if detail else ""
+            if done.returncode in _NOT_STARTED:
+                raise RunnerError(f"the trial command could not be started (exit {done.returncode}){said}")
+            if done.returncode < 0:
+                return broken(f"the trial command was ended by signal {-done.returncode}{said}")
+            return broken(f"the trial command exited {done.returncode}{said}")
         try:
             told = json.loads(done.stdout)
         except ValueError as error:
@@ -124,11 +138,18 @@ def command_source(
             truth=told["truth"],
             measurements=told.get("measurements") or {},
             evidence=evidence,
-            failed=_without(allowed, told.get("failed")),
+            failed=_clipped(_without(allowed, told.get("failed"))),
             note=_without(allowed, told.get("note")),
         )
 
     return run
+
+
+def _clipped(reason: str | None, limit: int = 2000) -> str | None:
+    """A failure reason within the hub's size limit, so that a long one does not lose the trial."""
+    if reason is None or len(reason.encode()) <= limit:
+        return reason
+    return reason.encode()[: limit - 3].decode("utf-8", "ignore") + "…"
 
 
 def _without(allowed: Mapping[str, str], text: str | None) -> str | None:
