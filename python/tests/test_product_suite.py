@@ -495,10 +495,12 @@ class TestGap(SuiteCase):
                     # The child replaced the first revision, which the assumption is on.
                     tools.assume("What material is the spacer?", "Aluminium.", first).require()
                     return Claim(child)
-                # A sibling: the assumption is on the child, not on anything the sibling replaced.
+                # The assumption is on the child, not on the first revision or anything it replaced.
                 tools.assume("What material is the spacer?", "Aluminium.", child).require()
-                sibling = tools.revise([_line("A1", parts["A1"], [0.0, 0.0, 2.0])], parent=first).require()
-                return Claim(sibling.metadata["product_revision"])
+                # Two revisions side by side cannot be made: the hub takes only the latest as a parent.
+                late = tools.revise([_line("A1", parts["A1"], [0.0, 0.0, 2.0])], parent=first)
+                assert not late.ok and "was revised after" in late.summary, late
+                return Claim(first)
 
         runner = SuiteRunner(self.person, "agent-1", versions=VERSIONS, seed=1,
                              tasks=[task for task in TASKS if task.id == "sp-spacer-gap"])
