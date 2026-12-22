@@ -10,7 +10,9 @@ use std::sync::atomic::Ordering;
 use harness_core::assembly::AssemblyCommand;
 use harness_core::build::{BuildCommand, Source, Status};
 use harness_core::gate::{Basis, GateCommand, GateEvent, GateTarget, Level};
-use harness_core::product::{Item, ProductCommand, ProductEvent};
+use harness_core::ids::{LotId, SerialId};
+use harness_core::lots::UnitCommand;
+use harness_core::product::{Decimal, Item, ProductCommand, ProductEvent};
 use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{BuildId, CatalogueId, Command, Digest, Hub, ProductId, StudyId, ToolResult};
@@ -521,6 +523,95 @@ fn a_measurement_does_not_count_once_its_unit_was_changed() {
     // Measuring the unit as it is now counts.
     inspect(hub, &flat, &first, &unit, true);
     assert_eq!(matrix_state(hub, &first, &flat), "verified_by_measurement");
+}
+
+#[test]
+fn a_measurement_does_not_count_once_a_part_was_taken_out_of_its_unit() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let (first, flat) = at_prototype(hub, &f);
+    let plate = Item::PartRevision(f.plate.clone());
+    let build = id("unit-1");
+    let run = |command| ok(product(hub, "mario", ProductCommand::Build(command)));
+    let units = |command| run(BuildCommand::Units(command));
+    let lot = |text: &str| LotId::parse(text).unwrap();
+    let unit = SerialId::parse("sn-1").unwrap();
+    let one: Decimal = serde_json::from_value(json!(1)).unwrap();
+    let receive = |item: &Item, from: &str, reason: Option<&str>| {
+        units(UnitCommand::Receive {
+            build: build.clone(),
+            line: line(item.clone()),
+            quantity: if item == &plate {
+                one
+            } else {
+                serde_json::from_value(json!(4)).unwrap()
+            },
+            lot: lot(from),
+            source: Source::Stock {
+                note: "Shelf 2.".into(),
+            },
+            reason: reason.map(str::to_owned),
+        })
+    };
+    let correct = |install, taken_out, with: &str| {
+        units(UnitCommand::CorrectInstall {
+            build: build.clone(),
+            line: line(plate.clone()),
+            install,
+            reason: "Scratched.".into(),
+            taken_out,
+            unit: None,
+            lot: Some(lot(with)),
+            quantity: None,
+        })
+    };
+    run(BuildCommand::Start {
+        build: build.clone(),
+        revision: first.clone(),
+        quantity: 1,
+    });
+    units(UnitCommand::AssignSerials {
+        build: build.clone(),
+        serials: vec![unit.clone()],
+    });
+    receive(&plate, "p1", None);
+    receive(&screw(), "s1", None);
+    units(UnitCommand::Install {
+        build: build.clone(),
+        line: line(plate.clone()),
+        unit,
+        lot: lot("p1"),
+        quantity: one,
+    });
+    run(BuildCommand::Finish {
+        build: build.clone(),
+    });
+    inspect(hub, &flat, &first, &build, true);
+    assert_eq!(matrix_state(hub, &first, &flat), "verified_by_measurement");
+    w.clock.fetch_add(1, Ordering::Relaxed);
+
+    // A lot written down wrong changes the record, not the unit.
+    receive(&plate, "p2", Some("A spare."));
+    correct(0, false, "p2");
+    assert_eq!(matrix_state(hub, &first, &flat), "verified_by_measurement");
+    // Another plate in the unit does.
+    receive(&plate, "p3", Some("A replacement."));
+    correct(1, true, "p3");
+    let stale = format!("requirement:{flat}:stale");
+    let pilot = check(hub, &first, Level::Pilot);
+    assert_eq!(keys(&pilot, "missing"), set(&[&stale]));
+    let said = text_of(&pilot, &stale);
+    assert!(
+        said.contains("unit sn-1 of build unit-1 held on line")
+            && said.contains("from lot p2, was taken out after it was measured")
+            && said.contains("measure the unit as it is now"),
+        "{said}"
+    );
+    refused(&pass(hub, "mario", &first, Level::Pilot), &stale);
+    inspect(hub, &flat, &first, &build, true);
+    ok(pass(hub, "mario", &first, Level::Pilot));
+    hub.verify(&actor("mario").tenant).unwrap();
 }
 
 #[test]

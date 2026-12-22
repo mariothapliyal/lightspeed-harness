@@ -461,7 +461,7 @@ One rule holds for every gate, matrix, study, view and hint (`crates/harness-cor
 | Anything about a product revision | An assumption is open, or was answered differently, on the revision, on one it replaced, or on a sub-assembly nested in it at any depth | Answer it, or revise the product that rests on it and run `product.update` on each product that holds that one |
 | A hub check that reads the assembly check | A newer assembly check is recorded, or the product's interfaces changed since. An assembly check from before an interface change decides nothing: checks that read it are uncertain | `assembly.check`, then `verification.check` |
 | A hub check of cost, lead time or structure | The offers, quotes, policy or structural record it read changed or expired | `verification.check` |
-| A measurement | A line of the unit it was taken on was substituted after it was recorded | Measure the unit as it is now |
+| A measurement | A line of the unit it was taken on was substituted after it was recorded, or a part was taken out of the unit (`build.correct_install` with `--taken-out`). A lot or unit written down wrong and corrected changes nothing | Measure the unit as it is now |
 | A result that names an assumption | The assumption was answered differently. While it is open the result does not pass `pilot`, and the matrix does not say "all verified" | Answer it |
 | A part's requirements check | Since it ran, a requirement of the part was added, confirmed or withdrawn, a question that was open then was answered, one raised since is still open, or another geometry inspection counts than the one it read | `check_requirements` |
 

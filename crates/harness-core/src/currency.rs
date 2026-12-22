@@ -293,7 +293,7 @@ impl ProductState {
             let causes = if judge.first_rules() {
                 Vec::new()
             } else {
-                self.substituted_since(record)
+                self.changed_since(record)
             };
             return Ok((!causes.is_empty()).then_some(Stale::Superseded {
                 causes,
@@ -320,9 +320,11 @@ impl ProductState {
         Ok((!causes.is_empty()).then_some(Stale::Superseded { causes, remedy }))
     }
 
-    /// The lines of the built unit a result names that were substituted
-    /// after it was recorded: the unit measured is not the unit built.
-    fn substituted_since(&self, result: &ResultRecord) -> Vec<String> {
+    /// What was changed in the build a result was measured on after it was
+    /// recorded: a line substituted, or a part taken out of a unit. The unit
+    /// measured is then not the unit there is. An install corrected as a
+    /// wrong record changed nothing.
+    fn changed_since(&self, result: &ResultRecord) -> Vec<String> {
         let Some((id, build)) = result
             .content
             .build
@@ -331,19 +333,30 @@ impl ProductState {
         else {
             return Vec::new();
         };
-        build
-            .lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| {
-                line.substitution
-                    .as_ref()
-                    .is_some_and(|substitution| substitution.at_ms > result.recorded.at_ms)
-            })
-            .map(|(index, _)| {
-                format!("line {index} of build {id} was substituted after it was measured")
-            })
-            .collect()
+        let after = |at_ms: u64| at_ms > result.recorded.at_ms;
+        let mut causes = Vec::new();
+        for (index, line) in build.lines.iter().enumerate() {
+            if line
+                .substitution
+                .as_ref()
+                .is_some_and(|substitution| after(substitution.at_ms))
+            {
+                causes.push(format!(
+                    "line {index} of build {id} was substituted after it was measured"
+                ));
+            }
+            for install in &line.installed {
+                if install.corrected.as_ref().is_some_and(|correction| {
+                    correction.taken_out && after(correction.signed.at_ms)
+                }) {
+                    causes.push(format!(
+                        "what unit {} of build {id} held on line {index}, from lot {}, was taken out after it was measured",
+                        install.unit, install.lot
+                    ));
+                }
+            }
+        }
+        causes
     }
 
     /// Whether the roll-up, run again now for a cost or lead-time check's
