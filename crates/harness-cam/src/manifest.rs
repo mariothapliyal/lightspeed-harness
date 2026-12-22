@@ -1054,12 +1054,21 @@ fn check_written_exactly(
         | Strategy3Axis::ContourRect { bottom_z_mm, .. }
         | Strategy3Axis::Drill { bottom_z_mm, .. } => ("bottom_z_mm", *bottom_z_mm, linear),
     });
-    if let Strategy3Axis::Drill {
-        retract: DrillRetract::Feed { feed_mm_min },
-        ..
-    } = &op.strategy
-    {
-        numbers.push(("retract feed_mm_min", *feed_mm_min, feed));
+    match &op.strategy {
+        Strategy3Axis::Drill {
+            retract: DrillRetract::Feed { feed_mm_min },
+            ..
+        } => numbers.push(("retract feed_mm_min", *feed_mm_min, feed)),
+        // The program's floor is the bottom and this together.
+        Strategy3Axis::PocketRect {
+            axial_stock_to_leave_mm,
+            ..
+        }
+        | Strategy3Axis::ContourRect {
+            axial_stock_to_leave_mm,
+            ..
+        } => numbers.push(("axial_stock_to_leave_mm", *axial_stock_to_leave_mm, linear)),
+        _ => {}
     }
     for (field, value, (decimals, kind)) in numbers {
         let written = format!("{value:.*}", usize::from(decimals));

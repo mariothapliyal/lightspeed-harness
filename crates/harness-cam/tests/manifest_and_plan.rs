@@ -585,6 +585,20 @@ fn compile_refuses_a_speed_feed_or_floor_the_program_cannot_say() {
     assert!(refusal(&|m| bottom(m, 10.00005)).starts_with(
         "bottom_z_mm (10.00005) has more than the 4 decimals the post writes for a height"
     ));
+    // A pocket's floor is its bottom and the stock left on it together.
+    assert!(refusal(&|m| {
+        m.operations[0].strategy = Strategy3Axis::PocketRect {
+            min_xy_mm: [5.0, 5.0],
+            max_xy_mm: [35.0, 25.0],
+            bottom_z_mm: 10.0,
+            max_stepdown_mm: 1.0,
+            stepover_mm: 5.0,
+            radial_stock_to_leave_mm: 0.0,
+            axial_stock_to_leave_mm: 0.10005,
+            direction: MillingDirection::Climb,
+        };
+    })
+    .starts_with("axial_stock_to_leave_mm (0.10005) has more than the 4 decimals"));
     // The numbers it says to give compile, and so does one that uses every
     // decimal the program has.
     let mut manifest = sample_facing_manifest();

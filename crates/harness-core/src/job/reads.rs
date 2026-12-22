@@ -45,6 +45,8 @@ impl ReadEnv<'_> {
 pub fn quantity_text(value: f64, unit: &str) -> String {
     let text = format!("{value:.3}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
+    // A value a hair below zero reads as zero.
+    let text = if text == "-0" { "0" } else { text };
     format!("{text} {unit}")
 }
 
@@ -661,4 +663,16 @@ pub(crate) fn allowed_actions(
         by_person("approve", approve, approved),
         qualify,
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quantity_text;
+
+    #[test]
+    fn a_value_a_hair_below_zero_reads_as_zero() {
+        assert_eq!(quantity_text(-0.0, "mm"), "0 mm");
+        assert_eq!(quantity_text(-0.0004, "mm"), "0 mm");
+        assert_eq!(quantity_text(-0.5, "mm"), "-0.5 mm");
+    }
 }

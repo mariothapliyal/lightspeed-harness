@@ -563,14 +563,19 @@ fn settings(
             ),
         )
     };
-    let depth = |bottom: f64| {
+    // The floor the program cuts to, above the bottom by the stock left on it.
+    let depth = |bottom: f64, left: f64| {
+        let at = |z: f64| format!("Z {} mm", posted(z, dialect.linear_decimals));
+        let floor = bottom + left;
+        let text = if left > 0.0 {
+            format!("{}, leaving {} mm on {}", at(floor), num(left), at(bottom))
+        } else {
+            at(floor)
+        };
         [
             row("Top", heights_text(top)),
-            row(
-                "Bottom",
-                format!("Z {} mm", posted(bottom, dialect.linear_decimals)),
-            ),
-            row("Depth", format!("{} mm", num(top - bottom))),
+            row("Bottom", text),
+            row("Depth", format!("{} mm", num(top - floor))),
         ]
     };
     let mut rows = Vec::new();
@@ -584,7 +589,7 @@ fn settings(
             overhang_mm,
         } => {
             rows.push(row("Area", area_text(*min_xy_mm, *max_xy_mm)));
-            rows.extend(depth(*bottom_z_mm));
+            rows.extend(depth(*bottom_z_mm, 0.0));
             rows.push(stepdown(*max_stepdown_mm));
             rows.push(row("Step-over", format!("{} mm", num(*stepover_mm))));
             rows.push(row("Overhang", format!("{} mm", num(*overhang_mm))));
@@ -600,7 +605,7 @@ fn settings(
             direction,
         } => {
             rows.push(row("Pocket", area_text(*min_xy_mm, *max_xy_mm)));
-            rows.extend(depth(*bottom_z_mm));
+            rows.extend(depth(*bottom_z_mm, *axial_stock_to_leave_mm));
             rows.push(stepdown(*max_stepdown_mm));
             rows.push(row("Step-over", format!("{} mm", num(*stepover_mm))));
             rows.push(row(
@@ -625,7 +630,7 @@ fn settings(
             direction,
         } => {
             rows.push(row("Boss", area_text(*boss_min_xy_mm, *boss_max_xy_mm)));
-            rows.extend(depth(*bottom_z_mm));
+            rows.extend(depth(*bottom_z_mm, *axial_stock_to_leave_mm));
             rows.push(stepdown(*max_stepdown_mm));
             rows.push(row("Radial passes", radial_offset_passes.to_string()));
             rows.push(row("Step-over", format!("{} mm", num(*stepover_mm))));
@@ -655,7 +660,7 @@ fn settings(
                 None => "0".to_owned(),
             };
             rows.push(row("Holes", holes));
-            rows.extend(depth(*bottom_z_mm));
+            rows.extend(depth(*bottom_z_mm, 0.0));
             rows.push(row(
                 "Peck",
                 peck_depth_mm.map_or("None: one plunge per hole".to_owned(), |peck| {
@@ -681,7 +686,10 @@ fn settings(
             posted(cutting.spindle_rpm, dialect.spindle_decimals)
         ),
     ));
-    rows.push(row("Feed", feed_text(cutting.feed_mm_min)));
+    // A drill moves down at the plunge feed and never uses the other.
+    if !matches!(declared.strategy, Strategy3Axis::Drill { .. }) {
+        rows.push(row("Feed", feed_text(cutting.feed_mm_min)));
+    }
     rows.push(row("Plunge feed", feed_text(cutting.plunge_feed_mm_min)));
     rows.push(row(
         "Clearance height",

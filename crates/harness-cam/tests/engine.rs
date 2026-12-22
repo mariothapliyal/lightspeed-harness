@@ -841,6 +841,55 @@ fn the_sheet_prints_every_decimal_the_program_has() {
 }
 
 #[test]
+fn the_sheet_gives_the_floor_and_the_feed_the_program_cuts_with() {
+    use harness_cam::{DrillRetract, MillingDirection, Strategy3Axis};
+    let sheet_of = |strategy: Strategy3Axis| {
+        let mut manifest = library_manifest(fixture_revision());
+        manifest.target.check_leftover = false;
+        manifest.operations[0].strategy = strategy;
+        manifest.operations[0].cutting.plunge_feed_mm_min = 250.0;
+        manifest.operations[0].cutting.max_deflection_mm = None;
+        let (resolved, plan_bytes, _) = planned(&job_file(&manifest));
+        let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+        let program = LocalCamEngine.post(&resolved, &plan_bytes).unwrap();
+        (sheet["operations"][0].clone(), program.text().to_owned())
+    };
+    // A pocket with stock left on its floor is cut to where that stock ends.
+    let (pocket, program) = sheet_of(Strategy3Axis::PocketRect {
+        min_xy_mm: [5.0, 5.0],
+        max_xy_mm: [35.0, 25.0],
+        bottom_z_mm: 10.0,
+        max_stepdown_mm: 1.0,
+        stepover_mm: 5.0,
+        radial_stock_to_leave_mm: 0.2,
+        axial_stock_to_leave_mm: 0.3,
+        direction: MillingDirection::Climb,
+    });
+    assert_eq!(
+        setting(&pocket, "Bottom"),
+        "Z 10.3 mm, leaving 0.3 mm on Z 10 mm"
+    );
+    assert_eq!(setting(&pocket, "Depth"), "1.7 mm");
+    assert!(program.contains("Z10.3000") && !program.contains("Z10.0000"));
+    // A drill moves down at the plunge feed, so no other feed is printed.
+    let (drill, program) = sheet_of(Strategy3Axis::Drill {
+        holes_xy_mm: vec![[20.0, 15.0]],
+        bottom_z_mm: 11.0,
+        peck_depth_mm: None,
+        retract: DrillRetract::Feed { feed_mm_min: 400.0 },
+    });
+    let labels: Vec<&str> = drill["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["label"].as_str().unwrap())
+        .collect();
+    assert!(!labels.contains(&"Feed"), "{labels:?}");
+    assert_eq!(setting(&drill, "Plunge feed"), "250 mm/min");
+    assert!(program.contains("F250.0") && !program.contains("F1200"));
+}
+
+#[test]
 fn a_setup_sheet_is_refused_for_a_plan_of_another_manifest() {
     let (resolved, _, _) = planned(&passing_fixture());
     let (_, other_plan, _) = planned(&failing_fixture());
