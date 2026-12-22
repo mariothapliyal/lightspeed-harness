@@ -296,7 +296,7 @@ class Recording(HubCase):
             propose.assert_not_called()
         self.assertEqual(len(self.hub.verify()["revisions"]), 1)
 
-    def test_reader_measure_refuses_failed_inspection_and_record_preserves_parent_units_and_artifacts(self):
+    def test_reader_measure_refuses_failed_inspection(self):
         from lightspeed_agent.hub import ToolResult
 
         failed = ToolResult(
@@ -309,26 +309,26 @@ class Recording(HubCase):
             with self.assertRaisesRegex(EditRefused, "failed geometry inspection"):
                 solidcraft.reader_measure(self.hub, "plate", PLATE)
 
-        # Parent revision with an extra mesh artifact and unit preserves both on the child revision.
-        mesh = self.folder / "mesh.stl"
-        mesh.write_bytes(b"solid x\nendsolid x\n")
-        mesh_digest = self.hub.add_artifact(mesh, "model/stl").require().artifacts[0]
-        native = self.hub.add_artifact(self.design, "application/octet-stream").require().artifacts[0]
-        geometry = self.hub.add_artifact(PLATE, "model/step").require().artifacts[0]
+    def test_files_that_show_the_part_before_the_edit_are_named_and_left_out(self):
+        others = {}
+        for role, media_type in (("drawing", "application/pdf"), ("mesh", "model/stl")):
+            path = self.folder / role
+            path.write_text(f"made-up {role} of the part with its 8 mm hole\n")
+            others[role] = self.hub.add_artifact(path, media_type).require().artifacts[0]
+        before = self.hub.state()["revisions"][self.parent]
         self.parent = self.hub.create_revision(
-            "plate",
-            parent=self.parent,
-            artifacts={"native": native, "geometry": geometry, "mesh": mesh_digest},
-            units={"mesh": "mm"},
-            material="6061-T6",
-            quantity=4,
+            "plate", parent=self.parent, artifacts={**before["artifacts"], **others}, units={"mesh": "mm"},
+            material="6061-T6", quantity=4,
         ).require().metadata["revision"]
         with self.stand_in():
             code, report = self.run_edit()
         self.assertEqual(code, 0, report)
         child = self.hub.verify()["revisions"][report["revision"]]
-        self.assertEqual(child["artifacts"]["mesh"], mesh_digest)
-        self.assertEqual(child["units"], {"mesh": "mm"})
+        self.assertEqual(set(child["artifacts"]), {"native", "geometry", "edit-check"})
+        self.assertFalse(child.get("units"))
+        self.assertEqual((child["material"], child["quantity"]), ("6061-T6", 4))
+        self.assertEqual(report["not_carried_over"], others)
+        self.assertIn("drawing, mesh", report["next_actions"][0])
 
 
 @unittest.skipUnless(ENGINE, "set LSH_SOLIDCRAFT_TEST_BIN to the pinned release executable")

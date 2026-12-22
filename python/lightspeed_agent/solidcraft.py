@@ -520,22 +520,24 @@ def record_held(hub: Hub, parent: str, revision: dict, output: Path, report: dic
     if kept != "model/step":
         raise EditRefused(f"the hub already holds the candidate STEP as {kept!r}, which its reader does not "
                           "read; nothing was recorded")
-    merged_artifacts = {**revision.get("artifacts", {}), **stored}
-    preserved_units = {
-        role: unit
-        for role, unit in (revision.get("units") or {}).items()
-        if role not in stored
-    }
+    # The parent's other files, such as a drawing or a mesh, show the part before the edit. Carried
+    # over, they would read as files of the new shape, so they are left out and named.
+    left_out = {role: digest for role, digest in revision.get("artifacts", {}).items() if role not in stored}
     child = hub.create_revision(
         revision["part"],
         parent=parent,
-        artifacts=merged_artifacts,
-        units=preserved_units,
+        artifacts=stored,
         material=revision.get("material"),
         quantity=revision.get("quantity"),
     ).require().metadata["revision"]
-    return {"status": "recorded", "part": revision["part"], "parent": parent, "revision": child,
-            "artifacts": merged_artifacts, "reader": reader, "candidate": report}
+    recorded = {"status": "recorded", "part": revision["part"], "parent": parent, "revision": child,
+                "artifacts": stored, "reader": reader, "candidate": report}
+    if left_out:
+        recorded["not_carried_over"] = left_out
+        recorded["next_actions"] = [f"The parent's {', '.join(sorted(left_out))} shows the part before this edit. Make "
+                                    "it again from the new shape, or attach it to a new revision if the edit does not "
+                                    "change it."]
+    return recorded
 
 
 def edit(hub: Hub, binary: Path, design: Path, baseline: Path, request: Path, output: Path,
