@@ -758,6 +758,10 @@ fn a_practice_is_promoted_once_and_retiring_it_removes_it_from_lookup() {
         )
     };
     refused(&retire(" "), "empty");
+    refused(
+        &retire("Found with ghp_madeup0123456789."),
+        "credential pattern",
+    );
     assert!(retire("Chatter on thin walls in production.").ok);
     refused(&retire("again"), "already retired");
 

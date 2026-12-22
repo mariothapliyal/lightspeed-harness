@@ -1785,7 +1785,8 @@ def run_live_agent_task(
     except (NotScored, OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError) as error:
         # Nothing the agent does raises here: its own calls are answered, right or wrong.
         outcome.scored = outcome.passed = False
-        outcome.failure_reason = redact(f"Not scored: {type(error).__name__}: {error}")
+        said = str(error) if isinstance(error, NotScored) else f"{type(error).__name__}: {error}"
+        outcome.failure_reason = redact(f"Not scored: {said}")
     if trouble is not None and not outcome.passed and outcome.scored:
         outcome.failure_reason = "; ".join(filter(None, (trouble, outcome.failure_reason)))
     return outcome

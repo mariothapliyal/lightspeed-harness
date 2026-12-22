@@ -1340,9 +1340,11 @@ impl ResearchState {
             }
             ResearchEvent::PracticePromoted { statement, .. } => {
                 check_text("practice statement", statement, MAX_TEXT_LEN)?;
+                check_no_credential("practice statement", statement)?;
             }
             ResearchEvent::PracticeRetired { reason, .. } => {
                 check_text("retirement reason", reason, MAX_TEXT_LEN)?;
+                check_no_credential("retirement reason", reason)?;
             }
         }
         Ok(())
