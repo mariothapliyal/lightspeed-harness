@@ -722,3 +722,17 @@ fn a_plunge_or_drill_feed_above_the_cutting_feed_is_allowed() {
     assert!(drill.stage8.agreed_with_stage5);
     assert!(drill.posted.text.contains("Z6.0000 F300.0"));
 }
+
+/// Heights are the tip's. A tool positioned by a point above its tip would
+/// cut that much deeper than the job says, with the same program text.
+#[test]
+fn compile_refuses_a_control_point_above_the_tip() {
+    let mut manifest = sample_facing_manifest();
+    manifest.tools[0].settings.control_point =
+        harness_kinematics::ControlPoint::OnAxis { z_mm: 3.0 };
+    let refused = manifest.compile().unwrap_err().to_string();
+    assert!(refused.contains("3 mm deeper"), "{refused}");
+    manifest.tools[0].settings.control_point =
+        harness_kinematics::ControlPoint::OnAxis { z_mm: 0.0 };
+    manifest.compile().unwrap();
+}

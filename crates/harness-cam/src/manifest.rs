@@ -12,8 +12,8 @@ use harness_cutting::{CuttingError, MaterialToolSection};
 use harness_kinematics::{
     stock::{CylinderExtent, Stock, StockError, TargetRefinement},
     verify::BodyFrame,
-    Cutter, LinearAxis, Machine, MachineProfile, ProfileError, Side, ToolAssembly, ToolError,
-    ToolSegment, ToolSettings, Travel, Vec3, WorkOffset, WorkOffsetError, Workpiece,
+    ControlPoint, Cutter, LinearAxis, Machine, MachineProfile, ProfileError, Side, ToolAssembly,
+    ToolError, ToolSegment, ToolSettings, Travel, Vec3, WorkOffset, WorkOffsetError, Workpiece,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -932,6 +932,19 @@ impl JobManifest {
                 record_id: tool.record_id.clone(),
                 reason: e.to_string(),
             })?;
+
+            if let ControlPoint::OnAxis { z_mm } = tool.settings.control_point {
+                if z_mm != 0.0 {
+                    return Err(CompileError::Tool {
+                        record_id: tool.record_id.clone(),
+                        reason: format!(
+                            "its control point is {z_mm} mm above the tip. Every height of a \
+                             3-axis operation is the tip's, so the cutter would go {z_mm} mm \
+                             deeper than the job says. Leave the control point at the tip"
+                        ),
+                    });
+                }
+            }
 
             let profile = &assembly.segments()[0].profile;
             let tip_radius_mm = profile.first().map_or(0.0, |p| p.radius_mm);
