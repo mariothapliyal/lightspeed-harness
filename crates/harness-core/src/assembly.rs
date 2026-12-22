@@ -584,23 +584,30 @@ impl AssemblyState {
                 if known.is_some_and(|known| &known.content == content) {
                     return Err(Error::invalid("interface", "it is already defined so"));
                 }
-                // A new interface names lines the product's latest revision
-                // holds. Before the product has a revision, interfaces may be
-                // agreed ahead of design; one a revision does not hold both
-                // lines of gives that revision no check result.
-                let latest = products
-                    .product(&content.product)?
-                    .revisions
-                    .last()
-                    .and_then(|revision| products.revisions.get(revision));
-                if let (None, Some(latest)) = (known, latest) {
-                    for side in [&content.a, &content.b] {
-                        if !latest.lines.iter().any(|line| &line.designator == side) {
-                            return Err(Error::invalid(
-                                "interface",
-                                format!("line {side} is not in the latest revision of product {}; name lines that revision holds", content.product),
-                            ));
-                        }
+                // A new interface names lines one revision holds: the
+                // product's latest, or the variant a study chose. Before the
+                // product has a revision, interfaces may be agreed ahead of
+                // design; one a revision does not hold both lines of gives
+                // that revision no check result.
+                let head = products.head(&content.product);
+                let latest = products.product(&content.product)?.revisions.last();
+                let named = || {
+                    [head, latest]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|revision| products.revisions.get(revision))
+                };
+                let missing = |held: &crate::product::ProductRevisionContent| {
+                    [&content.a, &content.b]
+                        .into_iter()
+                        .find(|side| !held.lines.iter().any(|line| &&line.designator == side))
+                };
+                if known.is_none() && named().all(|held| missing(held).is_some()) {
+                    if let Some(side) = named().find_map(missing) {
+                        return Err(Error::invalid(
+                            "interface",
+                            format!("line {side} is not in the latest revision of product {}; name lines that revision holds", content.product),
+                        ));
                     }
                 }
                 Ok(())

@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 use harness_core::build::BuildCommand;
 use harness_core::event::EventKind;
+use harness_core::exchange::{self, Format};
+use harness_core::gate::{ChangeRequest, GateCommand, Level};
 use harness_core::product::{ProductCommand, ProductEvent, ProductRevisionContent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
@@ -1315,4 +1317,152 @@ fn a_candidate_added_before_its_price_is_judged_again_the_way_the_hub_says() {
     let again = revise(&hub, Some(first), lines);
     let judged = ok(add(&hub, "price", &again, Spend::default()));
     assert_eq!(judged.metadata["ranked"], true, "{judged:#?}");
+}
+
+/// Two variants, one made from the other, in a concluded study. The first is
+/// cheaper and the second has more items, so both are finalists.
+fn two_variants(hub: &Hub) -> (Digest, Digest) {
+    fixture(hub);
+    let first = revise(hub, None, design(9).lines);
+    let second = revise(hub, Some(first.clone()), design(8).lines);
+    ok(open_study(hub, "s1", content(&[], 5)));
+    for revision in [&first, &second] {
+        ok(add(hub, "s1", revision, Spend::default()));
+    }
+    ok(study(
+        hub,
+        "agent-1",
+        StudyCommand::Conclude { study: id("s1") },
+    ));
+    (first, second)
+}
+
+fn choose(hub: &Hub, revision: &Digest) -> ToolResult {
+    ok(study(
+        hub,
+        "mario",
+        StudyCommand::Choose {
+            study: id("s1"),
+            revision: revision.clone(),
+        },
+    ))
+}
+
+fn change(reason: &str) -> Option<ChangeRequest> {
+    Some(ChangeRequest {
+        reason: reason.into(),
+        closes: Vec::new(),
+    })
+}
+
+/// Sends `lines` on `parent` as an agent would, with or without a reason.
+fn send(hub: &Hub, parent: &Digest, lines: Value, change: Option<ChangeRequest>) -> ToolResult {
+    product(
+        hub,
+        "agent-1",
+        ProductCommand::Revise {
+            change,
+            product: stand(),
+            parent: Some(parent.clone()),
+            lines: serde_json::from_value(lines).unwrap(),
+        },
+    )
+}
+
+#[test]
+fn a_fix_of_the_variant_a_study_chose_goes_on_from_it_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let (first, second) = two_variants(&hub);
+    let chosen = choose(&hub, &first);
+    assert!(
+        chosen.next_actions[0].contains(&format!("revision of product stand is {first}")),
+        "{chosen:#?}"
+    );
+    let read = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Bom {
+            revision: second.clone(),
+            flatten: false,
+        },
+    ));
+    assert_eq!(read.metadata["is_latest"], false);
+    assert!(read.findings[0].contains(&format!("Study s1 chose revision {first}")));
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Gate(GateCommand::Pass {
+            revision: first.clone(),
+            level: Level::Concept,
+        }),
+    ));
+
+    // Sent on the other variant, it is refused with what works.
+    let fix = design(19).lines;
+    let refusal = send(&hub, &second, fix.clone(), None);
+    refused(&refusal, &format!("study s1 chose {first}"));
+    let hint = refusal.recovery_hint.unwrap();
+    assert!(
+        hint.contains(&format!("with parent {first} and a reason (--reason)")),
+        "{hint}"
+    );
+    refused(&send(&hub, &first, fix.clone(), None), "needs a reason");
+    let fixed = ok(send(&hub, &first, fix, change("Twenty screws hold it.")));
+    assert_eq!(fixed.metadata["change"]["from"], json!(first));
+    assert!(fixed
+        .findings
+        .iter()
+        .any(|said| said.contains("which study s1 chose")));
+    let third = digest(&fixed, "product_revision");
+
+    // From here on the fix is the latest, for the next agent too.
+    refused(
+        &send(&hub, &first, design(3).lines, change("Four screws.")),
+        &format!("The latest is {third}"),
+    );
+    ok(send(&hub, &third, design(3).lines, None));
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
+fn an_import_goes_on_from_the_variant_a_study_chose() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let (first, _) = two_variants(&hub);
+    choose(&hub, &first);
+    let imported = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Import {
+            product: stand(),
+            doc: exchange::parse(Format::Csv, "Name,Qty\nLabel,1\n").unwrap(),
+            change: None,
+        },
+    ));
+    let revision = digest(&imported, "product_revision");
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let recorded = &state.products.revisions[&revision];
+    assert_eq!(recorded.parent.as_ref(), Some(&first));
+    // Ten screws and the label, without the other variant's washers.
+    assert_eq!(recorded.lines.len(), 2);
+}
+
+#[test]
+fn a_choice_made_after_the_product_moved_on_does_not_take_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let (first, second) = two_variants(&hub);
+    let later = revise(&hub, Some(second), design(3).lines);
+    let chosen = choose(&hub, &first);
+    assert!(chosen.next_actions.is_empty(), "{chosen:#?}");
+    assert!(chosen.findings[0].contains("goes on from its latest revision"));
+    refused(
+        &send(&hub, &first, design(4).lines, None),
+        &format!("The latest is {later}"),
+    );
+    ok(send(&hub, &later, design(4).lines, None));
 }

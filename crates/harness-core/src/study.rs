@@ -1086,12 +1086,24 @@ impl ProductState {
                 ))
             }
             StudyCommand::Choose { study, revision } => {
-                let result = ToolResult::success(format!(
+                let found = self.studies.study(&study)?;
+                let mut result = ToolResult::success(format!(
                     "Chose candidate {} of study {study}.",
                     revision.short()
                 ))
                 .meta("study", study.as_str())
                 .meta("product_revision", revision.as_str());
+                if self.only_variants_since(found, &revision) {
+                    result = result.next(format!(
+                        "Go on from it: the parent of the next revision of product {} is {revision}.",
+                        found.content.product
+                    ));
+                } else {
+                    result.findings.push(format!(
+                        "Product {} was revised since outside this study, so it goes on from its latest revision, not from the chosen one.",
+                        found.content.product
+                    ));
+                }
                 Ok((
                     vec![event(StudyEvent::Chosen { study, revision })],
                     result,

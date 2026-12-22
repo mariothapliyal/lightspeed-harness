@@ -546,8 +546,8 @@ enum Product {
 /// Why a new revision of a baselined product is made, and what it closes.
 #[derive(Args)]
 struct ChangeArgs {
-    /// Why this change is made. Required while the product's latest revision, or the new
-    /// revision's parent, holds a gate level.
+    /// Why this change is made. Required once the product is baselined, until a change from
+    /// that baseline is recorded.
     #[arg(long)]
     reason: Option<String>,
     /// A gate finding key, or a failed requirement, this change closes. May be given more than once.

@@ -586,6 +586,49 @@ fn a_change_after_a_baseline_needs_a_reason_and_marks_exactly_the_dependent_evid
 }
 
 #[test]
+fn a_revision_past_an_earlier_baseline_is_a_change_until_one_is_recorded() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let on = |hub: &Hub, parent: Option<&Digest>, screws, change| {
+        revise(hub, parent, lines(&f.plate, screws), change)
+    };
+    let first = digest(&ok(on(hub, None, 4, None)), "product_revision");
+    let second = digest(&ok(on(hub, Some(&first), 6, None)), "product_revision");
+    // The first passes only now, so neither the latest revision nor the
+    // parent of the next holds a level.
+    require(hub, cost_requirement());
+    ok(pass(hub, "mario", &first, Level::Concept));
+    refused(
+        &on(hub, Some(&second), 8, None),
+        &format!("revision {first} holds concept"),
+    );
+
+    // An older build took it with no reason, and its log still reads.
+    let content = ProductRevisionContent {
+        product: box_id(),
+        parent: Some(second),
+        lines: serde_json::from_value(lines(&f.plate, 8)).unwrap(),
+    };
+    let third = content.id().unwrap();
+    let record = ProductEvent::RevisionCreated {
+        revision: third.clone(),
+        content,
+    };
+    forge(w.root.path(), "agent-1", record).unwrap();
+    let hub = &open(w.root.path(), &w.clock, &w.drift);
+    refused(&on(hub, Some(&third), 10, None), "needs a reason");
+    let reason = Some(ChangeRequest {
+        reason: "Ten screws hold it.".into(),
+        closes: Vec::new(),
+    });
+    let fourth = digest(&ok(on(hub, Some(&third), 10, reason)), "product_revision");
+    // The change is on record, so going on with it needs no other.
+    ok(on(hub, Some(&fourth), 12, None));
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
 fn a_forged_pass_whose_gate_was_not_met_fails_replay() {
     let w = world();
     let hub = &w.hub;

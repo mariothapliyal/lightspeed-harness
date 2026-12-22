@@ -19,11 +19,11 @@ use crate::design::{DesignCommand, DesignEvent, DesignState};
 use crate::error::{Error, Result};
 use crate::exchange::{Format, ImportDoc};
 use crate::gate::{ChangeRequest, GateCommand, GateEvent, GateState};
-use crate::ids::{ActorId, CatalogueId, Digest, PartId, ProductId};
+use crate::ids::{ActorId, CatalogueId, Digest, PartId, ProductId, StudyId};
 use crate::result::ToolResult;
 use crate::sourcing::{Env, SourcingCommand, SourcingEvent, SourcingState};
 use crate::state::{TenantState, MAX_FIELD_LEN};
-use crate::study::{StudyCommand, StudyEvent, StudyState};
+use crate::study::{StudyCommand, StudyEvent, StudyRecord, StudyState};
 use crate::verification::{VerificationCommand, VerificationEvent, VerificationState};
 
 /// Maximum number of lines in one product revision.
@@ -973,14 +973,59 @@ impl ProductState {
         }
     }
 
-    fn latest(&self, product: &ProductId) -> Option<&Digest> {
-        self.products.get(product)?.revisions.last()
+    /// The revision the product goes on from: the one recorded last, or the
+    /// variant a study chose.
+    pub(crate) fn head(&self, product: &ProductId) -> Option<&Digest> {
+        match self.chosen_variant(product) {
+            Some((_, chosen)) => Some(chosen),
+            None => self.products.get(product)?.revisions.last(),
+        }
     }
 
+    /// The variant the product goes on from although others were recorded
+    /// after it: the one its last study choice named, while all recorded
+    /// since are that study's other variants or what those were made from.
+    pub(crate) fn chosen_variant(&self, product: &ProductId) -> Option<(&StudyId, &Digest)> {
+        let (study, record, (chosen, _)) = self
+            .studies
+            .studies
+            .iter()
+            .filter(|(_, record)| &record.content.product == product)
+            .filter_map(|(study, record)| Some((study, record, record.choice.as_ref()?)))
+            .max_by_key(|(_, _, (_, signed))| signed.at_ms)?;
+        let is_last = self.products.get(product)?.revisions.last() == Some(chosen);
+        (!is_last && self.only_variants_since(record, chosen)).then_some((study, chosen))
+    }
+
+    /// Whether nothing was recorded after `revision` but the other variants
+    /// of a study and the revisions they were made from.
+    pub(crate) fn only_variants_since(&self, study: &StudyRecord, revision: &Digest) -> bool {
+        let revisions = self
+            .products
+            .get(&study.content.product)
+            .map_or(&[][..], |product| product.revisions.as_slice());
+        let mut considered = BTreeSet::new();
+        for candidate in &study.candidates {
+            let mut next = Some(&candidate.revision);
+            while let Some(revision) = next.filter(|revision| considered.insert(*revision)) {
+                next = self
+                    .revisions
+                    .get(revision)
+                    .and_then(|content| content.parent.as_ref());
+            }
+        }
+        revisions
+            .iter()
+            .rev()
+            .take_while(|later| *later != revision)
+            .all(|later| considered.contains(later))
+    }
+
+    /// Whether the product goes on from `revision`.
     fn is_latest(&self, revision: &Digest) -> bool {
         self.revisions
             .get(revision)
-            .is_some_and(|content| self.latest(&content.product) == Some(revision))
+            .is_some_and(|content| self.head(&content.product) == Some(revision))
     }
 
     /// The newest revision of the part or product an item belongs to, when a
@@ -993,7 +1038,7 @@ impl ProductState {
             }
             Item::ProductRevision(revision) => {
                 let product = &self.revisions.get(revision)?.product;
-                Item::ProductRevision(self.latest(product)?.clone())
+                Item::ProductRevision(self.head(product)?.clone())
             }
             Item::External(_) | Item::Catalogue(_) => return None,
         };
@@ -1218,7 +1263,7 @@ impl ProductState {
                     parent,
                     lines,
                 };
-                if let Some(refusal) = self.based_on_an_old_revision(&content)? {
+                if let Some(refusal) = self.based_on_an_old_revision(&content, change.as_ref())? {
                     return Ok((Vec::new(), refusal));
                 }
                 let (record, mut result) = self.plan_revision(content)?;
@@ -1248,7 +1293,7 @@ impl ProductState {
         product: ProductId,
         tenant: &TenantState,
     ) -> Result<(Option<ProductEvent>, ToolResult)> {
-        let latest = self.latest(&product).ok_or_else(|| {
+        let latest = self.head(&product).ok_or_else(|| {
             Error::invalid(
                 "product",
                 format!("{product} has no revision to update; record one with product.revise"),
@@ -1276,15 +1321,17 @@ impl ProductState {
         Ok((record, result.meta("updated_lines", json!(moved))))
     }
 
-    /// A refusal when a new revision names a parent that is no longer the
-    /// product's latest: recording it would drop, unsaid, what was changed
-    /// since. Asked only when the command arrives, so logs that hold such a
-    /// revision still read.
+    /// A refusal when a new revision names a parent the product no longer
+    /// goes on from: recording it would drop, unsaid, what was changed or
+    /// chosen since. It names the parent that works, and the reason a
+    /// baselined product needs. Asked only when the command arrives, so logs
+    /// that hold such a revision still read.
     fn based_on_an_old_revision(
         &self,
         content: &ProductRevisionContent,
+        change: Option<&ChangeRequest>,
     ) -> Result<Option<ToolResult>> {
-        let (Some(parent), Some(latest)) = (&content.parent, self.latest(&content.product)) else {
+        let (Some(parent), Some(latest)) = (&content.parent, self.head(&content.product)) else {
             return Ok(None);
         };
         // Sent again, it is refused as already recorded; and a parent that is
@@ -1296,22 +1343,43 @@ impl ProductState {
             return Ok(None);
         }
         let since = changed_lines(self.revision(parent)?, self.revision(latest)?);
-        let text = if since.is_empty() {
-            "its lines are the same as in that one".to_owned()
-        } else {
-            let said: Vec<String> = since.iter().map(|(_, said)| said.clone()).collect();
-            format!(
-                "since then {}",
-                crate::hub::bounded_list(&said, "; ", "line(s)")
-            )
+        let said: Vec<String> = since.iter().map(|(_, said)| said.clone()).collect();
+        let said = crate::hub::bounded_list(&said, "; ", "line(s)");
+        let why = match self.chosen_variant(&content.product) {
+            Some((study, _)) => format!(
+                "study {study} chose {latest}, so product {} goes on from that one, not from {parent}, which this revision names as its parent; {}",
+                content.product,
+                if said.is_empty() {
+                    "their lines are the same".to_owned()
+                } else {
+                    format!("from the named to the chosen one, {said}")
+                }
+            ),
+            None => format!(
+                "product {} was revised after {parent}, which this revision names as its parent. The latest is {latest}; {}",
+                content.product,
+                if said.is_empty() {
+                    "its lines are the same as in that one".to_owned()
+                } else {
+                    format!("since then {said}")
+                }
+            ),
+        };
+        let on_that = ProductRevisionContent {
+            parent: Some(latest.clone()),
+            ..content.clone()
+        };
+        let reason = match self.baseline_for(&on_that) {
+            Some((held, level)) if change.is_none() => format!(
+                " and a reason (--reason), since revision {held} holds {}",
+                level.as_str()
+            ),
+            _ => String::new(),
         };
         Ok(Some(
             ToolResult::refusal(
-                format!(
-                    "Refused: product {} was revised after {parent}, which this revision names as its parent. The latest is {latest}; {text}.",
-                    content.product
-                ),
-                format!("Read the latest with product.bom, carry those changes into your lines, and send them again with parent {latest}. Nothing was changed."),
+                format!("Refused: {why}."),
+                format!("Read that one with product.bom, keep what should stay of its lines in yours, and send them again with parent {latest}{reason}. A variant need not keep them. Nothing was changed."),
             )
             .meta("stale", true)
             .meta("product", content.product.as_str())
@@ -1401,7 +1469,12 @@ impl ProductState {
         if !is_latest {
             result
                 .findings
-                .push("This is not the latest revision of the product.".to_owned());
+                .push(match self.chosen_variant(&content.product) {
+                    Some((study, chosen)) => format!(
+                        "Study {study} chose revision {chosen}, so the product goes on from that one, not from this."
+                    ),
+                    None => "This is not the latest revision of the product.".to_owned(),
+                });
         }
         if !out_of_date.is_empty() {
             result.findings.push(format!(

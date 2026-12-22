@@ -1659,16 +1659,34 @@ impl ProductState {
         })
     }
 
-    /// The revision and level that make a new revision of this content a change.
-    fn baseline_for(&self, content: &ProductRevisionContent) -> Option<(Digest, Level)> {
-        let latest = self
+    /// The revision and level that make a new revision of this content a
+    /// change: the product's latest revision or the parent holds a level; or
+    /// a revision the parent came from does, with no change recorded in
+    /// between; or, where the parent came from no baseline, any revision of
+    /// the product does. Only the first is asked on replay, since an older
+    /// log may hold a revision recorded with no reason past the others.
+    pub(crate) fn baseline_for(&self, content: &ProductRevisionContent) -> Option<(Digest, Level)> {
+        let held = |revision: &Digest| Some((revision.clone(), self.gates.top(revision)?));
+        let revisions = self
             .products
             .get(&content.product)
-            .and_then(|product| product.revisions.last());
-        [latest, content.parent.as_ref()]
+            .map_or(&[][..], |product| product.revisions.as_slice());
+        let found = [revisions.last(), content.parent.as_ref()]
             .into_iter()
             .flatten()
-            .find_map(|revision| Some((revision.clone(), self.gates.top(revision)?)))
+            .find_map(held);
+        if found.is_some() || !crate::rules::admitting() {
+            return found;
+        }
+        for earlier in self.lineage(content.parent.as_ref()?) {
+            if let Some(found) = held(&earlier) {
+                return Some(found);
+            }
+            if self.gates.changes.contains_key(&earlier) {
+                return None;
+            }
+        }
+        revisions.iter().rev().find_map(held)
     }
 
     /// Refuses a new revision of `product` with no change reason when the
@@ -1684,10 +1702,7 @@ impl ProductState {
         }
         let stub = ProductRevisionContent {
             product: product.clone(),
-            parent: self
-                .products
-                .get(product)
-                .and_then(|record| record.revisions.last().cloned()),
+            parent: self.head(product).cloned(),
             lines: Vec::new(),
         };
         match self.baseline_for(&stub) {
@@ -1787,6 +1802,12 @@ impl ProductState {
         else {
             return Ok(events);
         };
+        if let Some((study, chosen)) = self.chosen_variant(&content.product) {
+            result.findings.push(format!(
+                "This goes on from revision {}, which study {study} chose. The variants recorded after it stay on record.",
+                chosen.short()
+            ));
+        }
         let Some(change) = change else {
             self.check_change(&revision, &content)?;
             return Ok(events);

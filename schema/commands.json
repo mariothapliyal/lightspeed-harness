@@ -4593,7 +4593,7 @@
               },
               {
                 "flag": "--reason",
-                "help": "Why this change is made. Required while the product's latest revision, or the new revision's parent, holds a gate level",
+                "help": "Why this change is made. Required once the product is baselined, until a change from that baseline is recorded",
                 "id": "reason",
                 "takes_value": true
               },
@@ -4618,7 +4618,7 @@
               },
               {
                 "flag": "--reason",
-                "help": "Why this change is made. Required while the product's latest revision, or the new revision's parent, holds a gate level",
+                "help": "Why this change is made. Required once the product is baselined, until a change from that baseline is recorded",
                 "id": "reason",
                 "takes_value": true
               },
@@ -4691,7 +4691,7 @@
               },
               {
                 "flag": "--reason",
-                "help": "Why this change is made. Required while the product's latest revision, or the new revision's parent, holds a gate level",
+                "help": "Why this change is made. Required once the product is baselined, until a change from that baseline is recorded",
                 "id": "reason",
                 "takes_value": true
               },
@@ -5606,7 +5606,7 @@
               },
               {
                 "flag": "--reason",
-                "help": "Why this change is made. Required while the product's latest revision, or the new revision's parent, holds a gate level",
+                "help": "Why this change is made. Required once the product is baselined, until a change from that baseline is recorded",
                 "id": "reason",
                 "takes_value": true
               },

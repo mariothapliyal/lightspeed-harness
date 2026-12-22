@@ -1014,9 +1014,8 @@ impl Hub {
         // already holds keeps its designator, matched on the exact part
         // revision first, then on the part; new parts take numbers that no
         // revision of the product used and no interface of it names.
-        let parent_lines: &[Line] = record
-            .revisions
-            .last()
+        let parent = state.products.head(&product);
+        let parent_lines: &[Line] = parent
             .and_then(|parent| state.products.revisions.get(parent))
             .map_or(&[], |content| content.lines.as_slice());
         let mut used: BTreeSet<Designator> = record
@@ -1218,7 +1217,7 @@ impl Hub {
             .collect();
         let content = ProductRevisionContent {
             product: product.clone(),
-            parent: record.revisions.last().cloned(),
+            parent: parent.cloned(),
             lines,
         };
         let revision = content.id()?;
