@@ -1593,6 +1593,46 @@ struct HarnessSmokeTest {
         let current = finishes { await store.declare(profile: revised, basedOn: theirs) }
         precondition(current == true && store.profiles.map(\.travel_mm) == [[300, 200, 160]], "Started from what is declared now, it is recorded")
         print("The store shows what others write to the workspace and the shop.")
+
+        try staleCheckFlow(store: store, client: other, shop: shop, revision: revision, profile: taller, profileFile: profileFile)
+    }
+
+    /// A check is out of date once something it rested on has changed, though its evidence still says it passed.
+    @MainActor static func staleCheckFlow(store: WorkspaceStore, client: HarnessClient, shop: HarnessClient, revision: String,
+                                          profile: MachineProfile, profileFile: URL) throws {
+        guard let record = store.state.revisions[revision],
+              let hole = store.state.latestEvidence("geometry.inspect", for: revision)?.features.first,
+              let bore = DimensionDraft(nominal: "20", upper: "0.05", lower: "0", unit: "mm").arguments,
+              let wider = DimensionDraft(nominal: "20.5", upper: "0.1", lower: "0.1", unit: "mm").arguments else {
+            preconditionFailure("The plate has an inspected hole")
+        }
+        let first = try client.addDimension(part: "plate", nominal: bore.nominal, upper: bore.upper, lower: bore.lower,
+                                            measure: "diameter", feature: hole, said: "Bore 20 mm")
+        _ = try client.confirmRequirement(first, feature: hole)
+        _ = try client.checkRequirements(revision)
+        _ = try client.checkDFM(revision)
+        let checked = settles {
+            store.requirementsReport(for: revision) != nil && store.dfm(for: revision) != nil
+                && store.staleRequirements(record) == nil && store.staleManufacturability(record) == nil
+        }
+        precondition(checked, "Checks run a moment ago hold: \(store.staleRequirements(record) ?? "") \(store.staleManufacturability(record) ?? "")")
+
+        let second = try client.addDimension(part: "plate", nominal: wider.nominal, upper: wider.upper, lower: wider.lower,
+                                             measure: "diameter", feature: hole, said: "Bore 20.5 mm")
+        _ = try client.confirmRequirement(second, feature: hole)
+        let outdated = settles { store.staleRequirements(record) == "A requirement was added or confirmed after this check." }
+        precondition(outdated && store.state.latestEvidence("requirements.check", for: revision)?.passed == true,
+                     "A requirement confirmed since the check is not covered by its pass")
+        let again = try client.checkRequirements(revision)
+        let failed = settles { store.staleRequirements(record) == nil && store.state.latestEvidence("requirements.check", for: revision)?.passed == false }
+        precondition(!again.checkPassed && failed, "Checked again, the revision does not meet it")
+
+        try JSONEncoder().encode(profile).write(to: profileFile)
+        _ = try shop.declareMachineProfile(profileFile)
+        let moved = settles { store.staleManufacturability(record) == "The shop's machines or price book changed after this check." }
+        precondition(moved && store.state.latestEvidence("dfm.check", for: revision)?.passed == true,
+                     "A machine declared again since the check is not covered by its pass")
+        print("A check that something has overtaken says to check again.")
     }
 
     static func workspaceFlow(app: URL, root: URL, step: URL) throws {

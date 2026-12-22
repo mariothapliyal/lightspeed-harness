@@ -308,7 +308,9 @@ private struct DesignBodyResults: View {
     private func manufacturability(_ revision: RevisionRecord, verification: DesignProposalVerification?) -> some View {
         section("DFM", revision: revision, step: .manufacture) {
             if let evidence = store.state.latestEvidence("dfm.check", for: revision.id) {
-                StatusPill(text: evidence.passed ? "MAKEABLE" : "BLOCKED", tone: evidence.passed ? .positive : .warning)
+                let stale = store.staleManufacturability(revision)
+                CheckPill(passed: evidence.passed, stale: stale, pass: "MAKEABLE", fail: "BLOCKED")
+                if let stale { note(stale) }
                 if let report = store.dfm(for: revision.id) {
                     ForEach(report.profiles) { profile in
                         KeyValueRow(key: profile.id, value: profile.capable ? "Capable" : "Blocked", mono: false)
@@ -339,6 +341,7 @@ private struct DesignBodyResults: View {
                                    outcome: outcomes.first { $0["requirement"]?.string == requirement.id })
             }
             if let evidence = store.state.latestEvidence("requirements.check", for: revision.id) {
+                if let stale = store.staleRequirements(revision) { note("\(stale) Check the requirements again.") }
                 RecordedFindings(findings: evidence.findings, tone: evidence.passed ? .neutral : .warning)
             } else if !requirements.isEmpty {
                 note("Requirements check not run yet.")

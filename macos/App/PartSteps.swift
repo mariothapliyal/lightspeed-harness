@@ -157,8 +157,10 @@ struct RequirementsStep: View {
 
     var body: some View {
         let requirements = store.state.requirements(for: part.id)
-        let outcomes = store.requirementOutcomes(for: revision.id)
+        let report = store.requirementsReport(for: revision.id)
+        let outcomes = report?["outcomes"]?.array ?? []
         let check = store.state.latestEvidence("requirements.check", for: revision.id)
+        let stale = store.staleRequirements(revision)
         VStack(alignment: .leading, spacing: Metric.gutter) {
             Panel("Requirements", subtitle: "Each requirement quotes its source and stays a claim until a person confirms it.", accessory: {
                 HStack(spacing: 8) {
@@ -179,7 +181,7 @@ struct RequirementsStep: View {
                 } else {
                     VStack(spacing: 8) {
                         ForEach(requirements) { requirement in
-                            RequirementRow(requirement: requirement, inspection: inspection,
+                            RequirementRow(requirement: requirement, inspection: inspection, checked: report != nil,
                                            outcome: outcomes.first { $0["requirement"]?.string == requirement.id })
                         }
                     }
@@ -187,12 +189,12 @@ struct RequirementsStep: View {
                 if let check {
                     Divided()
                     HStack(spacing: 10) {
-                        StatusPill(text: check.passed ? "MET" : "NOT MET", tone: check.passed ? .positive : .warning)
-                        Text(check.passed ? "This revision meets every confirmed requirement."
-                             : (check.findings.first ?? "Confirm or correct the requirements, then check again."))
+                        CheckPill(passed: check.passed, stale: stale, pass: "MET", fail: "NOT MET")
+                        Text(stale ?? (check.passed ? "This revision meets every confirmed requirement."
+                             : (check.findings.first ?? "Confirm or correct the requirements, then check again.")))
                             .font(Typeface.caption).foregroundStyle(Palette.secondary)
                         Spacer()
-                        if check.passed {
+                        if check.passed, stale == nil {
                             Button("Continue to manufacturability", action: next).buttonStyle(GhostButtonStyle())
                         }
                     }
@@ -218,6 +220,8 @@ struct RequirementsStep: View {
 private struct RequirementRow: View {
     let requirement: RequirementRecord
     let inspection: InspectionReport?
+    /// A requirements check of this revision has run. A confirmed requirement it gave no outcome for is not checked.
+    let checked: Bool
     let outcome: JSON?
     @EnvironmentObject private var store: WorkspaceStore
     @State private var feature: String = ""
@@ -243,7 +247,7 @@ private struct RequirementRow: View {
                 }
             }
             Spacer(minLength: 8)
-            if outcome != nil {
+            if checked {
                 switch Characteristic.status(of: requirement, outcome: outcome) {
                 case .met: StatusPill(text: "MET", tone: .positive)
                 case .notMet: StatusPill(text: "NOT MET", tone: .warning)
@@ -477,6 +481,7 @@ struct ManufactureStep: View {
     var body: some View {
         let report = store.dfm(for: revision.id)
         let evidence = store.state.latestEvidence("dfm.check", for: revision.id)
+        let stale = store.staleManufacturability(revision)
         VStack(alignment: .leading, spacing: Metric.gutter) {
             Panel("Manufacturability", subtitle: "Checks the part against the shop's declared machines: travel, material, and tool diameter and reach.", accessory: {
                 CommandButton("Run check", systemImage: "gearshape.2", key: "dfm:\(revision.id)",
@@ -492,10 +497,10 @@ struct ManufactureStep: View {
                     AlertRow(text: "Manufacturability needs a feature-bearing STEP model. An STL mesh can be measured but not checked or quoted.", tone: .warning)
                 } else if let evidence {
                     HStack(spacing: 10) {
-                        StatusPill(text: evidence.passed ? "MAKEABLE" : "BLOCKED", tone: evidence.passed ? .positive : .warning)
-                        Text(summary(report)).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        CheckPill(passed: evidence.passed, stale: stale, pass: "MAKEABLE", fail: "BLOCKED")
+                        Text(stale ?? summary(report)).font(Typeface.caption).foregroundStyle(Palette.secondary)
                         Spacer()
-                        if evidence.passed { Button("Continue to quote", action: next).buttonStyle(GhostButtonStyle()) }
+                        if evidence.passed, stale == nil { Button("Continue to quote", action: next).buttonStyle(GhostButtonStyle()) }
                     }
                 } else {
                     Text("Not checked yet.").font(Typeface.caption).foregroundStyle(Palette.tertiary)
@@ -685,8 +690,10 @@ struct QuoteStep: View {
         let state = store.state
         return [
             ("Latest revision of the part", part.revisions.last == revision.id, nil),
-            ("Latest requirements check passed", state.latestEvidence("requirements.check", for: revision.id)?.passed == true, .requirements),
-            ("Latest manufacturability check passed", state.latestEvidence("dfm.check", for: revision.id)?.passed == true, .manufacture),
+            ("Latest requirements check passed", state.latestEvidence("requirements.check", for: revision.id)?.passed == true
+                && store.staleRequirements(revision) == nil, .requirements),
+            ("Latest manufacturability check passed", state.latestEvidence("dfm.check", for: revision.id)?.passed == true
+                && store.staleManufacturability(revision) == nil, .manufacture),
             ("No open questions", state.questions(for: part.id).allSatisfy { $0.answer != nil }, .requirements),
             ("Price book declared", store.priceBook != nil, nil)
         ]

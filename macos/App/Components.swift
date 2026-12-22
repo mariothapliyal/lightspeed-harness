@@ -198,6 +198,22 @@ struct StatusPill: View {
     }
 }
 
+/// A stored check's verdict, or that it must be run again because something it rested on has changed.
+struct CheckPill: View {
+    let passed: Bool
+    let stale: String?
+    let pass: String
+    let fail: String
+
+    var body: some View {
+        if let stale {
+            StatusPill(text: "CHECK AGAIN", tone: .warning).help(stale)
+        } else {
+            StatusPill(text: passed ? pass : fail, tone: passed ? .positive : .warning)
+        }
+    }
+}
+
 /// A thin horizontal meter with a label and value, used for envelope and reach checks.
 struct Meter: View {
     let label: String

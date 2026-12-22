@@ -1218,9 +1218,14 @@ struct DFMReport: Sendable, Equatable {
     let assumptions: [String]
     let profiles: [Profile]
     let shop: String
+    /// What the check rested on: the inspection's evidence and the shop's price book, by digest.
+    let inspection: String?
+    let priceBook: String?
 
     init(json: JSON) {
         let report = json["report"] ?? json
+        inspection = report["inspection"]?.string
+        priceBook = report["price_book"]?.string
         assumptions = report["assumptions"]?.strings ?? []
         shop = report["shop"]?.string ?? ""
         profiles = (report["profiles"]?.object ?? [:]).map { name, value in
@@ -1234,6 +1239,43 @@ struct DFMReport: Sendable, Equatable {
     }
 
     var capableProfiles: [String] { profiles.filter(\.capable).map(\.id) }
+}
+
+/// Why a stored check no longer says how things stand, or nil while nothing it rested on has moved.
+/// Evidence is never changed, so a check that passed still says so after a requirement, the shop or the
+/// inspection has. The hub looks at the same things before it prices a part (`plan_quote` and
+/// `current_dfm` in crates/harness-core/src/hub/shop_commands.rs).
+enum StaleCheck {
+    private static let inspectedAgain = "The revision was inspected again after this check."
+
+    /// `inspection` is the evidence of the revision's latest inspection.
+    static func requirements(report: JSON, requirements: [RequirementRecord], questions: [QuestionRecord],
+                             inspection: String?) -> String? {
+        if let used = report["inspection_evidence"]?.string, used != inspection { return inspectedAgain }
+        var checked: [String: Bool] = [:]
+        for outcome in report["outcomes"]?.array ?? [] {
+            if let id = outcome["requirement"]?.string { checked[id] = outcome["confirmed"]?.bool ?? false }
+        }
+        var now: [String: Bool] = [:]
+        for requirement in requirements { now[requirement.id] = requirement.isConfirmed }
+        if checked != now { return "A requirement was added or confirmed after this check." }
+        let open = Set(questions.filter { $0.answer == nil }.map(\.id))
+        if Set(report["open_questions"]?.strings ?? []) != open { return "A question was raised or answered after this check." }
+        return nil
+    }
+
+    /// `profiles` and `priceBook` are the digests the shop holds now.
+    static func manufacturability(report: DFMReport, inspection: String?, shop: String, profiles: [String: String],
+                                  priceBook: String?) -> String? {
+        if report.inspection != inspection { return inspectedAgain }
+        if report.shop != shop { return "This check was made against shop \(report.shop)." }
+        var checked: [String: String] = [:]
+        for profile in report.profiles { checked[profile.id] = profile.digest }
+        if checked != profiles || report.priceBook != priceBook {
+            return "The shop's machines or price book changed after this check."
+        }
+        return nil
+    }
 }
 
 struct DesignOption: Identifiable, Sendable, Equatable {

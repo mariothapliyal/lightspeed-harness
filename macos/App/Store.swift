@@ -730,8 +730,30 @@ final class WorkspaceStore: ObservableObject {
         return parsed
     }
 
+    /// The report of a revision's latest requirements check, once it is read.
+    func requirementsReport(for revision: String) -> JSON? {
+        report(state.latestEvidence("requirements.check", for: revision)?.report)
+    }
+
     func requirementOutcomes(for revision: String) -> [JSON] {
-        report(state.latestEvidence("requirements.check", for: revision)?.report)?["outcomes"]?.array ?? []
+        requirementsReport(for: revision)?["outcomes"]?.array ?? []
+    }
+
+    /// Why the latest requirements check must be run again; nil while it holds, or when there is none.
+    func staleRequirements(_ revision: RevisionRecord) -> String? {
+        requirementsReport(for: revision.id).flatMap {
+            StaleCheck.requirements(report: $0, requirements: state.requirements(for: revision.part),
+                                    questions: state.questions(for: revision.part),
+                                    inspection: state.latestEvidence("geometry.inspect", for: revision.id)?.id)
+        }
+    }
+
+    /// The same for the manufacturability check.
+    func staleManufacturability(_ revision: RevisionRecord) -> String? {
+        dfm(for: revision.id).flatMap {
+            StaleCheck.manufacturability(report: $0, inspection: state.latestEvidence("geometry.inspect", for: revision.id)?.id,
+                                         shop: shopTenant, profiles: shopState.machineProfiles, priceBook: shopState.priceBook)
+        }
     }
 
     // MARK: Drawings

@@ -59,7 +59,7 @@ struct MachineFitCard: View {
             let result = report.profiles.first(where: \.capable) ?? report.profiles.first
             let profile = store.profiles.first { $0.name == result?.id }
             Panel("Machine fit\(result.map { " · \($0.id)" } ?? "")", accessory: {
-                StatusPill(text: evidence.passed ? "CAPABLE" : "BLOCKED", tone: evidence.passed ? .positive : .warning)
+                CheckPill(passed: evidence.passed, stale: store.staleManufacturability(revision), pass: "CAPABLE", fail: "BLOCKED")
             }) {
                 if let profile, let size = inspection?.size, size.count == 3, profile.travel_mm.count == 3 {
                     let allowance = store.priceBook?.stock_allowance_mm_per_side ?? 0
