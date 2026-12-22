@@ -397,6 +397,93 @@ fn assumptions(quote: &ToolResult) -> String {
     quote.metadata["record"]["assumptions"].to_string()
 }
 
+/// A quote is worked out from the part's own file. An inspection of another
+/// file of the revision, made later, does not stand in for it.
+#[test]
+fn a_quote_rests_on_the_parts_own_file_and_not_the_last_one_inspected() {
+    let shop = Shop::new();
+    shop.create_plate();
+    let file = |bytes: &[u8]| {
+        ok(shop.agent(
+            "acme",
+            Command::AddArtifact {
+                bytes: bytes.to_vec(),
+                media_type: "model/step".to_owned(),
+                name: None,
+            },
+        ))
+        .artifacts[0]
+            .clone()
+    };
+    let revision = digest(
+        &ok(shop.agent(
+            "acme",
+            Command::CreateRevision {
+                part: plate(),
+                parent: None,
+                artifacts: BTreeMap::from([
+                    ("geometry".to_owned(), file(PLATE)),
+                    ("fixture".to_owned(), file(TALL_BLIND_HOLE)),
+                ]),
+                material: Some(AL.to_owned()),
+                quantity: Some(1),
+                units: BTreeMap::new(),
+            },
+        )),
+        "revision",
+    );
+    let inspect = |role: &str| {
+        ok(shop.agent(
+            "acme",
+            Command::InspectGeometry {
+                revision: revision.clone(),
+                role: role.to_owned(),
+                cross_check: None,
+            },
+        ))
+    };
+    let dfm = || {
+        shop.agent(
+            "acme",
+            Command::CheckDfm {
+                revision: revision.clone(),
+            },
+        )
+    };
+    let size = || {
+        ok(shop.agent(
+            "acme",
+            Command::SummarizeGeometry {
+                revision: revision.clone(),
+            },
+        ))
+        .metadata["measurements"]
+            .clone()
+    };
+    // Only the fixture was inspected: there is nothing to quote from.
+    inspect("fixture");
+    let reply = refused(dfm());
+    assert!(
+        reply
+            .summary
+            .contains("no geometry inspection of its file in the role geometry"),
+        "{}",
+        reply.summary
+    );
+    inspect("geometry");
+    let plate_size = size();
+    ok(dfm());
+    let quote = ok(shop.quote(&revision, Some(1)));
+    // The fixture inspected again changes neither what is shown nor the price.
+    inspect("fixture");
+    assert_eq!(size(), plate_size);
+    let again = ok(shop.quote(&revision, Some(1)));
+    assert_eq!(
+        again.metadata["record"]["price"],
+        quote.metadata["record"]["price"]
+    );
+}
+
 /// What the hub cannot read from the geometry does not stop the quote, by
 /// either path. The quote names it, so nobody takes it as checked or priced.
 #[test]

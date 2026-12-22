@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::json;
 
 use super::shop_commands::{profile_required, quote_standing, shop_required, StepPreflightOutcome};
-use super::{Context, Hub, InspectionReport, Plan, INSPECT_CHECK, STEP_MEDIA_TYPE};
+use super::{Context, Hub, InspectionReport, Plan, STEP_MEDIA_TYPE};
 
 pub(super) type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 use crate::canonical;
@@ -793,7 +793,7 @@ impl Hub {
                 }
             }
 
-            if let Some((ev_id, ev)) = state.latest_check_with_id(rev_id, INSPECT_CHECK) {
+            if let Some((ev_id, ev)) = state.shown_inspection(rev_id) {
                 let report: InspectionReport =
                     serde_json::from_slice(&self.stored_report(context, state, &ev.report)?)?;
                 measurements = json!({

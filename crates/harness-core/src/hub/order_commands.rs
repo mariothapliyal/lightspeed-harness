@@ -8,7 +8,7 @@ use super::person_keys::{Given, Try};
 use super::requirement_check::Verdict;
 use super::shop_commands::{quote_standing, slipped};
 use super::shop_index::{KeptCustomer, ShopQueueCache};
-use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK};
+use super::{Context, Hub, InspectionReport, Plan, Role};
 use crate::error::{Error, Result};
 use crate::event::{EventKind, TenantLock};
 use crate::geometry::Feature;
@@ -386,12 +386,9 @@ impl Hub {
         let Some((shop_tenant, shop_state)) = shop else {
             return Ok((None, None));
         };
-        let Some(inspect_ev) = state.latest_check(&record.content.revision, INSPECT_CHECK) else {
+        let Ok(inspect_ev) = state.passed_inspection(&record.content.revision) else {
             return Ok((None, None));
         };
-        if !inspect_ev.passed {
-            return Ok((None, None));
-        }
         // Mesh inspections omit holes and thin sections; never auto-draft CAM from a mesh.
         if inspect_ev
             .inputs
@@ -704,7 +701,7 @@ impl Hub {
             }
         }
         if matches!(command, OrderCommand::ShopInbox) {
-            return self.shop_inbox(shop, &shop_snapshot, at_ms);
+            return self.shop_inbox(shop, &shop_snapshot, at_ms).map(Try::Done);
         }
         let customer_slot = self.slot(&context.tenant)?;
         let result = {

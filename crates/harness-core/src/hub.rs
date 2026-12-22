@@ -2598,7 +2598,7 @@ impl Hub {
         if !state.revisions.contains_key(&revision) {
             return Err(Error::not_found("revision", &revision));
         }
-        let Some(inspection) = state.latest_check(&revision, INSPECT_CHECK) else {
+        let Some((_, inspection)) = state.shown_inspection(&revision) else {
             return Ok(Plan::new(ToolResult::refusal(
                 format!("Revision {revision} has no geometry inspection."),
                 "Run geometry.inspect for the revision first.",

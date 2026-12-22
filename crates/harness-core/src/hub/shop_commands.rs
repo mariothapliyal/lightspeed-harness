@@ -123,11 +123,18 @@ fn dfm_assumptions(allowance: Option<f64>) -> Vec<String> {
     ]
 }
 
-fn inspection_required() -> Plan {
-    refused(
-        "The revision needs a current, passing inspection of the feature-bearing model.",
-        "Run inspect_geometry with the exact model as the primary file, and fix any inspection failures.",
-    )
+fn inspection_required(state: &TenantState, revision: &Digest) -> Plan {
+    match state.passed_inspection(revision) {
+        // It passed, but was made on a mesh or by another build of the reader.
+        Ok(_) => refused(
+            "The revision needs a current, passing inspection of the feature-bearing model.",
+            "Run inspect_geometry again on the exact model, a STEP file in the role geometry.",
+        ),
+        Err(why) => refused(
+            format!("No geometry inspection can be relied on: {why}."),
+            "A quote is worked out from the file in the role geometry, inspected and passed.",
+        ),
+    }
 }
 
 fn dfm_required() -> Plan {
@@ -305,7 +312,7 @@ impl Hub {
         state: &'a TenantState,
         revision: &Digest,
     ) -> Option<&'a EvidenceContent> {
-        let evidence = state.latest_check(revision, INSPECT_CHECK)?;
+        let (_, evidence) = state.counted_inspection(revision)?;
         let primary = state.artifacts.get(evidence.inputs.first()?)?;
         // Mesh inspections deliberately omit holes, so an empty mesh feature list is not proof.
         let mesh = is_mesh_media_type(&primary.media_type);
@@ -341,7 +348,7 @@ impl Hub {
         }
         let content = requested_revision(state, &revision)?;
         let Some(inspection) = self.inspection(state, &revision) else {
-            return Ok(inspection_required());
+            return Ok(inspection_required(state, &revision));
         };
         let shape = self.inspected_shape(context, inspection)?;
         let profiles = self.profiles(tenant, shop)?;
@@ -508,7 +515,7 @@ impl Hub {
             ));
         }
         let Some(inspection) = self.inspection(state, &revision) else {
-            return Ok(inspection_required());
+            return Ok(inspection_required(state, &revision));
         };
         let has_requirements = state.requirements_of(&content.part).next().is_some();
         let mut requirement_assumptions = vec![STANDARD_TOLERANCES.to_owned()];
@@ -1498,7 +1505,7 @@ impl Hub {
         }
         let content = requested_revision(state, &revision)?;
         let Some(inspection) = self.inspection(state, &revision) else {
-            return Ok(inspection_required());
+            return Ok(inspection_required(state, &revision));
         };
         let Some((dfm, report)) = self.current_dfm(context, state, tenant, shop, inspection)?
         else {

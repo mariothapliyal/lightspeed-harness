@@ -13,7 +13,6 @@ use super::release_gate::CheckState;
 use crate::error::Result;
 use crate::hub::REQUIREMENTS_CHECK;
 use crate::ids::Digest;
-use crate::requirement::RequirementKind;
 use crate::state::TenantState;
 
 /// What the requirements check of a job's revision says.
@@ -31,23 +30,6 @@ impl PartRequirements {
             text: text.into(),
             not_checked: Vec::new(),
         }
-    }
-}
-
-/// A requirement as people read it.
-fn words(kind: &RequirementKind) -> String {
-    match kind {
-        RequirementKind::Dimension {
-            nominal,
-            upper,
-            lower,
-            ..
-        } => format!("dimension {nominal}, {upper} upper and {lower} lower deviation"),
-        RequirementKind::SurfaceFinish { ra_max } => format!("surface finish Ra at most {ra_max}"),
-        RequirementKind::Thread { designation } => format!("thread {designation}"),
-        RequirementKind::Material { spec } => format!("material {spec}"),
-        RequirementKind::Quantity { count } => format!("quantity {count}"),
-        RequirementKind::Note { text } => format!("note \"{text}\""),
     }
 }
 
@@ -132,7 +114,7 @@ pub fn read(
             .and_then(|id| state.requirements.get(&id))
             .map_or_else(
                 || "a requirement".to_owned(),
-                |record| words(&record.content.requirement),
+                |record| record.content.requirement.describe(),
             );
         match outcome["status"].as_str() {
             Some("met") => {}

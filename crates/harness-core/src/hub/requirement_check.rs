@@ -329,7 +329,9 @@ impl Hub {
             .revisions
             .get(revision)
             .ok_or_else(|| Error::not_found("revision", revision))?;
-        let inspection = state.passed_inspection(revision)?;
+        let inspection = state
+            .passed_inspection(revision)
+            .map_err(|why| Error::invalid("revision", why))?;
         let report: InspectionReport =
             serde_json::from_slice(&self.artifacts.get(&context.tenant, &inspection.report)?)?;
         check(state, revision, content, inspection, &report.primary)
