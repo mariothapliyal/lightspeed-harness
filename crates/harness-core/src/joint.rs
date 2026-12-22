@@ -23,6 +23,8 @@ const CHAMFER_OF_THREAD: f64 = 0.2;
 /// How much wider than the head a recess must be before the head is taken
 /// to sit in it.
 const RECESS_OF_HEAD: f64 = 1.1;
+/// The height of a cap screw's head, as a part of its thread size.
+const HEAD_HEIGHT_OF_THREAD: f64 = 1.0;
 /// A hole that leaves less than this part of the thread's height holds nothing.
 const LEAST_THREAD: f64 = 1.0 / 3.0;
 const ROUNDING: f64 = 1e-6;
@@ -294,7 +296,7 @@ impl<'a> Joint<'a> {
 
     /// Judges the joint with `screw` in it, needing `least` millimetres of
     /// thread engaged. `between` are the holes other placed parts have on
-    /// its axis.
+    /// its axis, wherever they lie along it.
     pub fn judge(&self, screw: &Screw, least: f64, between: &[&Hole]) -> Verdict {
         let thread = screw.thread_mm;
         let Some(size) = listed(thread) else {
@@ -359,6 +361,17 @@ impl<'a> Joint<'a> {
             ));
         }
         let seat = stop.from;
+        // Another placed part may lie where the head goes.
+        let between = self.steps(between);
+        let under = seat - thread * HEAD_HEIGHT_OF_THREAD + LENGTH_TOLERANCE_MM;
+        if let Some(step) = between.iter().find(|step| {
+            step.from < seat - LENGTH_TOLERANCE_MM && step.to > under && step.diameter < wide_enough
+        }) {
+            return Verdict::Unknown(format!(
+                "another placed part has a hole of {:.3} mm where the screw's head would sit on side A, so the head sits on that part or does not fit; name the outermost part the screw passes through as side A",
+                step.diameter
+            ));
+        }
 
         // How far the screw goes into the thread, and how far it may.
         let grip = core.from - seat;
@@ -400,7 +413,7 @@ impl<'a> Joint<'a> {
         let mut open: Vec<Step> = through;
         open.extend(into.iter().take(at).copied());
         open.extend(
-            self.steps(between)
+            between
                 .into_iter()
                 .filter(|step| step.diameter >= closest - ROUNDING),
         );
@@ -576,6 +589,21 @@ mod tests {
             judge(&raised, &BASE, &m5(20.0), &[[6.0, 3.0, 4.0]]),
             "4.000 mm between the two holes",
         );
+        // A plate on the cover: the head can only sit on it, so 16 - 14 = 2 mm
+        // engages, not the 6 mm of a head on the cover.
+        let topped = |bottom, diameter| judge(&COVER, &BASE, &m5(16.0), &[[bottom, diameter, 4.0]]);
+        unknown(topped(16.0, 5.5), "where the screw's head would sit");
+        unknown(topped(19.0, 5.5), "where the screw's head would sit");
+        // One the head passes through, and one above the head, change nothing.
+        for clear in [topped(16.0, 10.0), topped(21.0, 5.5)] {
+            assert_eq!(
+                clear,
+                Verdict::Sound {
+                    engaged_mm: 6.0,
+                    note: None
+                }
+            );
+        }
         // The cover under the base, whose blind holes open at the top: 2 mm
         // of solid metal is in the way.
         unknown(on(&[[-16.0, 5.5, 10.0]], &BASE, 20.0), "2.000 mm between");

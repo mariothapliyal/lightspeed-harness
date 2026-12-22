@@ -1898,6 +1898,60 @@ fn screws_dowels_and_counterbores_between_two_parts_are_each_judged_as_what_they
 }
 
 #[test]
+fn a_plate_on_the_cover_is_in_the_stack_and_the_finding_says_how_to_declare_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    let plate = part(&hub, "plate", cornered(4.0, &[[-2.0, 5.5, 4.0]], &[]), None);
+    let line = |at: &str, part: &Digest, z: f64| json!({ "designator": at, "item": { "part_revision": part }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, z] }] });
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: latest_box(&hub),
+                lines: serde_json::from_value(json!([
+                    line("A1", &f.base, 0.0), line("A2", &f.cover, 11.0), line("A3", &plate, 18.0),
+                    { "designator": "F1", "item": { "catalogue": "m5x16" }, "quantity": { "value": 4, "unit": "each" }, "route": "buy" }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    // Declared from cover to base, the screw's head would be in the plate.
+    let run = || {
+        ok(assembly(
+            &hub,
+            AssemblyCommand::Check {
+                revision: revision.clone(),
+            },
+        ))
+    };
+    let (state_of, finding) = outcome(&run(), "fastener:cover-to-base");
+    assert_eq!(state_of, "uncertain", "{finding}");
+    assert!(
+        finding.contains("name the outermost part the screw passes through as side A"),
+        "{finding}"
+    );
+    // Declared as it says, the stack is 14 mm and the screw too short.
+    ok(assembly(
+        &hub,
+        AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(json!({
+                "product": "box", "name": "cover-to-base", "a": "A3", "b": "A1", "holes": 4,
+                "fastener": { "screw": "F1", "min_engagement_mm": 5 }
+            }))
+            .unwrap(),
+        },
+    ));
+    let (state_of, finding) = outcome(&run(), "fastener:cover-to-base");
+    assert_eq!(state_of, "failed", "{finding}");
+    assert!(finding.contains("passes through 14.000 mm"), "{finding}");
+}
+
+#[test]
 fn an_assembly_check_whose_joints_were_judged_by_earlier_rules_is_out_of_date() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path(), Some(StandIn { broken: false }));
