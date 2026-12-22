@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 
-use harness_core::Hub;
+use harness_core::{Digest, Hub, PartId, Role};
 use serde_json::{json, Map, Value};
 
 use crate::discovery::{workflow_steps, AGENT_INSTRUCTIONS};
@@ -10,13 +10,67 @@ use crate::{call, tools_for, CallError, Identity, MAX_REQUEST_BYTES};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
+pub struct DesignScope {
+    pub part: PartId,
+    pub revision: Digest,
+    pub request: Digest,
+}
+
+impl DesignScope {
+    fn permits(&self, name: &str, args: &Value) -> bool {
+        let part = args["part"].as_str() == Some(self.part.as_str());
+        let revision = args["revision"].as_str() == Some(self.revision.as_str());
+        let base = args["base"].as_str() == Some(self.revision.as_str());
+        match name {
+            "design.context" => part && revision,
+            "design.changes" => part,
+            "design.preflight" => base,
+            "design.propose" => {
+                part && base && args["request_id"].as_str() == Some(self.request.as_str())
+            }
+            _ => false,
+        }
+    }
+}
+
+const DESIGN_TOOLS: &[&str] = &[
+    "design.context",
+    "design.preflight",
+    "design.propose",
+    "design.changes",
+];
+
 pub fn serve(
     hub: &Hub,
     identity: &Identity,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<()> {
-    serve_with_limit(hub, identity, &mut input, &mut output, MAX_REQUEST_BYTES)
+    serve_with_limit(
+        hub,
+        identity,
+        &mut input,
+        &mut output,
+        MAX_REQUEST_BYTES,
+        None,
+    )
+}
+
+pub fn serve_design(
+    hub: &Hub,
+    identity: &Identity,
+    scope: &DesignScope,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()> {
+    serve_with_limit(
+        hub,
+        identity,
+        &mut input,
+        &mut output,
+        MAX_REQUEST_BYTES,
+        Some(scope),
+    )
 }
 
 fn serve_with_limit(
@@ -25,6 +79,7 @@ fn serve_with_limit(
     input: &mut impl BufRead,
     output: &mut impl Write,
     max_bytes: u64,
+    scope: Option<&DesignScope>,
 ) -> io::Result<()> {
     let mut line = Vec::new();
     loop {
@@ -44,7 +99,7 @@ fn serve_with_limit(
             continue;
         }
         let response = match serde_json::from_slice(&line) {
-            Ok(value) => handle_request(hub, identity, &value)?,
+            Ok(value) => handle_scoped_request(hub, identity, &value, scope)?,
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response {
@@ -174,7 +229,7 @@ fn prompts_list() -> Value {
     })
 }
 
-fn get_prompt(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, String)> {
+fn get_prompt(name: &str, args: &Map<String, Value>, role: Role) -> Result<Value, (i32, String)> {
     match name {
         "design_quote_and_order" => {
             let desc = args
@@ -213,13 +268,18 @@ fn get_prompt(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, Stri
                 .and_then(Value::as_str)
                 .map(|part| format!(" (part {part})"))
                 .unwrap_or_default();
+            let next = if role == Role::Staff {
+                "submit via design.submit with base_revisions, or send design.propose for person review"
+            } else {
+                "send design.propose for person review and follow design.changes for the decision"
+            };
             let text = format!(
                 "Revision {revision}{part_hint} has blocking DFM findings. Follow these exact steps:\n\
                  1. Run dfm.check on revision {revision} and inspect every finding's remediation (axis_origin_mm, measured_mm, limit_mm, fixes).\n\
                  2. Run option.propose on revision {revision} to compare cost/lead-time trade-offs.\n\
-                 3. Check whether the part has SolidCraft design JSON (when staff design tools are available, call design.context on the part):\n\
-                    - If SolidCraft design JSON is present: edit the SolidCraft design JSON directly so you preserve SolidCraft CAD feature history (sketches, extrudes, holes, fillets) instead of uploading a bare STEP file. Test each edit in memory with design.preflight (source + base={revision}) until passed=true, then commit via design.submit with base_revisions.\n\
-                    - Only if the part has no SolidCraft design source (bare STEP upload) or staff design tools are unavailable: update the STEP geometry or material, upload the new STEP file with file.attach, call revision.create with parent={revision}, and re-run geometry.inspect, requirements.check, and dfm.check until passed=true."
+                 3. Call design.context on the part in your tenant to check for SolidCraft design JSON:\n\
+                    - If SolidCraft design JSON is present: edit the SolidCraft design JSON directly so you preserve SolidCraft CAD feature history (sketches, extrudes, holes, fillets) instead of uploading a bare STEP file. Test each edit in memory with design.preflight (source + base={revision}) until passed=true, then {next}.\n\
+                    - Only if the part has no SolidCraft design source (bare STEP upload): update the STEP geometry or material, upload the new STEP file with file.attach, call revision.create with parent={revision}, and re-run geometry.inspect, requirements.check, and dfm.check until passed=true."
             );
             Ok(json!({
                 "description": "Diagnose and remediate blocking DFM findings while preserving SolidCraft CAD feature history when present.",
@@ -236,6 +296,15 @@ pub fn handle_request(
     hub: &Hub,
     identity: &Identity,
     request: &Value,
+) -> io::Result<Option<Value>> {
+    handle_scoped_request(hub, identity, request, None)
+}
+
+fn handle_scoped_request(
+    hub: &Hub,
+    identity: &Identity,
+    request: &Value,
+    scope: Option<&DesignScope>,
 ) -> io::Result<Option<Value>> {
     // MCP 2025-06-18 forbids `null` as a request ID; only strings and integers are valid.
     let valid_id = |id: &Value| id.is_string() || id.is_i64() || id.is_u64();
@@ -254,6 +323,9 @@ pub fn handle_request(
         // Notifications (including notifications/initialized) produce no response.
         return Ok(None);
     };
+    if scope.is_some() && !matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") {
+        return Ok(Some(error(id, -32601, "Method not found")));
+    }
     let empty = Map::new();
     let params = match request.get("params") {
         Some(Value::Object(params)) => params,
@@ -282,20 +354,32 @@ pub fn handle_request(
             }
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
+                "capabilities": if scope.is_some() { json!({"tools": {}}) } else { json!({
                     "tools": {},
                     "resources": {},
                     "prompts": {}
-                },
+                }) },
                 "serverInfo": {
                     "name": "lightspeed-harness",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": AGENT_INSTRUCTIONS,
+                "instructions": if scope.is_some() {
+                    "Work only on the pinned Design request. Preflight edits and submit a checked proposal for a person to review."
+                } else { AGENT_INSTRUCTIONS },
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools_for(identity.role())}),
+        "tools/list" => {
+            let mut tools = tools_for(identity.role());
+            if let (Some(_), Some(tools)) = (scope, tools.as_array_mut()) {
+                tools.retain(|tool| {
+                    tool["name"]
+                        .as_str()
+                        .is_some_and(|name| DESIGN_TOOLS.contains(&name))
+                });
+            }
+            json!({"tools": tools})
+        }
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Ok(Some(error(id, -32602, "Tool name must be a string")));
@@ -305,6 +389,13 @@ pub fn handle_request(
                 None | Some(Value::Null) => &empty,
                 Some(value) => value,
             };
+            if scope.is_some_and(|scope| !scope.permits(name, arguments)) {
+                return Ok(Some(error(
+                    id,
+                    -32602,
+                    "Tool or arguments are outside the pinned Design request",
+                )));
+            }
             let tool_result = match call(hub, identity, name, arguments) {
                 Ok(result) => result,
                 Err(CallError::Internal(result)) => *result,
@@ -348,7 +439,7 @@ pub fn handle_request(
                     )))
                 }
             };
-            match get_prompt(name, args) {
+            match get_prompt(name, args, identity.role()) {
                 Ok(res) => res,
                 Err((code, msg)) => return Ok(Some(error(id, code, &msg))),
             }
@@ -377,7 +468,7 @@ mod tests {
         );
         let mut cursor = Cursor::new(input.as_bytes());
         let mut out = Vec::new();
-        serve_with_limit(&hub, &identity, &mut cursor, &mut out, max_bytes).unwrap();
+        serve_with_limit(&hub, &identity, &mut cursor, &mut out, max_bytes, None).unwrap();
         String::from_utf8(out)
             .unwrap()
             .lines()

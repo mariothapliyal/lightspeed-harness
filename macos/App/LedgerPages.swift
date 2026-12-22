@@ -294,6 +294,7 @@ struct SettingsView: View {
         TabView(selection: $tab) {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
             AppearanceSettings().tabItem { Label("Appearance", systemImage: "paintpalette") }.tag("appearance")
+            DesignAgentSettings().tabItem { Label("Design Agent", systemImage: "bubble.left") }.tag("designAgent")
             AdvancedSettings().tabItem { Label("Advanced", systemImage: "wrench.and.screwdriver") }.tag("advanced")
         }
         .frame(width: 600, height: 560)

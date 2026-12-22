@@ -26,6 +26,7 @@ p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkc
 [target.'cfg(unix)'.dependencies]
 # Only its constants: the flags that open a worker's output without following a link or waiting on a pipe.
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Linux worker sandbox: Landlock limits the files a worker may read, write and run.

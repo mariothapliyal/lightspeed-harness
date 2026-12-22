@@ -66,6 +66,7 @@ enum SettingsKey {
     static let shop = "shopTenant"
     static let theme = "interfaceTheme"
     static let appearance = "appearance"
+    static let designAgentCommand = "designAgentCommand"
     /// Read once at start, never written: where the app opens (docs/22-job-editor.md, part 3).
     static let openRoute = "openRoute"
     static let openTab = "openTab"
@@ -144,6 +145,10 @@ final class WorkspaceStore: ObservableObject {
     private var designCursor = 0
     private var designLogInode: UInt64?
     @Published private(set) var designSyncError: String?
+    @Published var designAgentDraft = DesignAgentDraft()
+    @Published private var designAgentRunStatus: DesignAgentStatus?
+    @Published private var designAgentRun: UUID?
+    private var designAgentCancel: ProcessCancelToken?
     @Published var route: Route = .overview {
         didSet {
             if route != .design, designFullScreen { designFullScreen = false }
@@ -365,6 +370,11 @@ final class WorkspaceStore: ObservableObject {
         keptAnswers.removeAll()
         keptQuantities.removeAll()
         if designScope.changed(to: workspaceKey) {
+            designAgentCancel?.cancel()
+            designAgentRun = nil
+            designAgentCancel = nil
+            designAgentRunStatus = nil
+            designAgentDraft = DesignAgentDraft()
             designEditor.reset()
             stopDesignWatch()
         }
@@ -384,6 +394,73 @@ final class WorkspaceStore: ObservableObject {
     var workspaceKey: String { "\(dataRoot.path)\n\(tenant)\n\(shopTenant)" }
 
     var designProposals: [DesignProposal] { stateWorkspace == workspaceKey ? state.openDesignProposals : [] }
+
+    var designAgentStatus: DesignAgentStatus? { designAgentRunStatus?.visible(in: designProposals) }
+    var designAgentRunning: Bool { designAgentRun != nil }
+    var designAgentCanCancel: Bool { designAgentCancel?.isCancelled == false }
+
+    func submitDesignAgent(_ prompt: DesignAgentPrompt, worker: URL, runner: DesignAgentRunner?) {
+        guard designAgentRun == nil, let client else { return }
+        let token = ProcessCancelToken()
+        let run = UUID()
+        let seq = stateWorkspace == workspaceKey ? state.seq : 0
+        designAgentRun = run
+        designAgentCancel = runner == nil ? nil : token
+        designAgentRunStatus = .running(runner == nil ? "Preparing MCP prompt…" : "Filing design request…")
+        Task {
+            defer {
+                if designAgentRun == run {
+                    designAgentRun = nil
+                    designAgentCancel = nil
+                }
+            }
+            do {
+                let setup = try await Task.detached {
+                    try client.prepareDesignAgent(prompt, worker: worker)
+                }.value
+                guard designAgentRun == run else { return }
+                if let runner {
+                    if !token.isCancelled { designAgentRunStatus = .running("Agent running…") }
+                    let result = await Task.detached {
+                        Result { try client.runDesignAgent(runner, setup: setup, cancelToken: token) }
+                    }.value
+                    guard designAgentRun == run else { return }
+                    let proposal = try await Task.detached {
+                        try client.designAgentProposal(part: prompt.part, requestID: setup.requestID, afterSeq: seq)
+                    }.value
+                    guard designAgentRun == run else { return }
+                    if let proposal {
+                        designAgentRunStatus = .proposalReady(proposal)
+                    } else if token.isCancelled {
+                        designAgentRunStatus = .finished("Cancelled. The filed request remains open.")
+                    } else {
+                        let code = try result.get()
+                        designAgentRunStatus = .failed(code == 0
+                            ? "The agent finished without a checked proposal. The request remains open."
+                            : "The agent exited with status \(code). Check its MCP configuration and sign-in. The request remains open.")
+                    }
+                } else {
+                    let clipboard = NSPasteboard.general
+                    clipboard.clearContents()
+                    guard clipboard.setString(setup.copyText, forType: .string) else {
+                        throw HarnessError.message("The request was filed, but the MCP prompt could not be copied.")
+                    }
+                    designAgentRunStatus = .finished("Request filed. MCP prompt and setup copied.")
+                }
+            } catch {
+                guard designAgentRun == run else { return }
+                let hint = (error as? HarnessError)?.recoveryHint
+                designAgentRunStatus = .failed([error.localizedDescription, hint].compactMap { $0 }.joined(separator: " "))
+            }
+            if designAgentRun == run { await refresh() }
+        }
+    }
+
+    func cancelDesignAgent() {
+        guard let designAgentCancel else { return }
+        designAgentCancel.cancel()
+        designAgentRunStatus = .running("Stopping agent…")
+    }
 
     var designRequests: [DesignRequestRecord] {
         guard stateWorkspace == workspaceKey else { return [] }

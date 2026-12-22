@@ -342,6 +342,90 @@ struct DesignTarget: Codable, Sendable, Equatable {
     }
 }
 
+struct DesignAgentRunner: Sendable {
+    let executable: URL
+    let arguments: [String]
+
+    init(_ template: String) throws {
+        guard let command = try? JSONDecoder().decode([String].self, from: Data(template.utf8)),
+              let path = command.first, path.hasPrefix("/"),
+              command.dropFirst().contains(where: { $0.contains("{prompt}") || $0.contains("{promptFile}") }),
+              command.dropFirst().contains(where: { $0.contains("{mcpConfig}") }) else {
+            throw HarnessError.message("Enter a JSON array with an absolute executable path, {prompt} or {promptFile}, and {mcpConfig}.")
+        }
+        executable = URL(fileURLWithPath: path)
+        arguments = Array(command.dropFirst())
+    }
+
+    func arguments(prompt: String, promptFile: URL, mcpConfig: URL) -> [String] {
+        let replacements = ["{prompt}": prompt, "{promptFile}": promptFile.path, "{mcpConfig}": mcpConfig.path]
+        return arguments.map { argument in
+            var expanded = ""
+            var remaining = argument[...]
+            while let start = remaining.firstIndex(of: "{") {
+                expanded += remaining[..<start]
+                remaining = remaining[start...]
+                if let key = replacements.keys.first(where: { remaining.hasPrefix($0) }),
+                   let value = replacements[key] {
+                    expanded += value
+                    remaining = remaining.dropFirst(key.count)
+                } else {
+                    expanded += "{"
+                    remaining = remaining.dropFirst()
+                }
+            }
+            return expanded + String(remaining)
+        }
+    }
+}
+
+struct DesignAgentDraft: Equatable {
+    var goal = ""
+    var revision = ""
+    var includeTarget = true
+
+    var goalText: String { goal.trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
+struct DesignAgentPrompt: Sendable {
+    let part: String
+    let revision: String
+    let goal: String
+    let target: DesignTarget?
+}
+
+struct DesignAgentSetup: Sendable {
+    let prompt: String
+    let configuration: Data
+    let requestID: String
+
+    var copyText: String {
+        """
+        Register this local stdio MCP server in your agent's MCP settings:
+
+        \(String(decoding: configuration, as: UTF8.self))
+
+        Prompt:
+
+        \(prompt)
+        """
+    }
+}
+
+enum DesignAgentStatus {
+    case running(String)
+    case finished(String)
+    case proposalReady(String)
+    case failed(String)
+
+    func visible(in pendingProposals: [DesignProposal]) -> Self? {
+        if case .proposalReady(let id) = self, !pendingProposals.contains(where: { $0.id == id }) {
+            return nil
+        }
+        return self
+    }
+}
+
 struct SolidCraftTarget: Sendable, Equatable {
     let body: String?
     let target: DesignTarget

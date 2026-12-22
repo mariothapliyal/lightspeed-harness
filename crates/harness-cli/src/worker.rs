@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
 use harness_core::assembly::{AssemblyFacts, AssemblyWorker, PlacedPart, TreePart};
-use harness_core::design::{DesignWorker, RebuildInput, WorkerId, MAX_OUTPUTS};
+use harness_core::design::{check_source_path, DesignWorker, RebuildInput, WorkerId, MAX_OUTPUTS};
 use harness_core::product::MAX_LINES;
 use harness_core::{Digest, Error};
 use serde::Deserialize;
@@ -390,6 +390,16 @@ impl Reads {
             }
             reads.files.push(file);
         }
+        // The worker may launch an executable explicitly named in its command,
+        // such as the pinned SolidCraft binary.
+        #[cfg(unix)]
+        for file in files_named {
+            use std::os::unix::fs::PermissionsExt;
+            let resolved = real(file)?;
+            if fs::metadata(&resolved)?.permissions().mode() & 0o111 != 0 {
+                reads.programs.extend([file.clone(), resolved]);
+            }
+        }
         reads.files.sort();
         reads.files.dedup();
         Ok(reads)
@@ -627,7 +637,11 @@ impl ProcessWorker {
         // The worker's program starts only once `lsh` has told the sentinel
         // its group (see `START`); until then a shell waits on a pipe.
         if cfg!(unix) {
-            parts.extend(["/bin/sh", "-c", START, "lsh-worker-start"].map(str::to_owned));
+            let start = match self.what {
+                "design worker" => DESIGN_START,
+                _ => START,
+            };
+            parts.extend(["/bin/sh", "-c", start, "lsh-worker-start"].map(str::to_owned));
         }
         if self.sandbox == Sandbox::Macos {
             let profile = self.reads.profile(work, self.what)?;
@@ -653,8 +667,14 @@ impl ProcessWorker {
             .current_dir(work)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C")
             .env("HOME", &scratch)
             .env("TMPDIR", &scratch)
+            .env("XDG_CONFIG_HOME", &scratch)
+            .env("XDG_CACHE_HOME", &scratch)
+            .env("XDG_DATA_HOME", &scratch)
+            .env("XDG_RUNTIME_DIR", &scratch)
+            .env("PYTHONNOUSERSITE", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
             // The same string hashes give the same set order on every run,
             // so a rebuild writes the same bytes.
@@ -856,6 +876,11 @@ impl ProcessWorker {
                     "its work folder was replaced while it ran, so its outputs are not taken; a worker writes inside its work folder and never removes or replaces it",
                 ));
             }
+            let (bytes, entries) = area_size(&work, most)
+                .map_err(|_| self.bad("its work area cannot be read after the worker stopped"))?;
+            if bytes > most.0 || entries > most.1 {
+                return Err(self.bad("its work area exceeded the size or entry limit"));
+            }
             let out = held.join("out");
             fs::rename(work.join("out"), &out).map_err(|error| {
                 self.bad(format!("its output folder out cannot be taken: {error}"))
@@ -936,6 +961,53 @@ fn write_request(work: &Path, request: &serde_json::Value) -> Result<(), Error> 
 /// the count is skipped; a folder that is there but cannot be listed (the
 /// worker took away its permissions, which would hide what it writes there)
 /// is given back as the error.
+#[cfg(unix)]
+fn area_size(folder: &Path, most: (u64, u64)) -> Result<(u64, u64), PathBuf> {
+    use rustix::fs::{open, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::os::unix::ffi::OsStrExt;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = open(folder, flags, Mode::empty())
+        .and_then(Dir::new)
+        .map_err(|_| folder.to_owned())?;
+    let (mut bytes, mut entries) = (0u64, 0u64);
+    let mut stack = vec![(root, folder.to_owned())];
+    while let Some((listing, path)) = stack.last_mut() {
+        let Some(entry) = listing.next() else {
+            stack.pop();
+            continue;
+        };
+        let entry = entry.map_err(|_| path.clone())?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let next = path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        let fd = listing.fd().map_err(|_| path.clone())?;
+        let info = match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(info) => info,
+            Err(Errno::NOENT) => continue,
+            Err(_) => return Err(next),
+        };
+        entries = entries.saturating_add(1);
+        if FileType::from_raw_mode(info.st_mode) == FileType::Directory {
+            match openat(fd, name, flags, Mode::empty()).and_then(Dir::new) {
+                Ok(listing) => stack.push((listing, next)),
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+                Err(_) => return Err(next),
+            }
+        } else {
+            bytes = bytes.saturating_add(u64::try_from(info.st_size).unwrap_or_default());
+        }
+        if bytes > most.0 || entries > most.1 {
+            return Ok((bytes, entries));
+        }
+    }
+    Ok((bytes, entries))
+}
+
+#[cfg(not(unix))]
 fn area_size(folder: &Path, most: (u64, u64)) -> Result<(u64, u64), PathBuf> {
     let (mut bytes, mut entries) = (0u64, 0u64);
     let mut folders = vec![folder.to_path_buf()];
@@ -1047,9 +1119,12 @@ fn last_bytes(file: &mut fs::File, count: u64) -> Vec<u8> {
 /// Starts the worker's program (its arguments) once `lsh` writes a line, with
 /// nothing on its standard input. If `lsh` ends first, the pipe closes and the
 /// program never starts: so no worker runs that the sentinel was not told of.
-/// The program runs under a file-size limit of `FILE_BLOCKS`. Memory is not
-/// limited: macOS does not enforce `ulimit -v`.
+/// The generic worker runs under a file-size limit of `FILE_BLOCKS`.
 const START: &str = "read -r go || exit 1; ulimit -f 131074 || exit 1; exec \"$@\" </dev/null";
+#[cfg(target_os = "linux")]
+const DESIGN_START: &str = "read -r go || exit 1; ulimit -c 0 && ulimit -t 240 && ulimit -v 2097152 && ulimit -f 131074 && ulimit -n 128 || exit 1; exec \"$@\" </dev/null";
+#[cfg(not(target_os = "linux"))]
+const DESIGN_START: &str = "read -r go || exit 1; ulimit -c 0 && ulimit -t 240 && ulimit -f 131074 && ulimit -n 128 || exit 1; exec \"$@\" </dev/null";
 
 /// Cleans up after a worker if `lsh` stops while it runs. The worker leads a
 /// process group of its own, so a Ctrl-C or a TERM signal sent to `lsh` does
@@ -1153,6 +1228,9 @@ impl DesignWorker for ProcessWorker {
     }
 
     fn rebuild(&self, input: &RebuildInput<'_>) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        for path in input.files.keys() {
+            check_source_path(path)?;
+        }
         self.run(
             "design source",
             |work| {
@@ -1169,6 +1247,7 @@ impl DesignWorker for ProcessWorker {
             },
             |out| {
                 let mut outputs = BTreeMap::new();
+                let mut remaining = 2 * MAX_ARTIFACT_BYTES;
                 for entry in fs::read_dir(out)? {
                     let path = entry?.path();
                     let name = path.file_stem().and_then(|stem| stem.to_str());
@@ -1183,7 +1262,10 @@ impl DesignWorker for ProcessWorker {
                             self.bad(format!("it produced more than {MAX_OUTPUTS} outputs"))
                         );
                     }
-                    outputs.insert(name.to_owned(), self.read_step(&path)?);
+                    let bytes =
+                        self.read_left(&path, "output", MAX_ARTIFACT_BYTES.min(remaining))?;
+                    remaining -= bytes.len() as u64;
+                    outputs.insert(name.to_owned(), bytes);
                 }
                 Ok(outputs)
             },
@@ -1273,6 +1355,84 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_design_worker_cannot_read_host_data_and_refuses_output_links() {
+        let root = tempfile::tempdir().unwrap();
+        let canaries: Vec<_> = ["hub.json", "shop.json", "other-tenant.step"]
+            .map(|path| root.path().join(path))
+            .into_iter()
+            .collect();
+        for path in &canaries {
+            fs::write(path, "private").unwrap();
+        }
+        let script = root.path().join("probe.py");
+        fs::write(
+            &script,
+            format!(
+                "import os, pathlib, resource, sys\nw = pathlib.Path(sys.argv[1])\n\
+                 assert pathlib.Path(os.environ['HOME']) == w / 'tmp'\n\
+                 assert set(os.environ) <= {{'PATH', 'PWD', 'LANG', 'LC_CTYPE', 'HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR', 'PYTHONNOUSERSITE', 'PYTHONDONTWRITEBYTECODE', 'PYTHONHASHSEED'}}, sorted(os.environ)\n\
+                 assert resource.getrlimit(resource.RLIMIT_AS) == (2**31, 2**31)\n\
+                 assert resource.getrlimit(resource.RLIMIT_NOFILE) == (128, 128)\n\
+                 for path in {:?}:\n    try:\n        pathlib.Path(path).read_text()\n    except PermissionError:\n        continue\n    raise SystemExit('read ' + path)\n\
+                 (w / 'out' / 'proof.step').write_text('ok')\n\
+                 if (w / 'source' / 'link.sc').exists():\n    (w / 'out' / 'link.step').symlink_to({:?})\n",
+                canaries, canaries[0]
+            ),
+        )
+        .unwrap();
+        let declaration = root.path().join("worker.json");
+        fs::write(
+            &declaration,
+            serde_json::json!({
+                "name": "probe", "version": "1", "command": ["/usr/bin/python3", script],
+                "sandbox": "linux", "timeout_seconds": 5,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let worker = ProcessWorker::load("design worker", &declaration).unwrap();
+        let rebuild = |entry: &str| {
+            worker.rebuild(&RebuildInput {
+                files: &BTreeMap::from([(entry.to_owned(), Vec::new())]),
+                entry,
+                parameters: &BTreeMap::new(),
+            })
+        };
+        assert!(rebuild("../other-tenant.step").is_err());
+        assert_eq!(rebuild("proof.sc").unwrap()["proof"], b"ok");
+        let error = rebuild("link.sc").unwrap_err().to_string();
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_design_worker_is_stopped_at_its_wall_clock_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let declaration = root.path().join("worker.json");
+        fs::write(
+            &declaration,
+            serde_json::json!({
+                "name": "probe", "version": "1",
+                "command": ["/bin/sh", "-c", "while :; do :; done"],
+                "sandbox": "none", "timeout_seconds": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let worker = ProcessWorker::load("design worker", &declaration).unwrap();
+        let error = worker
+            .run("design source", |_| Ok(()), |_| Ok(()))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("did not finish within 1 seconds"),
+            "{error}"
+        );
+    }
 
     /// An assembly may have up to MAX_LINES parts (the product line limit),
     /// not the design worker's MAX_OUTPUTS.

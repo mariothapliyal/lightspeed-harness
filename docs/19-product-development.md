@@ -1084,7 +1084,7 @@ Step 11's gateway tools are in `crates/harness-gateway/src/product_tools.rs`, an
 | Build | `build.start`, `build.set_status` (not `received` or `made`), `build.substitute`, `build.as_built`, `build.draft_procedure`, `build.assign_serials`, `build.install`, `build.where_lot`, `build.plan_assembly` |
 | Requirements | `product.requirement.add` (a proposal), `verification.check`, `verification.record`, `verification.matrix`, `verification.record_structural` |
 | Assumptions | `assumption.record`, `assumption.rest_on`, `assumption.list` |
-| Design and assembly | `design.submit`, `design.rebuild`, `design.show`, `design.context`, `design.preflight`, `design.propose`, `design.adopt` (refuses over the gateway; run on the hub as a named person), `design.decline`, `design.changes`, `interface.define`, `assembly.check`, `assembly.show`, `assembly.import_step` |
+| Design and assembly | `design.submit`, `design.rebuild`, `design.show`, `design.context`, `design.preflight`, `design.propose`, `design.decline`, `design.changes`, `interface.define`, `assembly.check`, `assembly.show`, `assembly.import_step` |
 | Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.show` |
 | Gate | `gate.check`, `gate.show`, `gate.pass` (`concept` and `prototype` only; the hub decides who may) |
 | Autonomy | `autonomy.show` (reading only) |
@@ -1099,6 +1099,7 @@ Left out on purpose, so that a network token can never make the decision. Each i
 | `offer.reject` | The hub lets anyone reject with a reason. Left out because the brief for step 11 names it a person's decision; it is a gateway choice Mario can change |
 | `product.requirement.confirm`, `product.requirement.withdraw` | The hub requires a named approver |
 | `assumption.answer` | The hub requires a named approver |
+| `design.adopt` | The hub requires a named approver to run `lsh design adopt` locally |
 | `build.receive` | The hub requires a named approver to record that items arrived |
 | `build.set_status` to `received` or `made` | The hub requires a named approver; the gateway refuses the two statuses before the hub |
 | `build.finish` | The hub requires a named approver |

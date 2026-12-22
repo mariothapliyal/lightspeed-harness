@@ -4,7 +4,7 @@ import Foundation
 
 @main
 struct HarnessSmokeTest {
-    static func main() throws {
+    @MainActor static func main() throws {
         let tinyVolume = 0.04 * 0.03 * 0.02
         precondition(Inspection.formatMeasurement(tinyVolume) ==
                      0.000024.formatted(.number.precision(.fractionLength(6))),
@@ -23,6 +23,7 @@ struct HarnessSmokeTest {
                      "A typed amount that cannot be held is refused")
 
         solidCraftRecordRules()
+        designAgentDraftRules()
 
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()
@@ -168,7 +169,19 @@ struct HarnessSmokeTest {
         try designFlow(app: app, root: root, stlFixture: stlFixture)
         try designProposalFlow(app: app, root: root, fixtures: jobFixtures)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, signing, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox and design request smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, signing, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox, design request and Design agent MCP smoke tests.")
+    }
+
+    @MainActor static func designAgentDraftRules() {
+        let store = WorkspaceStore()
+        store.route = .design
+        let draft = DesignAgentDraft(goal: "Thicken this wall to 2 mm", revision: "chosen-revision", includeTarget: false)
+        store.designAgentDraft = draft
+        store.toggleDesignFullScreen()
+        precondition(store.designFullScreen && store.designAgentDraft == draft)
+        store.toggleDesignFullScreen()
+        precondition(!store.designFullScreen && store.designAgentDraft == draft,
+                     "Leaving Design Full Screen must restore the unsent prompt, part and selection choice")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
@@ -457,6 +470,10 @@ struct HarnessSmokeTest {
         let (declined, _) = try propose("shorter", length: 15)
         let pending = try WorkspaceState(json: client.state())
         precondition(Set(pending.openDesignProposals.map(\.id)) == Set([id, declined]))
+        let adoptionStatus = DesignAgentStatus.proposalReady(id)
+        let declineStatus = DesignAgentStatus.proposalReady(declined)
+        precondition(adoptionStatus.visible(in: pending.openDesignProposals) != nil
+                     && declineStatus.visible(in: pending.openDesignProposals) != nil)
         precondition(pending.part("plate")?.revisions == [base] && pending.designSources[id] == nil)
         guard let proposal = pending.openDesignProposals.first(where: { $0.id == id }) else {
             throw HarnessError.message("The proposal is missing from the inbox.")
@@ -498,6 +515,10 @@ struct HarnessSmokeTest {
 
         _ = try refusalInFull("An unnamed actor cannot adopt") { try agent.adoptDesignProposal(id) }
         _ = try client.declineDesignProposal(declined, reason: "Keep the longer plate")
+        let afterDecline = try WorkspaceState(json: client.state())
+        precondition(declineStatus.visible(in: afterDecline.openDesignProposals) == nil
+                     && adoptionStatus.visible(in: afterDecline.openDesignProposals) != nil,
+                     "Declining clears only the ready status for the declined proposal")
         guard let mateID = saved.metadata["outputs"]?["Mate"]?["revision"]?.string,
               let mate = pending.revisions[mateID] else { throw HarnessError.message("The mate revision is missing.") }
         let materialID = try client.createRevision(part: mate.part, artifacts: mate.artifacts, parent: mate.id,
@@ -506,6 +527,8 @@ struct HarnessSmokeTest {
         let decisions = try client.drainDesignChanges(afterSeq: proposedCursor.nextSeq)
         let decided = try WorkspaceState(json: client.state())
         precondition(decisions.hasChanges && decisions.nextSeq == decided.seq && decided.openDesignProposals.isEmpty)
+        precondition(adoptionStatus.visible(in: decided.openDesignProposals) == nil,
+                     "Adopting clears the ready status for the adopted proposal")
         precondition(decided.designRequests[ignoredID]?.status == .dismissed
                      && decided.designRequests[ignoredID]?.resolutionNote == "Already checked"
                      && decided.designRequests[faceID]?.status == .resolved
@@ -589,6 +612,109 @@ struct HarnessSmokeTest {
         _ = try refusalInFull("A future design cursor must be refused") {
             try client.designChanges(afterSeq: drained.nextSeq + 1)
         }
+        try designAgentFlow(client: client, worker: worker, root: root, original: baseSource, target: target,
+                            source: seed("agent-edit", length: 28), draft: seed("unsaved-draft", length: 37))
+    }
+
+    static func designAgentFlow(client: HarnessClient, worker: URL, root: URL, original: URL, target: DesignTarget,
+                                source: URL, draft: URL) throws {
+        let part = "agent-plate"
+        let saved = try client.submitDesign(String(contentsOf: original, encoding: .utf8),
+                                            outputs: ["Plate": part, "Mate": "agent-mate"], baseRevisions: [:],
+                                            materials: ["Plate": "6061-T6"], worker: worker)
+        guard let base = saved.metadata["outputs"]?["Plate"]?["revision"]?.string else {
+            throw HarnessError.message("The mock agent's base revision was not saved.")
+        }
+        let initial = try WorkspaceState(json: client.state())
+        let unsaved = try Data(contentsOf: draft)
+        let goal = "Leave more clearance near the selected face. Keep {mcpConfig} as literal text."
+        let fixture = root.appendingPathComponent("mock-design-agent.py")
+        try #"""
+        import json
+        import subprocess
+        import sys
+
+        prompt, config, source_path = sys.argv[1:]
+        assert "Keep {mcpConfig} as literal text." in prompt
+        with open(config) as stream:
+            server = json.load(stream)["mcpServers"]["lsh-design"]
+        args = dict(arg.split("=", 1) for arg in server["args"] if "=" in arg)
+        part = args["--design-part"]
+        base = args["--design-revision"]
+        request = args["--design-request"]
+        assert all(value in prompt for value in (part, base, request))
+        with open(source_path) as stream:
+            source = json.load(stream)
+        proc = subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        def rpc(method, params, id=None):
+            message = {"jsonrpc": "2.0", "method": method, "params": params}
+            if id is not None:
+                message["id"] = id
+            proc.stdin.write(json.dumps(message) + "\n")
+            proc.stdin.flush()
+            if id is not None:
+                response = json.loads(proc.stdout.readline())
+                assert "error" not in response, response
+                return response["result"]
+        def tool(id, name, args):
+            response = rpc("tools/call", {"name": name, "arguments": args}, id)
+            assert not response["isError"], response
+            return response["structuredContent"]["metadata"]
+        try:
+            init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                      "clientInfo": {"name": "mock-design-agent", "version": "1"}}, 1)
+            assert init["protocolVersion"] == "2025-06-18"
+            rpc("notifications/initialized", {})
+            context = tool(2, "design.context", {"part": part, "revision": base})
+            assert context["is_current"] and context["design_json"]
+            linked = next(r for r in context["design_requests"] if r["id"] == request)
+            assert linked["revision"] == base and linked["target"]["entity_id"] == "Plate/Extrude.Top"
+            predictions = {"Plate": {"volume_mm3": 2800}}
+            preflight = tool(3, "design.preflight", {"base": base, "source": source, "predictions": predictions})
+            assert not preflight["committed"]
+            assert preflight["worker"]["sandboxed"], preflight
+            proposal = tool(4, "design.propose", {"part": part, "base": base, "source": source,
+                            "rationale": "Mock clearance check", "predictions": predictions, "request_id": request})
+            assert proposal["committed"] and proposal["current_revision"] == base
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+        """#.write(to: fixture, atomically: true, encoding: .utf8)
+        let template = try JSONEncoder().encode(["/usr/bin/python3", fixture.path, "{prompt}", "{mcpConfig}", source.path])
+        let runner = try DesignAgentRunner(String(decoding: template, as: UTF8.self))
+        let setup = try client.prepareDesignAgent(.init(part: part, revision: base, goal: goal, target: target),
+                                                  worker: worker)
+        precondition(setup.copyText.contains("lsh-design") && setup.copyText.contains(goal))
+        let preCancelled = ProcessCancelToken()
+        preCancelled.cancel()
+        do {
+            _ = try client.runDesignAgent(runner, setup: setup, cancelToken: preCancelled)
+            preconditionFailure("A cancelled run must not launch the agent.")
+        } catch HarnessError.cancelled {}
+        let beforeRun = try client.designAgentProposal(part: part, requestID: setup.requestID, afterSeq: initial.seq)
+        precondition(beforeRun == nil)
+        let code = try client.runDesignAgent(runner, setup: setup, cancelToken: ProcessCancelToken())
+        precondition(code == 0, "Mock MCP agent exited with status \(code).")
+        let state = try WorkspaceState(json: client.state())
+        guard let id = try client.designAgentProposal(part: part, requestID: setup.requestID, afterSeq: initial.seq),
+              let proposal = state.openDesignProposals.first(where: { $0.id == id }) else {
+            throw HarnessError.message("The mock MCP agent's proposal is missing from the live inbox.")
+        }
+        let report = try JSON.parse(Data(contentsOf: HarnessClient.artifactURL(
+            root: client.root, tenant: client.tenant, digest: proposal.verification
+        )))
+        let verification = DesignProposalVerification(report, output: proposal.output)
+        precondition(proposal.base == base && proposal.author == "design-agent"
+                     && verification?.geometryValid == true && verification?.predictionsVerified == true)
+        precondition(state.designRequests[setup.requestID]?.target == target
+                     && state.designRequests[setup.requestID]?.author == "design-prompt"
+                     && state.designRequests[setup.requestID]?.status == .open)
+        let unchanged = try Data(contentsOf: draft)
+        precondition(state.part(part)?.revisions == initial.part(part)?.revisions && unchanged == unsaved,
+                     "The run must leave both the saved revision and the unsaved draft alone.")
+        let verified = try client.verify()
+        precondition(verified.ok)
     }
 
     static func designFlow(app: URL, root: URL, stlFixture: URL) throws {
@@ -644,6 +770,13 @@ struct HarnessSmokeTest {
         precondition(saved.findings.contains("The design worker ran without a sandbox. Do not run source you have not read."),
                      "The results panel must show the finding from the save that recorded this revision")
         let state = try WorkspaceState(json: client.state())
+        let overrides = try refusalInFull("Saved overrides must not be dropped by the agent") {
+            try client.prepareDesignAgent(.init(part: "design-box", revision: firstID, goal: "Edit the wall", target: nil),
+                                          worker: worker)
+        }
+        precondition(overrides.summary.contains("saved parameter overrides"))
+        let afterOverrides = try WorkspaceState(json: client.state())
+        precondition(afterOverrides.seq == state.seq, "Refusing an overridden revision must not file a request")
         guard let recipe = state.designSources[firstID] else {
             throw HarnessError.message("The recorded revision has no design source.")
         }
@@ -662,6 +795,13 @@ struct HarnessSmokeTest {
         let secondID = second.metadata["outputs"]?[output]?["revision"]?.string ?? ""
         let revised = try WorkspaceState(json: client.state())
         precondition(revised.revisions[secondID]?.parent == firstID && secondID != firstID)
+        let historical = try refusalInFull("The agent cannot propose against a historical revision") {
+            try client.prepareDesignAgent(.init(part: "design-box", revision: firstID, goal: "Edit the wall", target: nil),
+                                          worker: worker)
+        }
+        precondition(historical.summary.contains("no longer current"))
+        let afterHistorical = try WorkspaceState(json: client.state())
+        precondition(afterHistorical.seq == revised.seq, "Refusing a historical revision must not file a request")
         let resaved = DesignResults(outputs: second.metadata["outputs"], findings: second.findings)
         precondition(resaved.bodies.map(\.revision) == [secondID], "A later save refreshes the panel to the new revision")
         let oldInspection = try client.inspect(firstID)
@@ -807,6 +947,13 @@ struct HarnessSmokeTest {
         let geometry = try client.addArtifact(plate, mediaType: "model/step")
         let stepID = try client.createRevision(part: "step-plate", artifacts: ["geometry": geometry])
         let withStep = try WorkspaceState(json: client.state())
+        let stepOnly = try refusalInFull("The agent needs editable SolidCraft source, not just STEP") {
+            try client.prepareDesignAgent(.init(part: "step-plate", revision: stepID, goal: "Edit the plate", target: nil),
+                                          worker: worker)
+        }
+        precondition(stepOnly.summary.contains("no editable SolidCraft design"))
+        let afterStepOnly = try WorkspaceState(json: client.state())
+        precondition(afterStepOnly.seq == withStep.seq, "Refusing STEP-only source must not file a request")
         let newest = withStep.designRevisions(events: LedgerEvent.read(from: log)).first
         precondition(newest == DesignRevision(id: stepID, name: "STEP plate", number: 1, input: .step(geometry)))
         let imported = try client.designModel(geometry, worker: worker)

@@ -11,10 +11,10 @@ use super::{Context, Hub, InspectionReport, Plan, INSPECT_CHECK, STEP_MEDIA_TYPE
 pub(super) type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 use crate::canonical;
 use crate::design::{
-    check_output_name, check_parameters, check_source_path, DesignCommand, DesignEvent, Measured,
-    Output, Prediction, PreflightInput, RebuildInput, SourceInput, SourceKind, SourceTree,
-    SubmissionContent, SubmissionRecord, SubmitInput, WorkerId, MAX_OUTPUTS, MAX_SOURCE_BYTES,
-    MAX_SOURCE_FILES, PREDICTION_ABSOLUTE_MM, PREDICTION_RELATIVE,
+    check_output_name, check_parameters, check_source, check_source_path, DesignCommand,
+    DesignEvent, Measured, Output, Prediction, PreflightInput, RebuildInput, SourceInput,
+    SourceKind, SourceTree, SubmissionContent, SubmissionRecord, SubmitInput, WorkerId,
+    MAX_OUTPUTS, MAX_SOURCE_BYTES, MAX_SOURCE_FILES, PREDICTION_ABSOLUTE_MM, PREDICTION_RELATIVE,
 };
 use crate::error::{Error, Result};
 use crate::event::EventKind;
@@ -33,7 +33,12 @@ pub(super) struct RebuiltEdit {
     pub geometry: Vec<u8>,
 }
 
-type MatchedSubmission<'a> = (&'a Digest, &'a SubmissionRecord);
+#[derive(Clone, Copy)]
+struct MatchedSubmission<'a> {
+    id: &'a Digest,
+    record: &'a SubmissionRecord,
+    through_proposal: bool,
+}
 
 fn decimal(value: f64) -> Option<Decimal> {
     // `abs` turns -0.0 (which passes `>= 0.0`) into 0, which formats without
@@ -216,26 +221,8 @@ impl Hub {
         let (kind, tree, worker, built): (_, _, Option<WorkerId>, BTreeMap<String, Vec<u8>>) =
             match source {
                 SourceInput::Script { files, entry } => {
-                    let total: usize = files.values().map(|file| file.0.len()).sum();
-                    if files.is_empty()
-                        || files.len() > MAX_SOURCE_FILES
-                        || total > MAX_SOURCE_BYTES
-                    {
-                        return Err(Error::invalid(
-                        "design source",
-                        format!("give 1 to {MAX_SOURCE_FILES} files of at most {MAX_SOURCE_BYTES} bytes in all"),
-                    ));
-                    }
-                    for path in files.keys() {
-                        check_source_path(path)?;
-                    }
-                    if !files.contains_key(&entry) {
-                        return Err(Error::invalid(
-                            "design source",
-                            format!("the entry file {entry} is not among the source files"),
-                        ));
-                    }
                     let worker = self.design_worker()?;
+                    check_source(&files, &entry)?;
                     let files: BTreeMap<String, Vec<u8>> = files
                         .into_iter()
                         .map(|(path, file)| (path, file.0))
@@ -774,14 +761,16 @@ impl Hub {
                 design_source = json!({
                     "tree": tree_digest.as_str(),
                     "entry": manifest.entry,
-                    "submission": matched_submission.map(|(id, _)| id.as_str()),
-                    "parameters": matched_submission.map(|(_, rec)| &rec.content.parameters),
+                    "submission": matched_submission.map(|submission| submission.id.as_str()),
+                    "parameters": matched_submission
+                        .filter(|submission| !submission.through_proposal)
+                        .map(|submission| &submission.record.content.parameters),
                     "is_solidcraft_json": is_solidcraft,
                 });
             }
 
             body_names = extract_solidcraft_body_names(&design_json);
-            if let Some((_, record)) = matched_submission {
+            if let Some(MatchedSubmission { record, .. }) = matched_submission {
                 if body_names.is_empty() {
                     body_names = record.content.outputs.keys().cloned().collect();
                 }
@@ -816,7 +805,7 @@ impl Hub {
                     "thin_sections": report.primary.thin_sections,
                     "findings": report.primary.findings,
                 });
-            } else if let Some((_, record)) = matched_submission {
+            } else if let Some(MatchedSubmission { record, .. }) = matched_submission {
                 if let Some(measured) = record
                     .content
                     .outputs
@@ -1072,24 +1061,7 @@ impl Hub {
         }
 
         check_parameters(&parameters)?;
-        let total: usize = files.values().map(|file| file.0.len()).sum();
-        if files.is_empty() || files.len() > MAX_SOURCE_FILES || total > MAX_SOURCE_BYTES {
-            return Err(Error::invalid(
-                "design source",
-                format!(
-                    "give 1 to {MAX_SOURCE_FILES} files of at most {MAX_SOURCE_BYTES} bytes in all"
-                ),
-            ));
-        }
-        for path in files.keys() {
-            check_source_path(path)?;
-        }
-        if !files.contains_key(&entry) {
-            return Err(Error::invalid(
-                "design source",
-                format!("the entry file {entry} is not among the source files"),
-            ));
-        }
+        check_source(&files, &entry)?;
         if quantity_override == Some(0) {
             return Ok(Plan::new(
                 ToolResult::refusal(
@@ -1174,7 +1146,7 @@ impl Hub {
                 let name = built.keys().next().cloned().unwrap_or_default();
                 if rebuilt.is_some()
                     && matched_submission
-                        .and_then(|(_, record)| record.content.outputs.get(&name))
+                        .and_then(|submission| submission.record.content.outputs.get(&name))
                         .is_some_and(|output| output.part != part)
                 {
                     return Err(Error::invalid(
@@ -1188,7 +1160,7 @@ impl Hub {
             }
             None if rebuilt.is_some() => {
                 proposal_output.or_else(|| matched_submission
-                    .and_then(|(_, rec)| rec.content.outputs.iter()
+                    .and_then(|submission| submission.record.content.outputs.iter()
                         .find(|(_, out)| out.part == part).map(|(name, _)| name)))
                     .or_else(|| built.get_key_value(part.as_str()).map(|(name, _)| name))
                     .filter(|name| built.contains_key(*name))
@@ -1196,8 +1168,8 @@ impl Hub {
                     .ok_or_else(|| Error::invalid("design proposal", "the rebuild has multiple outputs and none can be identified as the part's body"))?
             }
             None => matched_submission
-                .and_then(|(_, rec)| {
-                    rec.content
+                .and_then(|submission| {
+                    submission.record.content
                         .outputs
                         .iter()
                         .find(|(name, out)| out.part == part && built.contains_key(*name))
@@ -1221,7 +1193,7 @@ impl Hub {
             let sibling_rev = (name != &primary_name)
                 .then(|| {
                     matched_submission
-                        .and_then(|(_, rec)| rec.content.outputs.get(name))
+                        .and_then(|submission| submission.record.content.outputs.get(name))
                         .and_then(|out| {
                             state
                                 .parts
@@ -1500,7 +1472,9 @@ fn find_submission_for_revision<'a>(
         }
         current = Some((parent_id, parent));
     }
+    let mut through_proposal = false;
     for candidate in candidate_revs {
+        through_proposal |= state.design_proposals.contains_key(candidate);
         let mut best: Option<(&Digest, &SubmissionRecord)> = None;
         for (sub_id, record) in &state.products.designs.submissions {
             if record
@@ -1517,8 +1491,12 @@ fn find_submission_for_revision<'a>(
                 }
             }
         }
-        if best.is_some() {
-            return best;
+        if let Some((id, record)) = best {
+            return Some(MatchedSubmission {
+                id,
+                record,
+                through_proposal,
+            });
         }
     }
     None

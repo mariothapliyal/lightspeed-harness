@@ -379,12 +379,13 @@ fn metadata(tool: &str) -> Option<Value> {
 pub(super) fn tool_result(tool: &str) -> Value {
     let fields = metadata(tool)
         .map(|fields| (fields, false))
+        .or_else(|| staff::public_design_metadata(tool).map(|fields| (fields, true)))
         .or_else(|| staff::metadata(tool).map(|fields| (fields, true)));
-    let metadata = fields.map_or(json!(false), |(mut properties, staff_only)| {
+    let metadata = fields.map_or(json!(false), |(mut properties, closed)| {
         properties["event_seq"] = unsigned();
         properties["event_digest"] = digest();
         let mut schema = object(properties);
-        if staff_only {
+        if closed {
             schema["additionalProperties"] = json!(false);
         }
         schema

@@ -28,6 +28,11 @@ What changed for people and agents that use the harness. Each pull request adds 
 - Trial sign-ups are limited per client address, and each trial token's calls and storage are limited.
 - On Linux, workers can run in a sandbox (`"sandbox": "linux"`); `lsh serve-http` refuses a worker with no sandbox unless given `--allow-unsandboxed-workers`.
 
+### Design
+
+- Customer agents can read a design's context, dry-run an edit and propose it, through the gateway. A source rebuild there needs a sandboxed worker, and only a named person on the hub adopts a proposal.
+- The Mac app's Design tab can hand a goal to an agent of your choice over MCP, scoped to one part, revision and request.
+
 ### Signed acts
 
 - A named person can register a signing key (`lsh person register-key`). From then on every change in their name must be signed with it: `lsh --sign-key`, or `--signing-request` then `--signature` for a signer outside `lsh`. The log stores each signature and replay checks it again.

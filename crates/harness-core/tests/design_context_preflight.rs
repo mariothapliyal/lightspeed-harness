@@ -302,6 +302,92 @@ fn declare_approver(hub: &Hub) {
 }
 
 #[test]
+fn context_does_not_inherit_overrides_through_a_proposal_with_the_same_source() {
+    let (_root, hub, _) = setup_hub();
+    declare_approver(&hub);
+    let part = PartId::parse("plate").unwrap();
+    let output = "plate_body";
+    let source = solidcraft_doc(output, [100.0, 60.0, 10.0]);
+    let overrides = json!({"wall": {"value": "20", "unit": "mm"}});
+    let submission = ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Submit(Box::new(SubmitInput {
+            source: SourceInput::Script {
+                files: BTreeMap::from([(
+                    "design.json".into(),
+                    FileBytes(serde_json::to_vec(&source).unwrap()),
+                )]),
+                entry: "design.json".into(),
+            },
+            parameters: serde_json::from_value(overrides.clone()).unwrap(),
+            outputs: BTreeMap::from([(output.into(), part.clone())]),
+            base_revisions: BTreeMap::from([(output.into(), None)]),
+            materials: BTreeMap::from([(output.into(), "6061-T6".into())]),
+            predictions: BTreeMap::new(),
+            claimed: BTreeMap::new(),
+        })),
+    ));
+    let base = body_revision(&submission, output);
+    let context = |revision| {
+        ok(design(
+            &hub,
+            "mario",
+            DesignCommand::Context {
+                part: part.clone(),
+                revision,
+            },
+        ))
+        .metadata
+    };
+    let base_context = context(Some(base.clone()));
+    assert_eq!(base_context["design_source"]["parameters"], overrides);
+    let proposal = digest(
+        &ok(design(
+            &hub,
+            "agent",
+            design_proposal(&base, 100.0, BTreeMap::new()),
+        )),
+        "proposal",
+    );
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: proposal.clone(),
+        },
+    ));
+
+    let adopted = context(None);
+    assert_eq!(adopted["revision"], proposal.as_str());
+    assert_eq!(
+        adopted["design_source"]["tree"],
+        base_context["design_source"]["tree"]
+    );
+    assert_eq!(adopted["design_source"]["parameters"], Value::Null);
+    assert_eq!(adopted["design_json"], source);
+
+    let staff = actor("mario");
+    let revision = hub.state(&staff.tenant).unwrap().revisions[&proposal].clone();
+    ok(hub.execute(
+        &staff,
+        Command::CreateRevision {
+            part: revision.part,
+            parent: Some(proposal),
+            artifacts: revision.artifacts,
+            material: revision.material,
+            quantity: Some(2),
+            units: revision.units,
+        },
+    ));
+    assert_eq!(context(None)["design_source"]["parameters"], Value::Null);
+    assert_eq!(
+        context(Some(base))["design_source"]["parameters"],
+        overrides
+    );
+}
+
+#[test]
 fn follow_up_proposal_uses_current_sibling_inputs_after_adopting_a_new_source_tree() {
     let (_root, hub, _) = setup_hub();
     declare_approver(&hub);
@@ -956,9 +1042,12 @@ fn changes_pages_without_skipping_events_and_keeps_tenants_separate() {
     );
     let customer = Context {
         role: Role::Customer,
-        ..who
+        ..who.clone()
     };
-    refused(&hub.execute(&customer, cmd), "staff only");
+    assert_eq!(
+        ok(hub.execute(&customer, cmd.clone())).metadata["changes"],
+        ok(hub.execute(&who, cmd)).metadata["changes"]
+    );
 }
 
 fn submit_solidcraft(
@@ -1371,7 +1460,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
     );
     assert_eq!(seq(&hub), seq_after_rev2);
 
-    // 4. Customer role is refused from both design.context and design.preflight.
+    // 4. Customers can read their design, but need a sandboxed worker to run it.
     let customer = Context {
         tenant: staff.tenant.clone(),
         actor: ActorId::parse("buyer").unwrap(),
@@ -1385,7 +1474,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
             revision: None,
         })),
     );
-    refused(&cust_ctx, "staff");
+    assert_eq!(ok(cust_ctx).metadata["current_revision"], rev2.as_str());
     let cust_pf = hub.execute(
         &customer,
         Command::Product(ProductCommand::Design(DesignCommand::Preflight(Box::new(
@@ -1407,7 +1496,8 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
             },
         )))),
     );
-    refused(&cust_pf, "staff");
+    refused(&cust_pf, "requires a configured sandboxed design worker");
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_stale);
 }
 
 #[test]

@@ -1057,6 +1057,146 @@
         "name": "handoff.list"
       },
       {
+        "audience": "customer and staff",
+        "hub_command": "design.context",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "part": {
+              "pattern": "^[a-z0-9_-]{1,64}$",
+              "type": "string"
+            },
+            "revision": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "part"
+          ],
+          "type": "object"
+        },
+        "name": "design.context"
+      },
+      {
+        "audience": "customer and staff",
+        "hub_command": "design.preflight",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "base": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "material": {
+              "type": "string"
+            },
+            "output": {
+              "pattern": "^[a-z0-9_-]{1,64}$",
+              "type": "string"
+            },
+            "parameters": {
+              "description": "Parameters by name: value, unit, min, max",
+              "type": "object"
+            },
+            "predictions": {
+              "description": "Predictions by output: volume_mm3, bbox_mm",
+              "type": "object"
+            },
+            "quantity": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "source": {
+              "anyOf": [
+                {
+                  "type": "object"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "SolidCraft design JSON object, UTF-8 JSON string, or source bundle ({files, entry} or {script_files, entry} with base64)."
+            }
+          },
+          "required": [
+            "source",
+            "base"
+          ],
+          "type": "object"
+        },
+        "name": "design.preflight"
+      },
+      {
+        "audience": "customer and staff",
+        "hub_command": "design.propose",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "base": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "part": {
+              "pattern": "^[a-z0-9_-]{1,64}$",
+              "type": "string"
+            },
+            "predictions": {
+              "description": "Predictions by output: volume_mm3, bbox_mm",
+              "type": "object"
+            },
+            "rationale": {
+              "type": "string"
+            },
+            "request_id": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "source": {
+              "anyOf": [
+                {
+                  "type": "object"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "SolidCraft design JSON object, UTF-8 JSON string, or a design.preflight source bundle."
+            }
+          },
+          "required": [
+            "part",
+            "source",
+            "base",
+            "rationale"
+          ],
+          "type": "object"
+        },
+        "name": "design.propose"
+      },
+      {
+        "audience": "customer and staff",
+        "hub_command": "design.changes",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "after_seq": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "part": {
+              "pattern": "^[a-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "after_seq"
+          ],
+          "type": "object"
+        },
+        "name": "design.changes"
+      },
+      {
         "audience": "staff",
         "hub_command": "product.create",
         "input_schema": {
@@ -2257,142 +2397,6 @@
       },
       {
         "audience": "staff",
-        "hub_command": "design.context",
-        "input_schema": {
-          "additionalProperties": false,
-          "properties": {
-            "part": {
-              "pattern": "^[a-z0-9_-]{1,64}$",
-              "type": "string"
-            },
-            "revision": {
-              "pattern": "^[0-9a-f]{64}$",
-              "type": "string"
-            }
-          },
-          "required": [
-            "part"
-          ],
-          "type": "object"
-        },
-        "name": "design.context"
-      },
-      {
-        "audience": "staff",
-        "hub_command": "design.preflight",
-        "input_schema": {
-          "additionalProperties": false,
-          "properties": {
-            "base": {
-              "pattern": "^[0-9a-f]{64}$",
-              "type": "string"
-            },
-            "material": {
-              "type": "string"
-            },
-            "output": {
-              "pattern": "^[a-z0-9_-]{1,64}$",
-              "type": "string"
-            },
-            "parameters": {
-              "description": "Parameters by name: value, unit, min, max",
-              "type": "object"
-            },
-            "predictions": {
-              "description": "Predictions by output: volume_mm3, bbox_mm",
-              "type": "object"
-            },
-            "quantity": {
-              "minimum": 1,
-              "type": "integer"
-            },
-            "source": {
-              "anyOf": [
-                {
-                  "type": "object"
-                },
-                {
-                  "type": "string"
-                }
-              ],
-              "description": "SolidCraft design JSON object, UTF-8 JSON string, or source bundle ({files, entry} or {script_files, entry} with base64)."
-            }
-          },
-          "required": [
-            "source",
-            "base"
-          ],
-          "type": "object"
-        },
-        "name": "design.preflight"
-      },
-      {
-        "audience": "staff",
-        "hub_command": "design.propose",
-        "input_schema": {
-          "additionalProperties": false,
-          "properties": {
-            "base": {
-              "pattern": "^[0-9a-f]{64}$",
-              "type": "string"
-            },
-            "part": {
-              "pattern": "^[a-z0-9_-]{1,64}$",
-              "type": "string"
-            },
-            "predictions": {
-              "description": "Predictions by output: volume_mm3, bbox_mm",
-              "type": "object"
-            },
-            "rationale": {
-              "type": "string"
-            },
-            "request_id": {
-              "pattern": "^[0-9a-f]{64}$",
-              "type": "string"
-            },
-            "source": {
-              "anyOf": [
-                {
-                  "type": "object"
-                },
-                {
-                  "type": "string"
-                }
-              ],
-              "description": "SolidCraft design JSON object, UTF-8 JSON string, or a design.preflight source bundle."
-            }
-          },
-          "required": [
-            "part",
-            "source",
-            "base",
-            "rationale"
-          ],
-          "type": "object"
-        },
-        "name": "design.propose"
-      },
-      {
-        "audience": "staff",
-        "hub_command": "design.adopt",
-        "input_schema": {
-          "additionalProperties": false,
-          "properties": {
-            "proposal": {
-              "pattern": "^[0-9a-f]{64}$",
-              "type": "string"
-            }
-          },
-          "required": [
-            "proposal"
-          ],
-          "type": "object"
-        },
-        "name": "design.adopt"
-      },
-      {
-        "audience": "staff",
         "hub_command": "design.decline",
         "input_schema": {
           "additionalProperties": false,
@@ -2535,28 +2539,6 @@
           "type": "object"
         },
         "name": "design.resolve_request"
-      },
-      {
-        "audience": "staff",
-        "hub_command": "design.changes",
-        "input_schema": {
-          "additionalProperties": false,
-          "properties": {
-            "after_seq": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "part": {
-              "pattern": "^[a-z0-9_-]{1,64}$",
-              "type": "string"
-            }
-          },
-          "required": [
-            "after_seq"
-          ],
-          "type": "object"
-        },
-        "name": "design.changes"
       },
       {
         "audience": "staff",
@@ -6708,6 +6690,22 @@
             "help": "Serve as Lightspeed staff, which adds the product development tools",
             "id": "staff",
             "takes_value": false
+          },
+          {
+            "flag": "--design-part",
+            "help": "Restrict staff MCP to the Design tools for this part, revision and request",
+            "id": "design_part",
+            "takes_value": true
+          },
+          {
+            "flag": "--design-revision",
+            "id": "design_revision",
+            "takes_value": true
+          },
+          {
+            "flag": "--design-request",
+            "id": "design_request",
+            "takes_value": true
           }
         ],
         "name": "serve-mcp"
