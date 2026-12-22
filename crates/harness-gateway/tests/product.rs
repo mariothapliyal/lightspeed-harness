@@ -1763,6 +1763,27 @@ fn a_staff_gateway_caller_cannot_rebuild_without_a_sandbox() {
 }
 
 #[test]
+fn design_changes_schema_requires_exactly_one_pagination_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    let buyer = Identity::new(tenant("buyer"), ActorId::parse("agent").unwrap());
+    let responses = mcp_session(&hub, &buyer, &[rpc(1, "tools/list", json!({}))]);
+    let tool = responses[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "design.changes")
+        .unwrap();
+    let schema = jsonschema::draft202012::new(&tool["inputSchema"]).unwrap();
+    assert!(schema.is_valid(&json!({"after_seq": 0})));
+    assert!(schema.is_valid(&json!({"part": "plate", "cursor": "design-v1:buyer:plate:12"})));
+    assert!(!schema.is_valid(&json!({"part": "plate"})));
+    assert!(!schema
+        .is_valid(&json!({"part": "plate", "after_seq": 0, "cursor": "design-v1:buyer:plate:12"})));
+    assert!(!schema.is_valid(&json!({"after_seq": 12})));
+}
+
+#[test]
 fn design_changes_schema_accepts_assumptions_and_product_line_designators() {
     use harness_core::event::EventKind;
 

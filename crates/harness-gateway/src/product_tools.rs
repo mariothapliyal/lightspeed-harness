@@ -393,6 +393,10 @@ pub(crate) fn tools() -> Vec<Tool> {
         audience: Audience::Everyone,
         ..staff(name, description, fields, command)
     };
+    let exactly_one_field = |mut tool: Tool, left, right| {
+        tool.schema["oneOf"] = json!([{"required": [left]}, {"required": [right]}]);
+        tool
+    };
     use crate::registry::field::{count, digest, name, rev, text};
     let base64 = || json!({"type": "string", "contentEncoding": "base64"});
     let files_schema = || json!({"type": "object", "additionalProperties": base64()});
@@ -1018,7 +1022,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                 proposal: maybe_digest(a, "proposal")?,
             }),
         ),
-        customer(
+        exactly_one_field(customer(
             "design.changes",
             "Read tenant design changes. Start with after_seq 0, then pass next_cursor as cursor with the same part filter.",
             &[
@@ -1039,7 +1043,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                     cursor: cursor.map(str::to_owned),
                 })
             },
-        ),
+        ), "after_seq", "cursor"),
         staff(
             "interface.define",
             "Define how two lines of a product meet.",
