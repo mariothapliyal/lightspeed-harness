@@ -6,7 +6,7 @@
 //! change with it.
 
 use harness_cam::manifest::{CompileError, JobManifest};
-use harness_cam::{move_bound, plan_job, PlanError};
+use harness_cam::{move_bound, plan_toolpaths, PlanError};
 use harness_core::job::editor::{ManifestCheck, ManifestChecked, ManifestProblem, ProblemPlace};
 use harness_core::job::plain;
 use harness_core::job::toolpath::MAX_TOOLPATH_MOVES;
@@ -15,6 +15,10 @@ use harness_core::Error;
 /// The most moves the check plans: the toolpath read's bound. Above it the
 /// draft is compiled only, and the editor says travel is checked by the run.
 const MAX_DRAFT_PLAN_MOVES: usize = MAX_TOOLPATH_MOVES;
+/// The most work, in the unit of the hub's work cap, the check spends on
+/// finding the metal the moves meet: about a second. Above it the moves are
+/// planned, and the run finds the metal.
+const MAX_DRAFT_METAL_WORK: u64 = 250_000_000;
 
 /// The manifest fields an operation's compile refusal may name, longest
 /// first so that `plunge_feed_mm_min` is not read as `feed_mm_min`.
@@ -170,10 +174,16 @@ impl ManifestCheck for CompileCheck {
         if move_bound(&compiled) > MAX_DRAFT_PLAN_MOVES as f64 {
             return Ok(ManifestChecked::default());
         }
-        Ok(match plan_job(&compiled) {
-            Ok(_) => ManifestChecked {
+        let judged = plan_toolpaths(&compiled).and_then(|paths| {
+            if paths.metal_work()? > MAX_DRAFT_METAL_WORK {
+                return Ok(false);
+            }
+            paths.into_plan().map(|_| true)
+        });
+        Ok(match judged {
+            Ok(planned) => ManifestChecked {
                 problem: None,
-                planned: true,
+                planned,
             },
             Err(error) => {
                 let engine = error.to_string();
@@ -195,6 +205,8 @@ impl ManifestCheck for CompileCheck {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]
@@ -229,6 +241,33 @@ mod tests {
             Some("holes")
         );
         assert_eq!(operation_field("something else"), None);
+    }
+
+    /// The editor asks on every change of a draft, so passes so close that
+    /// finding the metal between them would take long leave that to the run.
+    #[test]
+    fn a_draft_with_very_close_passes_is_checked_for_travel_and_not_followed() {
+        let sample = include_str!("../tests/fixtures/job-face-plate-typed-tool.json");
+        let sample: serde_json::Value = serde_json::from_str(sample).unwrap();
+        let check = |stepover: f64, home_x: f64| {
+            let mut manifest = sample["manifest"].clone();
+            manifest["operations"][0]["strategy"]["stepover_mm"] = stepover.into();
+            manifest["operations"][0]["strategy"]["max_stepdown_mm"] = 2.0.into();
+            manifest["home_position_part_mm"][0] = home_x.into();
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            let start = std::time::Instant::now();
+            let found = CompileCheck.check(&bytes).unwrap();
+            // Following these passes takes minutes in a debug build.
+            assert!(start.elapsed().as_secs() < 30);
+            found
+        };
+        let usual = check(5.0, 0.0);
+        assert_eq!((usual.problem, usual.planned), (None, true));
+        let close = check(0.004, 0.0);
+        assert_eq!((close.problem, close.planned), (None, false));
+        // Its moves are still planned: a home out of travel is a problem.
+        let out = check(0.004, 149.0);
+        assert!(out.problem.is_some(), "{out:?}");
     }
 
     #[test]

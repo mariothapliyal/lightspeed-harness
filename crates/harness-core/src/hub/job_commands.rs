@@ -407,12 +407,18 @@ impl Hub {
             Some(estimate) => {
                 let work = estimate.work();
                 if work > WORK_CAP {
+                    // What to change is what makes most of the work.
+                    let hint = if estimate.metal as f64 > estimate.simulation() {
+                        "Widen the step-over (stepover_mm), or cut in fewer levels: the passes lie so close together that finding the metal each one meets takes most of the work. Then import the job again."
+                    } else {
+                        "Coarsen the grid, lower verification_subdivisions, widen the step-over or split the job, then import it again."
+                    };
                     return Ok(ToolResult::refusal(
                         format!(
-                            "Work estimate {work:.2e} (cells {}, moves {}, subdivisions {}, twice for stage 8) is over the cap of {WORK_CAP:.2e}. Nothing was run.",
-                            estimate.cells, estimate.moves, estimate.subdivisions
+                            "Work estimate {work:.2e} (cells {}, moves {}, subdivisions {}, twice for stage 8, and {:.2e} to find the metal each move meets) is over the cap of {WORK_CAP:.2e}. Nothing was run.",
+                            estimate.cells, estimate.moves, estimate.subdivisions, estimate.metal as f64
                         ),
-                        "Coarsen the grid, lower verification_subdivisions or split the job, then import it again.",
+                        hint,
                     ));
                 }
                 Some(WorkRecord {
@@ -420,6 +426,7 @@ impl Hub {
                     cells: estimate.cells,
                     moves: estimate.moves,
                     subdivisions: estimate.subdivisions,
+                    metal: Some(estimate.metal),
                     work: Number::new(work)?,
                 })
             }

@@ -187,6 +187,7 @@ impl CamEngine for StandIn {
             cells: x * y * z,
             moves: value["manifest"]["moves"].as_u64().unwrap_or(10),
             subdivisions: 4,
+            metal: value["manifest"]["metal"].as_u64().unwrap_or(0),
         }))
     }
 
@@ -1048,6 +1049,22 @@ fn a_run_over_the_grid_or_work_cap_is_refused_before_the_engine_runs() {
         refusal.summary.contains("moves 100000"),
         "{}",
         refusal.summary
+    );
+    let hint = |refusal: &ToolResult| refusal.recovery_hint.clone().unwrap();
+    assert!(hint(&refusal).starts_with("Coarsen the grid"));
+    // A small grid and few moves, whose passes lie so close together that
+    // finding the metal is the work: the refusal says what to change.
+    let mut close = manifest(&revision);
+    close["metal"] = json!(130_000_000_000_u64);
+    ok(import(&hub, &close));
+    let refusal = run(&hub);
+    refused(
+        &refusal,
+        "and 1.30e11 to find the metal each move meets) is over the cap of 1.20e11. Nothing was run.",
+    );
+    assert!(
+        hint(&refusal).starts_with("Widen the step-over (stepover_mm)"),
+        "{refusal:?}"
     );
     assert_eq!(engine.0.lock().unwrap().runs, 0, "the engine never ran");
     assert!(hub.state(&tenant("acme")).unwrap().jobs.results.is_empty());

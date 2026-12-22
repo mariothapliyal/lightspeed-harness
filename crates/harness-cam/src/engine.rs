@@ -22,7 +22,7 @@ use crate::engine_revision::ENGINE_REVISION;
 use crate::manifest::{
     CompiledManifest, JobManifest, StockBlankShape, Strategy3Axis, ToolDeclaration,
 };
-use crate::plan::{move_bound, plan_job, PlannedJob};
+use crate::plan::{move_bound, plan_job, plan_toolpaths, PlannedJob};
 use crate::verify::CamFinding;
 use crate::{
     compare_decoded_to_plan, decode_program, export_release, post_program, DecodeAgreementReport,
@@ -378,18 +378,22 @@ impl CamEngine for LocalCamEngine {
             // `as` saturates, and a saturated count is still over the cap.
             moves: move_bound(&compiled) as u64,
             subdivisions: manifest.verification_subdivisions,
+            metal: 0,
         };
         if bound.work() > WORK_CAP {
             return Ok(Some(bound));
         }
-        let Ok(plan) = plan_job(&compiled) else {
+        // The moves alone: the run finds the metal they meet, once.
+        let Ok(paths) = plan_toolpaths(&compiled) else {
             return Ok(None);
         };
-        let moves = plan.operations.iter().map(|op| op.moves.len() as u64).sum();
+        let Ok(metal) = paths.metal_work() else {
+            return Ok(None);
+        };
         Ok(Some(WorkEstimate {
-            cells,
-            moves,
-            subdivisions: manifest.verification_subdivisions,
+            moves: paths.move_count() as u64,
+            metal,
+            ..bound
         }))
     }
 

@@ -161,9 +161,11 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // names another. A move shorter than the program can write is not
     // planned, and a plunge that starts that little beside its end is still
     // judged as straight down.
+    // The metal the moves meet is found once a run, not again in the work
+    // estimate, which counts what finding it will take instead.
     (
         16,
-        "4dae1fe4ad58645cb496a1dfe59d0c064e138a7c791b1f1596582b132562e0ed",
+        "6bb5f726e48cbd0f437114a17ad36fb96151f53edf2f41419d12c2b5ffd84d56",
     ),
 ];
 

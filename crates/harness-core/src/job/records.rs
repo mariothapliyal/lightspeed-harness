@@ -186,7 +186,11 @@ pub struct WorkRecord {
     pub cells: u64,
     pub moves: u64,
     pub subdivisions: u32,
-    /// Cells times moves times subdivisions, twice for stage 8.
+    /// Finding the metal each move meets. None on a run from before engine
+    /// revision 16, which did not count it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metal: Option<u64>,
+    /// Cells times moves times subdivisions, twice for stage 8, and `metal`.
     pub work: Number,
 }
 

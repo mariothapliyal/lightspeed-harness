@@ -503,6 +503,7 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
             "cells": work.cells,
             "moves": work.moves,
             "subdivisions": work.subdivisions,
+            "metal": work.metal,
             "work": work.work,
             "work_text": format!("{:.2e}", work.work.get()),
             "cap": super::WORK_CAP,

@@ -38,6 +38,15 @@ const MOST_PLACES: usize = 512;
 const UNDER_POINTS: usize = 200;
 /// Squares along one side of the stock's plan view, at most.
 const MOST_SQUARES: usize = 1024;
+/// What following a move costs, for [`MetalLeft::work`]: a place looked at
+/// along it, and beyond that each cut near the place; a point asked under a
+/// plunge, and each cut near that. In the unit of the hub's work cap, about 4
+/// ns of a release build. Fitted to twelve jobs, from a face to a pocket in
+/// 0.02 mm steps, whose times came to 0.5 to 1.7 of what this gives.
+const PLACE_WORK: usize = 800;
+const PLACE_WORK_PER_CUT: usize = 8;
+const UNDER_WORK: usize = 16;
+const UNDER_WORK_PER_CUT: usize = 4;
 /// Widths and depths are rounded up to this, less a fiftieth of it for the
 /// error of placing an edge by halving, so 5 mm reads as 5 and not 5.0001.
 const ROUND_UP_MM: f64 = 1e-4;
@@ -224,6 +233,11 @@ impl Swept {
     }
 }
 
+/// How many places are looked at along a move, less one.
+fn places(length_mm: f64, radius_mm: f64) -> usize {
+    ((length_mm / (PLACE_SPACING * radius_mm)).ceil() as usize).clamp(2, MOST_PLACES)
+}
+
 /// The declared stock less every cut followed so far.
 #[derive(Debug)]
 pub(crate) struct MetalLeft {
@@ -406,9 +420,8 @@ impl MetalLeft {
         self.squares.add(id, from, to, reach);
     }
 
-    /// Follows one operation's moves, cutting the metal away behind them.
-    pub fn follow(&mut self, moves: &[PlannedMove], tool: &CompiledTool) -> MetalMet {
-        let cutter = match self.cutter_ids.get(&tool.declaration.record_id) {
+    fn cutter(&mut self, tool: &CompiledTool) -> usize {
+        match self.cutter_ids.get(&tool.declaration.record_id) {
             Some(&id) => id,
             None => {
                 let id = self.cutters.len();
@@ -417,7 +430,70 @@ impl MetalLeft {
                     .insert(tool.declaration.record_id.clone(), id);
                 id
             }
-        };
+        }
+    }
+
+    /// About how much work [`Self::follow`] will be on these moves, in the unit
+    /// of the hub's work cap, without doing it. A point in metal is measured
+    /// from every cut near it, so this grows faster than the moves when the
+    /// passes lie close together. It cuts the moves away as following does.
+    pub fn work(&mut self, moves: &[PlannedMove], tool: &CompiledTool) -> u64 {
+        let cutter = self.cutter(tool);
+        let radius = 0.5 * tool.declaration.nominal_diameter_mm;
+        let mut work = 0;
+        for mv in moves {
+            if mv.kind != PlannedMoveKind::FeedCut {
+                continue;
+            }
+            let (a, b) = (mv.start_part_tip_mm, mv.end_part_tip_mm);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            if self.upright(mv) {
+                if b.2 < a.2 {
+                    let near = self.cuts_near(b, (0.0, radius));
+                    work += UNDER_POINTS * (UNDER_WORK + UNDER_WORK_PER_CUT * near);
+                }
+            } else {
+                let length = dx.hypot(dy);
+                let ahead = (dx / length * radius, dy / length * radius);
+                let places = places(length, radius);
+                for place in 0..=places {
+                    let t = place as f64 / places as f64;
+                    let at = Vec3(a.0 + dx * t, a.1 + dy * t, a.2);
+                    work += PLACE_WORK + PLACE_WORK_PER_CUT * self.cuts_near(at, ahead);
+                }
+            }
+            self.cut(mv, cutter);
+        }
+        work as u64
+    }
+
+    /// The most cuts in any square of the stock under the leading half of a
+    /// cutter whose foremost point is `ahead` of `at`.
+    fn cuts_near(&self, at: Vec3, ahead: (f64, f64)) -> usize {
+        const PART: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        [
+            (1.0, 0.0),
+            (PART, PART),
+            (0.0, 1.0),
+            (PART, -PART),
+            (0.0, -1.0),
+        ]
+        .into_iter()
+        .map(|(front, side)| {
+            (
+                at.0 + ahead.0 * front + ahead.1 * side,
+                at.1 + ahead.1 * front - ahead.0 * side,
+            )
+        })
+        .filter(|&(x, y)| self.stock.at(x, y).is_some())
+        .map(|(x, y)| self.squares.at(x, y).len())
+        .max()
+        .unwrap_or(0)
+    }
+
+    /// Follows one operation's moves, cutting the metal away behind them.
+    pub fn follow(&mut self, moves: &[PlannedMove], tool: &CompiledTool) -> MetalMet {
+        let cutter = self.cutter(tool);
         let radius = 0.5 * tool.declaration.nominal_diameter_mm;
         let mut met = MetalMet::default();
         for mv in moves {
@@ -488,7 +564,7 @@ impl MetalLeft {
             });
             radial
         };
-        let places = ((length / (PLACE_SPACING * radius)).ceil() as usize).clamp(2, MOST_PLACES);
+        let places = places(length, radius);
         let spacing = length / places as f64;
         let (mut widest_at, mut widest) = (0.0, 0.0);
         for place in 0..=places {

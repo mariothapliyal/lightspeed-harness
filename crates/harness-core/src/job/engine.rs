@@ -295,12 +295,21 @@ pub struct WorkEstimate {
     /// [`super::WORK_CAP`], the engine does not plan and gives that bound.
     pub moves: u64,
     pub subdivisions: u32,
+    /// Finding the metal each move meets, for the force checks, in the same
+    /// unit as the rest. It grows with the moves and with how close together
+    /// the passes lie.
+    pub metal: u64,
 }
 
 impl WorkEstimate {
-    /// Cells times moves times subdivisions, twice for stage 8: the number
-    /// the work cap is set against.
+    /// Cells times moves times subdivisions, twice for stage 8, and finding
+    /// the metal: the number the work cap is set against.
     pub fn work(&self) -> f64 {
+        self.simulation() + self.metal as f64
+    }
+
+    /// The part that moves the tool through the stock grid.
+    pub fn simulation(&self) -> f64 {
         self.cells as f64 * self.moves as f64 * f64::from(self.subdivisions) * 2.0
     }
 }

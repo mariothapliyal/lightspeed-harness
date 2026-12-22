@@ -252,60 +252,116 @@ struct Waypoint {
     feed_mm_min: Option<f64>,
 }
 
-/// Plans all declared 3-axis operations in `compiled`, solving every waypoint
-/// through `harness-kinematics` and computing `harness-cutting` physics metrics.
-pub fn plan_job(compiled: &CompiledManifest) -> Result<PlannedJob, PlanError> {
-    let manifest = compiled.manifest();
-    let mut planned_ops = Vec::with_capacity(manifest.operations.len());
-    let mut total_time_s = 0.0_f64;
-    let narrowest_mm = manifest
-        .tools
-        .iter()
-        .map(|tool| tool.nominal_diameter_mm)
-        .fold(f64::INFINITY, f64::min);
-    let mut metal = MetalLeft::new(
-        &manifest.stock.shape,
-        narrowest_mm,
-        manifest.dialect.linear_decimals,
-    );
+/// The moves of one operation, before the metal they meet is known.
+struct OperationPath {
+    home_joints: JointPose,
+    axial_passes: u32,
+    actual_stepdown_mm: f64,
+    moves: Vec<PlannedMove>,
+}
 
-    for (at, op) in manifest.operations.iter().enumerate() {
-        let tool =
-            compiled
-                .tool_by_id(&op.tool_record_id)
-                .ok_or_else(|| PlanError::MissingTool {
-                    op_id: op.id.clone(),
-                    tool_id: op.tool_record_id.clone(),
-                })?;
+/// Every move of a job, planned and solved, with nothing worked out yet about
+/// the metal they meet. That takes far longer than the moves when the passes
+/// lie close together, so a caller can ask first how long.
+pub struct Toolpaths<'c> {
+    compiled: &'c CompiledManifest,
+    /// One for each declared operation, in order.
+    paths: Vec<OperationPath>,
+}
+
+fn tool_of<'c>(
+    compiled: &'c CompiledManifest,
+    op: &OperationDeclaration,
+) -> Result<&'c CompiledTool, PlanError> {
+    compiled
+        .tool_by_id(&op.tool_record_id)
+        .ok_or_else(|| PlanError::MissingTool {
+            op_id: op.id.clone(),
+            tool_id: op.tool_record_id.clone(),
+        })
+}
+
+/// Plans the moves of all declared 3-axis operations in `compiled`, solving
+/// every waypoint through `harness-kinematics`.
+pub fn plan_toolpaths(compiled: &CompiledManifest) -> Result<Toolpaths<'_>, PlanError> {
+    let operations = &compiled.manifest().operations;
+    let mut paths = Vec::with_capacity(operations.len());
+    for (at, op) in operations.iter().enumerate() {
+        let tool = tool_of(compiled, op)?;
         // The spindle is retracted before every tool change and before the
         // program end, so after the last operation of each tool.
-        let next_tool = manifest
-            .operations
+        let next_tool = operations
             .get(at + 1)
             .and_then(|next| compiled.tool_by_id(&next.tool_record_id))
             .map(|next| next.declaration.tool_number);
         let retract = next_tool != Some(tool.declaration.tool_number);
+        paths.push(plan_moves(compiled, op, tool, retract)?);
+    }
+    Ok(Toolpaths { compiled, paths })
+}
 
-        let planned = plan_single_operation(compiled, op, tool, retract, &mut metal)?;
-        for mv in &planned.moves {
-            total_time_s += mv.duration_s;
-        }
-        planned_ops.push(planned);
+impl Toolpaths<'_> {
+    pub fn move_count(&self) -> usize {
+        self.paths.iter().map(|path| path.moves.len()).sum()
     }
 
-    let payload = PlanHashPayload {
-        manifest_digest: compiled.digest(),
-        operations: &planned_ops,
-    };
-    let plan_digest =
-        canonical::digest(&payload).map_err(|e| PlanError::Canonical(e.to_string()))?;
+    /// The declared stock, with nothing cut from it yet.
+    fn uncut(&self) -> MetalLeft {
+        let manifest = self.compiled.manifest();
+        let narrowest_mm = manifest
+            .tools
+            .iter()
+            .map(|tool| tool.nominal_diameter_mm)
+            .fold(f64::INFINITY, f64::min);
+        MetalLeft::new(
+            &manifest.stock.shape,
+            narrowest_mm,
+            manifest.dialect.linear_decimals,
+        )
+    }
 
-    Ok(PlannedJob {
-        manifest_digest: compiled.digest().clone(),
-        plan_digest,
-        estimated_cycle_time_s: total_time_s,
-        operations: planned_ops,
-    })
+    /// How much work [`Self::into_plan`] will be, about, in the unit of the
+    /// hub's work cap (`WorkEstimate::metal`).
+    pub fn metal_work(&self) -> Result<u64, PlanError> {
+        let mut metal = self.uncut();
+        let mut work = 0;
+        for (op, path) in self.compiled.manifest().operations.iter().zip(&self.paths) {
+            work += metal.work(&path.moves, tool_of(self.compiled, op)?);
+        }
+        Ok(work)
+    }
+
+    /// Follows the moves over the declared stock and computes the
+    /// `harness-cutting` physics of each operation from the metal they meet.
+    pub fn into_plan(self) -> Result<PlannedJob, PlanError> {
+        let mut metal = self.uncut();
+        let compiled = self.compiled;
+        let mut operations = Vec::with_capacity(self.paths.len());
+        for (op, path) in compiled.manifest().operations.iter().zip(self.paths) {
+            operations.push(judge_operation(compiled, op, path, &mut metal)?);
+        }
+        let payload = PlanHashPayload {
+            manifest_digest: compiled.digest(),
+            operations: &operations,
+        };
+        let plan_digest =
+            canonical::digest(&payload).map_err(|e| PlanError::Canonical(e.to_string()))?;
+        Ok(PlannedJob {
+            manifest_digest: compiled.digest().clone(),
+            plan_digest,
+            estimated_cycle_time_s: operations
+                .iter()
+                .flat_map(|op| &op.moves)
+                .fold(0.0, |total, mv| total + mv.duration_s),
+            operations,
+        })
+    }
+}
+
+/// Plans all declared 3-axis operations in `compiled`: their moves, and the
+/// cutting physics of the metal they meet.
+pub fn plan_job(compiled: &CompiledManifest) -> Result<PlannedJob, PlanError> {
+    plan_toolpaths(compiled)?.into_plan()
 }
 
 /// The count [`equal_z_levels`] and the pass counts below would give, as a
@@ -688,13 +744,12 @@ pub(crate) fn written_alike(a: Vec3, b: Vec3, decimals: u8) -> bool {
         .all(|(a, b)| a == b || ((a - b).abs() <= unit && written(a) == written(b)))
 }
 
-fn plan_single_operation(
+fn plan_moves(
     compiled: &CompiledManifest,
     op: &OperationDeclaration,
     tool: &CompiledTool,
     retract: bool,
-    metal: &mut MetalLeft,
-) -> Result<PlannedOperation, PlanError> {
+) -> Result<OperationPath, PlanError> {
     let manifest = compiled.manifest();
     let home = manifest.home_position_part_mm;
     let axis = manifest.tool_axis_part;
@@ -1176,7 +1231,23 @@ fn plan_single_operation(
         });
     }
 
-    let met = metal.follow(&moves, tool);
+    Ok(OperationPath {
+        home_joints: home_solved.joints,
+        axial_passes,
+        actual_stepdown_mm,
+        moves,
+    })
+}
+
+/// Follows an operation's moves through the metal left by those before it.
+fn judge_operation(
+    compiled: &CompiledManifest,
+    op: &OperationDeclaration,
+    path: OperationPath,
+    metal: &mut MetalLeft,
+) -> Result<PlannedOperation, PlanError> {
+    let tool = tool_of(compiled, op)?;
+    let met = metal.follow(&path.moves, tool);
     if let Some(down) = met
         .down
         .iter()
@@ -1192,9 +1263,9 @@ fn plan_single_operation(
     let summary = compute_cutting_summary(
         op,
         tool,
-        manifest.material_cutting.as_ref(),
-        axial_passes,
-        actual_stepdown_mm,
+        compiled.manifest().material_cutting.as_ref(),
+        path.axial_passes,
+        path.actual_stepdown_mm,
         &met,
     )?;
 
@@ -1205,9 +1276,9 @@ fn plan_single_operation(
         spindle_rpm: op.cutting.spindle_rpm,
         max_feed_mm_min: op.fastest_feed_mm_min(),
         max_plunge_feed_mm_min: op.cutting.plunge_feed_mm_min,
-        home_joints: home_solved.joints,
+        home_joints: path.home_joints,
         cutting_summary: summary,
-        moves,
+        moves: path.moves,
     })
 }
 

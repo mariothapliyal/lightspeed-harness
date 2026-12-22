@@ -402,6 +402,38 @@ fn a_job_too_large_to_plan_is_estimated_over_the_work_cap_without_planning() {
     assert!(bound >= planned as f64, "{bound} < {planned}");
 }
 
+/// Passes so close together that every point is measured from thousands of
+/// cuts take far longer to follow through the metal than to run through the
+/// stock grid. That is worked out before the run does it, counted against the
+/// work cap, and small for a step-over a person would choose.
+#[test]
+fn finding_the_metal_between_close_passes_counts_against_the_work_cap() {
+    let estimate = |stepover: f64| {
+        let mut manifest = library_manifest(fixture_revision());
+        manifest.stock.refinement = None;
+        if let harness_cam::Strategy3Axis::Face { stepover_mm, .. } =
+            &mut manifest.operations[0].strategy
+        {
+            *stepover_mm = stepover;
+        }
+        let (resolved, _) = resolve(&job_file(&manifest));
+        estimate_in_time(resolved)
+    };
+    let cap = harness_core::job::WORK_CAP;
+    let usual = estimate(5.0);
+    assert!(usual.metal > 0, "{usual:?}");
+    assert!((usual.metal as f64) < 1e-4 * cap, "{usual:?}");
+    // 0.001 mm typed for 1 mm: the grid's part alone would let it run.
+    let close = estimate(0.001);
+    assert!(close.simulation() < 0.1 * cap, "{close:?}");
+    assert!(close.work() > cap, "{close:?}");
+    // Twice as close is twice the passes, each near twice the cuts.
+    let (one, two) = (estimate(0.02), estimate(0.01));
+    let grown = two.metal as f64 / one.metal as f64;
+    assert!((3.0..4.5).contains(&grown), "{grown}");
+    assert!(two.work() < cap, "{two:?}");
+}
+
 fn source_files(crate_dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
     let mut stack = vec![crate_dir.join("src")];
     while let Some(dir) = stack.pop() {
@@ -536,8 +568,7 @@ fn measure_the_work_cap() {
             println!("scale {scale} {divisions:?}: does not compile or plan");
             continue;
         };
-        let work =
-            estimate.cells as f64 * estimate.moves as f64 * f64::from(estimate.subdivisions) * 2.0;
+        let work = estimate.work();
         let start = Instant::now();
         let run = LocalCamEngine.run(&resolved).unwrap();
         println!(

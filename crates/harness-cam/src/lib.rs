@@ -56,8 +56,8 @@ pub use manifest::{
     VerificationGrids, WorkpieceDeclaration,
 };
 pub use plan::{
-    move_bound, plan_job, OperationCuttingSummary, PlanError, PlannedJob, PlannedMove,
-    PlannedMoveKind, PlannedOperation, WorstCut,
+    move_bound, plan_job, plan_toolpaths, OperationCuttingSummary, PlanError, PlannedJob,
+    PlannedMove, PlannedMoveKind, PlannedOperation, Toolpaths, WorstCut,
 };
 pub use post::{post_program, PostError, PostedProgram, POST_VERSION};
 pub use verify::{
