@@ -1646,6 +1646,9 @@ fn the_form_asks_whether_a_cutter_cuts_at_its_centre_only_when_the_library_does_
 fn tool_of(lsh: &Lsh, cutter: &str, kind: &str, centre: Option<bool>) {
     let mut records = read_fixture("job-shop-records.json");
     records["cutter"]["kind"] = json!(kind);
+    if kind == "drill" {
+        records["cutter"]["point_angle_deg"] = json!(118);
+    }
     if let Some(centre) = centre {
         records["cutter"]["centre_cutting"] = json!(centre);
     }
@@ -1778,4 +1781,63 @@ fn the_form_shows_whether_a_cutter_is_plunged_while_nobody_says() {
             "{ran}"
         );
     }
+}
+
+/// What a job says about cutting at the centre is not used where the tool
+/// library decides: a note, never a problem on a field the form does not show.
+#[test]
+fn what_the_library_decides_about_cutting_at_the_centre_is_a_note() {
+    let lsh = Lsh::new();
+    setup(&lsh);
+    tool_of(&lsh, "em10y", "flat", Some(true));
+    tool_of(&lsh, "em10n", "flat", Some(false));
+    // The job says what the record says too, which import accepts.
+    let path = lsh.write("job.json", &plunging_job("job-both", "em10y-a", Some(true)));
+    lsh.ok("acme", &["job", "import", &path]);
+    let mut draft =
+        lsh.ok("acme", &["job", "draft", "--from", "job-both"])["metadata"]["draft"].clone();
+    draft["values"]["home_z"] = json!("34");
+    let answer = lsh.draft(&draft);
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+    let says = |answer: &Value, line: &str| {
+        let notes = answer["metadata"]["notes"].as_array().unwrap();
+        assert!(notes.iter().any(|note| note == line), "{notes:#?}");
+    };
+    says(
+        &answer,
+        "Tool 2: T2 em10y-a: what is said here about cutting at its centre is not used. The record of its cutter in the tool library decides, and says that it does.",
+    );
+    let file = answer["metadata"]["job_file"].as_str().unwrap();
+    assert!(!file.contains("centre_cutting"), "{file}");
+
+    // Kept from the tool that was there before, it does not undo a record
+    // that says no: the plan still refuses to plunge the tool.
+    draft["tools"][1]["values"]["assembly"] = json!("em10n-a");
+    let plunge = &mut draft["operations"][0]["values"];
+    plunge["tool"] = json!("em10n-a");
+    for key in ["spindle_rpm", "feed", "plunge_feed"] {
+        plunge[format!("{key}_typed_for")] = json!("em10n-a");
+    }
+    let answer = lsh.draft(&draft);
+    says(
+        &answer,
+        "Tool 2: T2 em10n-a: what is said here about cutting at its centre is not used. The record of its cutter in the tool library decides, and says that it does not.",
+    );
+    let found = answer["metadata"]["findings"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    has_finding(
+        &answer,
+        "operations",
+        Some(0),
+        Some("tool"),
+        "is not declared to cut at its centre",
+    );
+
+    // A drill is asked nothing: it cuts at its centre by what it is.
+    tool_of(&lsh, "dr10", "drill", None);
+    draft["tools"][1]["values"]["assembly"] = json!("dr10-a");
+    says(
+        &lsh.draft(&draft),
+        "Tool 2: T2 dr10-a: what is said here about cutting at its centre is not used. A drill always does.",
+    );
 }

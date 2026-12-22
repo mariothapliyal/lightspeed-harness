@@ -1078,6 +1078,9 @@ fn draft_keys(draft: &Draft, sections: &[Section], findings: &mut Vec<Finding>) 
             }
             let idle = match section.key {
                 "operations" => &of_any_kind,
+                // Shown only when the tool library does not say; the tools
+                // section says what decides instead.
+                "tools" => &BTreeSet::from(["centre_cutting"]),
                 _ => &BTreeSet::new(),
             };
             let unused = unknown_keys(
@@ -1088,7 +1091,10 @@ fn draft_keys(draft: &Draft, sections: &[Section], findings: &mut Vec<Finding>) 
                 findings,
             );
             // Before a kind is chosen, its fields are not shown yet.
-            if !unused.is_empty() && entered(&item.values, "kind").is_some() {
+            if section.key == "operations"
+                && !unused.is_empty()
+                && entered(&item.values, "kind").is_some()
+            {
                 notes.push(format!(
                     "{}: {} not used. Another kind of operation has it.",
                     form.title,
@@ -2637,12 +2643,14 @@ fn read_rows(
 
 /// The tools section, the tools when every one reads, and each tool's
 /// assembly and station as typed for the operations' tool choices: a tool
-/// with problems is still offered.
+/// with problems is still offered. `notes` takes a line for what a tool says
+/// that the tool library decides.
 fn tools_section(
     env: &EditorEnv,
     draft: &Draft,
     setup: Option<&Setup>,
     findings: &mut Vec<Finding>,
+    notes: &mut Vec<String>,
 ) -> (Section, Option<Vec<Tool>>, Vec<ToolName>) {
     let mut section = Section::new("tools", "Tools");
     section.note = Some("Each tool is an assembly of the shop's tool library, on the station the job expects. Structural sections are needed only for a deflection limit.".to_owned());
@@ -2752,8 +2760,7 @@ fn tools_section(
                 }
             }
         }
-        // Asked only when the tool library does not know.
-        let asked = assembly
+        let cutter = assembly
             .as_ref()
             .zip(env.shop)
             .and_then(|(assembly, shop)| {
@@ -2761,8 +2768,9 @@ fn tools_section(
                 let record = shop.tooling.assembly(&id).ok()?;
                 shop.tooling.cutter(&record.spec.cutter).ok()
             })
-            .map(|cutter| &cutter.spec)
-            .filter(|spec| !spec.kind.is_drill() && spec.centre_cutting.is_none());
+            .map(|cutter| &cutter.spec);
+        // Asked only when the tool library does not know.
+        let asked = cutter.filter(|spec| !spec.kind.is_drill() && spec.centre_cutting.is_none());
         let centre_cutting = asked.and_then(|_| reader.said("centre_cutting", CENTRE_LABEL));
         ok &= reader.ok;
         let rows = read_rows(item, "tools", index, "section", &labels, findings);
@@ -2786,6 +2794,21 @@ fn tools_section(
         ];
         if let Some(spec) = asked {
             fields.push(centre_field(runs_to_a_point(spec)));
+        } else if let Some(spec) =
+            cutter.filter(|_| entered(&item.values, "centre_cutting").is_some())
+        {
+            // The app keeps what was said for another tool, and a stored job
+            // may say what the library says too.
+            notes.push(format!(
+                "{title}: what is said here about cutting at its centre is not used. {}",
+                match spec.centre_cutting {
+                    None => format!("A {} always does.", spec.kind.as_str().replace('_', " ")),
+                    Some(does) => format!(
+                        "The record of its cutter in the tool library decides, and says that it {}.",
+                        if does { "does" } else { "does not" }
+                    ),
+                }
+            ));
         }
         items.push(Item {
             title,
@@ -4015,7 +4038,8 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
         part_size_finding(env, job, target, &mut findings);
     }
     let (fixtures_form, fixtures) = fixtures_section(env, draft, setup, &mut findings);
-    let (tools_form, tools, tool_names) = tools_section(env, draft, setup, &mut findings);
+    let (tools_form, tools, tool_names) =
+        tools_section(env, draft, setup, &mut findings, &mut notes);
     let lookup = lookup(env, draft);
     let (operations_form, operations) =
         operations_section(draft, &tool_names, &lookup, &mut findings)?;
