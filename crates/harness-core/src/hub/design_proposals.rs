@@ -399,6 +399,19 @@ fn close_linked_request(
     note: Option<String>,
 ) -> Plan {
     if let Some(request_id) = &record.content.request_id {
+        // Declining one of several answers to a request does not turn the
+        // request down while another still waits for a decision.
+        let waiting = state.design_proposals.iter().any(|(id, other)| {
+            id != &proposal
+                && other.decision.is_none()
+                && other.content.request_id.as_ref() == Some(request_id)
+        });
+        if status == DesignRequestDecision::Dismissed && waiting {
+            plan.result.findings.push(format!(
+                "Design request {request_id} stays open: another proposal for it waits for a decision."
+            ));
+            return plan;
+        }
         if state
             .design_requests
             .get(request_id)

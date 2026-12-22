@@ -2728,3 +2728,69 @@ fn a_forged_pass_that_rests_on_a_quote_which_had_expired_fails_replay() {
         "{error}"
     );
 }
+
+#[test]
+fn declining_one_of_two_proposals_leaves_their_request_open_for_the_other() {
+    let (_root, hub, _) = setup_hub();
+    let base = proposal_base(&hub);
+    let request = digest(
+        &ok(design(
+            &hub,
+            "mario",
+            DesignCommand::Request(Box::new(DesignRequestInput {
+                part: PartId::parse("plate").unwrap(),
+                revision: base.clone(),
+                goal: "Make it wider".into(),
+                target: None,
+            })),
+        )),
+        "request_id",
+    );
+    let propose = |width: f64| {
+        let DesignCommand::Propose(mut input) = design_proposal(&base, width, BTreeMap::new())
+        else {
+            panic!("not a proposal");
+        };
+        input.request_id = Some(request.clone());
+        digest(
+            &ok(design(&hub, "agent", DesignCommand::Propose(input))),
+            "proposal",
+        )
+    };
+    let status = || {
+        let read = ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Requests {
+                part: None,
+                status: None,
+            },
+        ));
+        read.metadata["requests"][0].clone()
+    };
+    let decline = |proposal: Digest| {
+        ok(design(
+            &hub,
+            "mario",
+            DesignCommand::Decline {
+                proposal,
+                reason: Some("The other is better".into()),
+            },
+        ))
+    };
+    let (one, two, three) = (propose(120.0), propose(130.0), propose(140.0));
+    assert!(decline(one).findings[0].contains("stays open"));
+    assert_eq!(status()["status"], "open");
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: two.clone(),
+        },
+    ));
+    assert_eq!(status()["status"], "resolved");
+    assert_eq!(status()["resolved_by_proposal"], two.as_str());
+    // The last one, declined later, does not change what was resolved.
+    decline(three);
+    assert_eq!(status()["status"], "resolved");
+}
