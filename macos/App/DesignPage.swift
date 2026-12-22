@@ -654,7 +654,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     func markAutoPreviewed(_ proposal: String) { autoPreviewed.insert(proposal) }
 
     /// Designs open here with edits the harness does not hold, as the editor last said.
-    var unsavedDesigns: Int { active?.unsaved(besides: previewIDs) ?? 0 }
+    var unsavedDesigns: Int { active?.unsaved(besides: Set(previews.keys)) ?? 0 }
 
     func resignEditorFocus() {
         if let view, let responder = view.window?.firstResponder as? NSView, responder.isDescendant(of: view) {

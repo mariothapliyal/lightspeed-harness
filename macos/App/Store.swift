@@ -461,8 +461,7 @@ final class WorkspaceStore: ObservableObject {
 
     func connectClaudeDesktop(worker: URL) async -> Bool {
         await perform("design-connect-claude", "Connecting Claude Desktop…",
-                      success: "Claude Desktop configured. Restart Claude once to load this connection.",
-                      changesState: false) {
+                      success: "Claude Desktop configured. Restart Claude once to load this connection.") {
             try $0.configureClaudeDesktop(worker: worker)
         } != nil
     }
