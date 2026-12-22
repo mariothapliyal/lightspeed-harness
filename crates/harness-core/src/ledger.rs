@@ -714,7 +714,9 @@ impl LedgerState {
             if attempts.iter().any(|attempt| attempt.finish.is_none()) {
                 return Err(Error::invalid(
                     "run",
-                    format!("step {step} has an open attempt"),
+                    format!(
+                        "step {step} has an open attempt; close it with `lsh run done --outcome failed --reason <why> {id} {step}`, then finish the run"
+                    ),
                 ));
             }
         }

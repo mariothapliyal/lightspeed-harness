@@ -66,7 +66,11 @@ class LedgerRunner(ExperimentRunner):
                 raise RunnerError(
                     f"run {self.run_id} is finished; use a new run id with resumes={self.run_id}"
                 )
-            raise RunnerError(f"run {self.run_id} already exists and is open")
+            raise RunnerError(
+                f"run {self.run_id} is already open. If another runner is working on it, leave it. If its runner was "
+                f"killed, close it with {_closing(self.run_id, runs[self.run_id])}, then use a new run id with "
+                f"resumes={self.run_id}"
+            )
         if self.resumes is not None and self.resumes not in runs:
             raise RunnerError(f"run {self.resumes} to resume was not found")
 
@@ -184,6 +188,13 @@ class LedgerRunner(ExperimentRunner):
     def promote(self, practice: str, statement: str, arm: str | None = None) -> ToolResult:
         with self._attempt("promote"):
             return super().promote(practice, statement, arm)
+
+
+def _closing(run_id: str, run: Mapping[str, Any]) -> str:
+    """The commands that close a run its runner left open."""
+    still_open = [step for step, attempts in run["attempts"].items() if attempts and attempts[-1]["finish"] is None]
+    commands = [f"`lsh run done --outcome failed --reason 'the runner was killed' {run_id} {step}`" for step in still_open]
+    return " and then ".join([*commands, f"`lsh run finish {run_id}`"])
 
 
 def _reason(text: str) -> str:

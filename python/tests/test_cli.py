@@ -4,7 +4,10 @@ import contextlib
 import io
 import json
 import os
+import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -429,6 +432,63 @@ print(json.dumps({"truth": "simulated", "evidence": [{"path": "log", "media_type
         self.assertEqual(code, 1, out)
         attempt = self.hub.show_run("scrubbed")["attempts"]["trial"][0]
         self.assertIn("trial command exited 3", attempt["finish"]["reason"])
+
+    def stop_during_a_trial(self, number):
+        """Runs a ledger plan in its own process, signals it in the middle of a trial and waits."""
+        started = self.folder / "started"
+        plan = {
+            "experiment": "e1", "spec": spec(), "run": {"id": "r1"},
+            "trial_command": [sys.executable, "-c", f"import time; open({str(started)!r}, 'w'); time.sleep(60)"],
+        }
+        path = self.folder / "plan.json"
+        path.write_text(json.dumps(plan))
+        runner = subprocess.Popen(
+            [sys.executable, "-m", "lightspeed_agent", str(path), f"--root={self.root}", "--tenant=acme",
+             "--actor=agent-1", f"--lsh={self.hub.lsh}"],
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 60
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(started.exists())
+        runner.send_signal(number)
+        stdout, stderr = runner.communicate(timeout=60)
+        return runner.returncode, stdout, stderr
+
+    @unittest.skipUnless(os.name == "posix", "SIGTERM is caught on POSIX")
+    def test_a_runner_asked_to_end_closes_its_run_and_says_how_to_go_on(self):
+        code, stdout, stderr = self.stop_during_a_trial(signal.SIGTERM)
+        self.assertEqual((code, stderr), (143, ""))
+        out = json.loads(stdout)
+        self.assertIn("stopped by SIGTERM", out["error"])
+        self.assertIn("resumes=r1", out["error"])
+        self.assertEqual(out["run"]["outcome"], "incomplete")
+        self.assertEqual(self.hub.experiment("e1")["trials"], [])
+        times = {"offset": [100, 101, 99], "adaptive": [80, 81, 79]}
+        code, out = self.run_plan(times, run={"id": "r2", "resumes": "r1"})
+        self.assertEqual(code, 0, out)
+
+    @unittest.skipUnless(os.name == "posix", "a signal can be sent to one process on POSIX")
+    def test_ctrl_c_is_reported_as_json_with_the_receipt(self):
+        code, stdout, stderr = self.stop_during_a_trial(signal.SIGINT)
+        self.assertEqual((code, stderr), (130, ""))
+        self.assertEqual(json.loads(stdout)["run"]["outcome"], "incomplete")
+
+    def test_a_run_whose_runner_was_killed_can_be_closed_from_what_is_said(self):
+        self.stop_during_a_trial(signal.SIGKILL)
+        self.assertFalse(self.hub.state()["ledger"]["runs"]["r1"]["finished"])
+        code, out = self.run_plan({}, run={"id": "r1"})
+        self.assertEqual(code, 1)
+        commands = re.findall(r"`lsh ([^`]*)`", out["error"])
+        self.assertEqual(len(commands), 2, out)
+        # The hub's own refusal names the same first command.
+        refused = self.hub.finish_run("r1")
+        self.assertIn("lsh run done --outcome failed --reason <why> r1 trial", refused.summary)
+        for command in commands:
+            self.hub.command(shlex.split(command)).require()
+        self.assertTrue(self.hub.state()["ledger"]["runs"]["r1"]["finished"])
+        self.assertIn("resumes=r1", out["error"])
 
     @unittest.skipUnless(os.name == "posix", "process groups are a POSIX idea")
     def test_a_trial_past_its_time_leaves_nothing_running(self):

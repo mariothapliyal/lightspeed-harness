@@ -21,9 +21,12 @@ import argparse
 import dataclasses
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -248,6 +251,30 @@ def _execute_plan(
     return out, done
 
 
+class Stopped(BaseException):
+    """Asked to end with SIGTERM, as a CI job is when it is cancelled. Not an Exception, so that
+    nothing on the way takes it for a failure it can carry on from."""
+
+
+@contextmanager
+def _ends_on_request():
+    """Turns SIGTERM into `Stopped`, so that the run, the attempt and the trial command are closed
+    as they are on Ctrl-C. Python itself would end at once and leave them open."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(_number: int, _frame: Any) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # Closing up is not cut short by a second one.
+        raise Stopped("SIGTERM")
+
+    before = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lsh-research-run",
@@ -264,17 +291,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     for name in ("root", "tenant", "actor"):
         if not getattr(args, name):
             parser.error(f"--{name} or LSH_{name.upper()} is required")
+    stopped = None
     try:
-        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
-        hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
-        out, done = run_plan(hub, plan, args.trial_timeout_s)
+        with _ends_on_request():
+            plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+            hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
+            out, done = run_plan(hub, plan, args.trial_timeout_s)
+    except (KeyboardInterrupt, Stopped) as error:
+        # The codes a shell gives for the two signals.
+        stopped, why = (143, "SIGTERM") if isinstance(error, Stopped) else (130, "an interrupt")
+        out, done = {"error": f"stopped by {why}; the trials already recorded are kept, so run the plan again"}, False
+        receipt = getattr(error, "run_receipt", None)
+        if receipt is not None:
+            out["run"] = receipt
+            out["error"] += f" with a new run id and resumes={receipt['id']}"
     except (OSError, ValueError, TypeError, KeyError, HubError, RunnerError, Refused) as error:
         out, done = {"error": redact(f"{type(error).__name__}: {error}")}, False
         receipt = getattr(error, "run_receipt", None)
         if receipt is not None:
             out["run"] = receipt
     print(json.dumps(out, indent=2, sort_keys=True))
-    return 0 if done else 1
+    return stopped or (0 if done else 1)
 
 
 if __name__ == "__main__":
