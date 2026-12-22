@@ -1629,7 +1629,31 @@ struct HarnessSmokeTest {
         precondition(current == true && store.profiles.map(\.travel_mm) == [[300, 200, 160]], "Started from what is declared now, it is recorded")
         print("The store shows what others write to the workspace and the shop.")
 
+        // A price book with lead times and an expedite service, which the app's form does not show.
+        let book = try JSON.parse(Data(#"""
+        {"materials": {"6061-T6": {"density_kg_m3": 2700, "price_per_kg_cents": 1200, "removal_rate_mm3_min": 8000}},
+         "machine_rate_cents_per_hour": {"example-mill": 9500}, "setup_cents": 4500, "per_hole_minutes": 0.5,
+         "stock_allowance_mm_per_side": 1.5, "gst_basis_points": 1500, "validity_days": 14,
+         "lead_time": {"handling_business_days": 2, "available_hours_per_business_day": 8, "default_material_lead_days": 3,
+                       "expedite": {"price_multiplier_basis_points": 13500, "handling_business_days": 1}}}
+        """#.utf8))
+        let bookFile = root.appendingPathComponent("store-book.json")
+        try JSONEncoder().encode(book).write(to: bookFile)
+        _ = try shop.declarePriceBook(bookFile)
         try staleCheckFlow(store: store, client: other, shop: shop, revision: revision, profile: taller, profileFile: profileFile)
+    }
+
+    /// Two quotes that differ in service and price, as the app shows them.
+    @MainActor static func quoteFlow(store: WorkspaceStore, client: HarnessClient, revision: String) throws {
+        _ = try client.requestQuote(revision, quantity: 4)
+        _ = try client.command(["request-quote"], [.value("quantity", "4"), .value("service-tier", "expedite")], positionals: [revision])
+        let priced = settles { store.state.quotes.count == 2 }
+        let lead = store.state.quotes.compactMap(\.leadTime).sorted { $0.businessDays < $1.businessDays }
+        precondition(priced && lead.map(\.tier) == ["expedite", "standard"] && lead[0].businessDays + 1 == lead[1].businessDays
+                     && lead[0].text == "Expedite · \(lead[0].businessDays) business days"
+                     && lead.allSatisfy { $0.shipText != nil && ($0.shipsAt ?? .distantPast) > Date() },
+                     "A quote says which service it is for and when it would ship: \(lead)")
+        precondition(LeadTime(nil) == nil && LeadTime(.null) == nil, "A book with no lead times gives a quote with none")
     }
 
     /// A check is out of date once something it rested on has changed, though its evidence still says it passed.
@@ -1651,6 +1675,7 @@ struct HarnessSmokeTest {
                 && store.staleRequirements(record) == nil && store.staleManufacturability(record) == nil
         }
         precondition(checked, "Checks run a moment ago hold: \(store.staleRequirements(record) ?? "") \(store.staleManufacturability(record) ?? "")")
+        try quoteFlow(store: store, client: client, revision: revision)
 
         let second = try client.addDimension(part: "plate", nominal: wider.nominal, upper: wider.upper, lower: wider.lower,
                                              measure: "diameter", feature: hole, said: "Bore 20.5 mm")

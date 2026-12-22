@@ -553,6 +553,9 @@ struct QuotesPage: View {
                     Text(name).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
                     MonoLabel("\(quote.profileName) · \(quote.createdAt?.formatted(date: .abbreviated, time: .shortened) ?? "")", lines: 2)
                         .fixedSize(horizontal: false, vertical: true)
+                    if let lead = quote.leadTime {
+                        Text(lead.text).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(quote.price.map { "\($0.quantity)" } ?? "—").frame(width: 50, alignment: .trailing)

@@ -823,6 +823,10 @@ struct QuoteCard: View {
                     if let minutes = quote.price?.machiningMinutesPerPart {
                         KeyValueRow(key: "Machining / part", value: "\(minutes.formatted(.number.precision(.fractionLength(1)))) min")
                     }
+                    if let lead = quote.leadTime {
+                        KeyValueRow(key: "Service", value: lead.text)
+                        if let ships = lead.shipText { KeyValueRow(key: "Estimated ship date", value: ships) }
+                    }
                     if let expires = quote.expiresAt {
                         KeyValueRow(key: "Valid until", value: expires.formatted(date: .abbreviated, time: .shortened))
                     }
@@ -910,6 +914,9 @@ struct QuoteCard: View {
             lines.append("Quantity \(price.quantity) on \(quote.profileName)")
             lines.append("Total \(Amount.dollars(total.exGST)) ex GST, \(Amount.dollars(total.gst)) GST, \(Amount.dollars(total.inclGST)) incl GST")
         }
+        if let lead = quote.leadTime {
+            lines.append("Service: \(lead.text)" + (lead.shipText.map { ", estimated to ship \($0) if ordered when priced" } ?? ""))
+        }
         if let status { lines.append("Status: \(status)") }
         if let expires = quote.expiresAt { lines.append("Valid until \(expires.formatted(date: .long, time: .shortened))") }
         lines.append("Revision \(quote.revision)")
@@ -939,6 +946,9 @@ struct QuoteLine: View {
         HStack(spacing: 12) {
             QuoteStatusPill(status: status)
             Text(quote.createdAt?.formatted(date: .abbreviated, time: .shortened) ?? "").font(Typeface.mono(11)).foregroundStyle(Palette.secondary)
+            if let lead = quote.leadTime {
+                Text(lead.text).font(Typeface.caption).foregroundStyle(Palette.text).lineLimit(1)
+            }
             Spacer()
             if let total = quote.price?.total {
                 Text(Amount.dollars(total.exGST)).font(Typeface.mono(12, .semibold)).foregroundStyle(Palette.text)

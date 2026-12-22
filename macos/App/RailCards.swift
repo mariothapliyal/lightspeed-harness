@@ -24,6 +24,11 @@ struct QuoteSummaryCard: View {
                     row("Per part · \(price.quantity) off", price.perPart)
                 }
                 .padding(.top, 2)
+                if let lead = quote.leadTime {
+                    Text("\(lead.text)\(lead.shipText.map { " · ships about \($0)" } ?? "")")
+                        .font(Typeface.mono(10.5)).foregroundStyle(Palette.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text("\(quote.profileName)\(quote.expiresAt.map { " · to \($0.formatted(date: .abbreviated, time: .omitted))" } ?? "") · void on a new revision")
                     .font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
             }

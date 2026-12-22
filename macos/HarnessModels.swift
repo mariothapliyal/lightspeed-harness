@@ -784,6 +784,29 @@ struct QuestionRecord: Identifiable, Sendable, Equatable {
     }
 }
 
+/// The service a quote was priced for and when it would ship, as the hub worked them out. Two quotes for
+/// the same part and quantity can differ only in this and the price.
+struct LeadTime: Sendable, Equatable {
+    /// "standard" or "expedite".
+    let tier: String
+    let businessDays: Int
+    /// Counted from when the quote was priced.
+    let shipsAt: Date?
+
+    /// Nil when the price book the quote was priced from declares no lead times.
+    init?(_ json: JSON?) {
+        guard let json, let tier = json["service_tier"]?.string, let days = json["total_business_days"]?.int else { return nil }
+        self.tier = tier
+        businessDays = days
+        shipsAt = json["estimated_ship_at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
+    }
+
+    /// Such as "Expedite · 6 business days".
+    var text: String { "\(tier.capitalized) · \(Format.counted(businessDays, "business day"))" }
+    /// Such as "30 Dec 2026".
+    var shipText: String? { shipsAt?.formatted(date: .abbreviated, time: .omitted) }
+}
+
 struct QuoteRecord: Identifiable, Sendable, Equatable {
     let id: String
     let revision: String
@@ -793,9 +816,11 @@ struct QuoteRecord: Identifiable, Sendable, Equatable {
     let expiresAt: Date?
     let assumptions: [String]
     let price: PriceBreakdown?
+    let leadTime: LeadTime?
 
     init(id: String, json: JSON) {
         self.id = id
+        leadTime = LeadTime(json["lead_time"])
         revision = json["revision"]?.string ?? ""
         shop = json["shop"]?.string ?? ""
         profileName = json["profile_name"]?.string ?? ""
