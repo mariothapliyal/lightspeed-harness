@@ -23,6 +23,12 @@ use crate::verification::Outcome;
 /// The number of the rules an assembly check is judged by now. Rules 1 judge
 /// a screwed joint from the stack along its axis (see [`crate::joint`]).
 pub const ASSEMBLY_RULES: u32 = 1;
+
+/// `ASSEMBLY_RULES`, or in a test the number of a later build.
+pub(crate) fn rules_now() -> u32 {
+    ASSEMBLY_RULES + crate::rules::later()
+}
+
 /// Two placed items clash when they share more than this volume.
 pub const OVERLAP_TOLERANCE_MM3: f64 = 0.001;
 /// Two holes are in line when their axes are this close, in millimetres.
@@ -368,8 +374,9 @@ pub struct AssemblyCheckContent {
 }
 
 impl AssemblyCheckContent {
-    pub(crate) fn judged_joints_by_earlier_rules(&self) -> bool {
-        self.rules < ASSEMBLY_RULES
+    /// Whether it judged a screwed joint by rules earlier than number `rules`.
+    fn judged_joints_before(&self, rules: u32) -> bool {
+        self.rules < rules
             && self
                 .checks
                 .iter()
@@ -461,12 +468,24 @@ impl AssemblyState {
     /// before their digest was kept counts only while the product has none),
     /// or its screwed joints were judged by earlier rules.
     pub fn out_of_date(&self, revision: &Digest, product: &ProductId) -> Option<&'static str> {
+        self.out_of_date_by(revision, product, rules_now())
+    }
+
+    /// [`Self::out_of_date`] by the assembly rules numbered `rules`, which a
+    /// recorded gate pass was judged by. The first, 0, look at the
+    /// interfaces only.
+    pub(crate) fn out_of_date_by(
+        &self,
+        revision: &Digest,
+        product: &ProductId,
+        rules: u32,
+    ) -> Option<&'static str> {
         let record = self.latest(revision)?;
         if !self.has_current_interfaces(revision, product) {
             Some(
                 "the product's interfaces changed after the latest assembly check of this revision",
             )
-        } else if record.content.judged_joints_by_earlier_rules() {
+        } else if record.content.judged_joints_before(rules) {
             Some("the latest assembly check of this revision judged its screwed joints by earlier rules, which passed some that do not hold")
         } else {
             None
@@ -478,8 +497,9 @@ impl AssemblyState {
         self.latest(revision).is_some() && self.out_of_date(revision, product).is_none()
     }
 
-    /// `is_current` as the first gate rules had it: by the interfaces only.
-    pub(crate) fn has_current_interfaces(&self, revision: &Digest, product: &ProductId) -> bool {
+    /// Whether the latest check of `revision` was judged against the
+    /// product's interfaces of now.
+    fn has_current_interfaces(&self, revision: &Digest, product: &ProductId) -> bool {
         match (self.latest(revision), self.interface_digest(product)) {
             (Some(record), Ok(now)) => record.content.interfaces == now,
             _ => false,
@@ -566,6 +586,13 @@ impl AssemblyState {
                     return Err(Error::invalid(
                         "assembly check",
                         "it records no checks; run assembly.check",
+                    ));
+                }
+                let now = rules_now();
+                if content.rules > now || (crate::rules::admitting() && content.rules != now) {
+                    return Err(Error::invalid(
+                        "assembly check",
+                        format!("it was judged by assembly rules {}, and this hub knows rules up to {now}; use the hub that wrote it or a newer one", content.rules),
                     ));
                 }
                 // A record with no digest was written before it was kept;

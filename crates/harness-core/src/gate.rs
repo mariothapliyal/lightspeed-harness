@@ -14,10 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::assembly::CheckResult;
+use crate::assembly::{CheckResult, ASSEMBLY_RULES};
 use crate::build::BuildRecord;
 use crate::canonical;
-use crate::currency::{Against, Stale};
+use crate::currency::Stale;
 use crate::design::{SourceKind, SubmissionRecord};
 use crate::error::{Error, Result};
 use crate::evidence::EvidenceContent;
@@ -32,6 +32,9 @@ use crate::verification::{
     AssumptionRecord, Check, Method, Outcome, RequirementRecord, ResultContent, Signed, Truth,
 };
 
+#[cfg(test)]
+mod later_rules;
+
 /// The number of the rules gates are judged by now. A pass records it, and
 /// replay judges the pass by the rules it records, so a new rule never makes
 /// an older pass unreadable. A pass with none was judged by the first rules
@@ -43,6 +46,17 @@ use crate::verification::{
 /// to the requirements of now, count only an inspection of the part's own
 /// geometry file, and refuse a design proposal nobody adopted.
 pub const GATE_RULES: u32 = 1;
+
+/// The assembly rules each number of the gate rules holds an assembly check
+/// to. A new number of either kind adds an entry, so that an older pass is
+/// read by the assembly rules of its time.
+const ASSEMBLY_RULES_OF: [u32; GATE_RULES as usize + 1] = [0, 1];
+const _: () = assert!(ASSEMBLY_RULES_OF[GATE_RULES as usize] == ASSEMBLY_RULES);
+
+/// `GATE_RULES`, or in a test the number of a later build.
+fn rules_now() -> u32 {
+    GATE_RULES + crate::rules::later()
+}
 
 /// Whether a gate rules number is that of the first rules, left out of a record.
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
@@ -179,7 +193,7 @@ pub struct Basis {
 /// How a gate is judged.
 #[derive(Clone, Copy)]
 pub(crate) struct Judge<'a> {
-    /// `GATE_RULES`, or on replay the rules a pass records.
+    /// The rules of now, or on replay those a pass records.
     rules: u32,
     /// The clock and quotes that prices are judged by. `None` asks whether
     /// a level that was passed still stands: each gate judges prices itself,
@@ -190,16 +204,27 @@ pub(crate) struct Judge<'a> {
 impl<'a> Judge<'a> {
     pub(crate) fn now(env: &'a Env<'a>) -> Self {
         Self {
-            rules: GATE_RULES,
+            rules: rules_now(),
             prices: Some(env),
         }
     }
 
-    /// Whether a level passed earlier still stands.
-    const STANDING: Judge<'static> = Judge {
-        rules: GATE_RULES,
-        prices: None,
-    };
+    /// Whether a level passed earlier stands now, or what was recorded counts.
+    pub(crate) fn standing_now() -> Self {
+        Self {
+            rules: rules_now(),
+            prices: None,
+        }
+    }
+
+    /// Whether a level passed earlier stands by the same rules: a pass read
+    /// back from the log judges the levels below it as they were judged then.
+    fn standing(self) -> Self {
+        Self {
+            prices: None,
+            ..self
+        }
+    }
 
     /// An acceptance, which has no clock and names no rules: judged as far
     /// as every rule set agrees. Planning judged the rest, and a pass does again.
@@ -208,16 +233,20 @@ impl<'a> Judge<'a> {
         prices: None,
     };
 
-    fn first_rules(&self) -> bool {
+    pub(crate) fn first_rules(self) -> bool {
         self.rules == 0
     }
 
-    fn against(&self) -> Against<'a> {
-        match self.prices {
-            env if self.first_rules() => Against::First(env),
-            Some(env) => Against::Now(env),
-            None => Against::Records,
-        }
+    pub(crate) fn prices(self) -> Option<&'a Env<'a>> {
+        self.prices
+    }
+
+    /// The number of the assembly rules an assembly check is held to.
+    pub(crate) fn assembly_rules(self) -> u32 {
+        ASSEMBLY_RULES_OF
+            .get(self.rules as usize)
+            .copied()
+            .unwrap_or_else(crate::assembly::rules_now)
     }
 }
 
@@ -588,7 +617,7 @@ impl ProductState {
         };
         let digest = canonical::digest(&result.content)?;
         let content = &result.content;
-        let stale = self.result_stale(record.content.check.as_ref(), result, judge.against())?;
+        let stale = self.result_stale(record.content.check.as_ref(), result, judge)?;
         let condition = |key: &str, text: String| Condition {
             key: format!("requirement:{requirement}:{key}"),
             text,
@@ -907,16 +936,9 @@ impl ProductState {
         judge: Judge<'_>,
         out: &mut Collect,
     ) {
-        let outdated = if judge.first_rules() {
-            (!self
-                .assembly
-                .has_current_interfaces(revision, &content.product))
-            .then_some(
-                "the product's interfaces changed after the latest assembly check of this revision",
-            )
-        } else {
-            self.assembly.out_of_date(revision, &content.product)
-        };
+        let outdated =
+            self.assembly
+                .out_of_date_by(revision, &content.product, judge.assembly_rules());
         match self.assembly.latest(revision) {
             None => out.missing(
                 "assembly:not_checked",
@@ -1376,9 +1398,10 @@ impl ProductState {
         revision: &Digest,
         level: Level,
         tenant: &TenantState,
+        judge: Judge<'_>,
     ) -> Result<Vec<Condition>> {
         Ok(self
-            .evaluate_gate(revision, level, tenant, Judge::STANDING)?
+            .evaluate_gate(revision, level, tenant, judge.standing())?
             .missing)
     }
 
@@ -1402,7 +1425,7 @@ impl ProductState {
         let mut causes = if judge.first_rules() {
             Vec::new()
         } else {
-            self.lapsed(revision, previous, tenant)?
+            self.lapsed(revision, previous, tenant, judge)?
         };
         // What this gate reports itself is not told twice.
         let whole = causes.is_empty();
@@ -1796,10 +1819,17 @@ impl ProductState {
                 statement("reason", &content.reason)?;
                 let revision = self.revision(&content.product_revision)?;
                 // A level that no longer stands may need a finding accepted
-                // again before it does.
-                if self.gates.holds(&content.product_revision, content.level)
+                // again before it does. Asked only of a new acceptance: it
+                // names no rules, so replay cannot tell what stood then.
+                if crate::rules::admitting()
+                    && self.gates.holds(&content.product_revision, content.level)
                     && self
-                        .lapsed(&content.product_revision, content.level, tenant)?
+                        .lapsed(
+                            &content.product_revision,
+                            content.level,
+                            tenant,
+                            Judge::standing_now(),
+                        )?
                         .is_empty()
                 {
                     return Err(Error::invalid(
@@ -1930,12 +1960,11 @@ impl ProductState {
                 // that `approver` is the event's actor are checked in
                 // `check_actor`, which runs before this on replay and when
                 // planned.
-                if basis.rules > GATE_RULES
-                    || (crate::rules::admitting() && basis.rules != GATE_RULES)
-                {
+                let now = rules_now();
+                if basis.rules > now || (crate::rules::admitting() && basis.rules != now) {
                     return Err(Error::invalid(
                         "gate",
-                        format!("the pass was judged by gate rules {}, and this hub knows rules up to {GATE_RULES}; use the hub that wrote it or a newer one", basis.rules),
+                        format!("the pass was judged by gate rules {}, and this hub knows rules up to {now}; use the hub that wrote it or a newer one", basis.rules),
                     ));
                 }
                 let mut valid_quotes = Vec::new();
@@ -2170,7 +2199,7 @@ impl ProductState {
                 .iter()
                 .filter(|pass| &pass.product_revision == revision)
             {
-                let causes = self.lapsed(revision, pass.level, tenant)?;
+                let causes = self.lapsed(revision, pass.level, tenant, Judge::standing_now())?;
                 if causes.is_empty() {
                     standing = standing.max(Some(pass.level));
                 } else {
@@ -2363,7 +2392,7 @@ impl ProductState {
                             .collect(),
                         Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
                             let mut causes = touching(&["item", "quantity", "placement"]);
-                            causes.extend(self.read_changes(record.content.check.as_ref(), from, &result.content.bound, false)?);
+                            causes.extend(self.read_changes(record.content.check.as_ref(), from, &result.content.bound, Judge::standing_now())?);
                             causes
                         }
                         Some(Check::DeflectionAtMost { feature, .. } | Check::FirstFrequencyAtLeast { feature, .. }) => {
@@ -2380,7 +2409,7 @@ impl ProductState {
                                 )],
                                 _ => Vec::new(),
                             };
-                            causes.extend(self.read_changes(record.content.check.as_ref(), from, &result.content.bound, false)?);
+                            causes.extend(self.read_changes(record.content.check.as_ref(), from, &result.content.bound, Judge::standing_now())?);
                             causes
                         }
                         None => Vec::new(),

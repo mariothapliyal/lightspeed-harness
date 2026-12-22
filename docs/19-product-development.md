@@ -465,7 +465,7 @@ One rule holds for every gate, matrix, study, view and hint (`crates/harness-cor
 | A result that names an assumption | The assumption was answered differently. While it is open the result does not pass `pilot`, and the matrix does not say "all verified" | Answer it |
 | A part's requirements check | Since it ran, a requirement of the part was added, confirmed or withdrawn, a question that was open then was answered, one raised since is still open, or another geometry inspection counts than the one it read | `check_requirements` |
 
-A pass records the number of the gate rules it was judged by (`rules` in its basis). Replay judges it by those, so a new rule never makes an older pass unreadable. Whether it still stands is judged by the rules of now.
+A pass records the number of the gate rules it was judged by (`rules` in its basis). Replay judges it by those, with every level below it and the assembly check it rests on, so a new rule never makes an older pass unreadable. Whether it still stands is judged by the rules of now.
 
 ### Change
 

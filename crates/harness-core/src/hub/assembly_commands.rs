@@ -7,9 +7,9 @@ use serde_json::json;
 
 use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
 use crate::assembly::{
-    length_mm, mass_mg, pitch_mm, thread_mm, unknown_unit, AssemblyCheckContent, AssemblyCommand,
-    AssemblyEvent, AssemblyFacts, AssemblyWorker, CheckResult, Hole, InterfaceContent, PlacedPart,
-    Placement, Uncertain, ASSEMBLY_RULES, AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
+    length_mm, mass_mg, pitch_mm, rules_now, thread_mm, unknown_unit, AssemblyCheckContent,
+    AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, CheckResult, Hole,
+    InterfaceContent, PlacedPart, Placement, Uncertain, AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
 };
 use crate::canonical;
 use crate::error::{Error, Result};
@@ -537,7 +537,7 @@ impl Hub {
                 checks,
                 mass_mg: mass,
                 interfaces: state.products.assembly.interface_digest(&content.product)?,
-                rules: ASSEMBLY_RULES,
+                rules: rules_now(),
             },
             bytes,
         ))
@@ -591,7 +591,7 @@ impl Hub {
                 "they show a clash or a solid that is not valid",
             );
         }
-        if record.rules < ASSEMBLY_RULES {
+        if record.rules < rules_now() {
             return Ok(());
         }
         let content = state.products.revision(&record.product_revision)?;

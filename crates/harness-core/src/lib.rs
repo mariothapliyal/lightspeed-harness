@@ -29,6 +29,10 @@
 //!
 //! Every record belongs to one tenant. Nothing is edited in place.
 
+// The helpers of the proofs in `tests/common` name this crate from outside.
+#[cfg(test)]
+extern crate self as harness_core;
+
 /// Writes a domain's command names once. `kind()` on the command type and
 /// the domain's `COMMAND_KINDS` list both come from the same
 /// `pattern => "name"` list, so a name cannot be added to one and missed in

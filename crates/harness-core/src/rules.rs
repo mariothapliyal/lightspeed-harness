@@ -45,6 +45,30 @@ pub(crate) fn admitting() -> bool {
     IN_FORCE.with(Cell::get) == Rules::Admission
 }
 
+/// How many rule numbers later than this one's the build being tried is: a
+/// test stands in for a later build with [`in_a_later_build`]. Always 0
+/// outside this crate's own tests.
+pub(crate) fn later() -> u32 {
+    #[cfg(test)]
+    return LATER.with(Cell::get);
+    #[cfg(not(test))]
+    0
+}
+
+#[cfg(test)]
+thread_local! {
+    static LATER: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Runs `check` as a build whose gate and assembly rules have the next number.
+#[cfg(test)]
+pub(crate) fn in_a_later_build<T>(check: impl FnOnce() -> T) -> T {
+    LATER.with(|later| later.set(1));
+    let done = check();
+    LATER.with(|later| later.set(0));
+    done
+}
+
 /// Whether `count` is over the size limit `max`. A size limit is checked
 /// only when a command arrives, so this is false on replay.
 pub(crate) fn over(count: usize, max: usize) -> bool {

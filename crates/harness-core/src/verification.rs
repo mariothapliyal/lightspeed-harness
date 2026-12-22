@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use crate::assembly::SignedDecimal;
 pub use crate::build::Signed;
 use crate::canonical;
-use crate::currency::Against;
 use crate::error::{Error, Result};
+use crate::gate::Judge;
 use crate::ids::{ActorId, BuildId, Digest, ProductId};
 use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
@@ -1782,7 +1782,7 @@ impl ProductState {
                 )
             } else if let Some(found) = latest {
                 let result = &found.content;
-                match self.result_stale(record.content.check.as_ref(), found, Against::Now(env))? {
+                match self.result_stale(record.content.check.as_ref(), found, Judge::now(env))? {
                     Some(stale) => ("stale", stale.reason(result)),
                     None => {
                         let status = match (result.outcome, result.truth) {

@@ -13,26 +13,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::canonical;
 use crate::error::Result;
 use crate::evidence::EvidenceContent;
+use crate::gate::Judge;
 use crate::ids::{Digest, PartId};
 use crate::product::{Item, ProductState};
 use crate::sourcing::Env;
 use crate::state::TenantState;
 use crate::verification::{AssumptionRecord, Bound, Check, Outcome, ResultContent, ResultRecord};
-
-/// What a result is judged against.
-#[derive(Clone, Copy)]
-pub(crate) enum Against<'a> {
-    /// Everything, with prices at this clock and with these quotes.
-    Now(&'a Env<'a>),
-    /// Everything but prices. A level that was passed is judged so again:
-    /// each gate judges prices itself, so an offer that has aged since does
-    /// not take a level back. It needs no clock, so replay gives the same.
-    Records,
-    /// The first gate rules, for entries recorded before gate rules were
-    /// numbered: with no clock (an acceptance) only the assumptions a result
-    /// names; with one (a pass) also what a hub check read.
-    First(Option<&'a Env<'a>>),
-}
 
 /// Why a requirement's latest result no longer counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,22 +259,24 @@ impl ProductState {
     }
 
     /// Why the latest assembly check of `revision` no longer counts, if it
-    /// does not. The first gate rules looked at the interfaces only.
-    fn assembly_out_of_date(&self, revision: &Digest, first_rules: bool) -> Option<&'static str> {
+    /// does not.
+    fn assembly_out_of_date(&self, revision: &Digest, judge: Judge<'_>) -> Option<&'static str> {
         let product = &self.revisions.get(revision)?.product;
-        let why = self.assembly.out_of_date(revision, product)?;
-        (!first_rules || !self.assembly.has_current_interfaces(revision, product)).then_some(why)
+        self.assembly
+            .out_of_date_by(revision, product, judge.assembly_rules())
     }
 
     /// Why a requirement's latest result no longer counts, tested in this
     /// order: it rests on an assumption answered differently, a hub check
     /// read what is no longer current, or the unit it was measured on was
-    /// changed since.
+    /// changed since. With no prices to judge by, what a hub check read is
+    /// still looked at; the first gate rules then looked at the assumptions
+    /// only.
     pub(crate) fn result_stale(
         &self,
         check: Option<&Check>,
         record: &ResultRecord,
-        against: Against<'_>,
+        judge: Judge<'_>,
     ) -> Result<Option<Stale>> {
         let result = &record.content;
         let revision = &result.product_revision;
@@ -302,31 +290,29 @@ impl ProductState {
             return Ok(Some(Stale::RestsOnRejected));
         }
         if !result.by_hub {
-            let causes = match against {
-                Against::First(_) => Vec::new(),
-                Against::Now(_) | Against::Records => self.substituted_since(record),
+            let causes = if judge.first_rules() {
+                Vec::new()
+            } else {
+                self.substituted_since(record)
             };
             return Ok((!causes.is_empty()).then_some(Stale::Superseded {
                 causes,
                 remedy: MEASURE_AGAIN,
             }));
         }
-        let causes = match against {
-            Against::Now(env) | Against::First(Some(env)) => {
-                let first = matches!(against, Against::First(_));
-                let mut causes = self.read_changes(check, revision, &result.bound, first)?;
-                causes.extend(self.sourcing_changes(&result.bound, env)?);
-                causes.extend(self.pick_changes(check, revision, &result.bound, env));
-                causes
-            }
-            Against::Records => self.read_changes(check, revision, &result.bound, false)?,
-            Against::First(None) => Vec::new(),
-        };
+        let mut causes = Vec::new();
+        if judge.prices().is_some() || !judge.first_rules() {
+            causes.extend(self.read_changes(check, revision, &result.bound, judge)?);
+        }
+        if let Some(env) = judge.prices() {
+            causes.extend(self.sourcing_changes(&result.bound, env)?);
+            causes.extend(self.pick_changes(check, revision, &result.bound, env));
+        }
         let reads_assembly = matches!(
             check,
             Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. })
         );
-        let remedy = if reads_assembly && self.assembly_out_of_date(revision, false).is_some() {
+        let remedy = if reads_assembly && self.assembly_out_of_date(revision, judge).is_some() {
             RECHECK_ASSEMBLY
         } else {
             RUN_CHECKS
@@ -401,7 +387,7 @@ impl ProductState {
         check: Option<&Check>,
         revision: &Digest,
         bound: &Bound,
-        first_rules: bool,
+        judge: Judge<'_>,
     ) -> Result<Vec<String>> {
         let mut causes = Vec::new();
         match check {
@@ -425,7 +411,7 @@ impl ProductState {
                     );
                 }
                 // A check judged against interfaces that have changed since is not current.
-                if let Some(why) = self.assembly_out_of_date(revision, first_rules) {
+                if let Some(why) = self.assembly_out_of_date(revision, judge) {
                     causes.push(why.to_owned());
                 }
             }
