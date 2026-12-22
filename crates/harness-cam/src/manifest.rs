@@ -1215,7 +1215,6 @@ fn check_written_exactly(
     );
     let mut numbers = vec![
         ("spindle_rpm", op.cutting.spindle_rpm, rpm),
-        ("feed_mm_min", op.cutting.feed_mm_min, feed),
         ("plunge_feed_mm_min", op.cutting.plunge_feed_mm_min, feed),
     ];
     numbers.push(match &op.strategy {
@@ -1239,6 +1238,10 @@ fn check_written_exactly(
             ..
         } => numbers.push(("axial_stock_to_leave_mm", *axial_stock_to_leave_mm, linear)),
         _ => {}
+    }
+    // A drill goes down at the plunge feed, and its program never says the other.
+    if !matches!(op.strategy, Strategy3Axis::Drill { .. }) {
+        numbers.push(("feed_mm_min", op.cutting.feed_mm_min, feed));
     }
     for (field, value, (decimals, kind)) in numbers {
         let written = format!("{value:.*}", usize::from(decimals));

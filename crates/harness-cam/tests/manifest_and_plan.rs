@@ -3,8 +3,9 @@
 mod common;
 
 use harness_cam::{
-    execute_cam_stages, plan_job, verify_plan, CompileError, DrillRetract, FindingCode,
-    FindingSeverity, JobManifest, MillingDirection, PlannedMoveKind, SectionsFrom, Strategy3Axis,
+    execute_cam_stages, plan_job, post_program, verify_plan, CompileError, DrillRetract,
+    FindingCode, FindingSeverity, JobManifest, MillingDirection, PlannedMoveKind, SectionsFrom,
+    Strategy3Axis,
 };
 use harness_cutting::MaterialToolSection;
 use harness_kinematics::{ProfilePoint, Vec3};
@@ -608,6 +609,38 @@ fn compile_refuses_a_speed_feed_or_floor_the_program_cannot_say() {
     manifest.operations[0].cutting.plunge_feed_mm_min = 300.2;
     bottom(&mut manifest, 10.0005);
     manifest.compile().unwrap();
+
+    // A drill is held to the feeds its program says: the plunge feed and the
+    // feed it comes up at. It never moves at the cutting feed.
+    let drill = |cutting: f64, plunge: f64, up: f64| {
+        let mut manifest = sample_facing_manifest();
+        let op = &mut manifest.operations[0];
+        op.cutting.feed_mm_min = cutting;
+        op.cutting.plunge_feed_mm_min = plunge;
+        op.strategy = Strategy3Axis::Drill {
+            holes_xy_mm: vec![[8.0, 8.0]],
+            bottom_z_mm: 6.0,
+            peck_depth_mm: None,
+            retract: DrillRetract::Feed { feed_mm_min: up },
+        };
+        manifest
+    };
+    let compiled = drill(318.31, 200.0, 600.0).compile().unwrap();
+    let plan = plan_job(&compiled).unwrap();
+    let text = post_program(&compiled, &plan).unwrap().text;
+    assert!(text.contains(" F200.0") && text.contains(" F600.0"));
+    assert!(!text.contains("F318"), "{text}");
+    for (manifest, says) in [
+        (drill(300.0, 200.25, 600.0), "plunge_feed_mm_min (200.25)"),
+        (drill(300.0, 200.0, 600.25), "retract feed_mm_min (600.25)"),
+    ] {
+        match manifest.compile() {
+            Err(CompileError::Operation { reason, .. }) => {
+                assert!(reason.starts_with(says), "{reason}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
 }
 
 #[test]
