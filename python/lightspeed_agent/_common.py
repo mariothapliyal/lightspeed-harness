@@ -1,4 +1,4 @@
-"""Shared streaming I/O and hashing helpers for lightspeed_agent modules."""
+"""Shared helpers for lightspeed_agent modules: files, hashes and STEP text."""
 
 from __future__ import annotations
 
@@ -30,3 +30,19 @@ def read_bounded(
     if len(data) > limit:
         raise error_cls(f"{what} is larger than {limit} bytes")
     return data
+
+
+def step_string(text: str) -> bytes:
+    """`text` as a STEP string literal's contents: quotes doubled, anything past ASCII as \\X2\\ hex."""
+    out, wide = [], []
+    for char in text.replace("'", "''"):
+        if ord(char) < 128:
+            if wide:
+                out.append("\\X2\\" + "".join(f"{ord(c):04X}" for c in wide) + "\\X0\\")
+                wide = []
+            out.append(char)
+        else:
+            wide.append(char)
+    if wide:
+        out.append("\\X2\\" + "".join(f"{ord(c):04X}" for c in wide) + "\\X0\\")
+    return "".join(out).encode("ascii")

@@ -14,10 +14,16 @@ import math
 from dataclasses import dataclass
 from typing import Sequence
 
+from ._common import step_string
+
 
 @dataclass(frozen=True)
 class HoleSpec:
-    """One vertical cylindrical bore parallel to the Z axis, drilled from +Z."""
+    """One vertical cylindrical bore parallel to the Z axis, drilled from +Z.
+
+    A blind hole takes both `depth_mm` and `through=False`. A depth on a through
+    hole is refused when the part is built, not dropped: a 5 mm hole asked for
+    would otherwise come out as a hole right through the part."""
 
     x_mm: float
     y_mm: float
@@ -27,6 +33,11 @@ class HoleSpec:
 
     def effective_depth(self, size_z_mm: float) -> float:
         if self.through:
+            if self.depth_mm is not None:
+                raise ValueError(
+                    f"a depth of {self.depth_mm} mm was given for a through hole; "
+                    "set through=False for a blind hole, or leave the depth out"
+                )
             return size_z_mm
         if self.depth_mm is None:
             raise ValueError("Blind hole requires an explicit depth_mm")
@@ -44,6 +55,12 @@ class BoxPartSpec:
     name: str = "lightspeed_part"
 
     def validate(self) -> None:
+        sizes = [self.size_x_mm, self.size_y_mm, self.size_z_mm]
+        for hole in self.holes:
+            sizes += [hole.x_mm, hole.y_mm, hole.diameter_mm]
+            sizes += [] if hole.depth_mm is None else [hole.depth_mm]
+        if not all(math.isfinite(size) for size in sizes):
+            raise ValueError("every size and position must be a finite number of millimetres")
         if self.size_x_mm <= 0 or self.size_y_mm <= 0 or self.size_z_mm <= 0:
             raise ValueError("Part dimensions must be strictly positive")
         hx = self.size_x_mm / 2.0
@@ -58,7 +75,10 @@ class BoxPartSpec:
                     f"Hole {idx} at ({hole.x_mm}, {hole.y_mm}) with D={hole.diameter_mm} mm "
                     f"breaks out of the {self.size_x_mm} x {self.size_y_mm} mm footprint"
                 )
-            depth = hole.effective_depth(self.size_z_mm)
+            try:
+                depth = hole.effective_depth(self.size_z_mm)
+            except ValueError as error:
+                raise ValueError(f"Hole {idx}: {error}") from None
             if hole.through:
                 continue
             if depth <= 0 or depth >= self.size_z_mm - margin:
@@ -83,12 +103,18 @@ class BoxPartSpec:
 
 
 def _fmt(v: float) -> str:
+    """A STEP REAL: ISO 10303-21 requires the decimal point, with an exponent too (`5.E-05`)."""
     if abs(v) < 1e-12:
         v = 0.0
-    text = f"{v:.12g}"
-    if "." not in text and "e" not in text and "E" not in text:
-        text += "."
-    return text.replace("e", "E")
+    digits, exponent, power = f"{v:.12g}".partition("e")
+    return digits + ("" if "." in digits else ".") + ("E" if exponent else "") + power
+
+
+def _name_text(name: str) -> str:
+    """A part's name as the inside of a STEP string: quotes and backslashes doubled, control
+    characters left out, anything past ASCII as \\X2\\ hex."""
+    plain = "".join(char if ord(char) <= 0xFFFF else "?" for char in name if char.isprintable())
+    return step_string(plain.replace("\\", "\\\\")).decode("ascii")
 
 
 class _StepWriter:
@@ -171,7 +197,7 @@ class _StepWriter:
         return self.add(f"ADVANCED_FACE('',({brefs}),#{plane},.T.)")
 
     def render(self, name: str, solid_id: int, ctx_id: int, world_ax: int) -> bytes:
-        safe_name = name.replace("'", "")
+        safe_name = _name_text(name)
         header = [
             "ISO-10303-21;",
             "HEADER;",

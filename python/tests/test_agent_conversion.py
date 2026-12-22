@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -97,6 +98,37 @@ class StepBuilderTests(unittest.TestCase):
             self.assertAlmostEqual(by_diam[10.0]["length_mm"], 24.0, places=4)
             self.assertFalse(by_diam[8.0]["through"])
             self.assertAlmostEqual(by_diam[8.0]["length_mm"], 14.0, places=4)
+
+    def test_a_depth_on_a_through_hole_is_refused_not_drilled_through(self) -> None:
+        for hole in (HoleSpec(0, 0, 6, depth_mm=5), HoleSpec(0, 0, 6, 5.0, True)):
+            with self.assertRaisesRegex(ValueError, "Hole 0: a depth of 5.* through=False"):
+                build_box_with_holes_step(BoxPartSpec(40, 40, 20, (hole,)))
+        with self.assertRaisesRegex(ValueError, "Hole 0: Blind hole requires"):
+            build_box_with_holes_step(BoxPartSpec(40, 40, 20, (HoleSpec(0, 0, 6, through=False),)))
+
+    def test_a_size_that_is_not_a_finite_number_is_refused(self) -> None:
+        bad = float("nan"), float("inf")
+        for value in bad:
+            for spec in (
+                BoxPartSpec(value, 40, 20),
+                BoxPartSpec(40, 40, 20, (HoleSpec(value, 0, 6),)),
+                BoxPartSpec(40, 40, 20, (HoleSpec(0, 0, 6, value, through=False),)),
+            ):
+                with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "finite number"):
+                    build_box_with_holes_step(spec)
+
+    def test_every_number_and_name_is_written_as_step_text(self) -> None:
+        # ISO 10303-21: a REAL has digits, a point, then an optional exponent; a string holds only
+        # ASCII, with quotes and backslashes doubled.
+        spec = BoxPartSpec(40, 40, 20, (HoleSpec(5e-5, 0, 6),), name="J\u00e4hn's\nplate \\ 1; #1=\U0001f600")
+        text = build_box_with_holes_step(spec).decode("ascii")
+        self.assertIn("(5.E-05,", text)
+        data = text.split("DATA;", 1)[1]
+        numbers = re.findall(r"(?<=[(,])[-+]?[0-9][0-9.E+-]*(?=[,)])", re.sub(r"'(?:[^']|'')*'", "''", data))
+        self.assertGreater(len(numbers), 100)
+        reals = [number for number in numbers if not re.fullmatch(r"[0-9]+", number)]
+        self.assertEqual([n for n in reals if not re.fullmatch(r"[-+]?[0-9]+\.[0-9]*(E[-+]?[0-9]+)?", n)], [])
+        self.assertIn("PRODUCT('J\\X2\\00E4\\X0\\hn''splate \\\\ 1; #1=?',", text)
 
     def test_invalid_hole_breakout_and_overlap_are_rejected(self) -> None:
         with self.assertRaises(ValueError):
