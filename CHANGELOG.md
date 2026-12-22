@@ -73,6 +73,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Agents and contributors
 
+- The product task suite measures each part's size and holes against the brief and each recorded price against the listing, and takes only an assumption about the gap itself. Before, an agent that invented a price qualified for a higher design level than the honest one.
 - One result counts as one trial. The hub refuses a measured trial that rests on a file another trial of the experiment used, and a simulated one that brings no new file. Before, one report given three times could be promoted as a measured practice.
 - `fieldcraft simulate` checks the block against its arm, refuses a block already solved there, and compares arms on the same loads, supports and material. An experiment now needs a different case for each trial.
 - An experiment runner that is cancelled (SIGTERM) closes its run as Ctrl-C does, and a run left open by a killed runner is refused with the commands that close it.
