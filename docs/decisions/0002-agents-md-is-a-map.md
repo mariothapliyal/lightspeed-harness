@@ -1,13 +1,13 @@
 ---
 title: "0002: AGENTS.md is a map of at most 150 lines"
-status: Proposed
+status: Approved
 last_updated_utc: "2026-12-22"
 ---
 
 # 0002: AGENTS.md is a map of at most 150 lines
 
 **Raised:** 2026-12-22, in [agent-first codebase](../26-agent-first-codebase.md#2-agentsmd-as-a-map-built).
-**Approved:** not yet.
+**Approved:** 2026-12-22, by Mario.
 
 ## Decision
 

@@ -144,10 +144,10 @@ A `.mailmap` so each person's commits show under one name. It needs the owner to
 
 ## Decisions for Mario
 
-1. Status in `docs/status.toml`, rendered into the READMEs, with one-word frontmatter statuses.
-2. `AGENTS.md` limited to 150 lines, with no status text.
+1. Status in `docs/status.toml`, rendered into the READMEs, with one-word frontmatter statuses. Approved 2026-12-22 ([0001](decisions/0001-status-in-one-file.md)).
+2. `AGENTS.md` limited to 150 lines, with no status text. Approved 2026-12-22 ([0002](decisions/0002-agents-md-is-a-map.md)).
 3. The docs check fails on branch names in status text and on backticked paths that do not exist.
-4. The command catalogue snapshot `schema/commands.json`, and CI failing when a Python or Swift `lsh` call names a command or flag that does not exist.
+4. The command catalogue snapshot `schema/commands.json`, and CI failing when a Python or Swift `lsh` call names a command or flag that does not exist. Approved 2026-12-22 ([0003](decisions/0003-command-catalogue.md)).
 5. Whether to generate the Swift models from schemas (step 13), which changes how the app reads every answer.
 6. Which name and address `.mailmap` should keep (step 17).
 

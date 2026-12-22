@@ -1,13 +1,13 @@
 ---
 title: "0003: schema/commands.json is checked in, and CI checks clients against it"
-status: Proposed
+status: Approved
 last_updated_utc: "2026-12-22"
 ---
 
 # 0003: schema/commands.json is checked in, and CI checks clients against it
 
 **Raised:** 2026-12-22, in [agent-first codebase](../26-agent-first-codebase.md#6-a-command-catalogue-built-first-part).
-**Approved:** not yet.
+**Approved:** 2026-12-22, by Mario.
 
 ## Decision
 
