@@ -6691,8 +6691,21 @@
           },
           {
             "flag": "--max-workers",
-            "help": "Maximum concurrent HTTP worker threads",
+            "help": "Maximum concurrent HTTP worker threads, which is also the most connections open at once; more are answered 503",
             "id": "max_workers",
+            "takes_value": true
+          },
+          {
+            "flag": "--max-connections-per-address",
+            "help": "Most connections one client address may hold open at once (an IPv6 client is counted by its /64). A trusted proxy is not limited",
+            "id": "max_connections_per_address",
+            "takes_value": true
+          },
+          {
+            "flag": "--trusted-proxy",
+            "help": "Address of a reverse proxy in front of the server (repeat for more). Its connections are not limited per address",
+            "id": "trusted_proxies",
+            "repeats": true,
             "takes_value": true
           },
           {
@@ -6722,8 +6735,26 @@
           },
           {
             "flag": "--trial-registrations-per-minute",
-            "help": "Rate limit for POST /v1/tokens/trial across all callers (requests per minute)",
+            "help": "Rate limit for POST /v1/tokens/trial across all callers (requests per minute): a ceiling behind the per-address limit",
             "id": "trial_registrations_per_minute",
+            "takes_value": true
+          },
+          {
+            "flag": "--trial-registrations-per-address-per-hour",
+            "help": "Trial sign-ups one client address may make in an hour (an IPv6 client is counted by its /64; behind a --trusted-proxy, the address is the last in X-Forwarded-For)",
+            "id": "trial_registrations_per_address_per_hour",
+            "takes_value": true
+          },
+          {
+            "flag": "--trial-rate-limit-per-minute",
+            "help": "Calls one trial token may make in a minute",
+            "id": "trial_rate_limit_per_minute",
+            "takes_value": true
+          },
+          {
+            "flag": "--trial-storage-quota-mib",
+            "help": "What one trial tenant may store, in MiB, before calls that write are refused; a trial request body may be no larger",
+            "id": "trial_storage_quota_mib",
             "takes_value": true
           },
           {
@@ -6731,6 +6762,12 @@
             "help": "Lifetime in hours for self-registered trial tokens",
             "id": "trial_ttl_hours",
             "takes_value": true
+          },
+          {
+            "flag": "--allow-unsandboxed-workers",
+            "help": "For local development only: run a design or assembly worker declared \"sandbox\": \"none\", which runs with this account's files and network. Still refused for more than one tenant",
+            "id": "allow_unsandboxed_workers",
+            "takes_value": false
           }
         ],
         "name": "serve-http"
