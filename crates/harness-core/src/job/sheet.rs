@@ -14,7 +14,8 @@
 //! sheet with the release time, the person who exported it, the approvers
 //! and the release digest, and stores it in canonical JSON, so its artifact
 //! digest is its `sheet_digest`. After release the read returns that stored
-//! sheet.
+//! sheet, and names in its findings each library tool that has changed since:
+//! the stored sheet cannot say so itself.
 
 use serde_json::{json, Value};
 
@@ -229,6 +230,68 @@ fn tool_row(env: &ReadEnv, engine: &Value, at_run: Option<&LibraryEntry>) -> Val
     row
 }
 
+/// What the shop says now of the library tools on a released sheet, one line
+/// for each tool that is not as the sheet has it. The sheet is stored at
+/// release and never changes, so this is told beside it.
+fn changed_since_release(env: &ReadEnv, content: &PipelineResult, sheet: &Value) -> Vec<String> {
+    if content.library.is_empty() {
+        return Vec::new();
+    }
+    let Some(shop) = env.shop else {
+        return vec![
+            "No shop is set, so whether a tool on this sheet has changed since the release is not known."
+                .to_owned(),
+        ];
+    };
+    let rows = sheet["tools"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut found = Vec::new();
+    for entry in &content.library {
+        let on_sheet = rows
+            .iter()
+            .find(|row| row["record_id"] == entry.assembly.as_str())
+            .map_or(&Value::Null, |row| &row["now"]);
+        let tool = format!("Tool {} (T{})", entry.assembly, entry.station);
+        let now = match library_entry(shop, &entry.assembly, entry.station) {
+            Ok(now) => now,
+            Err(error) => {
+                found.push(format!(
+                    "{tool} cannot be used now, though this sheet was released with it: {error}."
+                ));
+                continue;
+            }
+        };
+        let current = measured(env.shop, &now);
+        // A figure an older sheet does not have is not compared.
+        let differs = |what: &str, new: &Value, old: Option<&Value>| {
+            let text = |value: &Value| {
+                let text = value.as_str().or(value["text"].as_str());
+                text.unwrap_or("not measured").to_owned()
+            };
+            old.filter(|old| *old != new)
+                .map(|old| format!("{what} {} now, {} on this sheet", text(new), text(old)))
+        };
+        let changes: Vec<String> = [
+            ("gauge length", "measured_gauge_length"),
+            ("diameter", "measured_diameter"),
+            ("status", "status_text"),
+        ]
+        .into_iter()
+        .filter_map(|(what, key)| differs(what, &current[key], on_sheet.get(key)))
+        .chain(
+            (now.assembly_digest != entry.assembly_digest)
+                .then(|| "its record is not the one on this sheet".to_owned()),
+        )
+        .collect();
+        if !changes.is_empty() {
+            found.push(format!(
+                "{tool} changed after the release: {}.",
+                changes.join("; ")
+            ));
+        }
+    }
+    found
+}
+
 fn row(label: &str, value: impl Into<Value>) -> Value {
     json!({"label": label, "value": value.into()})
 }
@@ -292,7 +355,8 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
                 ),
             ));
         }
-        return Ok(ToolResult::success(format!(
+        let changed = changed_since_release(env, content, &sheet);
+        let mut result = ToolResult::success(format!(
             "Setup sheet for job {}, result {id}: released {} by {}.",
             content.job,
             rfc3339(release.at_ms),
@@ -304,7 +368,14 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
         .meta("released", true)
         .meta("release", sheet["release"].clone())
         .meta("sheet", sheet)
-        .meta("sheet_digest", digest.as_str()));
+        .meta("sheet_digest", digest.as_str());
+        if !changed.is_empty() {
+            result.findings = changed;
+            result = result.next(
+                "Compare every tool at the machine with its latest measurement before running this program, or run the job again and export it.",
+            );
+        }
+        return Ok(result);
     }
     let built = match build(env, cam, id, None)? {
         Ok(built) => built,

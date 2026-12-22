@@ -139,6 +139,13 @@ struct SetupSheetDocument {
         // The release state, boxed so it reads first.
         table(widths: [99], rows: [[sheet.releaseLine]],
               strong: { _, _ in true }, size: 12)
+        if !sheet.findings.isEmpty {
+            // Beside the release, so nobody reads the old figures first.
+            heading(sheet.released ? "Changed since the release" : "Changed since the run")
+            table(widths: [99], rows: sheet.findings.map { [$0] }, strong: { _, _ in true }, size: 10)
+            paragraph("The hub said this when the page was read. It is not part of the sheet whose digest is below.",
+                      font: SetupSheetLayout.font(8), before: 2, after: 4)
+        }
 
         heading("Job")
         rows(sheet.header)
@@ -168,7 +175,7 @@ struct SetupSheetDocument {
         heading("Tools")
         table(widths: [7, 19, 15, 10, 16, 16, 17],
               titles: ["Station", "Tool", "Holder, stick-out", "Gauge length, declared",
-                       "Measured at the run, status", "Measured now, status", "Changed since the run"],
+                       "Measured at the run, status", sheet.nowTitle, "Changed since the run"],
               rows: sheet.tools.map { tool in
                   let changed: String
                   switch tool.changed {

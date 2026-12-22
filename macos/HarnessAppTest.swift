@@ -333,6 +333,17 @@ extension HarnessSmokeTest {
         let page = SetupSheetDocument.text(sheet).string
         precondition(page.contains("In machine coordinates:\nX -65 Y -57 Z -35 mm") && !page.contains("work offset's frame"),
                      "The page never calls machine coordinates the work offset's own: \(page)")
+        // A released page says beside the release what has changed since, and never calls its old figures of now.
+        let released = JobSetupSheet(metadata: .object(["sheet": .object(["job": .string("job-1"), "released": .bool(true),
+                                                                          "release_text": .string("Released then")])]),
+                                     findings: ["Tool em10-a (T1) changed after the release: gauge length 74.01 mm now, 75.01 mm on this sheet."])
+        let releasedPage = SetupSheetDocument.text(released).string
+        let release = releasedPage.range(of: "Released then"), change = releasedPage.range(of: "gauge length 74.01 mm now")
+        let firstRow = releasedPage.range(of: "JOB\n")
+        precondition(release != nil && change != nil && firstRow != nil && release!.upperBound < change!.lowerBound
+                     && change!.upperBound < firstRow!.lowerBound && releasedPage.contains("CHANGED SINCE THE RELEASE")
+                     && releasedPage.contains("Measured at the release, status") && !releasedPage.contains("Measured now"),
+                     "What changed since the release comes before any figure: \(releasedPage)")
     }
 
     /// A setup sheet goes to paper from an answer asked for then, with the time on it.

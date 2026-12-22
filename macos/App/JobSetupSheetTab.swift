@@ -31,12 +31,12 @@ struct JobSetupSheetTab: View {
         Panel("Setup sheet", subtitle: sheet.released ? "The released sheet for the person at the machine, as the hub stored it. It prints on A4 as shown." : "The sheet for the person at the machine, built by the hub from this result. It prints on A4 as shown.") {
             HStack(spacing: 8) {
                 CommandButton("Print…", systemImage: "printer", key: WorkspaceStore.paperKey(resultID)) {
-                    Task { if let paper = await store.setupSheetForPaper(resultID) { SetupSheetPrinter.print(paper) } }
+                    Task { if let paper = await store.setupSheetForPaper(resultID), store.mayUse(paper) { SetupSheetPrinter.print(paper) } }
                 }
                 .buttonStyle(GhostButtonStyle())
                 .help("Read the setup sheet from the hub again, then print it on A4, black on white")
                 CommandButton("Save as PDF…", systemImage: "arrow.down.doc", key: WorkspaceStore.paperKey(resultID)) {
-                    Task { if let paper = await store.setupSheetForPaper(resultID) { save(paper) } }
+                    Task { if let paper = await store.setupSheetForPaper(resultID), store.mayUse(paper) { save(paper) } }
                 }
                 .buttonStyle(GhostButtonStyle())
                 .help("Read the setup sheet from the hub again, then save it as a PDF through the macOS print system")
@@ -59,7 +59,7 @@ struct JobSetupSheetTab: View {
                     }
                 }
                 if sheet.released {
-                    Text("This is the sheet the hub stored when it released the program. Its digest is the one the release names.")
+                    Text("This is the sheet the hub stored when it released the program. Its digest is the one the release names. Its measurements are the shop's at the release; what has changed since is named here and on the page.")
                         .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 ForEach(sheet.findings, id: \.self) { finding in

@@ -605,6 +605,11 @@ fn tooling_in(hub: &Hub, tenant: &str, command: Value) -> ToolResult {
             assembly: assembly(),
             reason: get(args, "reason"),
         },
+        "set_status" => ToolingCommand::SetStatus {
+            serial: get(args, "serial"),
+            status: get(args, "status"),
+            reason: get(args, "reason"),
+        },
         other => panic!("no tooling command {other}"),
     };
     hub.execute(&staff(tenant), Command::Tooling(command))
@@ -4689,6 +4694,68 @@ fn the_released_sheet_says_what_finding_was_accepted_by_whom_and_why() {
             .contains(&json!({"label": "Accepted finding", "value": text})),
         "{:#}",
         page["header"]
+    );
+}
+
+/// The stored sheet is never changed, so what the shop measured after the
+/// release is told beside it. Without that, "measured now" on a sheet printed
+/// today is what was measured on the day of the release.
+#[test]
+fn a_released_sheet_names_each_tool_that_changed_after_the_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision, id) = passing(dir.path());
+    ok(export(&hub, &id));
+    let released = ok(sheet(&hub, &id));
+    assert!(released.findings.is_empty(), "{:?}", released.findings);
+    // Measured again at the same length and diameter: nothing on the sheet is wrong.
+    ok(measure(&hub, 70.0));
+    let same = ok(sheet(&hub, &id));
+    assert!(same.findings.is_empty(), "{:?}", same.findings);
+
+    ok(measure(&hub, 69.0));
+    let changed = ok(sheet(&hub, &id));
+    assert_eq!(
+        changed.findings,
+        ["Tool t1 (T1) changed after the release: gauge length 69 mm now, 70 mm on this sheet."]
+    );
+    assert!(changed.next_actions[0].starts_with("Compare every tool at the machine"));
+    // The sheet itself is still the one the release names, word for word.
+    assert_eq!(changed.metadata["sheet"], released.metadata["sheet"]);
+    assert_eq!(
+        changed.metadata["sheet_digest"],
+        released.metadata["sheet_digest"]
+    );
+
+    let serial = hub.state(&tenant("shop")).unwrap().tooling.assemblies
+        [&ToolAssemblyId::parse("t1").unwrap()]
+        .spec
+        .serial
+        .clone();
+    ok(tooling(
+        &hub,
+        json!({"kind": "set_status", "arguments": {"serial": serial, "status": "worn", "reason": "Chipped edge"}}),
+    ));
+    let worn = ok(sheet(&hub, &id)).findings;
+    assert_eq!(worn.len(), 1);
+    assert!(
+        worn[0].contains("69 mm now")
+            && worn[0].contains("status Worn now, In service on this sheet"),
+        "{worn:?}"
+    );
+    ok(tooling(
+        &hub,
+        json!({"kind": "unload", "arguments": {"assembly": "t1"}}),
+    ));
+    ok(tooling(
+        &hub,
+        json!({"kind": "dismantle", "arguments": {"assembly": "t1", "reason": "Worn out"}}),
+    ));
+    let gone = ok(sheet(&hub, &id)).findings;
+    assert_eq!(gone.len(), 1);
+    assert!(
+        gone[0].starts_with("Tool t1 (T1) cannot be used now")
+            && gone[0].contains("t1 is dismantled: Worn out"),
+        "{gone:?}"
     );
 }
 

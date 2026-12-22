@@ -366,7 +366,7 @@ All values the app shows are in the JSON. Numbers come as `{value, unit, text}`,
 
 One printable page, or more when the job is long, for the person at the machine. The engine part comes from `CamEngine::sheet` (stock geometry, work offset, fixtures, operations and times from the manifest and plan). The hub adds the library and record facts and the hashes.
 
-Before release the sheet is built from a result at read time and every page says "Not released: do not run". At release (from step C on), `job.export` builds the full sheet and stores it as an artifact named by `job_released`. After release the Setup sheet tab shows that stored sheet, so its `sheet_digest` matches the artifact the release names.
+Before release the sheet is built from a result at read time and every page says "Not released: do not run". At release (from step C on), `job.export` builds the full sheet and stores it as an artifact named by `job_released`. After release the Setup sheet tab shows that stored sheet, so its `sheet_digest` matches the artifact the release names. The stored sheet never changes, so its measurements are those of the release: `job.setup_sheet` names in its findings each library tool that is not as the sheet has it now (gauge length, diameter, status, or no longer usable). The app shows those lines, asks before it prints or saves such a sheet, and prints them under the release.
 
 | Section | Content | From |
 |---|---|---|
@@ -452,7 +452,7 @@ A Jobs section after Tools in the sidebar, Command-9, in `NavItem.all` and the s
 | Run tab | The seven stages with their state and digest; findings with severity, code, operation, move, detail and acceptance; cutting numbers per operation; work estimate, volumes and tolerance floor; engine revision | Accept finding (sheet with reason), offered only where `allowed` says |
 | Tools tab | Each tool: expected station, station now, usable now, the hub's reasons, and the answer at run time; a link to the tool's page | None |
 | Gate tab | Hub checks, then conditions 1 to 8 in order, each passed or failed with its failures word for word | Approve (sheet), Record qualification step (sheet with evidence file), Declare stock or Declare fixture (sheet, opened only from a `declare_stock` or `declare_fixture` entry in `allowed`, prefilled with its record id), Export G-code |
-| Setup sheet tab | The sheet as it will print: the stored released sheet after release, the live sheet marked "Not released" before | Print, Save as PDF |
+| Setup sheet tab | The sheet as it will print: the stored released sheet after release, with what the hub names as changed since; the live sheet marked "Not released" before | Print, Save as PDF |
 | History tab | Versions, results, rechecks, acceptances, approvals, qualification steps and releases, each with who and when | None |
 
 The app never builds an artifact path (`HarnessClient.artifactURL`, `WorkspaceStore.artifactURL`) for a job's stored outputs, and never reveals them in Finder. There is no program artifact before release in any case.

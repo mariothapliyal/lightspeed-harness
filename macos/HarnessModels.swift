@@ -4688,8 +4688,10 @@ struct JobSetupSheet: Sendable, Equatable {
     let sheetDigest: String
     /// The release digest after release; nil before.
     let releaseDigest: String?
-    /// What the hub says beside the sheet, such as a tool that changed since the run.
+    /// What the hub says beside the sheet, such as a tool that changed since the run, or since the release.
     let findings: [String]
+    /// What the "now" column holds: a released sheet's was read at the release.
+    var nowTitle: String { released ? "Measured at the release, status" : "Measured now, status" }
 
     init(metadata: JSON, findings: [String] = []) {
         let sheet = metadata["sheet"] ?? .null
@@ -4748,9 +4750,22 @@ struct PaperSheet: Sendable, Equatable {
     let sheet: JobSetupSheet
     let readAt: Date
 
-    /// At the head of every page. Paper does not change when the shop does, so it says how old it is.
+    /// At the head of every page. Paper does not change when the shop does, so it says how old it is. A
+    /// released sheet is as old as its release, however lately it was read: the hub stored it then.
     var readLine: String {
-        "Read from the hub \(JobText.localTime(readAt)). A tool, work offset or release changed since then is not on this page."
+        let read = JobText.localTime(readAt)
+        guard sheet.released else {
+            return "Read from the hub \(read). A tool, work offset or release changed since then is not on this page."
+        }
+        return sheet.findings.isEmpty
+            ? "Measurements are from the release, not from today. When read on \(read), the hub named no tool changed since."
+            : "Measurements are from the release, not from today. Page 1 says what the hub named as changed by \(read)."
+    }
+
+    /// What to say before this goes to paper: why a released sheet is not how the shop stands, in the
+    /// hub's words. Nil when the hub said nothing.
+    var warning: String? {
+        sheet.released && !sheet.findings.isEmpty ? sheet.findings.joined(separator: "\n") : nil
     }
 }
 

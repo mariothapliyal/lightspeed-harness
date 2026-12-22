@@ -100,6 +100,20 @@ extension WorkspaceStore {
         return reply.map { PaperSheet(sheet: JobSetupSheet(metadata: $0.metadata, findings: $0.findings), readAt: asked) }
     }
 
+    /// True when the hub named nothing changed since the sheet's release, or the person, told what has,
+    /// wants the paper all the same.
+    func mayUse(_ paper: PaperSheet) -> Bool {
+        guard let warning = paper.warning else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "This released sheet no longer matches the shop."
+        alert.informativeText = warning + "\n\nThe page prints these lines under the release. Its other figures stay as released."
+        // The first button is the one Return presses, so it is the one that makes no paper.
+        alert.addButton(withTitle: "Not Now")
+        alert.addButton(withTitle: "Go On Anyway").hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     nonisolated static func paperKey(_ result: String) -> String { "job-sheet:\(result)" }
 
     /// The planned toolpath of one result, as the hub reads it from the stored plan and manifest.

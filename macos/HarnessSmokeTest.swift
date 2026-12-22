@@ -3660,7 +3660,9 @@ struct HarnessSmokeTest {
                      "After inspection the sample part fits its envelope: \(passing.metadata.prettyText)")
         let readsBefore = [passing.metadata, try workspace.jobResult(result).metadata, try workspace.jobSetupSheet(result).metadata,
                            try workspace.jobList().metadata, try workspace.jobShow("job-face-plate-release").metadata, try workspace.state()]
-        precondition(JobSetupSheet(metadata: readsBefore[2]).released == false, "Before export the sheet is not released")
+        let unreleased = JobSetupSheet(metadata: readsBefore[2])
+        precondition(!unreleased.released && unreleased.nowTitle == "Measured now, status"
+                     && PaperSheet(sheet: unreleased, readAt: Date()).readLine.hasPrefix("Read from the hub "), "Before export the sheet is not released")
 
         // Export: lsh writes the file and reads it back; the reply holds no program text.
         let exported = try workspace.jobExport(result, to: out)
@@ -3695,6 +3697,17 @@ struct HarnessSmokeTest {
                      && sheet.header.contains { $0.label == "Released at" && $0.value == release.releasedAt }
                      && sheet.footer.contains { $0.label == "Release" && $0.value == release.releaseDigest },
                      "The released sheet is the stored one: \(sheetReply.metadata.prettyText)")
+        // The stored sheet never changes, so its paper says that, and what the hub says has changed since.
+        let paper = PaperSheet(sheet: sheet, readAt: Date())
+        precondition(paper.warning == nil && paper.readLine.hasPrefix("Measurements are from the release, not from today.")
+                     && paper.readLine.hasSuffix("the hub named no tool changed since.") && sheet.nowTitle == "Measured at the release, status",
+                     "A released page never says its figures are of the minute it was read: \(paper.readLine)")
+        _ = try shop.measureTool("em10-a", ToolMeasureDraft(gauge: "74.01", diameter: "9.995", method: "presetter", instrument: "presetter PS-1"))
+        let later = try workspace.jobSetupSheet(result)
+        let laterPaper = PaperSheet(sheet: JobSetupSheet(metadata: later.metadata, findings: later.findings), readAt: Date())
+        precondition(laterPaper.warning == "Tool em10-a (T1) changed after the release: gauge length 74.01 mm now, 75.01 mm on this sheet."
+                     && laterPaper.sheet.sheetDigest == sheet.sheetDigest && laterPaper.readLine.contains("Page 1 says what the hub named as changed"),
+                     "A tool measured after the release is named before its sheet is printed: \(laterPaper.warning ?? "nothing")")
         let listed = JobRow.list(try workspace.jobList().metadata)
         precondition(listed.first?.state == "released", "The list says released")
 
