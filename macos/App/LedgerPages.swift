@@ -434,28 +434,29 @@ private struct SigningKeySection: View {
                 }
             }
         } header: {
+            // These hang on one view: on the section, SwiftUI may give them to each of its rows.
             Text("Signing key")
+                .task(id: store.actor) {
+                    loaded = SigningKeys.enclaveKey(actor: store.actor)
+                    failure = nil
+                }
+                .confirmationDialog(title, isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }), presenting: asking) { question in
+                    switch question {
+                    case .registerAlone: Button("Register anyway", role: .destructive) { send() }
+                    case .revoke(let person, let digest): Button("Revoke", role: .destructive) { revoke(person, digest: digest) }
+                    }
+                } message: { question in
+                    switch question {
+                    case .registerAlone(let warning): Text(warning)
+                    case .revoke(let person, _):
+                        Text(person == store.actor
+                             ? "Changes in your name stop being signed, and you cannot approve anything until you register a new key while other approvers have one. This key cannot be registered again."
+                             : "\(person) cannot approve anything until they register a new key. Do this when their key is lost.")
+                    }
+                }
         } footer: {
             Text("Once your key is registered, every change in your name is signed with it, and each thing you ask for asks for Touch ID or your login password. Only an approver named in the sourcing policy registers a key, and the key never leaves this Mac.")
                 .font(.caption).foregroundStyle(.secondary)
-        }
-        .task(id: store.actor) {
-            loaded = SigningKeys.enclaveKey(actor: store.actor)
-            failure = nil
-        }
-        .confirmationDialog(title, isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }), presenting: asking) { question in
-            switch question {
-            case .registerAlone: Button("Register anyway", role: .destructive) { send() }
-            case .revoke(let person, let digest): Button("Revoke", role: .destructive) { revoke(person, digest: digest) }
-            }
-        } message: { question in
-            switch question {
-            case .registerAlone(let warning): Text(warning)
-            case .revoke(let person, _):
-                Text(person == store.actor
-                     ? "Changes in your name stop being signed, and you cannot approve anything until you register a new key while other approvers have one. This key cannot be registered again."
-                     : "\(person) cannot approve anything until they register a new key. Do this when their key is lost.")
-            }
         }
     }
 
