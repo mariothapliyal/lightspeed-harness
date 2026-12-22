@@ -2834,3 +2834,58 @@ fn a_shop_queue_cache_that_disagrees_with_the_queue_is_read_past() {
         "confirmed"
     );
 }
+
+/// A shop read visits the customers with work in the queue, not every tenant
+/// ever made. All are visited every ten minutes, and when staff read the queue.
+#[test]
+fn a_shop_read_visits_only_customers_with_work_in_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+    let first = staff("first", "mario");
+    let second = staff("second", "mario");
+    let made = hub.execute(
+        &staff("idle", "mario"),
+        Command::CreatePart {
+            part: PartId::parse("bracket").unwrap(),
+            name: "Bracket".to_owned(),
+        },
+    );
+    assert!(made.ok, "{made:#?}");
+    let (_, order_a) = record_plate_intent(&hub, &first, 4, ServiceTier::Standard);
+    assert!(hub.try_execute(&first, confirm_order(&order_a)).unwrap().ok);
+    let (_, order_b) = record_plate_intent(&hub, &second, 4, ServiceTier::Standard);
+
+    // Any visit to the idle tenant now finds a head it cannot read, and a
+    // confirmation is refused while any customer's work is unknown.
+    let head = dir.path().join("idle/events.head");
+    let good = std::fs::read(&head).unwrap();
+    std::fs::write(&head, "not a head").unwrap();
+    let hub =
+        reopen_hub(dir.path(), Arc::clone(&clock)).with_geometry(Box::new(LocalGeometryWorker));
+    let confirmed = hub.try_execute(&second, confirm_order(&order_b)).unwrap();
+    assert!(confirmed.ok, "{confirmed:#?}");
+
+    // The customer list itself is short.
+    let cache = dir.path().join("shop/shop-queue.cache.json");
+    let kept = || -> Value { serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap() };
+    let names =
+        |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+    assert_eq!(names(&kept()["customers"]), ["first", "second", "shop"]);
+    assert_eq!(kept()["pending"], json!([]));
+
+    // Ten minutes on, every customer is visited, and stays under watch until read.
+    let mut earlier = kept();
+    let swept_at_ms = earlier["swept_at_ms"].as_u64().unwrap();
+    earlier["swept_at_ms"] = json!(swept_at_ms - 10 * 60 * 1000);
+    std::fs::write(&cache, serde_json::to_vec(&earlier).unwrap()).unwrap();
+    let third = staff("third", "mario");
+    let (_, order_c) = record_plate_intent(&hub, &third, 4, ServiceTier::Standard);
+    assert_eq!(kept()["unread"], json!(["idle"]));
+    let refused = hub.try_execute(&third, confirm_order(&order_c)).unwrap();
+    assert!(!refused.ok, "{refused:#?}");
+    std::fs::write(&head, good).unwrap();
+    let confirmed = hub.try_execute(&third, confirm_order(&order_c)).unwrap();
+    assert!(confirmed.ok, "{confirmed:#?}");
+    assert_eq!(kept()["unread"], json!([]));
+}

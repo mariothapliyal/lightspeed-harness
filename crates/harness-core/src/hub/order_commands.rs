@@ -31,6 +31,9 @@ type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 pub(super) struct ReconciledShopQueue {
     pub(super) state: TenantState,
     complete: bool,
+    /// Customers with an open request or an order to confirm. All of them
+    /// after a sweep, which a staff read of the shop makes.
+    needs_person: Vec<TenantId>,
 }
 
 #[derive(Clone, Copy)]
@@ -643,6 +646,7 @@ impl Hub {
             | OrderCommand::Advance { order, .. } => Some(order.clone()),
             _ => None,
         };
+        let confirms = matches!(command, OrderCommand::Confirm { .. });
         let local_shop_read = context.role == Role::Staff
             && !via_gateway
             && matches!(
@@ -700,7 +704,7 @@ impl Hub {
             }
         }
         if matches!(command, OrderCommand::ShopInbox) {
-            return self.shop_inbox(shop, &shop_snapshot.state, at_ms);
+            return self.shop_inbox(shop, &shop_snapshot, at_ms);
         }
         let customer_slot = self.slot(&context.tenant)?;
         let result = {
@@ -760,6 +764,10 @@ impl Hub {
                     // Only the later shop projection makes it a recorded artifact.
                     self.artifacts.put(shop, &bytes)?;
                 }
+                // Noted even if a person must sign first: one note too many costs one visit.
+                if confirms {
+                    ShopQueueCache::expect(self.log.root(), shop, &context.tenant)?;
+                }
                 match self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan, given)? {
                     Try::Done(result) => result,
                     ask @ Try::Ask(_) => return Ok(ask),
@@ -778,32 +786,19 @@ impl Hub {
     }
 
     /// What waits for a person, across every customer, oldest first. Called
-    /// holding the shop's lock, when the kept customers are up to date.
+    /// after a sweep, holding the shop's lock.
     fn shop_inbox(
         &self,
         shop: &TenantId,
-        shop_state: &TenantState,
+        swept: &ReconciledShopQueue,
         now_ms: u64,
     ) -> Result<ToolResult> {
-        let kept = ShopQueueCache::load(self.log.root(), shop);
+        let shop_state = &swept.state;
         let mut requests = Vec::new();
         let mut orders = Vec::new();
         let mut stale = 0_u32;
-        for customer in self.log.tenants()? {
-            let quiet = kept.customer(&customer).is_some_and(|kept| {
-                !kept.needs_person()
-                    && self
-                        .log
-                        .committed_head(&customer)
-                        .is_ok_and(|head| kept.is_at(head.as_ref()))
-            });
-            if quiet {
-                continue;
-            }
-            // A log that cannot be read is reported by the queue it is left out of.
-            let Ok(state) = self.state(&customer) else {
-                continue;
-            };
+        for customer in &swept.needs_person {
+            let state = self.state(customer)?;
             for request in state.orders.handoffs.values() {
                 if request.resolved_by.is_none() {
                     requests.push((
@@ -862,6 +857,12 @@ impl Hub {
             requests.len(),
             orders.len()
         ));
+        if !swept.complete {
+            result.findings.push(
+                "At least one customer's log could not be read, so something may be missing here. Run lsh verify for each customer."
+                    .to_owned(),
+            );
+        }
         if stale > 0 {
             result.findings.push(format!(
                 "{stale} more order(s) wait on a quote that is void or expired. They cannot be confirmed; the customer needs a fresh quote."
@@ -883,7 +884,8 @@ impl Hub {
     ///
     /// A customer whose log has not changed since its orders were last kept
     /// (see [`ShopQueueCache`]), and whose orders the queue already shows, is
-    /// not read again.
+    /// not read again. Between sweeps, one with nothing for the queue is not
+    /// visited at all.
     pub(super) fn reconcile_shop_queue(
         &self,
         shop: &TenantId,
@@ -895,24 +897,24 @@ impl Hub {
         let mut plan = Plan::new(ToolResult::success(""));
         let actor = ActorId::parse("shop-queue-reconciler")?;
         let mut kept = ShopQueueCache::load(self.log.root(), shop);
-        let mut kept_changed = false;
         let customers = match target {
             Some((tenant, _)) => vec![tenant.clone()],
-            None => {
+            None if publish.is_some() || kept.needs_sweep() => {
                 let tenants = self.log.tenants()?;
-                kept_changed |= kept.retain(&tenants);
+                kept.sweep(self.log.root(), shop, &tenants);
                 tenants
             }
+            None => kept.to_visit(shop, &state.orders),
         };
-        for tenant in customers {
+        for tenant in &customers {
             if target.is_none() {
-                let unchanged = kept.customer(&tenant).is_some_and(|customer| {
+                let unchanged = kept.customer(tenant).is_some_and(|customer| {
                     self.log
-                        .committed_head(&tenant)
+                        .committed_head(tenant)
                         .is_ok_and(|head| customer.is_at(head.as_ref()))
-                        && customer.is_shown_in(&tenant, &state.orders)
+                        && customer.is_shown_in(tenant, &state.orders)
                         && customer.has_nothing_to_import(
-                            &tenant,
+                            tenant,
                             &state,
                             publish.map(|(_, _, import)| import),
                         )
@@ -927,13 +929,13 @@ impl Hub {
                 role: Role::Staff,
                 run: None,
             };
-            let slot = self.slot(&tenant)?;
+            let slot = self.slot(tenant)?;
             let mut cached = Self::lock(&slot)?;
-            let loaded = self.loaded(&mut cached, &tenant).map(|_| ());
+            let loaded = self.loaded(&mut cached, tenant).map(|_| ());
             let customer = match loaded.and_then(|()| {
                 cached
                     .as_ref()
-                    .ok_or_else(|| Error::not_found("tenant", &tenant))
+                    .ok_or_else(|| Error::not_found("tenant", tenant))
             }) {
                 Ok(entry) => {
                     let read = KeptCustomer::of(
@@ -953,7 +955,7 @@ impl Hub {
                                 .ok()?
                                 .flatten();
                             shop_revision(
-                                &tenant,
+                                tenant,
                                 &record.content.revision,
                                 set.as_ref(),
                                 &entry.state,
@@ -962,10 +964,10 @@ impl Hub {
                             .ok()
                         },
                     );
-                    kept_changed |= kept.keep(&tenant, read);
+                    kept.keep(tenant, read);
                     &entry.state
                 }
-                Err(error) if target.is_none() && &tenant != shop => {
+                Err(error) if target.is_none() && tenant != shop => {
                     let detail = match error {
                         Error::Io(error) => format!("storage failed: {}", error.kind()),
                         Error::DamagedLog { seq, .. } => {
@@ -984,6 +986,7 @@ impl Hub {
                             "error": detail,
                         })
                     );
+                    kept.could_not_read(tenant);
                     complete = false;
                     continue;
                 }
@@ -998,8 +1001,8 @@ impl Hub {
                 else {
                     continue;
                 };
-                if let Some(entry) = state.orders.queue_entry(&tenant, &record.order) {
-                    let imports = &tenant != shop
+                if let Some(entry) = state.orders.queue_entry(tenant, &record.order) {
+                    let imports = tenant != shop
                         && publish.is_some_and(|(_, _, import)| import.includes(record.status));
                     if let Some(brief) = entry
                         .job_brief
@@ -1009,7 +1012,7 @@ impl Hub {
                         self.plan_order_cam_import(
                             &state,
                             &mut plan,
-                            &tenant,
+                            tenant,
                             &record.content.revision,
                             brief,
                             customer,
@@ -1091,7 +1094,7 @@ impl Hub {
                         plan.add_artifact(&state, bytes, "application/json", &name);
                     }
                     Self::queue_entry(
-                        &tenant,
+                        tenant,
                         record,
                         confirmation.confirmed_at_ms,
                         confirmation.committed_ship_at_ms,
@@ -1100,7 +1103,7 @@ impl Hub {
                 };
                 entry.status = record.status;
                 entry.updated_at_ms = record.updated_at_ms;
-                let imports = &tenant != shop
+                let imports = tenant != shop
                     && publish.is_some_and(|(_, _, import)| import.includes(record.status));
                 if let Some(brief) = entry
                     .job_brief
@@ -1110,7 +1113,7 @@ impl Hub {
                     self.plan_order_cam_import(
                         &state,
                         &mut plan,
-                        &tenant,
+                        tenant,
                         &record.content.revision,
                         brief,
                         customer,
@@ -1123,11 +1126,15 @@ impl Hub {
                 });
             }
         }
-        if kept_changed {
-            kept.store(self.log.root(), shop);
-        }
+        let needs_person = kept.need_a_person();
         if plan.kinds.is_empty() {
-            return Ok(ReconciledShopQueue { state, complete });
+            kept.arrived(&customers, &state.orders);
+            kept.store(self.log.root(), shop);
+            return Ok(ReconciledShopQueue {
+                state,
+                complete,
+                needs_person,
+            });
         }
         let Some((writer, at_ms, _)) = publish else {
             for kind in &plan.kinds {
@@ -1135,7 +1142,12 @@ impl Hub {
                     state.orders.apply(record, &actor, 0, state.seq)?;
                 }
             }
-            return Ok(ReconciledShopQueue { state, complete });
+            kept.store(self.log.root(), shop);
+            return Ok(ReconciledShopQueue {
+                state,
+                complete,
+                needs_person,
+            });
         };
         let slot = self.slot(shop)?;
         let mut cached = Self::lock(&slot)?;
@@ -1155,9 +1167,13 @@ impl Hub {
                 ),
             ));
         }
+        let state = self.loaded(&mut cached, shop)?.clone();
+        kept.arrived(&customers, &state.orders);
+        kept.store(self.log.root(), shop);
         Ok(ReconciledShopQueue {
-            state: self.loaded(&mut cached, shop)?.clone(),
+            state,
             complete,
+            needs_person,
         })
     }
 
