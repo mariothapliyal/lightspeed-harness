@@ -1085,7 +1085,8 @@ enum Design {
         #[arg(long = "claim")]
         claimed: Vec<String>,
     },
-    /// Rebuild a submission again and check that the same files come out.
+    /// Rebuild a design again and check that the same files come out. Name a
+    /// submission, a proposal, or a part revision either of them made.
     Rebuild { submission: String },
     /// Show a submission with its outputs, measurements and rebuild checks.
     Show { submission: String },

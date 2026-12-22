@@ -707,10 +707,7 @@ impl ProductState {
             ProductEvent::Sourcing { record } => self.sourcing.check(record, self, tenant),
             ProductEvent::Build { record } => self.builds.check(record, self, tenant),
             ProductEvent::Verification { record } => self.verification.check(record, self, tenant),
-            ProductEvent::Design { record } => {
-                self.designs
-                    .check(record, &tenant.revisions, &tenant.artifacts)
-            }
+            ProductEvent::Design { record } => self.designs.check(record, tenant),
             ProductEvent::Assembly { record } => {
                 self.assembly.check(record, self, &tenant.artifacts)
             }

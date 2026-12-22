@@ -1,6 +1,7 @@
 //! Design submissions: the hub rebuilds the source with its own worker, and
 //! only what the rebuild produced becomes part revisions.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
@@ -35,6 +36,19 @@ pub(super) struct RebuiltEdit {
     pub parameters: BTreeMap<String, Parameter>,
     /// What was inherited from the base, in words for the summary.
     pub inherited: String,
+}
+
+/// What the hub's worker built a part revision from.
+struct Recipe<'a> {
+    /// "submission" or "proposal".
+    what: &'static str,
+    id: &'a Digest,
+    tree: &'a Digest,
+    parameters: Cow<'a, BTreeMap<String, Parameter>>,
+    /// The geometry each recorded output came out as.
+    outputs: BTreeMap<&'a str, &'a Digest>,
+    /// The worker that built it, where that is known.
+    worker: Option<WorkerId>,
 }
 
 /// What an edit took from its base because the caller did not say, and what
@@ -682,19 +696,90 @@ impl Hub {
         }))
     }
 
+    /// What a submission, a proposal or a part revision one of them made was
+    /// built from.
+    fn recipe<'a>(
+        &self,
+        context: &Context,
+        state: &'a TenantState,
+        named: &'a Digest,
+    ) -> Result<Recipe<'a>> {
+        let submissions = &state.products.designs.submissions;
+        let mut at = named;
+        loop {
+            // A part revision's latest submission, as design.context gives it.
+            let submission = submissions.get_key_value(at).or_else(|| {
+                submissions
+                    .iter()
+                    .filter(|(_, record)| {
+                        record.content.outputs.values().any(|o| &o.revision == at)
+                    })
+                    .max_by_key(|(id, record)| (record.at_ms, *id))
+            });
+            if let Some((id, record)) = submission {
+                let content = &record.content;
+                return Ok(Recipe {
+                    what: "submission",
+                    id,
+                    tree: content.tree.as_ref().ok_or_else(|| {
+                        Error::invalid(
+                            "design submission",
+                            "exact geometry has no recipe to rebuild",
+                        )
+                    })?,
+                    parameters: Cow::Borrowed(&content.parameters),
+                    outputs: content
+                        .outputs
+                        .iter()
+                        .map(|(name, output)| (name.as_str(), &output.geometry))
+                        .collect(),
+                    worker: content.worker.clone(),
+                });
+            }
+            if let Some((id, record)) = state.design_proposals.get_key_value(at) {
+                let content = &record.content;
+                let artifact = |name: &'static str| {
+                    let found = content.revision.artifacts.get(name);
+                    found.ok_or_else(|| {
+                        Error::invalid("design proposal", format!("it has no {name}"))
+                    })
+                };
+                let report: serde_json::Value = serde_json::from_slice(&self.stored_report(
+                    context,
+                    state,
+                    artifact("design_verification")?,
+                )?)?;
+                return Ok(Recipe {
+                    what: "proposal",
+                    id,
+                    tree: artifact("design_source")?,
+                    parameters: content
+                        .parameters
+                        .as_ref()
+                        .map_or_else(|| Cow::Owned(BTreeMap::new()), Cow::Borrowed),
+                    outputs: BTreeMap::from([(content.output.as_str(), artifact("geometry")?)]),
+                    worker: serde_json::from_value(report["verification"]["worker"].clone()).ok(),
+                });
+            }
+            at = state.same_design_before(at).ok_or_else(|| {
+                if state.revisions.contains_key(named) {
+                    Error::invalid("part revision", "it was not made by a design submission or proposal, so it has no recipe to rebuild")
+                } else {
+                    Error::not_found("design submission, proposal or part revision", named)
+                }
+            })?;
+        }
+    }
+
     fn plan_design_rebuild(
         &self,
         context: &Context,
         state: &TenantState,
-        submission: &Digest,
+        named: &Digest,
     ) -> Result<Plan> {
-        let record = state.products.designs.submission(submission)?;
-        let tree = record.content.tree.as_ref().ok_or_else(|| {
-            Error::invalid(
-                "design submission",
-                "exact geometry has no recipe to rebuild",
-            )
-        })?;
+        let recipe = self.recipe(context, state, named)?;
+        let (what, id) = (recipe.what, recipe.id);
+        let tree = recipe.tree;
         let worker = self.design_worker()?;
         let manifest: SourceTree =
             serde_json::from_slice(&self.artifacts.get(&context.tenant, tree)?)?;
@@ -733,48 +818,57 @@ impl Hub {
         let built = worker.rebuild(&RebuildInput {
             files: &files,
             entry: &manifest.entry,
-            parameters: &record.content.parameters,
+            parameters: &recipe.parameters,
         })?;
         let mut differences = Vec::new();
-        for (name, output) in &record.content.outputs {
-            match built.get(name) {
+        for (name, geometry) in &recipe.outputs {
+            match built.get(*name) {
                 None => differences.push(format!("Output {name} was not produced this time.")),
-                Some(bytes) if Digest::of(bytes) != output.geometry => {
+                Some(bytes) if &Digest::of(bytes) != *geometry => {
                     differences.push(format!("Output {name} came out as different bytes."));
                 }
                 Some(_) => {}
             }
         }
+        // A proposal records one of the outputs its source makes.
         for name in built
             .keys()
-            .filter(|name| !record.content.outputs.contains_key(*name))
+            .filter(|name| what == "submission" && !recipe.outputs.contains_key(name.as_str()))
         {
             differences.push(format!("An extra output {name} was produced this time."));
         }
         let reproduced = differences.is_empty();
-        let id = worker.id();
+        let by = worker.id();
         let mut result = ToolResult::success(format!(
-            "Rebuilt design submission {submission}: {}.",
+            "Rebuilt design {what} {id}: {}.",
             if reproduced {
                 "the same files came out"
             } else {
                 "the files differ, so this source is not reproducible with this worker"
             }
         ))
-        .meta("submission", submission.as_str())
+        .meta(what, id.as_str())
         .meta("passed", reproduced)
-        .meta("worker", json!(id))
+        .meta("worker", json!(by))
         .meta(
             "same_worker_version",
-            json!(record.content.worker.as_ref() == Some(&id)),
+            json!(recipe.worker.as_ref() == Some(&by)),
         );
         result.findings = differences;
         Ok(Plan::new(result).event(EventKind::Product {
             record: ProductEvent::Design {
-                record: DesignEvent::Rebuilt {
-                    submission: submission.clone(),
-                    reproduced,
-                    worker: id,
+                record: if what == "submission" {
+                    DesignEvent::Rebuilt {
+                        submission: id.clone(),
+                        reproduced,
+                        worker: by,
+                    }
+                } else {
+                    DesignEvent::ProposalRebuilt {
+                        proposal: id.clone(),
+                        reproduced,
+                        worker: by,
+                    }
                 },
             },
         }))

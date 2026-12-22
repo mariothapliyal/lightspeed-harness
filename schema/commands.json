@@ -6013,7 +6013,7 @@
             "name": "submit"
           },
           {
-            "about": "Rebuild a submission again and check that the same files come out",
+            "about": "Rebuild a design again and check that the same files come out. Name a submission, a proposal, or a part revision either of them made",
             "arguments": [
               {
                 "id": "submission",

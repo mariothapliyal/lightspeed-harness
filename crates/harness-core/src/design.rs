@@ -363,6 +363,20 @@ impl crate::state::TenantState {
         }
     }
 
+    /// The revision `revision` was derived from with the same source and the
+    /// same geometry, such as by a change of material.
+    pub(crate) fn same_design_before(&self, revision: &Digest) -> Option<&Digest> {
+        let content = self.revisions.get(revision)?;
+        let parent = content.parent.as_ref()?;
+        let earlier = self.revisions.get(parent)?;
+        let same = |name: &str| {
+            let of = content.artifacts.get(name);
+            of.is_some() && of == earlier.artifacts.get(name)
+        };
+        (content.part == earlier.part && same("design_source") && same("geometry"))
+            .then_some(parent)
+    }
+
     /// Every revision of `part` a line may name: those of the part, and the
     /// proposals for it, which an older log may hold in a line.
     pub(crate) fn named_revisions<'a>(
@@ -459,16 +473,25 @@ pub enum DesignEvent {
         reproduced: bool,
         worker: WorkerId,
     },
+    /// A design proposal rebuilt again, as a submission is.
+    ProposalRebuilt {
+        proposal: Digest,
+        reproduced: bool,
+        worker: WorkerId,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesignState {
     pub submissions: BTreeMap<Digest, SubmissionRecord>,
+    /// Later rebuilds of each design proposal, by its part revision.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub proposal_rebuilds: BTreeMap<Digest, Vec<RebuildCheck>>,
 }
 
 impl DesignState {
     pub fn is_empty(&self) -> bool {
-        self.submissions.is_empty()
+        self.submissions.is_empty() && self.proposal_rebuilds.is_empty()
     }
 
     pub fn submission(&self, submission: &Digest) -> Result<&SubmissionRecord> {
@@ -478,12 +501,8 @@ impl DesignState {
     }
 
     /// Checks that `record` is allowed, before it is written and on replay.
-    pub fn check(
-        &self,
-        record: &DesignEvent,
-        revisions: &BTreeMap<Digest, crate::revision::RevisionContent>,
-        artifacts: &BTreeMap<Digest, crate::state::ArtifactInfo>,
-    ) -> Result<()> {
+    pub fn check(&self, record: &DesignEvent, tenant: &crate::state::TenantState) -> Result<()> {
+        let (revisions, artifacts) = (&tenant.revisions, &tenant.artifacts);
         match record {
             DesignEvent::Submitted {
                 submission,
@@ -567,10 +586,23 @@ impl DesignState {
                 }
                 Ok(())
             }
+            DesignEvent::ProposalRebuilt { proposal, .. } => {
+                if tenant.design_proposals.contains_key(proposal) {
+                    Ok(())
+                } else {
+                    Err(Error::not_found("design proposal", proposal))
+                }
+            }
         }
     }
 
     pub fn apply(&mut self, record: &DesignEvent, actor: &ActorId, at_ms: u64) {
+        let rebuilt = |reproduced: bool, worker: &WorkerId| RebuildCheck {
+            reproduced,
+            worker: worker.clone(),
+            by: actor.clone(),
+            at_ms,
+        };
         match record {
             DesignEvent::Submitted {
                 submission,
@@ -592,14 +624,18 @@ impl DesignState {
                 worker,
             } => {
                 if let Some(record) = self.submissions.get_mut(submission) {
-                    record.rebuilds.push(RebuildCheck {
-                        reproduced: *reproduced,
-                        worker: worker.clone(),
-                        by: actor.clone(),
-                        at_ms,
-                    });
+                    record.rebuilds.push(rebuilt(*reproduced, worker));
                 }
             }
+            DesignEvent::ProposalRebuilt {
+                proposal,
+                reproduced,
+                worker,
+            } => self
+                .proposal_rebuilds
+                .entry(proposal.clone())
+                .or_default()
+                .push(rebuilt(*reproduced, worker)),
         }
     }
 }

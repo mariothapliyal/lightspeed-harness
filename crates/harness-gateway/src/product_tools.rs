@@ -886,7 +886,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         staff(
             "design.rebuild",
-            "Rebuild a submission again and check that the same files come out.",
+            "Rebuild a design again and check that the same files come out. Name a submission, a proposal, or a part revision either of them made.",
             &[("submission", digest(), true)],
             |a, _| {
                 design(DesignCommand::Rebuild {

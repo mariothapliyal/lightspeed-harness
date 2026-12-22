@@ -507,7 +507,7 @@ fn level() -> Value {
 fn basis() -> Value {
     object(
         json!({"as_of_ms": unsigned(), "requirements": digests(), "results": digests(), "assumptions": digests(),
-        "submissions": digests(), "assembly_check": digest(), "build": name(), "sourcing_policy": digest(),
+        "submissions": digests(), "proposals": digests(), "assembly_check": digest(), "build": name(), "sourcing_policy": digest(),
         "offers": digests(), "quotes": digests(), "evidence": digests(), "acceptances": digests(),
         "measured_builds": array(name()), "rules": unsigned()}),
     )
@@ -666,7 +666,8 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
             "outputs": design_outputs(), "predictions_hold": flag(), "output": name(), "part": name(), "current_revision": nullable(digest())})
         }
         "design.rebuild" => {
-            json!({"submission": digest(), "passed": flag(), "worker": worker(), "same_worker_version": flag()})
+            json!({"submission": digest(), "proposal": digest(), "passed": flag(), "worker": worker(),
+                "same_worker_version": flag()})
         }
         "design.show" => json!({"submission": digest(), "record": object(json!({
             "content": object(json!({"kind": design_kind(), "tree": nullable(digest()), "parameters": parameters(),

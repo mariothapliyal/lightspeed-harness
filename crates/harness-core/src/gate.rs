@@ -148,6 +148,9 @@ pub struct Basis {
     pub assumptions: Vec<Digest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub submissions: Vec<Digest>,
+    /// Design proposals its made parts came from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposals: Vec<Digest>,
     /// The stored facts of the latest assembly check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assembly_check: Option<Digest>,
@@ -425,6 +428,7 @@ struct Collect {
     results: BTreeSet<Digest>,
     assumptions: BTreeSet<Digest>,
     submissions: BTreeSet<Digest>,
+    proposals: BTreeSet<Digest>,
     assembly_check: Option<Digest>,
     build: Option<BuildId>,
     measured_builds: BTreeSet<BuildId>,
@@ -525,12 +529,13 @@ fn not_measured_key(requirement: &Digest) -> String {
     format!("requirement:{requirement}:not_measured")
 }
 
-const CLOSABLE_PREFIXES: [&str; 10] = [
+const CLOSABLE_PREFIXES: [&str; 11] = [
     "level:",
     "assumption:",
     "requirements:",
     "requirement:",
     "submission:",
+    "proposal:",
     "assembly:",
     "cost:",
     "build:",
@@ -805,7 +810,36 @@ impl ProductState {
                 );
                 continue;
             }
-            let submissions = made_by.get(part).map_or(&[][..], Vec::as_slice);
+            // What built it, or built the revision it was derived from.
+            let mut made = part;
+            if !judge.first_rules() {
+                while !made_by.contains_key(made) && !tenant.design_proposals.contains_key(made) {
+                    let Some(before) = tenant.same_design_before(made) else {
+                        break;
+                    };
+                    made = before;
+                }
+                if tenant.design_proposals.contains_key(made) {
+                    out.proposals.insert(made.clone());
+                    let rebuilds = self.designs.proposal_rebuilds.get(made);
+                    match rebuilds.and_then(|rebuilds| rebuilds.last()) {
+                        Some(last) if !last.reproduced => out.missing(
+                            format!("proposal:{made}:rebuild_differs"),
+                            format!("The latest rebuild of design proposal {} (part revision {}) gave a different file. Find why, then run design.rebuild again.", made.short(), part.short()),
+                        ),
+                        Some(_) => out.met(
+                            format!("proposal:{made}:rebuilt"),
+                            format!("The latest rebuild of design proposal {} gave the same file.", made.short()),
+                        ),
+                        None => out.met(
+                            format!("proposal:{made}:rebuilt"),
+                            format!("Design proposal {} was built by the hub's worker when it was made; no later rebuild is recorded.", made.short()),
+                        ),
+                    }
+                    continue;
+                }
+            }
+            let submissions = made_by.get(made).map_or(&[][..], Vec::as_slice);
             if submissions.is_empty() {
                 out.met(
                     format!("part:{part}:imported"),
@@ -1458,6 +1492,7 @@ impl ProductState {
                 results: sorted(out.results),
                 assumptions: sorted(out.assumptions),
                 submissions: sorted(out.submissions),
+                proposals: sorted(out.proposals),
                 assembly_check: out.assembly_check,
                 build: out.build,
                 sourcing_policy: out.sourcing_policy,

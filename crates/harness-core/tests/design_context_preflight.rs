@@ -2524,3 +2524,147 @@ fn a_proposal_and_a_preflight_are_built_with_the_bases_parameters_or_those_given
     assert_eq!(width(&dry_run), 160.0);
     hub.verify(&actor("mario").tenant).unwrap();
 }
+
+/// `Parametric`, but every file ends in a space it did not have before, as
+/// an unrepeatable script's or a changed worker's would.
+struct Drifting;
+
+impl DesignWorker for Drifting {
+    fn id(&self) -> WorkerId {
+        WorkerId {
+            version: "2".into(),
+            ..Parametric.id()
+        }
+    }
+
+    fn rebuild(&self, input: &RebuildInput<'_>) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        let mut built = Parametric.rebuild(input)?;
+        for bytes in built.values_mut() {
+            bytes.push(b' ');
+        }
+        Ok(built)
+    }
+}
+
+#[test]
+fn an_adopted_proposal_is_rebuilt_like_a_submission_and_concept_judges_it() {
+    let (root, hub, base) = parametric_plate();
+    let thicker = solidcraft_doc("plate_body", [100.0, 60.0, 12.0]);
+    let proposal = digest(
+        &ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Propose(Box::new(ProposalInput {
+                part: PartId::parse("plate").unwrap(),
+                source: ProposalSource {
+                    files: BTreeMap::from([(
+                        "design.json".to_owned(),
+                        FileBytes(serde_json::to_vec(&thicker).unwrap()),
+                    )]),
+                    entry: "design.json".into(),
+                },
+                base,
+                rationale: "2 mm thicker".into(),
+                parameters: ParameterEdit::default(),
+                predictions: BTreeMap::new(),
+                request_id: None,
+            })),
+        )),
+        "proposal",
+    );
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: proposal.clone(),
+        },
+    ));
+    // The same design in another material: made by the same proposal.
+    let mut content = hub.state(&actor("mario").tenant).unwrap().revisions[&proposal].clone();
+    content.artifacts.remove("design_verification");
+    let harder = digest(
+        &ok(hub.execute(
+            &actor("mario"),
+            Command::CreateRevision {
+                part: content.part,
+                parent: Some(proposal.clone()),
+                artifacts: content.artifacts,
+                material: Some("7075-T6".into()),
+                quantity: content.quantity,
+                units: BTreeMap::new(),
+            },
+        )),
+        "revision",
+    );
+    let boxed = product_of(&hub, &harder, "make");
+    let concept = |hub: &Hub| {
+        ok(product(
+            hub,
+            "agent",
+            ProductCommand::Gate(GateCommand::Check {
+                revision: boxed.clone(),
+                level: Level::Concept,
+            }),
+        ))
+    };
+    let before = concept(&hub);
+    assert_eq!(before.metadata["passed"], true, "{before:#?}");
+    assert_eq!(before.metadata["basis"]["proposals"], json!([proposal]));
+    assert!(!before.metadata["met"].to_string().contains("imported"));
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Gate(GateCommand::Pass {
+            revision: boxed.clone(),
+            level: Level::Concept,
+        }),
+    ));
+
+    // Rebuilt with the parameters it was built with, by any of its names.
+    for named in [&proposal, &harder] {
+        let rebuilt = ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Rebuild {
+                submission: named.clone(),
+            },
+        ));
+        assert_eq!(rebuilt.metadata["passed"], true, "{rebuilt:#?}");
+        assert_eq!(rebuilt.metadata["proposal"], proposal.as_str());
+        assert_eq!(rebuilt.metadata["same_worker_version"], true);
+    }
+    let hub = Hub::with_clock(root.path(), Box::new(FixedClock))
+        .with_shop(TenantId::parse("shop").unwrap())
+        .with_geometry(Box::new(StandInGeometry))
+        .with_design_worker(Box::new(Drifting));
+    let drifted = ok(design(
+        &hub,
+        "agent",
+        DesignCommand::Rebuild {
+            submission: proposal.clone(),
+        },
+    ));
+    assert_eq!(drifted.metadata["passed"], false);
+    assert_eq!(drifted.metadata["same_worker_version"], false);
+    let after = concept(&hub);
+    assert_eq!(
+        after.metadata["missing"][0]["key"],
+        format!("proposal:{proposal}:rebuild_differs")
+    );
+    // The level it held no longer stands.
+    assert_eq!(
+        missing(&hub, &boxed, Level::Prototype)[0],
+        "level:concept:lapsed"
+    );
+    hub.verify(&actor("mario").tenant).unwrap();
+    refused(
+        &design(
+            &hub,
+            "agent",
+            DesignCommand::Rebuild {
+                submission: Digest::of(b"nothing"),
+            },
+        ),
+        "was not found",
+    );
+}
