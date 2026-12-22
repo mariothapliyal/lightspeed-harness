@@ -510,6 +510,56 @@ fn the_engagement_is_never_less_than_a_separate_simulation_finds() {
     assert!(close * 10 >= compared * 9, "{close} of {compared}");
 }
 
+/// A move too short for the program to write is left out, so the plunge after
+/// it starts a hair beside where it ends. The machine goes straight down, and
+/// so does the check.
+#[test]
+fn a_plunge_that_follows_a_move_left_out_is_still_straight_down() {
+    let job = |hole_x: f64, declared: Option<bool>| {
+        let mut manifest = open_job(Strategy3Axis::Drill {
+            holes_xy_mm: vec![[hole_x, 8.0]],
+            bottom_z_mm: 6.0,
+            peck_depth_mm: None,
+            retract: DrillRetract::Rapid,
+        });
+        manifest.target.inner = [Vec3(30.0, 30.0, 0.0), Vec3(31.0, 31.0, 1.0)];
+        manifest.tools[0].centre_cutting = declared;
+        // Home stands over the hole as a person typed it, at the height of
+        // the clearance and the retract, so nothing puts the tool right
+        // before it goes down.
+        manifest.home_position_part_mm = Vec3(17.3205, 8.0, 14.0);
+        let op = &mut manifest.operations[0];
+        op.heights.clearance_z_mm = 14.0;
+        op.heights.retract_z_mm = 14.0;
+        op.cutting.max_deflection_mm = None;
+        manifest
+    };
+    let exact = job(17.3205, Some(true));
+    for hole_x in [17.320_508, 17.320_54, 17.320_46] {
+        let beside = job(hole_x, Some(true));
+        let ops = planned(&beside);
+        let first = &ops[0].moves[0];
+        assert_ne!(first.start_part_tip_mm.0, first.end_part_tip_mm.0);
+        assert_eq!(first.end_part_tip_mm.2, 6.0);
+        // One plunge, with the power it has from exactly over the hole.
+        let (found, wanted) = (&ops[0].cutting_summary, summary(&exact));
+        assert!(
+            matches!(found.power_cut, Some(WorstCut::Down { .. })),
+            "{found:?}"
+        );
+        assert_eq!(found.cutting_power_kw, wanted.cutting_power_kw);
+        assert_eq!(found.max_radial_engagement_mm, None);
+
+        let refused = plan_job(&job(hole_x, None).compile().unwrap()).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("goes straight down through 6 mm of metal at move 0"),
+            "{refused}"
+        );
+    }
+}
+
 /// A tool with no edge at its centre breaks when it is sent straight down
 /// into metal, so it is sent only when it is declared to cut there.
 #[test]

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use harness_kinematics::{stock::Stock, Vec3};
 
 use crate::manifest::{CompiledTool, StockBlankShape};
-use crate::plan::{PlannedMove, PlannedMoveKind};
+use crate::plan::{written_alike, PlannedMove, PlannedMoveKind};
 
 /// Lengths closer than this are the same place.
 const SAME_MM: f64 = 1e-6;
@@ -228,6 +228,8 @@ impl Swept {
 #[derive(Debug)]
 pub(crate) struct MetalLeft {
     stock: StockHeights,
+    /// How many decimals the program writes a position with.
+    decimals: u8,
     cutters: Vec<Steps>,
     cutter_ids: HashMap<String, usize>,
     swept: Vec<Swept>,
@@ -293,10 +295,12 @@ impl Squares {
 }
 
 impl MetalLeft {
-    /// `narrowest_mm` is the smallest cutter diameter of the job.
-    pub fn new(shape: &StockBlankShape, narrowest_mm: f64) -> Self {
+    /// `narrowest_mm` is the smallest cutter diameter of the job, and its
+    /// program writes positions with `decimals`.
+    pub fn new(shape: &StockBlankShape, narrowest_mm: f64, decimals: u8) -> Self {
         let stock = StockHeights::of(shape);
         Self {
+            decimals,
             squares: Squares::new(&stock, (0.25 * narrowest_mm).max(0.05)),
             stock,
             cutters: Vec::new(),
@@ -348,9 +352,22 @@ impl MetalLeft {
         top - (floor - SAME_MM)
     }
 
+    /// Whether the program writes the same X and Y at both ends of a move, so
+    /// that the machine goes straight up or down. The planner leaves out a
+    /// move too short to write, and the next one may then start that little
+    /// beside where it ends.
+    fn upright(&self, mv: &PlannedMove) -> bool {
+        let level = |tip: Vec3| Vec3(tip.0, tip.1, 0.0);
+        written_alike(
+            level(mv.start_part_tip_mm),
+            level(mv.end_part_tip_mm),
+            self.decimals,
+        )
+    }
+
     fn cut(&mut self, mv: &PlannedMove, cutter: usize) {
         let (a, b) = (mv.start_part_tip_mm, mv.end_part_tip_mm);
-        let same_place = (a.0 - b.0).hypot(a.1 - b.1) <= SAME_MM;
+        let same_place = self.upright(mv);
         // A move straight down clears to its lower end. One that slopes is
         // taken as clearing to its higher end only.
         let z = if same_place {
@@ -408,7 +425,7 @@ impl MetalLeft {
                 continue;
             }
             let (a, b) = (mv.start_part_tip_mm, mv.end_part_tip_mm);
-            if (a.0 - b.0).hypot(a.1 - b.1) > SAME_MM {
+            if !self.upright(mv) {
                 self.look_along(mv, radius, &mut met);
             } else if b.2 < a.2 {
                 if let Some(down) = self.look_under(mv, radius) {

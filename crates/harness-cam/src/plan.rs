@@ -263,7 +263,11 @@ pub fn plan_job(compiled: &CompiledManifest) -> Result<PlannedJob, PlanError> {
         .iter()
         .map(|tool| tool.nominal_diameter_mm)
         .fold(f64::INFINITY, f64::min);
-    let mut metal = MetalLeft::new(&manifest.stock.shape, narrowest_mm);
+    let mut metal = MetalLeft::new(
+        &manifest.stock.shape,
+        narrowest_mm,
+        manifest.dialect.linear_decimals,
+    );
 
     for (at, op) in manifest.operations.iter().enumerate() {
         let tool =
@@ -673,7 +677,7 @@ fn push_lift(
 }
 
 /// Whether the program writes two positions the same, at its decimals.
-fn written_alike(a: Vec3, b: Vec3, decimals: u8) -> bool {
+pub(crate) fn written_alike(a: Vec3, b: Vec3, decimals: u8) -> bool {
     let unit = 10_f64.powi(-i32::from(decimals));
     let written = |value: f64| {
         let value = if value.abs() < 0.5 * unit { 0.0 } else { value };

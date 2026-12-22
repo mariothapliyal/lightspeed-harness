@@ -159,10 +159,11 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // declared to cut at its centre or its edges run to a point.
     // Programs are post version 0.2.0, and compile refuses a dialect that
     // names another. A move shorter than the program can write is not
-    // planned.
+    // planned, and a plunge that starts that little beside its end is still
+    // judged as straight down.
     (
         16,
-        "c5070294d405466d8b066f60b5d97881927e76dc32dfa759c4d1396cceb5ad99",
+        "d455b2428482b0768c96c9baf6f6089173f3a17bbe2e0f87688136893cb9c5e8",
     ),
 ];
 
