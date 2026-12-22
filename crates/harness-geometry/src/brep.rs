@@ -14,13 +14,15 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 
-use harness_core::geometry::{Feature, FeatureKind, Measurements, ThinSection};
+use harness_core::geometry::{Feature, FeatureKind, InsideCorner, Measurements, ThinSection};
 use harness_core::{Digest, Error, LengthUnit, Result};
 
 use crate::step::{self, Entities, Entity, Value};
 use crate::vector::{add, cross, distance, dot, include, norm, scale, sub, unit, Vec3};
 
+mod corners;
 mod sections;
+use corners::inside_corners;
 use sections::thin_sections;
 
 #[derive(Clone, Debug)]
@@ -702,6 +704,7 @@ pub struct Inspection {
     pub measurements: Option<Measurements>,
     pub features: Vec<Feature>,
     pub thin_sections: Vec<ThinSection>,
+    pub corners: Vec<InsideCorner>,
 }
 
 pub fn inspect(model: &Model) -> Inspection {
@@ -786,12 +789,20 @@ pub fn inspect(model: &Model) -> Inspection {
     };
     let features = features(model);
     let thin_sections = thin_sections(model);
+    let (corners, cut_short) = inside_corners(model, &edge_faces(model), size);
+    if cut_short {
+        findings.push(
+            "The model has more inside corners than are looked at; not all of them were."
+                .to_owned(),
+        );
+    }
     Inspection {
         valid,
         findings,
         measurements,
         features,
         thin_sections,
+        corners,
     }
 }
 

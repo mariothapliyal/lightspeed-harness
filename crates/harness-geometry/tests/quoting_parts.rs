@@ -76,3 +76,76 @@ fn the_pocketed_blocks_measure_as_drawn() {
         );
     }
 }
+
+/// Each corner's radius, depth and which of its lower and upper ends are open.
+fn corners(name: &str) -> Vec<(f64, f64, [bool; 2])> {
+    inspect(name)
+        .corners
+        .iter()
+        .map(|corner| {
+            assert!(
+                (corner.direction[2] - 1.0).abs() < 1e-9,
+                "{name}: {corner:?}"
+            );
+            (corner.radius_mm, corner.depth_mm, corner.open_ends)
+        })
+        .collect()
+}
+
+#[test]
+fn a_pockets_corners_are_found_with_their_radius_depth_and_open_ends() {
+    for (name, radius, depth, open_ends) in [
+        ("square_pocket", 0.0, 20.0, [false, true]),
+        ("round_pocket", 5.0, 20.0, [false, true]),
+        ("round_window", 5.0, 20.0, [true, true]),
+    ] {
+        let found = corners(name);
+        assert_eq!(found.len(), 4, "{name}: {found:?}");
+        for (r, d, open) in found {
+            assert!(
+                (r - radius).abs() < 1e-9 && (d - depth).abs() < 1e-9,
+                "{name}: {r} {d}"
+            );
+            assert_eq!(open, open_ends, "{name}");
+        }
+    }
+    // The 80 mm pocket over a thin floor has four, 10 mm deep, and the groove in
+    // that floor, closed at both ends by the pocket's walls, four more.
+    let mut grooved = corners("grooved_floor");
+    grooved.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let depths: Vec<f64> = grooved.iter().map(|(_, depth, _)| *depth).collect();
+    for (depth, drawn) in depths
+        .iter()
+        .zip([0.8, 0.8, 0.8, 0.8, 10.0, 10.0, 10.0, 10.0])
+    {
+        assert!((depth - drawn).abs() < 1e-9, "{depths:?}");
+    }
+    assert_eq!(depths.len(), 8);
+    // One is where the drawing has it: 15 - 5 / sqrt 2 ... from the centre.
+    let report = inspect("round_pocket");
+    let drawn = |half: f64| half - 5.0 + 5.0 / 2.0_f64.sqrt();
+    assert!(report.corners.iter().any(|corner| {
+        let [x, y, z] = corner.origin_mm;
+        (x - drawn(15.0)).abs() < 1e-6 && (y - drawn(12.0)).abs() < 1e-6 && z.abs() < 1e-9
+    }));
+}
+
+/// A step, a rib and a groove open to the side can be cut square by standing the
+/// tool on one wall, and a drilled hole has no corners.
+#[test]
+fn corners_a_tool_can_reach_from_the_side_are_not_reported() {
+    for name in [
+        "block",
+        "l_bracket",
+        "plate_with_hole",
+        "blind_hole",
+        "thin_wall",
+        "fin",
+        "gusset",
+        "crossing_holes",
+        "stacked_plates",
+        "underside_hole",
+    ] {
+        assert_eq!(inspect(name).corners, [], "{name}");
+    }
+}

@@ -57,6 +57,9 @@ fn dfm_finding() -> Value {
         tagged("widen_hole", &[("min_diameter_mm", number()), ("note", text())]),
         tagged("shorten_hole", &[("max_depth_mm", number()), ("note", text())]),
         tagged("convert_to_through_hole", &[("required_reach_mm", number()), ("max_tool_reach_mm", number()), ("note", text())]),
+        tagged("round_corner", &[("min_radius_mm", number()), ("note", text())]),
+        tagged("shorten_corner", &[("max_depth_mm", number()), ("note", text())]),
+        tagged("open_corner", &[("note", text())]),
         tagged("shrink_axis", &[("axis", text()), ("max_part_mm", number()), ("stock_allowance_per_side_mm", number()), ("note", text())]),
         tagged("change_material", &[("allowed_materials", array(text())), ("note", text())]),
         tagged("thicken_section", &[("section_kind", text()), ("min_thickness_mm", number()), ("centre_mm", vector(3, number())), ("note", text())])
@@ -66,7 +69,7 @@ fn dfm_finding() -> Value {
         "location": text(), "reason": text(),
         "issue": {"oneOf": [
             tagged("travel", &[("axis", unsigned())]),
-            object(json!({"kind": enumeration(&["material", "hole_diameter", "hole_reach", "thin_wall", "thin_floor"])}))
+            object(json!({"kind": enumeration(&["material", "hole_diameter", "hole_reach", "thin_wall", "thin_floor", "inside_corner"])}))
         ]},
         "remediation": object(json!({
             "measured_mm": number(), "limit_mm": number(),
@@ -91,7 +94,8 @@ fn features() -> Value {
     array(object(
         json!({"id": text(), "kind": enumeration(&["hole", "boss"]),
         "diameter_mm": number(), "length_mm": number(), "through": nullable(flag()),
-        "axis_origin_mm": vector(3, number()), "axis_direction": vector(3, number())}),
+        "axis_origin_mm": vector(3, number()), "axis_direction": vector(3, number()),
+        "open_ends": vector(2, flag())}),
     ))
 }
 
@@ -104,11 +108,18 @@ fn thin_sections() -> Value {
     ))
 }
 
+fn corners() -> Value {
+    array(object(
+        json!({"id": text(), "radius_mm": number(), "depth_mm": number(),
+        "open_ends": vector(2, flag()), "origin_mm": vector(3, number()), "direction": vector(3, number())}),
+    ))
+}
+
 fn geometry_report() -> Value {
     object(
         json!({"method": text(), "source_unit": field::unit(), "valid": flag(),
         "findings": array(text()), "measurements": measurements(), "features": features(),
-        "thin_sections": thin_sections()}),
+        "thin_sections": thin_sections(), "corners": corners()}),
     )
 }
 
@@ -140,7 +151,8 @@ fn option_estimate() -> Value {
         tagged("more_travel", &[("min_travel_mm", vector(3, number()))]),
         tagged("scale", &[("factor", number()), ("bbox_mm", vector(3, number()))]),
         tagged("tool", &[("max_diameter_mm", number()), ("min_reach_mm", number())]),
-        tagged("thicken_section", &[("min_thickness_mm", number())])
+        tagged("thicken_section", &[("min_thickness_mm", number())]),
+        tagged("round_corner", &[("min_radius_mm", nullable(number()))])
     ]});
     object(
         json!({"profile": text(), "finding": dfm_finding(), "change": change, "reason": text(),
@@ -264,7 +276,7 @@ fn metadata(tool: &str) -> Option<Value> {
     Some(match tool {
         "part.preflight" => {
             json!({"committed": {"const": false}, "passed": flag(), "geometry_valid": flag(),
-            "measurements": measurements(), "features": features(), "thin_sections": thin_sections(),
+            "measurements": measurements(), "features": features(), "thin_sections": thin_sections(), "corners": corners(),
             "report": geometry_report(), "capable_profiles": array(text()), "profiles": dfm_checks(),
             "estimates": map(object(json!({"profile_name": text(), "price": price(), "lead_time": nullable(lead_time())})))})
         }
@@ -334,7 +346,7 @@ fn metadata(tool: &str) -> Option<Value> {
         "handoff.list" => json!({"handoffs": array(handoff_record())}),
         "geometry.inspect" => {
             json!({"evidence": digest(), "passed": flag(), "measurements": measurements(),
-            "features": features(), "thin_sections": thin_sections()})
+            "features": features(), "thin_sections": thin_sections(), "corners": corners()})
         }
         "geometry.summary" => json!({"revision": digest(), "evidence": digest(), "passed": flag(),
             "measurements": measurements(), "features": features(), "report": object(json!({

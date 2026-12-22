@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::geometry::{Feature, FeatureKind, GeometryReport, SectionKind, ThinSection};
+use crate::geometry::{
+    Feature, FeatureKind, GeometryReport, InsideCorner, SectionKind, ThinSection,
+};
 use crate::ids::{Digest, SetupId, TenantId};
 
 pub const DFM_CHECK: &str = "dfm.check";
@@ -513,6 +515,7 @@ pub enum DfmIssue {
     HoleReach,
     ThinWall,
     ThinFloor,
+    InsideCorner,
 }
 
 /// A concrete, machine-readable CAD or material change that resolves a DFM blocker.
@@ -530,6 +533,20 @@ pub enum DfmFix {
     ConvertToThroughHole {
         required_reach_mm: f64,
         max_tool_reach_mm: f64,
+        note: String,
+    },
+    /// Rounds an inside corner so that a tool that reaches along it can cut it.
+    RoundCorner {
+        min_radius_mm: f64,
+        note: String,
+    },
+    /// Makes a pocket shallower, so that a tool narrow enough for its corner reaches.
+    ShortenCorner {
+        max_depth_mm: f64,
+        note: String,
+    },
+    /// Opens an undercut so that a tool can come in along its corner.
+    OpenCorner {
         note: String,
     },
     ShrinkAxis {
@@ -601,6 +618,7 @@ pub(crate) struct PartShape {
     pub area_mm2: f64,
     pub holes: Vec<Feature>,
     pub thin_sections: Vec<ThinSection>,
+    pub corners: Vec<InsideCorner>,
 }
 
 impl PartShape {
@@ -640,6 +658,7 @@ impl PartShape {
             area_mm2: m.area_mm2,
             holes,
             thin_sections: report.thin_sections.clone(),
+            corners: report.corners.clone(),
         }
         .normalize_bores())
     }
@@ -655,6 +674,7 @@ impl PartShape {
             area_mm2: self.area_mm2,
             holes: self.holes.clone(),
             thin_sections: self.thin_sections.clone(),
+            corners: self.corners.clone(),
         };
         if let Some(hole) = adjusted.holes.iter_mut().find(|h| h.id == id) {
             let volume = |d: f64, l: f64| PI * (d / 2.0).powi(2) * l;
@@ -1043,6 +1063,123 @@ pub(crate) fn profile_check(
             Some(_) => {}
         }
     }
+    for corner in &shape.corners {
+        let reach = match corner.open_ends {
+            [true, true] => corner.depth_mm / 2.0,
+            _ => corner.depth_mm,
+        };
+        let radius = |tool: &CuttingTool| tool.diameter_mm / 2.0;
+        let undercut = corner.open_ends == [false, false];
+        let cuts =
+            |tool: &CuttingTool| fits(radius(tool), corner.radius_mm) && fits(reach, tool.reach_mm);
+        if !undercut && profile.tools.iter().any(cuts) {
+            continue;
+        }
+        let id = &corner.id;
+        let mut fixes = Vec::new();
+        let mut notes = Vec::new();
+        if undercut {
+            let note = format!("open {id} at one end, so that a tool can come in along it");
+            notes.push(note.clone());
+            fixes.push(DfmFix::OpenCorner { note });
+        } else {
+            // The narrowest tool that reaches, or the one that reaches furthest.
+            let narrowest = profile
+                .tools
+                .iter()
+                .filter(|tool| fits(reach, tool.reach_mm))
+                .min_by(|a, b| a.diameter_mm.total_cmp(&b.diameter_mm));
+            let longest = |a: &&CuttingTool, b: &&CuttingTool| {
+                a.reach_mm
+                    .total_cmp(&b.reach_mm)
+                    .then_with(|| b.diameter_mm.total_cmp(&a.diameter_mm))
+            };
+            let both_ends = if corner.open_ends == [true, true] {
+                2.0
+            } else {
+                1.0
+            };
+            if let Some(tool) = narrowest {
+                let note = format!(
+                    "round {id} to a radius of at least {:.3} mm (a {:.3} mm tool reaches {:.3} mm)",
+                    radius(tool),
+                    tool.diameter_mm,
+                    tool.reach_mm
+                );
+                notes.push(note.clone());
+                fixes.push(DfmFix::RoundCorner {
+                    min_radius_mm: radius(tool),
+                    note,
+                });
+            }
+            let shallower = profile
+                .tools
+                .iter()
+                .filter(|tool| fits(radius(tool), corner.radius_mm))
+                .max_by(longest)
+                .map(|tool| (tool, String::new()))
+                .or_else(|| {
+                    // No tool reaches and none is narrow enough: both must change.
+                    let tool = profile
+                        .tools
+                        .iter()
+                        .max_by(longest)
+                        .filter(|_| narrowest.is_none())?;
+                    fixes.push(DfmFix::RoundCorner {
+                        min_radius_mm: radius(tool),
+                        note: format!(
+                            "round {id} to a radius of at least {:.3} mm, with the depth below",
+                            radius(tool)
+                        ),
+                    });
+                    Some((
+                        tool,
+                        format!(" and round it to at least {:.3} mm", radius(tool)),
+                    ))
+                });
+            if let Some((tool, also)) = shallower {
+                let max_depth_mm = both_ends * tool.reach_mm;
+                let note = format!("make {id} no more than {max_depth_mm:.3} mm deep{also}");
+                notes.push(note.clone());
+                fixes.push(DfmFix::ShortenCorner { max_depth_mm, note });
+            }
+        }
+        let shape_words = if corner.radius_mm > 0.0 {
+            format!("has a radius of {:.3} mm", corner.radius_mm)
+        } else {
+            "is sharp".to_owned()
+        };
+        let c = corner.origin_mm;
+        block(
+            id,
+            DfmIssue::InsideCorner,
+            format!(
+                "Inside corner {id} at ({:.2}, {:.2}, {:.2}) mm {shape_words} and is {:.3} mm deep; {} on {} can cut it. Fix: {}.",
+                c[0],
+                c[1],
+                c[2],
+                corner.depth_mm,
+                if undercut {
+                    "it is closed at both ends, so no straight tool"
+                } else {
+                    "no tool narrow enough that reaches along it"
+                },
+                profile.name,
+                notes.join("; OR ")
+            ),
+            DfmRemediation {
+                measured_mm: Some(corner.radius_mm),
+                limit_mm: fixes.iter().find_map(|fix| match fix {
+                    DfmFix::RoundCorner { min_radius_mm, .. } => Some(*min_radius_mm),
+                    _ => None,
+                }),
+                axis_origin_mm: Some(c),
+                axis_direction: Some(corner.direction),
+                through: Some(corner.open_ends == [true, true]),
+                fixes,
+            },
+        );
+    }
     for section in &shape.thin_sections {
         let (kind_label, issue, min_limit) = match section.kind {
             SectionKind::Wall => ("wall", DfmIssue::ThinWall, profile.min_wall_thickness_mm),
@@ -1243,6 +1380,7 @@ mod reach_tests {
             }),
             features: vec![low, high, middle],
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         };
         let shape = PartShape::from_report(&report).unwrap();
         let mut profile = MachineProfile {
@@ -1292,6 +1430,7 @@ mod reach_tests {
             area_mm2: 1440.0,
             holes: vec![wide, pilot],
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         };
         let profile = MachineProfile {
             name: "mill".to_owned(),
@@ -1619,6 +1758,7 @@ mod pricing_tests {
                 hole("d", 30.0, 15.0),
             ],
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         }
     }
 
@@ -1918,6 +2058,7 @@ mod lead_time_and_remediation_tests {
                 open_ends: None,
             }],
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         };
         let profile = MachineProfile {
             name: "mill".to_owned(),
@@ -1986,6 +2127,7 @@ mod lead_time_and_remediation_tests {
                 open_ends: None,
             }],
             thin_sections: vec![thin_wall],
+            corners: Vec::new(),
         };
         let profile = MachineProfile {
             name: "mill".to_owned(),

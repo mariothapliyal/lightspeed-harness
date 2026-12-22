@@ -102,6 +102,7 @@ impl GeometryWorker for StandInGeometry {
             }),
             features: Vec::new(),
             thin_sections: Vec::new(),
+            corners: Vec::new(),
             findings: Vec::new(),
         })
     }

@@ -1117,6 +1117,7 @@ impl harness_core::geometry::GeometryWorker for GatewayStandInGeometry {
             }),
             features: Vec::new(),
             thin_sections: Vec::new(),
+            corners: Vec::new(),
             findings: Vec::new(),
         })
     }

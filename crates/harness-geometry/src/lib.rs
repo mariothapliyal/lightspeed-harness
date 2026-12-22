@@ -54,7 +54,7 @@ impl GeometryWorker for LocalGeometryWorker {
     fn version(&self) -> &str {
         // Names what a report holds, so one made before a kind of finding was
         // added is not taken as saying there is none.
-        concat!(env!("CARGO_PKG_VERSION"), "+open-ends")
+        concat!(env!("CARGO_PKG_VERSION"), "+open-ends+inside-corners")
     }
 
     fn inspect(&self, input: &GeometryInput<'_>) -> Result<GeometryReport> {
@@ -70,6 +70,7 @@ impl GeometryWorker for LocalGeometryWorker {
                     measurements: inspection.measurements,
                     features: inspection.features,
                     thin_sections: inspection.thin_sections,
+                    corners: inspection.corners,
                 }
             }
             Format::Stl => {
@@ -86,6 +87,7 @@ impl GeometryWorker for LocalGeometryWorker {
                     measurements: Some(inspection.measurements),
                     features: Vec::new(),
                     thin_sections: Vec::new(),
+                    corners: Vec::new(),
                 }
             }
         })

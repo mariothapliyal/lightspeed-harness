@@ -32,7 +32,7 @@ type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 type Profiles = BTreeMap<String, MachineProfile>;
 const WORKER_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "+merged-bore-reach+remediation+thin-sections"
+    "+merged-bore-reach+remediation+thin-sections+inside-corners"
 );
 
 /// Whether a media type is a triangle mesh (STL) whose inspection deliberately
@@ -108,6 +108,19 @@ fn not_priced(check: &RequirementsCheck) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// What a DFM check takes as given and leaves unchecked. A quote repeats it.
+fn dfm_assumptions(allowance: Option<f64>) -> Vec<String> {
+    vec![
+        "Uses the inspected X/Y/Z orientation; workholding, setup access and toolpaths are not verified.".to_owned(),
+        "Checked against the declared tools: size, material, holes, and inside corners that only a tool along them can cut. Not checked: slots and pockets narrower than a tool, walls taller than a tool reaches, fillets along a floor, and sharp corners where a flat wall meets a round one.".to_owned(),
+        "Adjacent coaxial sections of the same diameter are measured as one bore. Straight through bores assume access from both faces; stepped and blind bores require full reach.".to_owned(),
+        match allowance {
+            Some(mm) => format!("The price book specifies {mm} mm of stock allowance per side."),
+            None => "No price book is declared; travel was checked against the bare bounding box, not stock.".to_owned(),
+        },
+    ]
 }
 
 fn inspection_required() -> Plan {
@@ -338,14 +351,7 @@ impl Hub {
             .map(|digest| self.price_book(tenant, digest))
             .transpose()?
             .map(|book| book.stock_allowance_mm_per_side);
-        let assumptions = vec![
-            "Uses the inspected X/Y/Z orientation; workholding, setup access and toolpaths are not verified.".to_owned(),
-            "Adjacent coaxial sections of the same diameter are measured as one bore. Straight through bores assume access from both faces; stepped and blind bores require full reach.".to_owned(),
-            match allowance {
-                Some(mm) => format!("The price book specifies {mm} mm of stock allowance per side."),
-                None => "No price book is declared; travel was checked against the bare bounding box, not stock.".to_owned(),
-            },
-        ];
+        let assumptions = dfm_assumptions(allowance);
         let mut report = DfmReport {
             revision: revision.clone(),
             inspection: inspection.id()?,
@@ -935,6 +941,7 @@ impl Hub {
                 "thin_sections",
                 serde_json::to_value(&primary.thin_sections)?,
             )
+            .meta("corners", serde_json::to_value(&primary.corners)?)
             .meta("capable_profiles", serde_json::to_value(&capable)?)
             .meta("profiles", serde_json::to_value(&profile_checks)?)
             .meta("estimates", serde_json::Value::Object(estimates));
@@ -1260,14 +1267,7 @@ impl Hub {
         }
 
         // DFM evidence.
-        let dfm_assumptions = vec![
-            "Uses the inspected X/Y/Z orientation; workholding, setup access and toolpaths are not verified.".to_owned(),
-            "Adjacent coaxial sections of the same diameter are measured as one bore. Straight through bores assume access from both faces; stepped and blind bores require full reach.".to_owned(),
-            format!(
-                "The price book specifies {} mm of stock allowance per side.",
-                book.stock_allowance_mm_per_side
-            ),
-        ];
+        let dfm_assumptions = dfm_assumptions(Some(book.stock_allowance_mm_per_side));
         let dfm_report = DfmReport {
             revision: rev_digest.clone(),
             inspection: inspect_evidence_id,
@@ -1780,6 +1780,11 @@ enum Change<'a> {
     ThickenSection {
         min_thickness_mm: f64,
     },
+    /// The smallest radius a declared tool can leave there; none when no tool
+    /// can come in along the corner at all.
+    RoundCorner {
+        min_radius_mm: Option<f64>,
+    },
 }
 
 #[derive(Serialize)]
@@ -1937,6 +1942,12 @@ impl Options<'_> {
                             section.span_mm = section.span_mm.map(|s| s * factor);
                             section.centre_mm = section.centre_mm.map(|c| c * factor);
                         }
+                        let mut corners = self.shape.corners.clone();
+                        for corner in &mut corners {
+                            corner.radius_mm *= factor;
+                            corner.depth_mm *= factor;
+                            corner.origin_mm = corner.origin_mm.map(|c| c * factor);
+                        }
                         shape = Some(
                             PartShape {
                                 bbox_mm,
@@ -1944,6 +1955,7 @@ impl Options<'_> {
                                 area_mm2: self.shape.area_mm2 * factor.powi(2),
                                 holes,
                                 thin_sections,
+                                corners,
                             }
                             .normalize_bores(),
                         );
@@ -1968,6 +1980,26 @@ impl Options<'_> {
                             deltas: None,
                             estimate_limits: vec![
                                 "Thickening a wall or floor changes local geometry; edit CAD using the 3D remediation coordinates and re-run part.preflight.".to_owned(),
+                            ],
+                        });
+                        continue;
+                    }
+                    DfmIssue::InsideCorner => {
+                        let min_radius_mm =
+                            finding.remediation.as_ref().and_then(|fix| fix.limit_mm);
+                        options.push(OptionEstimate {
+                            profile: name,
+                            finding,
+                            change: Change::RoundCorner { min_radius_mm },
+                            reason: finding.reason.clone(),
+                            remaining_findings: vec![finding.clone()],
+                            before: None,
+                            after: None,
+                            before_profile: None,
+                            after_profile: None,
+                            deltas: None,
+                            estimate_limits: vec![
+                                "Changing a corner changes local geometry; edit CAD using the 3D remediation coordinates and re-run part.preflight.".to_owned(),
                             ],
                         });
                         continue;
@@ -2138,6 +2170,7 @@ mod option_tests {
             }),
             features: vec![pilot, counterbore],
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         };
         let shape = PartShape::from_report(&geometry).unwrap();
         let profile = MachineProfile {
@@ -2248,6 +2281,7 @@ mod option_tests {
             area_mm2: 1760.0,
             holes: vec![pilot, counterbore],
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         };
         let material = "steel";
         let name = "mill";

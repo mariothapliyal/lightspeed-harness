@@ -99,7 +99,7 @@ The quote stores assumptions, creation and expiry times, lead-time estimate, and
 2. **Every answer says how sure it is.** A quote lists its assumptions and open questions. Backplane's order flow and our own claim model both do this.
 3. **A quote is bound to a hash.** Change the part and the quote is void. The agent is told so.
 4. **Future estimates need not see the file.** Following Backplane, a rough price could be given from features alone. Phase 2 estimates use inspected geometry.
-5. **Refusals are useful.** "Cannot make: internal corner radius 0.5 mm at depth 30 mm; smallest reachable is 1.5 mm" lets the agent fix the design.
+5. **Refusals are useful.** "Inside corner is sharp and is 20 mm deep; round it to a radius of at least 5 mm (a 10 mm tool reaches 30 mm)" lets the agent fix the design.
 6. **Ordering is a separate, small step** with its own tool set, as Backplane does with its buy thread.
 7. **Idempotent commands.** A retried request does not create two orders.
 8. **Customer text is data.** Notes in a drawing or file name are never treated as instructions to our agents.

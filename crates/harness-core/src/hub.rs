@@ -2552,7 +2552,8 @@ impl Hub {
             .meta(
                 "thin_sections",
                 serde_json::to_value(&primary.thin_sections)?,
-            );
+            )
+            .meta("corners", serde_json::to_value(&primary.corners)?);
         result.findings = findings;
         result = if passed {
             result.next("Tie requirements to features with confirm_requirement, then run check_requirements.")

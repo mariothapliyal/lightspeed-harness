@@ -27,6 +27,12 @@ const OFFSET_HOLE: &[u8] =
 const UNDERSIDE_HOLE: &[u8] =
     include_bytes!("../../harness-geometry/tests/fixtures/underside_hole.step");
 const SIDE_HOLE: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/side_hole.step");
+const SQUARE_POCKET: &[u8] =
+    include_bytes!("../../harness-geometry/tests/fixtures/square_pocket.step");
+const ROUND_POCKET: &[u8] =
+    include_bytes!("../../harness-geometry/tests/fixtures/round_pocket.step");
+const ROUND_WINDOW: &[u8] =
+    include_bytes!("../../harness-geometry/tests/fixtures/round_window.step");
 const BLOCK: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/block.step");
 const PLATE: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/plate_with_hole.step");
 /// Monday 22 December 2025, 00:00 UTC.
@@ -483,7 +489,10 @@ fn a_requirement_not_met_not_confirmed_or_not_tied_still_stops_the_quote() {
     shop.checked_revision(Some(1), None);
     shop.require(bore(20.0), Some(&hole), true);
     let quote = ok(shop.agent("acme", submit("fast", 1, ServiceTier::Standard)));
-    assert!(!assumptions(&quote).contains("Not checked"), "{quote:#?}");
+    assert!(
+        !assumptions(&quote).contains("Not checked and not priced"),
+        "{quote:#?}"
+    );
 }
 
 #[test]
@@ -1385,6 +1394,104 @@ fn the_shops_inbox_shows_what_waits_for_a_person_across_customers() {
     ] {
         refused(answer);
     }
+}
+
+/// The mill with these tools, as diameter and reach.
+fn mill_with(tools: &[(f64, f64)]) -> MachineProfile {
+    MachineProfile {
+        tools: tools
+            .iter()
+            .map(|&(diameter_mm, reach_mm)| CuttingTool {
+                diameter_mm,
+                reach_mm,
+            })
+            .collect(),
+        ..mill()
+    }
+}
+
+/// The DFM findings of `file` on a mill with these tools.
+fn findings(tools: &[(f64, f64)], file: &[u8]) -> Vec<serde_json::Value> {
+    let shop = Shop::with(mill_with(tools), price_book());
+    let checked = ok(shop.agent("acme", preflight(file, 1)));
+    checked.metadata["profiles"]["mill"]["findings"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// The one fix of this kind that a finding offers.
+fn fix<'a>(finding: &'a serde_json::Value, kind: &str) -> Option<&'a serde_json::Value> {
+    finding["remediation"]["fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|fix| fix["kind"] == kind)
+}
+
+/// A 30 x 24 mm pocket, 20 mm deep. Its corners need a tool no wider than twice
+/// their radius that reaches 20 mm; a square one no tool can cut.
+#[test]
+fn a_pocket_corner_no_declared_tool_can_cut_is_not_quoted() {
+    // (tools, file, smallest radius offered, greatest depth offered)
+    type Case<'a> = (&'a [(f64, f64)], &'a [u8], Option<f64>, Option<f64>);
+    let blocked: [Case<'_>; 6] = [
+        (&[(20.0, 25.0)], ROUND_POCKET, Some(10.0), None),
+        (
+            &[(20.0, 25.0), (10.0, 12.0)],
+            ROUND_POCKET,
+            Some(10.0),
+            Some(12.0),
+        ),
+        (&[(10.0, 12.0)], ROUND_POCKET, None, Some(12.0)),
+        (
+            &[(20.0, 25.0), (10.0, 30.0)],
+            SQUARE_POCKET,
+            Some(5.0),
+            None,
+        ),
+        (&[(20.0, 9.0)], SQUARE_POCKET, Some(10.0), Some(9.0)),
+        // From both faces of a window a tool goes half the way.
+        (&[(10.0, 9.0)], ROUND_WINDOW, None, Some(18.0)),
+    ];
+    for (tools, file, radius, depth) in blocked {
+        let found = findings(tools, file);
+        assert_eq!(found.len(), 4, "{tools:?}: {found:#?}");
+        for finding in &found {
+            assert_eq!(finding["issue"]["kind"], "inside_corner");
+            assert_eq!(finding["severity"], "blocking");
+            let offered = |kind: &str, field: &str| {
+                fix(finding, kind).map(|fix| fix[field].as_f64().unwrap())
+            };
+            assert_eq!(
+                offered("round_corner", "min_radius_mm"),
+                radius,
+                "{tools:?}"
+            );
+            assert_eq!(
+                offered("shorten_corner", "max_depth_mm"),
+                depth,
+                "{tools:?}"
+            );
+        }
+    }
+    for (tools, file) in [
+        (&[(20.0, 25.0), (10.0, 20.0)][..], ROUND_POCKET),
+        (&[(10.0, 10.0)][..], ROUND_WINDOW),
+    ] {
+        assert_eq!(findings(tools, file), Vec::<serde_json::Value>::new());
+    }
+}
+
+/// What the check does not look at, the quote says.
+#[test]
+fn a_quote_says_which_shapes_were_not_checked() {
+    let shop = Shop::new();
+    let quote = ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard)));
+    assert!(
+        assumptions(&quote).contains("Not checked: slots and pockets narrower than a tool"),
+        "{quote:#?}"
+    );
 }
 
 /// Sixty plates are 1,201 minutes on the mill: three days. Each expedite order

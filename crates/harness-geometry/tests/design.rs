@@ -697,6 +697,7 @@ impl GeometryWorker for Unmeasured {
             measurements: None,
             features: Vec::new(),
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         })
     }
 

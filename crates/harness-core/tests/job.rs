@@ -3318,6 +3318,7 @@ impl harness_core::geometry::GeometryWorker for Shapes {
             }),
             features: Vec::new(),
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         })
     }
 

@@ -56,6 +56,10 @@ pub struct GeometryReport {
     /// before these were found read back with none.
     #[serde(default)]
     pub thin_sections: Vec<ThinSection>,
+    /// Inside corners that only a tool running along them can cut. Reports
+    /// stored before these were found read back with none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corners: Vec<InsideCorner>,
 }
 
 impl GeometryReport {
@@ -106,6 +110,26 @@ pub struct Feature {
     /// first. Reports stored before this was found have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_ends: Option<[bool; 2]>,
+}
+
+/// An inside corner between two walls, closed off so that a tool can reach it
+/// only along its length: the corners of a pocket, not of an open step. A
+/// round tool leaves its own radius in it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InsideCorner {
+    /// Derived from the corner's shape and position, like a feature's.
+    pub id: String,
+    /// 0 for a sharp one.
+    pub radius_mm: f64,
+    /// Length along the corner.
+    pub depth_mm: f64,
+    /// Whether a tool can come in at each end, the one at `origin_mm` first.
+    /// With neither open the corner is an undercut.
+    pub open_ends: [bool; 2],
+    /// Middle of the corner's wall at its lower end.
+    pub origin_mm: [f64; 3],
+    /// Unit direction along it, away from `origin_mm`.
+    pub direction: [f64; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
