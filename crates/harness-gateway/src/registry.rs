@@ -750,9 +750,29 @@ fn requirement_list(
                 })
             })
             .collect();
+        let withdrawn: Vec<Value> = state
+            .withdrawn_requirements
+            .iter()
+            .filter(|(_, taken)| {
+                part_filter
+                    .as_ref()
+                    .is_none_or(|part| &taken.record.content.part == part)
+            })
+            .map(|(digest, taken)| {
+                json!({
+                    "requirement": digest,
+                    "part": taken.record.content.part,
+                    "requirement_kind": taken.record.content.requirement,
+                    "withdrawn_by": taken.withdrawn_by,
+                    "withdrawn_at_ms": taken.withdrawn_at_ms,
+                    "reason": taken.reason,
+                })
+            })
+            .collect();
         Ok(
             ToolResult::success(format!("Found {} requirements.", requirements.len()))
-                .meta("requirements", requirements),
+                .meta("requirements", requirements)
+                .meta("withdrawn", withdrawn),
         )
     })())
 }
@@ -969,9 +989,21 @@ fn registry() -> &'static [Tool] {
                 ],
                 add_requirement,
             ),
+            tool(
+                "requirement.withdraw",
+                "withdraw_requirement",
+                "Take back a requirement nobody has confirmed, saying why. Staff withdraw a confirmed one.",
+                &[("requirement", digest(), true), ("reason", text(), true)],
+                |a, _| {
+                    Ok(Command::WithdrawRequirement {
+                        requirement: a.digest("requirement")?,
+                        reason: a.text("reason")?.to_owned(),
+                    })
+                },
+            ),
             reader(
                 "requirement.list",
-                "List requirements recorded in the caller's tenant, optionally filtered by part.",
+                "List requirements recorded in the caller's tenant, and those withdrawn, optionally filtered by part.",
                 &[("part", name(), false)],
                 requirement_list,
             ),

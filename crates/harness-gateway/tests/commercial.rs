@@ -436,6 +436,57 @@ fn a_check_of_a_part_with_no_requirements_does_not_stop_its_quote() {
     assert!(assumptions(&quote).contains("Standard shop tolerances assumed"));
 }
 
+fn withdraw(requirement: &Digest) -> Command {
+    Command::WithdrawRequirement {
+        requirement: requirement.clone(),
+        reason: "The order is now for 50.".to_owned(),
+    }
+}
+
+#[test]
+fn a_changed_quantity_is_quoted_once_the_old_requirement_is_withdrawn() {
+    let shop = Shop::new();
+    shop.create_plate();
+    let old = shop.require(RequirementKind::Quantity { count: 25 }, None, true);
+    let first = shop.checked_revision(Some(25), None);
+    let conflict = refused(shop.quote(&first, Some(50)));
+    assert!(conflict
+        .recovery_hint
+        .unwrap()
+        .contains("withdraw_requirement"));
+    // The new quantity beside the old one can never be met.
+    shop.require(RequirementKind::Quantity { count: 50 }, None, true);
+    let second = shop.checked_revision(Some(50), Some(first));
+    refused(shop.quote(&second, None));
+
+    // A confirmed requirement is staff's to take back, not the agent's.
+    refused(shop.agent("acme", withdraw(&old)));
+    ok(shop.staff("acme", withdraw(&old)));
+    refused(shop.staff("acme", withdraw(&old)));
+    ok(shop.agent(
+        "acme",
+        Command::CheckRequirements {
+            revision: second.clone(),
+        },
+    ));
+    let quote = ok(shop.quote(&second, None));
+    assert_eq!(quote.metadata["record"]["price"]["quantity"], 50);
+
+    // Its record stays, and the agent may take back what nobody confirmed.
+    let state = shop.hub.state(&TenantId::parse("acme").unwrap()).unwrap();
+    let taken = &state.withdrawn_requirements[&old];
+    assert_eq!(taken.withdrawn_by.as_str(), "sam");
+    assert_eq!(taken.reason, "The order is now for 50.");
+    let thread = RequirementKind::Thread {
+        designation: "M6".to_owned(),
+    };
+    let claim = shop.require(thread.clone(), None, false);
+    ok(shop.agent("acme", withdraw(&claim)));
+    // Taken back by mistake, it can be stated again.
+    assert_eq!(shop.require(thread, None, false), claim);
+    shop.verify();
+}
+
 /// Sixty plates are 1,201 minutes on the mill: three days. Each expedite order
 /// waits for the expedite work already queued, and goes ahead of the rest.
 #[test]

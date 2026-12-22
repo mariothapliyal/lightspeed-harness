@@ -95,6 +95,15 @@ pub struct RequirementRecord {
     pub feature: Option<String>,
 }
 
+/// A requirement that no longer applies, kept with who took it back and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WithdrawnRequirement {
+    pub record: RequirementRecord,
+    pub withdrawn_by: ActorId,
+    pub withdrawn_at_ms: u64,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
     pub by: ActorId,
@@ -112,7 +121,11 @@ pub struct TenantState {
     pub parts: BTreeMap<PartId, Part>,
     pub artifacts: BTreeMap<Digest, ArtifactInfo>,
     pub revisions: BTreeMap<Digest, RevisionContent>,
+    /// The requirements that apply now.
     pub requirements: BTreeMap<Digest, RequirementRecord>,
+    /// Requirements taken back. They stop nothing and are checked by nothing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub withdrawn_requirements: BTreeMap<Digest, WithdrawnRequirement>,
     pub questions: BTreeMap<Digest, QuestionRecord>,
     pub evidence: BTreeMap<Digest, EvidenceContent>,
     /// Evidence identifiers in the order they were recorded.
@@ -307,6 +320,9 @@ impl TenantState {
             | EventKind::EvidenceRecorded { .. }
             | EventKind::Ledger { .. }
             | EventKind::PriceBookDeclared { .. } => {}
+            EventKind::RequirementWithdrawn { reason, .. } => {
+                statement("withdrawal reason", reason)?;
+            }
             EventKind::Research { record } => ResearchState::check_limits(record)?,
             EventKind::Product { record } => ProductState::check_limits(record)?,
             EventKind::Tooling { record } => ToolingState::check_limits(record)?,
@@ -491,6 +507,11 @@ impl TenantState {
                 }
                 content.validate()?;
                 self.check_part_and_source(&content.part, content.source.artifact())?;
+            }
+            EventKind::RequirementWithdrawn { requirement, .. } => {
+                if !self.requirements.contains_key(requirement) {
+                    return Err(Error::not_found("requirement", requirement));
+                }
             }
             EventKind::RequirementConfirmed {
                 requirement,
@@ -1190,6 +1211,22 @@ impl TenantState {
                         feature: content.feature.clone(),
                     },
                 );
+            }
+            EventKind::RequirementWithdrawn {
+                requirement,
+                reason,
+            } => {
+                if let Some(record) = self.requirements.remove(requirement) {
+                    self.withdrawn_requirements.insert(
+                        requirement.clone(),
+                        WithdrawnRequirement {
+                            record,
+                            withdrawn_by: actor.clone(),
+                            withdrawn_at_ms: at_ms,
+                            reason: reason.clone(),
+                        },
+                    );
+                }
             }
             EventKind::RequirementConfirmed {
                 requirement,

@@ -187,6 +187,12 @@ enum Action {
         #[arg(long)]
         feature: Option<String>,
     },
+    /// Take back a requirement of a part that no longer applies, saying why
+    WithdrawRequirement {
+        requirement: String,
+        #[arg(long)]
+        reason: String,
+    },
     /// Raise an open question about a part.
     RaiseQuestion {
         part: String,
@@ -2333,6 +2339,13 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
                     text: said,
                 },
             },
+        },
+        Action::WithdrawRequirement {
+            requirement,
+            reason,
+        } => Command::WithdrawRequirement {
+            requirement: Digest::parse(&requirement)?,
+            reason,
         },
         Action::ConfirmRequirement {
             requirement,

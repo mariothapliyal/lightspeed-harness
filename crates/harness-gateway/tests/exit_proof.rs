@@ -205,6 +205,7 @@ fn outside_agent_finds_a_blocker_revises_the_part_and_receives_a_changed_quote()
                 "artifact.get",
                 "revision.create",
                 "requirement.add",
+                "requirement.withdraw",
                 "requirement.list",
                 "question.list",
                 "question.answer",

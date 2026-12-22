@@ -87,7 +87,7 @@ fn requirements_refusal(check: &RequirementsCheck) -> Option<Plan> {
     (!blockers.is_empty()).then(|| {
         let mut refusal = ToolResult::refusal(
             "This part's requirements stop the quote.",
-            "Settle each requirement below, or change the model, then check_requirements and ask again.",
+            "Settle each one below, change the model, or take a wrong requirement back with withdraw_requirement. Then check_requirements and ask again.",
         );
         refusal.findings = blockers;
         Plan::new(refusal)
@@ -540,7 +540,7 @@ impl Hub {
         if state.requirements_of(&content.part).any(|(_, record)| {
             matches!(record.content.requirement, RequirementKind::Quantity { count } if count != qty)
         }) {
-            return Ok(refused("The quote quantity conflicts with a confirmed requirement.", "Use the required quantity or revise the requirement before requesting another quote."));
+            return Ok(refused("The quote quantity conflicts with a confirmed requirement.", "Use the required quantity, or withdraw_requirement and record the new quantity with add_requirement."));
         }
         let material = content
             .material

@@ -108,7 +108,7 @@ Authenticated customer agents can use `design.context`, `design.preflight`, `des
 - **Public unauthenticated discovery** (zero tenant data, zero pricing rates):
   - `GET /healthz`, `GET /readyz`
   - `GET /.well-known/mcp.json`, `GET /.well-known/agent-card.json`, `GET /v1/discovery`
-  - `GET /v1/openapi.json` (OpenAPI 3.1.0 schema covering all 30 customer tools, `/v1/preflight`, and `/mcp`)
+  - `GET /v1/openapi.json` (OpenAPI 3.1.0 schema covering all 35 customer tools, `/v1/preflight`, and `/mcp`)
   - `GET /llms.txt` (concise plain-text guide with declared materials, travels, tools, and workflow)
   - `GET /v1/capabilities` (declared machine profiles, tools, materials, lead-time schedule, and active queue load)
 - **Performance and operational flags**:

@@ -145,6 +145,12 @@ pub enum Command {
         requirement: Digest,
         feature: Option<String>,
     },
+    /// Takes a requirement back, so it no longer applies to its part. A
+    /// customer may take back one that nobody has confirmed.
+    WithdrawRequirement {
+        requirement: Digest,
+        reason: String,
+    },
     RaiseQuestion {
         content: QuestionContent,
     },
@@ -342,6 +348,7 @@ impl Command {
         Self::CreateRevision { .. } => "create_revision",
         Self::AddRequirement { .. } => "add_requirement",
         Self::ConfirmRequirement { .. } => "confirm_requirement",
+        Self::WithdrawRequirement { .. } => "withdraw_requirement",
         Self::RaiseQuestion { .. } => "raise_question",
         Self::AnswerQuestion { .. } => "answer_question",
         Self::ReadIntake { .. } => "read_intake",
@@ -1931,6 +1938,36 @@ impl Hub {
                     feature,
                 })
             }
+            Command::WithdrawRequirement {
+                requirement,
+                reason,
+            } => {
+                let record = state
+                    .requirements
+                    .get(&requirement)
+                    .ok_or_else(|| Error::not_found("requirement", &requirement))?;
+                if context.role == Role::Customer && record.confirmed_by.is_some() {
+                    return Ok(Plan::new(ToolResult::refusal(
+                        format!(
+                            "Requirement {requirement} ({}) is confirmed, so only staff may withdraw it.",
+                            record.content.requirement.describe()
+                        ),
+                        "Run handoff.request to ask staff to withdraw it, and record what replaces it with add_requirement.",
+                    )));
+                }
+                let result = ToolResult::success(format!(
+                    "Withdrew requirement {requirement} ({}) from part {}.",
+                    record.content.requirement.describe(),
+                    record.content.part
+                ))
+                .meta("requirement", requirement.as_str())
+                .meta("part", record.content.part.as_str())
+                .next("Record what replaces it, if anything, with add_requirement, then check_requirements again.");
+                Plan::new(result).event(EventKind::RequirementWithdrawn {
+                    requirement,
+                    reason,
+                })
+            }
             Command::RaiseQuestion { content } => {
                 self.check_source(context, state, &content.source)?;
                 let question = content.id()?;
@@ -2342,7 +2379,11 @@ impl Hub {
             match proposal {
                 Proposal::Requirement(content) => {
                     let id = content.id()?;
-                    if !state.requirements.contains_key(&id) && !requirements.contains(&id) {
+                    // One taken back stays so when its email is read again.
+                    if !state.requirements.contains_key(&id)
+                        && !state.withdrawn_requirements.contains_key(&id)
+                        && !requirements.contains(&id)
+                    {
                         requirements.push(id.clone());
                         plan.kinds.push(EventKind::RequirementAdded {
                             requirement: id,

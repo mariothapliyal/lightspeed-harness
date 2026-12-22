@@ -357,10 +357,14 @@ fn metadata(tool: &str) -> Option<Value> {
             "bytes_base64": {"type": "string", "contentEncoding": "base64"}})
         }
         "requirement.add" => json!({"requirement": digest()}),
+        "requirement.withdraw" => json!({"requirement": digest(), "part": name()}),
         "requirement.list" => {
             json!({"requirements": array(object(json!({"requirement": digest(), "part": name(),
             "feature": nullable(text()), "confirmed_by": nullable(name()), "requirement_kind": super::requirement_schema(),
-            "source": super::source_schema(true)})))})
+            "source": super::source_schema(true)}))),
+            "withdrawn": array(object(json!({"requirement": digest(), "part": name(),
+            "requirement_kind": super::requirement_schema(), "withdrawn_by": name(),
+            "withdrawn_at_ms": unsigned(), "reason": text()})))})
         }
         "requirements.check" => json!({"evidence": digest(), "passed": flag(),
             "counts": object(json!({"met": unsigned(), "not_met": unsigned(), "not_checked": unsigned()})),

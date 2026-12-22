@@ -135,6 +135,11 @@ pub enum EventKind {
         content: RequirementContent,
     },
     /// The actor confirmed the requirement, optionally tying it to a feature.
+    /// A requirement stops applying to its part. The record of it stays.
+    RequirementWithdrawn {
+        requirement: Digest,
+        reason: String,
+    },
     RequirementConfirmed {
         requirement: Digest,
         feature: Option<String>,
