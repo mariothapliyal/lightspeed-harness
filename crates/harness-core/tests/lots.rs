@@ -1118,6 +1118,68 @@ fn a_delivery_recorded_wrong_is_corrected_and_the_line_waits_for_the_rest() {
 }
 
 #[test]
+fn a_finished_build_whose_deliveries_were_withdrawn_says_that_it_is_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = two_stands(&hub);
+    ok(receive(
+        &hub,
+        "mario",
+        &f.bracket,
+        "2",
+        "lot-m",
+        stock("Shelf"),
+    ));
+    ok(build(
+        &hub,
+        "mario",
+        BuildCommand::Finish { build: id("b1") },
+    ));
+    let whole = as_built(&hub);
+    assert_eq!(whole.metadata["all_lines_in_hand"], true);
+    assert!(whole.summary.contains("2 of 2 line(s) in hand"));
+
+    ok(units(
+        &hub,
+        "mario",
+        UnitCommand::CorrectDelivery {
+            build: id("b1"),
+            line: on(&f.bracket),
+            delivery: 0,
+            reason: "It never came.".into(),
+            quantity: None,
+            lot: None,
+            source: None,
+        },
+    ));
+    let short = as_built(&hub);
+    assert_eq!(short.metadata["all_lines_in_hand"], false);
+    assert_eq!(short.metadata["open"][0]["line"], 0);
+    assert!(short.summary.contains("1 of 2 line(s) in hand"));
+    assert!(
+        short.findings[0].contains("short of what it needs: line 0 has 0 of 2"),
+        "{short:#?}"
+    );
+    assert!(short.next_actions[0].contains("build.receive and a reason"));
+
+    // As it says, a late delivery puts it right.
+    ok(units(
+        &hub,
+        "mario",
+        UnitCommand::Receive {
+            build: id("b1"),
+            line: on(&f.bracket),
+            quantity: amount("2"),
+            lot: lot("lot-n"),
+            source: stock("Shelf"),
+            reason: Some("Came after all.".into()),
+        },
+    ));
+    assert_eq!(as_built(&hub).metadata["all_lines_in_hand"], true);
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
 fn a_forged_lot_correction_by_an_agent_fails_replay() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());

@@ -536,6 +536,7 @@ fn a_measurement_does_not_count_once_a_part_was_taken_out_of_its_unit() {
     let run = |command| ok(product(hub, "mario", ProductCommand::Build(command)));
     let units = |command| run(BuildCommand::Units(command));
     let lot = |text: &str| LotId::parse(text).unwrap();
+    let missing = || keys(&check(hub, &first, Level::Pilot), "missing");
     let unit = SerialId::parse("sn-1").unwrap();
     let one: Decimal = serde_json::from_value(json!(1)).unwrap();
     let receive = |item: &Item, from: &str, reason: Option<&str>| {
@@ -610,6 +611,25 @@ fn a_measurement_does_not_count_once_a_part_was_taken_out_of_its_unit() {
     );
     refused(&pass(hub, "mario", &first, Level::Pilot), &stale);
     inspect(hub, &flat, &first, &build, true);
+    assert_eq!(missing(), set(&[]));
+
+    // Nor does a finished build count whose screws turn out never to have come.
+    units(UnitCommand::CorrectDelivery {
+        build: build.clone(),
+        line: line(screw()),
+        delivery: 0,
+        reason: "Never came.".into(),
+        quantity: None,
+        lot: None,
+        source: None,
+    });
+    let short = check(hub, &first, Level::Pilot);
+    assert_eq!(
+        keys(&short, "missing"),
+        set(&["build:none_finished", "build:unit-1:short"])
+    );
+    assert!(text_of(&short, "build:none_finished").contains("in build unit-1, line"));
+    receive(&screw(), "s2", Some("They came later."));
     ok(pass(hub, "mario", &first, Level::Pilot));
     hub.verify(&actor("mario").tenant).unwrap();
 }

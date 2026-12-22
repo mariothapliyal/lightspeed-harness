@@ -144,6 +144,34 @@ impl BuildLine {
             .as_ref()
             .map_or(&self.planned.item, |substitution| &substitution.item)
     }
+
+    /// Whether its recorded deliveries come to less than it needs. A line set
+    /// in hand with no delivery recorded is taken at its word.
+    pub(crate) fn is_short(&self) -> bool {
+        !self.deliveries.is_empty() && self.received_micro() < u128::from(self.planned.need.micro())
+    }
+}
+
+impl BuildRecord {
+    /// The lines of a finished build that turned out short, in words. A
+    /// delivery corrected after the build was finished can leave one.
+    pub(crate) fn short_since_finished(&self) -> Option<String> {
+        self.finished.as_ref()?;
+        let short: Vec<String> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.is_short())
+            .map(|(index, line)| {
+                format!(
+                    "line {index} has {} of {}",
+                    micro_text(line.received_micro()),
+                    micro_text(u128::from(line.planned.need.micro()))
+                )
+            })
+            .collect();
+        (!short.is_empty()).then(|| crate::hub::bounded_list(&short, ", ", "line(s)"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -876,7 +904,7 @@ impl ProductState {
                 }));
                 entry["used"] = used;
             }
-            if !line.status.is_done() {
+            if !line.status.is_done() || line.is_short() {
                 open.push(json!({ "line": index, "name": name, "status": line.status }));
             }
             lines.push(entry);
@@ -914,6 +942,14 @@ impl ProductState {
                     .unwrap_or("another item"),
                 difference["reason"].as_str().unwrap_or_default()
             ));
+        }
+        if let Some(short) = record.short_since_finished() {
+            result.findings.push(format!(
+                "The build is finished, but short of what it needs: {short}."
+            ));
+            result = result.next(
+                "Record what did arrive with build.receive and a reason. Until then the build does not count at the pilot gate.",
+            );
         }
         for (index, line) in record.lines.iter().enumerate() {
             for (what, at, correction) in line.corrections() {

@@ -1059,10 +1059,21 @@ impl ProductState {
                 );
                 units.insert(id, build);
             }
-            None => out.missing(
-                "build:none_finished",
-                "No finished build of this exact revision exists. Start one with build.start and close it with build.finish.",
-            ),
+            None => {
+                let short = self
+                    .builds
+                    .builds
+                    .iter()
+                    .filter(|(_, build)| &build.product_revision == revision)
+                    .find_map(|(id, build)| Some((id, build.short_since_finished()?)));
+                out.missing(
+                    "build:none_finished",
+                    match short {
+                        Some((id, short)) => format!("No finished build of this exact revision has all it needs: in build {id}, {short}. Record what did arrive with build.receive and a reason, or finish another build."),
+                        None => "No finished build of this exact revision exists. Start one with build.start and close it with build.finish.".to_owned(),
+                    },
+                );
+            }
         }
         let confirmed = self.confirmed_requirements(&content.product);
         out.requirements
@@ -1103,6 +1114,15 @@ impl ProductState {
             }
         }
         for (id, build) in units {
+            if let Some(short) = build
+                .short_since_finished()
+                .filter(|_| !judge.first_rules())
+            {
+                out.missing(
+                    format!("build:{id}:short"),
+                    format!("Build {id}, which was measured, is finished but short of what it needs: {short}. Record what did arrive with build.receive and a reason, or measure another unit."),
+                );
+            }
             out.missing
                 .extend(self.substitutions_at_pilot(id, build, tenant));
         }
@@ -1199,8 +1219,9 @@ impl ProductState {
             .filter(|(_, content)| content.outcome == Outcome::Failed)
     }
 
-    /// The finished build of `revision` that `pilot` names: one built as
-    /// designed where there is one, the first by id under the first rules.
+    /// The finished build of `revision` that `pilot` names, of those that have
+    /// all they need: one built as designed where there is one. Under the
+    /// first rules, the first finished one by id.
     fn pilot_build(&self, revision: &Digest, judge: Judge<'_>) -> Option<(&BuildId, &BuildRecord)> {
         let finished = || {
             self.builds.builds.iter().filter(|(_, build)| {
@@ -1212,9 +1233,10 @@ impl ProductState {
         if judge.first_rules() {
             return finished().next();
         }
-        finished()
+        let whole = || finished().filter(|(_, build)| build.short_since_finished().is_none());
+        whole()
             .find(|(_, build)| as_designed(build))
-            .or_else(|| finished().next())
+            .or_else(|| whole().next())
     }
 
     /// Each substituted line of a unit `pilot` rests on: what was built is
