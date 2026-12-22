@@ -57,6 +57,8 @@ What changed for people and agents that use the harness. Each pull request adds 
 - Only an inspection of the part's own geometry file opens the release gate, and a cross-check that disagreed stands until one agrees. Before, the last inspection won, whatever file it was of.
 - Quotes, order drafts, the geometry summary and the production gate use that same inspection. Before, they took the last one of any file, so a quote could be worked out from a fixture.
 - A recheck that does not reproduce a result closes the release gate for it, and an acceptance made on an earlier run no longer keeps a rerun from being released after an engine update.
+- The tool length offset is cancelled on every machine-coordinate retract and turned on again, with its H number, on the next block that moves Z. Before, a control that cancels the offset at `G53` would have run every move after a tool change a whole tool length too deep. The reader refuses a program whose height depends on the control.
+- The whole modal state is written again after every tool change.
 
 ### Storage and speed
 

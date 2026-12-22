@@ -245,7 +245,7 @@ fn independent_decoder_rejects_unsafe_modal_states_and_catches_coordinate_tamper
     let wrong_h = posted.text.replace("G43 H1", "G43 H2");
     assert!(matches!(
         decode_program(&compiled, &wrong_h),
-        Err(DecodeError::ModalState { reason, .. }) if reason.contains("G43 H1")
+        Err(DecodeError::ModalState { reason, .. }) if reason.contains("needs tool length offset H1 (G43 H), and the one in force is H2")
     ));
 
     // 3. Conflicting motion codes G00 G01 on one block
@@ -364,22 +364,22 @@ fn round_bar_stock_contour_boss_and_incremental_g91_concatenated_gcode_decode_an
     // separate-line T/M06, and G91 incremental coordinates accurately.
     let hand_iso = "\
 %\n\
-N10 G90G21G17G94G40G49G80\n\
+N10 G90G21G17G94G40G80\n\
 N20 G54\n\
-N25 G53G00Z118.0000\n\
+N25 G53G49G00Z118.0000\n\
 N30 T1\n\
 N40 M06\n\
-N50 G43H1\n\
+N50 G90G21G17G94G40G80\n\
+N55 G54\n\
 N60 S10000M03\n\
-N62 G53G00Z118.0000\n\
+N62 G53G49G00Z118.0000\n\
 N64 G00X0.0000Y0.0000\n\
-N70 G00Z35.0000\n\
+N70 G43H1G00Z35.0000\n\
 N80 G91G00Z-15.0000\n\
 N90 G01X10.0000Y5.0000F600.0\n\
 N100 G90G00X0.0000Y0.0000Z35.0000\n\
-N105 G53G00Z118.0000\n\
+N105 G53G49G00Z118.0000\n\
 N110 M05\n\
-N120 G49\n\
 N130 M30\n\
 %\n";
     let decoded = decode_program(&artifacts.compiled, hand_iso).unwrap();
@@ -583,7 +583,7 @@ fn the_spindle_retracts_to_the_safe_machine_z_before_every_stop_change_and_end()
         artifacts.stage8
     );
     let lines = blocks(&artifacts.posted.text);
-    let retract = "G53 G00 Z118.0000";
+    let retract = "G53 G49 G00 Z118.0000";
 
     // At the start, before the first tool change, from wherever the spindle is.
     let first_change = lines.iter().position(|l| *l == "T1 M06").unwrap();
@@ -592,22 +592,23 @@ fn the_spindle_retracts_to_the_safe_machine_z_before_every_stop_change_and_end()
     // wherever the change left the spindle, across over home, then down.
     for (change, tool) in [("T1 M06", "H1"), ("T2 M06", "H2")] {
         let at = lines.iter().position(|l| *l == change).unwrap();
-        assert_eq!(lines[at + 1], format!("G43 {tool}"));
-        assert!(lines[at + 2].ends_with(" M03"), "{}", lines[at + 2]);
+        assert_eq!(lines[at + 1..at + 3], ["G90 G21 G17 G94 G40 G80", "G54"]);
+        assert!(lines[at + 3].ends_with(" M03"), "{}", lines[at + 3]);
         assert_eq!(
-            lines[at + 3..at + 6],
-            [retract, "G00 X0.0000 Y0.0000", "G00 Z35.0000"]
+            lines[at + 4..at + 7],
+            [
+                retract,
+                "G00 X0.0000 Y0.0000",
+                &format!("G43 {tool} G00 Z35.0000")
+            ]
         );
     }
-    // Before the change to tool 2: retract, stop, cancel, change.
+    // Before the change to tool 2: retract, stop, change.
     let second_change = lines.iter().position(|l| *l == "T2 M06").unwrap();
-    assert_eq!(
-        lines[second_change - 3..second_change],
-        [retract, "M05", "G49"]
-    );
+    assert_eq!(lines[second_change - 2..second_change], [retract, "M05"]);
     // Before the end, the same.
     let end = lines.iter().position(|l| *l == "M30").unwrap();
-    assert_eq!(lines[end - 3..end], [retract, "M05", "G49"]);
+    assert_eq!(lines[end - 2..end], [retract, "M05"]);
     assert_eq!(lines.iter().filter(|l| **l == retract).count(), 5);
 
     // The plan holds the two retracts with a known start, each the last move
@@ -643,7 +644,7 @@ fn the_reader_refuses_a_stop_change_or_end_without_the_retract_and_any_other_mac
     let text = &artifacts.posted.text;
     let compiled = &artifacts.compiled;
     let lines: Vec<&str> = text.lines().collect();
-    let retract = "G53 G00 Z118.0000";
+    let retract = "G53 G49 G00 Z118.0000";
     let positions: Vec<usize> = lines
         .iter()
         .enumerate()
@@ -672,17 +673,6 @@ fn the_reader_refuses_a_stop_change_or_end_without_the_retract_and_any_other_mac
             (_, other) => panic!("expected a missing retract before {word}, got {other:?}"),
         }
     }
-    // A G49 that cancels compensation needs it too.
-    let cancel_first = text.replacen(
-        &format!("{retract}\n(OP: op2-drill-bores)\nM05\nG49\n"),
-        &format!("G49\n{retract}\n(OP: op2-drill-bores)\nM05\n"),
-        1,
-    );
-    assert_ne!(&cancel_first, text);
-    assert!(matches!(
-        decode_program(compiled, &cancel_first),
-        Err(DecodeError::MissingRetract { word: "G49", .. })
-    ));
     // A machine move to anywhere but the declared height, or with any other
     // axis, is not read.
     for (from, to, says) in [
@@ -694,7 +684,7 @@ fn the_reader_refuses_a_stop_change_or_end_without_the_retract_and_any_other_mac
         (
             retract,
             "G53 G00 X0.0000 Z118.0000",
-            "with a Z word and nothing else",
+            "with a Z word and at most G49",
         ),
         (retract, "G53 G01 Z118.0000 F500.0", "only with G00"),
     ] {
@@ -892,28 +882,31 @@ fn the_reader_refuses_a_tool_change_approach_that_is_not_up_across_and_down() {
     let artifacts = execute_cam_stages(&sample_facing_manifest()).unwrap();
     let text = &artifacts.posted.text;
     let compiled = &artifacts.compiled;
-    let approach = "G53 G00 Z118.0000\nG00 X0.0000 Y0.0000\nG00 Z35.0000\n";
+    let approach = "G53 G49 G00 Z118.0000\nG00 X0.0000 Y0.0000\nG43 H1 G00 Z35.0000\n";
     assert!(text.contains(approach), "{text}");
     for (to, says) in [
         (
-            "G00 X0.0000 Y0.0000 Z35.0000\n",
+            "G43 H1 G00 X0.0000 Y0.0000 Z35.0000\n",
             "the first move must be G53 G00 Z118",
         ),
         (
-            "G53 G00 Z118.0000\nG00 X0.0000 Y0.0000 Z35.0000\n",
+            "G53 G49 G00 Z118.0000\nG43 H1 G00 X0.0000 Y0.0000 Z35.0000\n",
             "X and Y and no Z",
         ),
-        ("G53 G00 Z118.0000\nG00 Z35.0000\n", "X and Y and no Z"),
         (
-            "G53 G00 Z118.0000\nG00 X0.0000 Y0.0000\nG00 X1.0000 Z35.0000\n",
-            "straight down with G00 Z alone",
+            "G53 G49 G00 Z118.0000\nG43 H1 G00 Z35.0000\n",
+            "X and Y and no Z",
         ),
         (
-            "G53 G00 Z118.0000\nG00 X0.0000 Y0.0000\n",
-            "straight down with G00 Z alone",
+            "G53 G49 G00 Z118.0000\nG00 X0.0000 Y0.0000\nG43 H1 G00 X1.0000 Z35.0000\n",
+            "straight down with G00 Z and no other axis",
         ),
         (
-            "G53 G00 Z118.0000\nG01 X0.0000 Y0.0000 F600.0\nG00 Z35.0000\n",
+            "G53 G49 G00 Z118.0000\nG00 X0.0000 Y0.0000\n",
+            "straight down with G00 Z and no other axis",
+        ),
+        (
+            "G53 G49 G00 Z118.0000\nG01 X0.0000 Y0.0000 F600.0\nG43 H1 G00 Z35.0000\n",
             "absolute G90 G00",
         ),
     ] {
@@ -961,9 +954,9 @@ fn the_reader_turns_words_into_axis_positions_and_times_with_its_own_maths() {
     let compiled = manifest.compile().unwrap();
     let program = |feed_line: &str| {
         format!(
-            "%\nG90G21G17G94G40G49G80\nG54\nG53G00Z118.0000\nT1\nM06\nG43H1\nS10000M03\n\
-             G53G00Z118.0000\nG00X0.0000Y0.0000\nG00Z35.0000\n{feed_line}\nG00Z45.0000\n\
-             G53G00Z118.0000\nM05\nG49\nM30\n%\n"
+            "%\nG90G21G17G94G40G80\nG54\nG53G49G00Z118.0000\nT1\nM06\nG90G21G17G94G40G80\nG54\n\
+             S10000M03\nG53G49G00Z118.0000\nG00X0.0000Y0.0000\nG43H1G00Z35.0000\n{feed_line}\n\
+             G00Z45.0000\nG53G49G00Z118.0000\nM05\nM30\n%\n"
         )
     };
     let decoded = decode_program(&compiled, &program("G01X10.0000F600.0")).unwrap();

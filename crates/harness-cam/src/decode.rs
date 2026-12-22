@@ -172,10 +172,66 @@ enum SpindleState {
     Cw { rpm: f64 },
 }
 
+/// A tool length offset as one control may have it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolLengthComp {
+enum Offset {
+    /// The program has not said: an earlier program may have left one on.
+    NotSaid,
     Off,
-    Active { h_code: u32 },
+    /// The offset of this H number.
+    H(u32),
+}
+
+impl std::fmt::Display for Offset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSaid => f.write_str("whatever an earlier program left"),
+            Self::Off => f.write_str("none"),
+            Self::H(h) => write!(f, "H{h}"),
+        }
+    }
+}
+
+/// The tool length offset in force, read both ways a control may have it.
+/// Some controls keep the offset through a G53 move or a tool change, and
+/// some cancel it until the next H word. The program is run under both at
+/// once, and a move in work coordinates is read only while the two agree, so
+/// it goes to the same place on either control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LengthOffset {
+    kept: Offset,
+    cancelled: Offset,
+}
+
+impl LengthOffset {
+    fn both(offset: Offset) -> Self {
+        Self {
+            kept: offset,
+            cancelled: offset,
+        }
+    }
+
+    /// After a G53 move with no G49, or a tool change.
+    fn may_be_cancelled(self) -> Self {
+        Self {
+            kept: self.kept,
+            cancelled: Offset::Off,
+        }
+    }
+
+    /// The offset both kinds of control have in force.
+    fn agreed(self) -> Result<Offset, String> {
+        if self.kept == self.cancelled && self.kept != Offset::NotSaid {
+            return Ok(self.kept);
+        }
+        Err(format!(
+            "the tool length offset depends on the control here: one that keeps it through G53 \
+             and M06 has {}, one that cancels it has {}, so Z would stand at two heights. Cancel \
+             it with G49 on the G53 block, and turn it on with G43 H on the next block that moves \
+             Z",
+            self.kept, self.cancelled
+        ))
+    }
 }
 
 /// Where the program is in the approach a tool change needs before the new
@@ -190,7 +246,8 @@ enum Approach {
     AfterChange,
     /// At the safe machine Z, X and Y not known: only `G00 X Y`.
     AtSafeZ,
-    /// Over home at the safe machine Z: only `G00 Z`.
+    /// Over home at the safe machine Z: only `G00 Z`, with `G43 H` when the
+    /// dialect uses tool length compensation.
     OverHome { tip: Vec3, joints: JointPose },
 }
 
@@ -565,13 +622,13 @@ fn decode_iso_rs274(
     let mut motion_mode: Option<MotionMode> = None;
     let mut staged_tool: Option<u32> = None;
     let mut active_tool: Option<u32> = None;
-    let mut tool_length_comp = ToolLengthComp::Off;
+    let mut length_offset = LengthOffset::both(Offset::NotSaid);
     let mut staged_rpm: Option<f64> = None;
     let mut spindle = SpindleState::Stopped;
     let mut active_feed_mm_min: Option<f64> = None;
     let mut program_ended = false;
     // Whether the last motion was the retract to the safe machine Z, which
-    // a spindle stop, a tool length cancel, a tool change and the end need.
+    // a spindle stop, a tool change and the end need.
     let mut retracted = false;
     let safe_z = compiled.safe_retract_machine_z_mm();
     let safe_z_tol = 0.5 * 10_f64.powi(-i32::from(dialect.linear_decimals)) + 1e-9;
@@ -927,18 +984,14 @@ fn decode_iso_rs274(
             }
         }
 
-        // A spindle stop, a tool length cancel, a tool change and the program
-        // end each need the retract to the safe machine Z just before them.
+        // A spindle stop, a tool change and the program end each need the
+        // retract to the safe machine Z just before them.
         let needs_retract = if block_tool_change {
             Some("M06")
         } else if block_end_cmd {
             Some("the program end")
         } else if block_spindle_cmd == Some(false) {
             Some("M05")
-        } else if block_tlc_group == Some(false)
-            && matches!(tool_length_comp, ToolLengthComp::Active { .. })
-        {
-            Some("G49")
         } else {
             None
         };
@@ -1019,20 +1072,45 @@ fn decode_iso_rs274(
                 reason: "M06 without a staged T<n> tool number".into(),
             })?;
             active_tool = Some(next_tool);
-            tool_length_comp = ToolLengthComp::Off;
             current_tip_and_joints = None;
             approach = Approach::AfterChange;
+            // What a tool change macro leaves in force is not known, so the
+            // program must say all of it again before it moves the axes.
+            length_offset = length_offset.may_be_cancelled();
+            distance_mode = None;
+            metric_units = false;
+            xy_plane = false;
+            feed_per_minute = false;
+            cutter_comp_off = false;
+            canned_cycle_off = false;
+            work_coord = None;
+            motion_mode = None;
+            active_feed_mm_min = None;
         }
 
         if let Some(tlc_on) = block_tlc_group {
+            let refuse = |reason: &str| DecodeError::ModalState {
+                line: line_no,
+                reason: reason.to_owned(),
+            };
             if tlc_on {
-                let h_code = block_h_word.ok_or_else(|| DecodeError::ModalState {
-                    line: line_no,
-                    reason: "G43 requires an explicit H<n> offset number".into(),
-                })?;
-                tool_length_comp = ToolLengthComp::Active { h_code };
+                let h_code = block_h_word
+                    .ok_or_else(|| refuse("G43 requires an explicit H<n> offset number"))?;
+                if z_val.is_none() || distance_mode != Some(DistanceMode::Absolute) {
+                    return Err(refuse(
+                        "G43 is read only on a G90 block with a Z word: with none, some controls \
+                         move Z by the offset at once",
+                    ));
+                }
+                length_offset = LengthOffset::both(Offset::H(h_code));
             } else {
-                tool_length_comp = ToolLengthComp::Off;
+                if !block_machine_coords {
+                    return Err(refuse(
+                        "G49 is read only on a G53 G00 Z block: anywhere else some controls move \
+                         Z by the tool length at once",
+                    ));
+                }
+                length_offset = LengthOffset::both(Offset::Off);
             }
         } else if block_h_word.is_some() {
             return Err(DecodeError::ModalState {
@@ -1072,14 +1150,14 @@ fn decode_iso_rs274(
                 || block_tool_change
                 || block_end_cmd
                 || block_spindle_cmd.is_some()
-                || block_tlc_group.is_some()
+                || block_tlc_group == Some(true)
                 || block_t_word.is_some()
                 || block_s_word.is_some()
                 || block_f_word.is_some()
                 || block_sets_wcs
             {
                 return Err(refuse(
-                    "G53 G00 is read only as the retract, with a Z word and nothing else",
+                    "G53 G00 is read only as the retract, with a Z word and at most G49",
                 ));
             }
             let Some(z) = z_val else {
@@ -1150,6 +1228,9 @@ fn decode_iso_rs274(
             if approach == Approach::AfterChange {
                 approach = Approach::AtSafeZ;
             }
+            if block_tlc_group.is_none() {
+                length_offset = length_offset.may_be_cancelled();
+            }
             retracted = true;
         } else if has_coords {
             retracted = false;
@@ -1187,19 +1268,27 @@ fn decode_iso_rs274(
                 line: line_no,
                 reason: "tool must be loaded via T<n> M06 before motion".into(),
             })?;
-            if dialect.use_tool_length_comp {
-                match tool_length_comp {
-                    ToolLengthComp::Active { h_code } if h_code == tool_no => {}
-                    other => {
-                        return Err(DecodeError::ModalState {
-                            line: line_no,
-                            reason: format!(
-                                "tool T{tool_no} requires active G43 H{tool_no}, found {other:?}"
-                            ),
-                        });
-                    }
+            // The tool length offset must be the same on every control, and
+            // the tool's own on a block that moves Z.
+            let check_offset = || {
+                let refuse = |reason: String| DecodeError::ModalState {
+                    line: line_no,
+                    reason,
+                };
+                let offset = length_offset.agreed().map_err(refuse)?;
+                let wanted = if dialect.use_tool_length_comp {
+                    Offset::H(tool_no)
+                } else {
+                    Offset::Off
+                };
+                if z_val.is_some() && offset != wanted {
+                    return Err(refuse(format!(
+                        "a Z word for tool T{tool_no} needs tool length offset {wanted} (G43 H), \
+                         and the one in force is {offset}"
+                    )));
                 }
-            }
+                Ok(())
+            };
             let tool = compiled
                 .tool_by_number(tool_no)
                 .ok_or(DecodeError::UnknownTool {
@@ -1241,6 +1330,7 @@ fn decode_iso_rs274(
                                     "the approach over home must give every rotary axis".into(),
                                 ));
                             }
+                            check_offset()?;
                             rotaries_at_zero(line_no, &rot_vals)?;
                             let gauge = AxisModel::gauge(&tool.declaration);
                             let mut at_safe = JointPose {
@@ -1278,17 +1368,18 @@ fn decode_iso_rs274(
                             let (None, None, Some(z)) = (x_val, y_val, z_val) else {
                                 return Err(refuse(
                                     "over home the approach must go straight down with G00 Z \
-                                     alone"
+                                     and no other axis"
                                         .into(),
                                 ));
                             };
                             if rot_vals.iter().any(Option::is_some) {
                                 return Err(refuse(
                                     "over home the approach must go straight down with G00 Z \
-                                     alone"
+                                     and no other axis"
                                         .into(),
                                 ));
                             }
+                            check_offset()?;
                             let tip = Vec3(over_tip.0, over_tip.1, z);
                             let solved = axes
                                 .joints(tip, AxisModel::gauge(&tool.declaration))
@@ -1320,6 +1411,7 @@ fn decode_iso_rs274(
                     }
                 }
                 Some((prev_tip, prev_joints)) => {
+                    check_offset()?;
                     let next_tip = match dist {
                         DistanceMode::Absolute => Vec3(
                             x_val.unwrap_or(prev_tip.0),

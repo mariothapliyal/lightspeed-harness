@@ -1,5 +1,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod controller;
+
 use std::collections::BTreeMap;
 
 use harness_core::ids::{ActorId, Digest, TenantId};

@@ -74,6 +74,10 @@ fn require_rotaries_at_zero(
     Ok(())
 }
 
+/// Absolute, millimetres, XY plane, feed per minute, cutter compensation off,
+/// canned cycles off. Tool length compensation is not here: see the retract.
+const MODAL_BLOCK: &str = "G90 G21 G17 G94 G40 G80";
+
 /// Posted machine program bound to the exact manifest, plan and post version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostedProgram {
@@ -162,14 +166,21 @@ fn post_iso_rs274(
         sanitize_comment_token(&dialect.dialect_id),
         sanitize_comment_token(&dialect.post_version)
     );
-    let _ = writeln!(out, "G90 G21 G17 G94 G40 G49 G80");
-    let _ = writeln!(out, "{}", dialect.work_coordinate_code);
-    // The retract: G53 is one block only, so G90, the work coordinate and
-    // the tool length compensation in force are left as they are. It is
-    // written before the first tool change too, from wherever the spindle
-    // stands when the program starts.
+    // The modal state every block relies on. It is written again after each
+    // tool change: a tool change macro may leave any of it changed, and an
+    // operator may start the program again from a tool change.
+    let modal_lines = format!("{MODAL_BLOCK}\n{}", dialect.work_coordinate_code);
+    let _ = writeln!(out, "{modal_lines}");
+    // The retract, to a machine position. Controls differ on what a G53 move
+    // does to the tool length offset in force: some keep it, some cancel it
+    // until the next H word. So G49 cancels it on the same block, where the
+    // block's own target fixes where Z goes, and G43 H turns it on again on
+    // the first block that moves Z in work coordinates. Neither G43 nor G49
+    // is ever alone on a block: some controls then move Z by the offset at
+    // once. The retract is written before the first tool change too, from
+    // wherever the spindle stands when the program starts.
     let retract_line = format!(
-        "G53 G00 Z{}",
+        "G53 G49 G00 Z{}",
         format_fixed(
             compiled.safe_retract_machine_z_mm(),
             dialect.linear_decimals
@@ -253,14 +264,9 @@ fn post_iso_rs274(
         if active_tool != Some(op.tool_number) {
             if active_tool.is_some() {
                 let _ = writeln!(out, "M05");
-                if dialect.use_tool_length_comp {
-                    let _ = writeln!(out, "G49");
-                }
             }
             let _ = writeln!(out, "T{} M06", op.tool_number);
-            if dialect.use_tool_length_comp {
-                let _ = writeln!(out, "G43 H{}", op.tool_number);
-            }
+            let _ = writeln!(out, "{modal_lines}");
             let _ = writeln!(out, "S{rpm_str} M03");
             require_rotaries_at_zero(
                 &rotary_letters,
@@ -271,8 +277,9 @@ fn post_iso_rs274(
             )?;
             // The approach: from wherever the tool change left the spindle
             // to the safe machine Z, across to over home there, then straight
-            // down to home. Verification checks the first two over the whole
-            // travel at and above the safe machine Z.
+            // down to home, turning the tool length offset on in the block
+            // that goes down. Verification checks the first two over the
+            // whole travel at and above the safe machine Z.
             let _ = writeln!(out, "{retract_line}");
             format_words(
                 &mut coord_buf,
@@ -285,7 +292,11 @@ fn post_iso_rs274(
             coord_buf.clear();
             coord_buf.push('Z');
             write_fixed(&mut coord_buf, home.2, dialect.linear_decimals);
-            let _ = writeln!(out, "G00 {coord_buf}");
+            if dialect.use_tool_length_comp {
+                let _ = writeln!(out, "G43 H{} G00 {coord_buf}", op.tool_number);
+            } else {
+                let _ = writeln!(out, "G00 {coord_buf}");
+            }
             format_coords(
                 &mut coord_buf,
                 home.0,
@@ -353,9 +364,6 @@ fn post_iso_rs274(
     }
 
     let _ = writeln!(out, "M05");
-    if dialect.use_tool_length_comp {
-        let _ = writeln!(out, "G49");
-    }
     let _ = writeln!(out, "M30");
     let _ = writeln!(out, "%");
 

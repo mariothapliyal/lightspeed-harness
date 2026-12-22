@@ -133,6 +133,15 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         15,
         "6f55640f76f58843e7227cf49f1fcde5968c9c66c5ef279197adf4a3ae0542b6",
     ),
+    // The program is right whatever a control does with the tool length
+    // offset at a G53 move: G49 cancels it on that block, and G43 H turns it
+    // on again on the next block that moves Z in work coordinates. The modal
+    // state is written again after every tool change. The reader runs the
+    // offset both ways and refuses a program whose height depends on it.
+    (
+        16,
+        "8c5aeb176564c4477f728365bf2651327cc7987be244c312cb9a248bbd1288d3",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].
