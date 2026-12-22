@@ -92,21 +92,36 @@ impl Hub {
     /// Runs `attempt` until it is done, asking the person for a signature
     /// each time it says one is needed. The attempt holds no lock when it
     /// returns.
+    ///
+    /// An attempt with a signature works at the time the person signed at.
+    /// If it then does not write, others may have written something later
+    /// than that, so it is tried afresh, at the time it is now, before the
+    /// person is asked again or told that it is refused.
     pub(super) fn signing(
         &self,
         mut attempt: impl FnMut(Option<&Given>) -> Result<Try>,
     ) -> Result<ToolResult> {
-        let mut given = None;
-        for _ in 0..=ASKS {
-            match attempt(given.as_ref())? {
-                Try::Done(result) => return Ok(result),
-                Try::Ask(unsigned) => given = Some(self.ask(*unsigned)?),
+        let mut answer = attempt(None);
+        for _ in 0..ASKS {
+            let unsigned = match answer {
+                Ok(Try::Ask(unsigned)) => unsigned,
+                Ok(Try::Done(result)) => return Ok(result),
+                Err(error) => return Err(error),
+            };
+            let given = self.ask(*unsigned)?;
+            match attempt(Some(&given)) {
+                Ok(Try::Done(result)) if result.ok => return Ok(result),
+                _ => answer = attempt(None),
             }
         }
-        Ok(ToolResult::refusal(
-            "What you were signing kept changing while you signed, because others were writing in this tenant. Nothing was written.",
-            "Run it again. If agents are working on the same records, let them finish first.",
-        ))
+        match answer {
+            Ok(Try::Ask(_)) => Ok(ToolResult::refusal(
+                "What you were signing kept changing while you signed, because others were writing in this tenant. Nothing was written.",
+                "Run it again. If agents are working on the same records, let them finish first.",
+            )),
+            Ok(Try::Done(result)) => Ok(result),
+            Err(error) => Err(error),
+        }
     }
 
     /// `None` when `plan` may be written as it stands: its actor does not
@@ -147,6 +162,14 @@ impl Hub {
                 && keys.usable(&context.actor, &given.batch.after, &state.heads)
         }) {
             return Ok(None);
+        }
+        // Everything but the signature is checked before the person is asked:
+        // nobody signs what would then be refused.
+        let mut trial = state.clone();
+        for kind in &plan.kinds {
+            TenantState::check_limits(kind)?;
+            let seq = trial.seq + 1;
+            trial.apply_entry(kind, &context.actor, at_ms, context.run.as_ref(), seq)?;
         }
         let after = LogPoint {
             seq: state.seq,

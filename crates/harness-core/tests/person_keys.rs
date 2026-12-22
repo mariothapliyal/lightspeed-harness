@@ -410,21 +410,70 @@ fn a_person_is_asked_again_when_what_they_sign_changes() {
     verify(&root).unwrap();
 }
 
+/// An act that has to be planned again is planned at the time it is by
+/// then, not at the time the person first signed.
+#[test]
+fn an_act_planned_again_takes_the_time_it_is_then() {
+    let (dir, mario) = keyed();
+    let root = dir.path().to_owned();
+    let clock = Arc::new(AtomicU64::new(START));
+    let (later, other, too) = (Arc::clone(&clock), root.clone(), mario.clone());
+    let hand = Hand {
+        key: mario.clone(),
+        asked: Arc::default(),
+        seen: Arc::default(),
+        meanwhile: Box::new(move |time| {
+            if time == 0 {
+                later.fetch_add(9_000, Ordering::Relaxed);
+                ok(signs(&other, &too).execute(&actor("mario"), part("lid")));
+            }
+        }),
+    };
+    let hub = open(&root, &clock).with_person_signer(Box::new(hand));
+    ok(hub.execute(&actor("mario"), part("bracket")));
+    assert_eq!(log(&root).last().unwrap().body.at_ms, START + 9_000);
+    verify(&root).unwrap();
+}
+
+/// A signature that comes too late is not used: the person is asked again.
 #[test]
 fn a_signature_is_not_kept_for_later() {
     let (dir, mario) = keyed();
     let clock = Arc::new(AtomicU64::new(START));
     let later = Arc::clone(&clock);
+    let asked = Arc::new(AtomicUsize::new(0));
     let hand = Hand {
         key: mario,
-        asked: Arc::default(),
+        asked: Arc::clone(&asked),
         seen: Arc::default(),
-        meanwhile: Box::new(move |_| {
-            later.fetch_add(16 * 60 * 1000, Ordering::Relaxed);
+        meanwhile: Box::new(move |time| {
+            if time == 0 {
+                later.fetch_add(16 * 60 * 1000, Ordering::Relaxed);
+            }
         }),
     };
     let hub = open(dir.path(), &clock).with_person_signer(Box::new(hand));
-    refused(&hub.execute(&actor("mario"), part("plate")), "15 minutes");
+    ok(hub.execute(&actor("mario"), part("plate")));
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    let written = log(dir.path()).last().unwrap().body.at_ms;
+    assert_eq!(written, START + 16 * 60 * 1000);
+}
+
+/// Nobody is asked to sign what would be refused anyway.
+#[test]
+fn an_act_that_breaks_a_rule_is_refused_before_anyone_is_asked() {
+    let (dir, mario) = keyed();
+    ok(plain(dir.path()).execute(&actor("claude"), part("plate")));
+    let (hub, asked) = signs_after(dir.path(), &mario, |_| ());
+    refused(
+        &hub.execute(&actor("mario"), part("plate")),
+        "already exists",
+    );
+    refused(
+        &hub.execute(&actor("mario"), revoke("mario", &mario)),
+        "last one any approver has",
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
 }
 
 /// bob is an approver with no key. Nobody can act as him: not unsigned, not
