@@ -290,6 +290,8 @@ fn workspace_design_mcp_follows_open_revisions_without_restarting() {
     );
     let old = "a".repeat(64);
     let new = "b".repeat(64);
+    let implicit_context = || call("design.context", json!({"part": "plate"}));
+    let implicit_changes = || call("design.changes", json!({"after_seq": 0}));
     let context = |revision: &str| {
         call(
             "design.context",
@@ -307,6 +309,14 @@ fn workspace_design_mcp_follows_open_revisions_without_restarting() {
         let read = request("tools/call", context(revision));
         // The scope lets the call reach the hub; the empty workspace has no such part.
         assert_eq!(read["result"]["isError"], true, "{read}");
+        assert_eq!(request("tools/call", implicit_context()), read);
+        assert_eq!(
+            request("tools/call", implicit_changes()),
+            request(
+                "tools/call",
+                call("design.changes", json!({"part": "plate", "after_seq": 0}))
+            )
+        );
     }
     for restricted in [
         context(&old),
@@ -316,6 +326,40 @@ fn workspace_design_mcp_follows_open_revisions_without_restarting() {
     ] {
         assert_eq!(request("tools/call", restricted)["error"]["code"], -32602);
     }
+    std::fs::write(
+        &active,
+        json!([
+            {"part": "plate", "revision": new},
+            {"part": "other", "revision": old}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        request("tools/call", implicit_context()),
+        request("tools/call", context(&new))
+    );
+    assert_eq!(
+        request("tools/call", implicit_changes())["error"]["code"],
+        -32602
+    );
+    std::fs::write(
+        &active,
+        json!([
+            {"part": "plate", "revision": new},
+            {"part": "plate", "revision": old}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        request("tools/call", implicit_context())["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        request("tools/call", implicit_changes())["result"]["isError"],
+        false
+    );
     std::fs::write(&active, "not JSON").unwrap();
     assert_eq!(
         request("tools/call", context(&new))["error"]["code"],

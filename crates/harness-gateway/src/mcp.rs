@@ -65,6 +65,38 @@ impl Scope<'_> {
         }
         designs.iter().any(|design| design.permits(name, args))
     }
+
+    fn resolve_arguments(&self, designs: &[OpenDesign], name: &str, args: &Value) -> Option<Value> {
+        if !matches!(self, Self::Workspace(_)) {
+            return None;
+        }
+        let args = args.as_object()?;
+        let (key, value) = match name {
+            "design.context" if !args.contains_key("revision") => {
+                let part = args.get("part")?.as_str()?;
+                let mut revisions = designs
+                    .iter()
+                    .filter(|design| design.part.as_str() == part)
+                    .map(|design| design.revision.as_str());
+                let revision = revisions.next()?;
+                if !revisions.all(|other| other == revision) {
+                    return None;
+                }
+                ("revision", revision)
+            }
+            "design.changes" if !args.contains_key("part") => {
+                let part = designs.first()?.part.as_str();
+                if !designs.iter().all(|design| design.part.as_str() == part) {
+                    return None;
+                }
+                ("part", part)
+            }
+            _ => return None,
+        };
+        let mut resolved = args.clone();
+        resolved.insert(key.to_owned(), json!(value));
+        Some(Value::Object(resolved))
+    }
 }
 
 fn read_open_designs(path: &Path) -> Option<Vec<OpenDesign>> {
@@ -458,7 +490,8 @@ fn handle_scoped_request(
                 None | Some(Value::Null) => &empty,
                 Some(value) => value,
             };
-            if let Some(scope) = scope {
+            let resolved;
+            let arguments = if let Some(scope) = scope {
                 let designs = scope.open_designs();
                 if name == "design.active" && matches!(scope, Scope::Workspace(_)) {
                     if arguments.as_object().is_none_or(|args| !args.is_empty()) {
@@ -474,6 +507,8 @@ fn handle_scoped_request(
                         "structuredContent": structured
                     }})));
                 }
+                resolved = scope.resolve_arguments(&designs, name, arguments);
+                let arguments = resolved.as_ref().unwrap_or(arguments);
                 if !scope.permits(&designs, name, arguments) {
                     return Ok(Some(error(
                         id,
@@ -484,7 +519,10 @@ fn handle_scoped_request(
                         },
                     )));
                 }
-            }
+                arguments
+            } else {
+                arguments
+            };
             let tool_result = match call(hub, identity, name, arguments) {
                 Ok(result) => result,
                 Err(CallError::Internal(result)) => *result,
