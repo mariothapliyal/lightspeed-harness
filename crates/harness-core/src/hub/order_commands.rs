@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::ops::Bound;
 
@@ -30,7 +30,8 @@ type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 
 pub(super) struct ReconciledShopQueue {
     pub(super) state: TenantState,
-    complete: bool,
+    /// Customers whose log could not be read.
+    unread: BTreeSet<TenantId>,
     /// Customers with an open request or an order to confirm. All of them
     /// after a sweep, which a staff read of the shop makes.
     needs_person: Vec<TenantId>,
@@ -788,7 +789,7 @@ impl Hub {
         let result = {
             let mut cached = Self::lock(&customer_slot)?;
             let state = self.loaded(&mut cached, &context.tenant)?;
-            if !shop_snapshot.complete
+            if !shop_snapshot.unread.is_empty()
                 && matches!(&command, OrderCommand::Confirm { order }
                     if state.orders.orders.get(order).is_some_and(|record|
                         record.status == OrderStatus::IntentRecorded))
@@ -875,8 +876,14 @@ impl Hub {
         let mut requests = Vec::new();
         let mut orders = Vec::new();
         let mut stale = 0_u32;
+        let mut unread = swept.unread.clone();
         for customer in &swept.needs_person {
-            let state = self.state(customer)?;
+            // The sweep does not read a log whose newest entry is unchanged, so
+            // damage in one can show up only here. The others still wait.
+            let Ok(state) = self.state(customer) else {
+                unread.insert(customer.clone());
+                continue;
+            };
             for request in state.orders.handoffs.values() {
                 if request.resolved_by.is_none() {
                     requests.push((
@@ -935,11 +942,12 @@ impl Hub {
             requests.len(),
             orders.len()
         ));
-        if !swept.complete {
-            result.findings.push(
-                "At least one customer's log could not be read, so something may be missing here. Run lsh verify for each customer."
-                    .to_owned(),
-            );
+        if !unread.is_empty() {
+            let names: Vec<String> = unread.iter().map(TenantId::to_string).collect();
+            result.findings.push(format!(
+                "The log of {} could not be read, so what waits there is missing here. Run lsh verify in each tenant named.",
+                super::bounded_list(&names, ", ", "customer(s)")
+            ));
         }
         if stale > 0 {
             result.findings.push(format!(
@@ -971,7 +979,7 @@ impl Hub {
         publish: Option<(&TenantLock, u64, QueueCamImport)>,
     ) -> Result<ReconciledShopQueue> {
         let mut state = self.state(shop)?;
-        let mut complete = true;
+        let mut unread = BTreeSet::new();
         let mut plan = Plan::new(ToolResult::success(""));
         let actor = ActorId::parse("shop-queue-reconciler")?;
         let mut kept = ShopQueueCache::load(self.log.root(), shop);
@@ -1046,7 +1054,7 @@ impl Hub {
                         })
                     );
                     kept.could_not_read(tenant);
-                    complete = false;
+                    unread.insert(tenant.clone());
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -1189,7 +1197,7 @@ impl Hub {
             kept.store(self.log.root(), shop);
             return Ok(ReconciledShopQueue {
                 state,
-                complete,
+                unread,
                 needs_person,
             });
         }
@@ -1202,7 +1210,7 @@ impl Hub {
             kept.store(self.log.root(), shop);
             return Ok(ReconciledShopQueue {
                 state,
-                complete,
+                unread,
                 needs_person,
             });
         };
@@ -1229,7 +1237,7 @@ impl Hub {
         kept.store(self.log.root(), shop);
         Ok(ReconciledShopQueue {
             state,
-            complete,
+            unread,
             needs_person,
         })
     }

@@ -1721,6 +1721,37 @@ fn the_shops_inbox_shows_what_waits_for_a_person_across_customers() {
     }
 }
 
+/// One customer's log is damaged after the shop has read it. The inbox names
+/// that customer, and still shows what waits from everyone else.
+#[test]
+fn one_damaged_log_does_not_hide_the_rest_of_the_inbox() {
+    let shop = Shop::new();
+    let inbox = || Command::Order(OrderCommand::ShopInbox);
+    for tenant in ["acme", "beta"] {
+        ok(shop.agent(tenant, ask_for_a_person()));
+    }
+    let seen = ok(shop.staff("shop", inbox()));
+    assert_eq!(seen.metadata["requests"].as_array().unwrap().len(), 2);
+    let log = shop.dir.path().join("acme/events.jsonl");
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes[40] ^= 1;
+    std::fs::write(&log, bytes).unwrap();
+    // As the next lsh run, which holds nothing in memory.
+    let next = Hub::with_clock(
+        shop.dir.path(),
+        Box::new(FixedClock(Arc::clone(&shop.clock))),
+    )
+    .with_shop(TenantId::parse("shop").unwrap());
+    let seen = ok(next.execute(&staff("shop"), inbox()));
+    let requests = seen.metadata["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1, "{seen:#?}");
+    assert_eq!(requests[0]["customer"], "beta");
+    assert!(
+        seen.findings[0].starts_with("The log of acme could not be read"),
+        "{seen:#?}"
+    );
+}
+
 /// The mill with these tools, as diameter and reach.
 fn mill_with(tools: &[(f64, f64)]) -> MachineProfile {
     MachineProfile {
