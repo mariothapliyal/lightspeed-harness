@@ -441,6 +441,8 @@ struct PolicyForm: View {
     @State private var days: String
     @State private var gst: String
     @State private var approvers: String
+    /// The policy as it was when the form opened, not as it is when the view is drawn again.
+    @State private var started: JSON?
     @State private var sending = false
 
     /// Starts from the declared `policy` when changing it; empty when declaring the first one.
@@ -448,6 +450,7 @@ struct PolicyForm: View {
         self.cancel = cancel
         self.declared = declared
         self.showsRefusal = showsRefusal
+        _started = State(initialValue: policy)
         _days = State(initialValue: policy?["offer_validity_days"]?.int.map(String.init) ?? "")
         _gst = State(initialValue: policy?["gst_basis_points"]?.int.map { Format.percentText(basisPoints: $0) } ?? "")
         _approvers = State(initialValue: (policy?["approvers"]?.strings ?? []).joined(separator: ", "))
@@ -506,7 +509,8 @@ struct PolicyForm: View {
         Task {
             sending = true
             failure = nil
-            let done = await store.declareSourcingPolicy(validityDays: validity, gstBasisPoints: gstPoints, approvers: people)
+            let done = await store.declareSourcingPolicy(validityDays: validity, gstBasisPoints: gstPoints, approvers: people,
+                                                         startedFrom: started)
             sending = false
             if done { declared() } else { failure = store.failureBanner }
         }

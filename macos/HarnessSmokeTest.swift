@@ -1539,6 +1539,27 @@ struct HarnessSmokeTest {
         _ = try shop.declareMachineProfile(profileFile)
         let sawMachine = settles { store.profiles.map(\.name) == ["example-mill"] }
         precondition(sawMachine, "What somebody else declares in the shop must show while the app stays in front")
+
+        // A revision left open while somebody else declares the machine again does not undo theirs.
+        var mine = ProfileDraft(profile: profile, digest: store.shopState.machineProfiles[profile.name])
+        mine.z = "160"
+        guard let revised = mine.profile else { preconditionFailure("The revised machine is complete: \(mine.problems)") }
+        let basis = mine.basedOn
+        var taller = profile
+        taller.travel_mm = [300, 200, 120]
+        try JSONEncoder().encode(taller).write(to: profileFile)
+        _ = try shop.declareMachineProfile(profileFile)
+        let theirs = WorkspaceState(json: try shop.state()).machineProfiles[profile.name]
+        let stale = finishes { await store.declare(profile: revised, basedOn: basis) }
+        precondition(stale == false && store.failureBanner?.title == "Machine example-mill was declared again while this form was open.",
+                     "A declaration that began from an older one is not sent: \(store.failureBanner?.title ?? "no refusal")")
+        let again = finishes { await store.declare(profile: revised, basedOn: nil) }
+        precondition(again == false && store.failureBanner?.title == "Machine example-mill is already declared.",
+                     "A new machine does not silently replace one of the same name")
+        let kept = WorkspaceState(json: try shop.state()).machineProfiles[profile.name]
+        precondition(basis != nil && kept == theirs && kept != basis, "The shop still holds what the other person declared")
+        let current = finishes { await store.declare(profile: revised, basedOn: theirs) }
+        precondition(current == true && store.profiles.map(\.travel_mm) == [[300, 200, 160]], "Started from what is declared now, it is recorded")
         print("The store shows what others write to the workspace and the shop.")
     }
 

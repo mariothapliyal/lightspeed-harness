@@ -150,13 +150,16 @@ extension WorkspaceStore {
 
     // MARK: Sourcing
 
-    func declareSourcingPolicy(validityDays: Int, gstBasisPoints: Int, approvers: [String]) async -> Bool {
+    /// `started` is the policy the form began from, nil for a first one: nothing is sent when another is now declared.
+    func declareSourcingPolicy(validityDays: Int, gstBasisPoints: Int, approvers: [String], startedFrom started: JSON?) async -> Bool {
         let policy = SourcingPolicyForm.json(
-            keeping: state.products.policy, validityDays: validityDays, gstBasisPoints: gstBasisPoints, approvers: approvers
+            keeping: started, validityDays: validityDays, gstBasisPoints: gstBasisPoints, approvers: approvers
         )
         guard let file = writeDeclaration(policy, name: "sourcing-policy") else { return false }
         let done: Reply? = await perform("sourcing", "Declaring the sourcing policy…", success: "Declared the sourcing policy") { client in
-            try client.declareSourcingPolicy(file)
+            let now = WorkspaceState(json: try client.state()).products.policy
+            try DeclarationBasis.check("The sourcing policy", started: started, now: now)
+            return try client.declareSourcingPolicy(file)
         }
         try? FileManager.default.removeItem(at: file)
         return done != nil

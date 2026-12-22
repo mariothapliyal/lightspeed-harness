@@ -1102,22 +1102,27 @@ final class WorkspaceStore: ObservableObject {
 
     // MARK: Shop
 
-    /// True once the shop has recorded the machine.
-    func declare(profile: MachineProfile) async -> Bool {
+    /// True once the shop has recorded the machine. `basedOn` is the digest of the declaration the form
+    /// began from, nil for a new machine: nothing is sent when the shop now holds another.
+    func declare(profile: MachineProfile, basedOn: String?) async -> Bool {
         guard let shopClient, let file = writeDeclaration(profile, name: "machine-profile") else { return false }
         defer { try? FileManager.default.removeItem(at: file) }
         return await perform("shop", "Declaring \(profile.name)…", success: "Declared machine profile \(profile.name)",
-                             as: shopClient) { client in
-            try client.declareMachineProfile(file)
+                             as: shopClient) { client -> Reply in
+            let now = WorkspaceState(json: try client.state()).machineProfiles[profile.name]
+            try DeclarationBasis.check("Machine \(profile.name)", started: basedOn, now: now)
+            return try client.declareMachineProfile(file)
         } != nil
     }
 
-    /// True once the shop has recorded the price book.
-    func declare(priceBook: PriceBook) async -> Bool {
+    /// True once the shop has recorded the price book. `basedOn` as for a machine.
+    func declare(priceBook: PriceBook, basedOn: String?) async -> Bool {
         guard let shopClient, let file = writeDeclaration(priceBook, name: "price-book") else { return false }
         defer { try? FileManager.default.removeItem(at: file) }
-        return await perform("shop", "Declaring the price book…", success: "Declared the price book", as: shopClient) { client in
-            try client.declarePriceBook(file)
+        return await perform("shop", "Declaring the price book…", success: "Declared the price book", as: shopClient) { client -> Reply in
+            let now = WorkspaceState(json: try client.state()).priceBook
+            try DeclarationBasis.check("The price book", started: basedOn, now: now)
+            return try client.declarePriceBook(file)
         } != nil
     }
 

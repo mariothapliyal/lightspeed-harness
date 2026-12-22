@@ -1890,6 +1890,21 @@ extension PriceBook.Material: Codable {
 
 // MARK: - Shop declaration drafts
 
+/// What a declaration may replace. It replaces the whole record, so one that began from an older
+/// record would undo what somebody else declared since, and say nothing. The app asks what is declared
+/// now before it sends one. The hub is not told which record the form began from, so another writer can
+/// still land between that question and the declaration.
+enum DeclarationBasis {
+    /// Refuses a declaration that began from `started` when `now` is what is declared. Nil is no record.
+    static func check<Record: Equatable>(_ record: String, started: Record?, now: Record?) throws {
+        guard started != now else { return }
+        throw HarnessError.refused(
+            summary: started == nil ? "\(record) is already declared." : "\(record) was declared again while this form was open.",
+            hint: "Nothing was sent. Keep a note of what you typed, close this form, and start again from what is declared now.",
+            findings: [])
+    }
+}
+
 /// What a person types to declare or revise a machine. Fields are written in full in
 /// POSIX form, and everything the hub would refuse is refused here, with a reason.
 struct ProfileDraft: Identifiable, Sendable {
@@ -1907,6 +1922,8 @@ struct ProfileDraft: Identifiable, Sendable {
     var tools: [ToolRow] = [ToolRow()]
     /// The declared name a revision keeps, exactly as the hub holds it.
     private(set) var originalName: String?
+    /// The digest of the declaration a revision began from.
+    private(set) var basedOn: String?
     /// The declared fields a revision keeps because the form does not show them.
     private(set) var kept: [String: JSON] = [:]
 
@@ -1914,8 +1931,9 @@ struct ProfileDraft: Identifiable, Sendable {
 
     init() {}
 
-    init(profile: MachineProfile) {
+    init(profile: MachineProfile, digest: String? = nil) {
         name = profile.name
+        basedOn = digest
         originalName = profile.name
         kept = profile.kept
         if profile.travel_mm.count == 3 {
@@ -1999,11 +2017,14 @@ struct BookDraft: Identifiable, Sendable {
     var validity = "14"
     /// True when it starts from a declared price book; the example numbers are only for a first one.
     private(set) var isRevision = false
+    /// The digest of the price book it began from.
+    private(set) var basedOn: String?
     /// The declared fields a revision keeps because the form does not show them.
     private(set) var kept: [String: JSON] = [:]
 
-    init(book: PriceBook?, profiles: [String]) {
+    init(book: PriceBook?, digest: String? = nil, profiles: [String]) {
         isRevision = book != nil
+        if isRevision { basedOn = digest }
         if let book {
             kept = book.kept
             materials = book.materials.keys.sorted().compactMap { name in
