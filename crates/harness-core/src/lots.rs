@@ -59,6 +59,9 @@ pub struct Delivery {
     pub signed: Signed,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corrected: Option<Correction>,
+    /// What it was, once the line uses another item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Item>,
 }
 
 /// Some of a lot put into one unit.
@@ -70,6 +73,9 @@ pub struct Install {
     pub signed: Signed,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corrected: Option<Correction>,
+    /// What it was, once the line uses another item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Item>,
 }
 
 /// What a corrected delivery should have said.
@@ -261,22 +267,51 @@ impl BuildLine {
         total(self.standing_deliveries().map(|delivery| delivery.quantity))
     }
 
-    fn delivered_from(&self, lot: &LotId) -> u128 {
+    /// The item a delivery or an install was of, given what it names.
+    fn item_of<'a>(&'a self, named: &'a Option<Item>) -> &'a Item {
+        named.as_ref().unwrap_or_else(|| self.used())
+    }
+
+    /// Keeps, with each delivery and install so far, the item it was of:
+    /// the line is about to use another.
+    pub(crate) fn keep_items(&mut self) {
+        let used = self.used().clone();
+        let deliveries = self.deliveries.iter_mut().map(|entry| &mut entry.item);
+        let installs = self.installed.iter_mut().map(|entry| &mut entry.item);
+        for item in deliveries.chain(installs) {
+            item.get_or_insert_with(|| used.clone());
+        }
+    }
+
+    /// The items a lot was delivered as on this line, each once.
+    fn items_of_lot(&self, lot: &LotId) -> Vec<&Item> {
+        let mut items = Vec::new();
+        for delivery in self.deliveries.iter().filter(|entry| &entry.lot == lot) {
+            let item = self.item_of(&delivery.item);
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        items
+    }
+
+    fn delivered_from(&self, lot: &LotId, item: &Item) -> u128 {
         total(
             self.standing_deliveries()
-                .filter(|delivery| &delivery.lot == lot)
+                .filter(|delivery| &delivery.lot == lot && self.item_of(&delivery.item) == item)
                 .map(|delivery| delivery.quantity),
         )
     }
 
     /// How much of a lot has gone into units, with what was taken out again:
     /// that is not left to install.
-    fn installed_from(&self, lot: &LotId) -> u128 {
+    fn installed_from(&self, lot: &LotId, item: &Item) -> u128 {
         total(
             self.installed
                 .iter()
                 .filter(|install| {
                     &install.lot == lot
+                        && self.item_of(&install.item) == item
                         && install
                             .corrected
                             .as_ref()
@@ -329,6 +364,7 @@ impl BuildLine {
                 reason: Some(reason.to_owned()),
                 signed: by.clone(),
                 corrected: None,
+                item: None,
             });
         }
     }
@@ -359,6 +395,7 @@ impl BuildLine {
                 quantity: with.quantity,
                 signed: by.clone(),
                 corrected: None,
+                item: None,
             });
         }
     }
@@ -428,14 +465,14 @@ fn check_fits(
     }
     check_amount("installed quantity", quantity, line.planned.unit)?;
     let amount = u128::from(quantity.micro());
-    let delivered = line.delivered_from(lot);
+    let delivered = line.delivered_from(lot, line.used());
     if delivered == 0 {
         return Err(Error::invalid(
             "lot",
             format!("no delivery of lot {lot} is recorded on this line"),
         ));
     }
-    let left = delivered.saturating_sub(line.installed_from(lot));
+    let left = delivered.saturating_sub(line.installed_from(lot, line.used()));
     if amount > left {
         return Err(Error::invalid(
             "installed quantity",
@@ -546,7 +583,7 @@ impl BuildState {
                     let lot = &install.lot;
                     let holding = || after.standing_installs().filter(|held| &held.lot == lot);
                     let used = total(holding().map(|held| held.quantity));
-                    let left = after.delivered_from(lot);
+                    let left = after.delivered_from(lot, after.used());
                     if used > left {
                         let units: BTreeSet<&str> =
                             holding().map(|held| held.unit.as_str()).collect();
@@ -762,6 +799,7 @@ impl BuildState {
                     reason: reason.clone(),
                     signed: signed(),
                     corrected: None,
+                    item: None,
                 });
                 // The line is in hand only once what has arrived reaches what it needs.
                 found.settle(false, &signed());
@@ -818,6 +856,7 @@ impl BuildState {
                         quantity: *quantity,
                         signed: signed(),
                         corrected: None,
+                        item: None,
                     });
                 }
             }
@@ -1110,16 +1149,18 @@ impl ProductState {
         let mut builds = BTreeSet::new();
         let mut before = Vec::new();
         for (build, record) in &self.builds.builds {
-            for (index, line) in record.lines.iter().enumerate() {
-                let delivered = line.delivered_from(lot);
-                if !line.deliveries.iter().any(|delivery| &delivery.lot == lot) {
-                    continue;
-                }
+            let uses = record.lines.iter().enumerate().flat_map(|(index, line)| {
+                let items = line.items_of_lot(lot).into_iter();
+                items.map(move |item| (index, line, item))
+            });
+            for (index, line, item) in uses {
+                let delivered = line.delivered_from(lot, item);
                 if delivered > 0 {
                     builds.insert(build.clone());
                 }
+                let of_it = |held: &&Install| &held.lot == lot && line.item_of(&held.item) == item;
                 let mut corrected = Vec::new();
-                for install in line.installed.iter().filter(|held| &held.lot == lot) {
+                for install in line.installed.iter().filter(of_it) {
                     let Some(correction) = &install.corrected else {
                         continue;
                     };
@@ -1143,24 +1184,24 @@ impl ProductState {
                 }
                 let held: Vec<Value> = line
                     .standing_installs()
-                    .filter(|install| &install.lot == lot)
+                    .filter(of_it)
                     .map(|install| {
                         units.insert(install.unit.clone());
                         json!({ "serial": install.unit, "quantity": install.quantity })
                     })
                     .collect();
-                let mut entry = self.describe(line.used(), tenant);
+                let mut entry = self.describe(item, tenant);
                 entry["build"] = json!(build);
                 entry["product_revision"] = json!(record.product_revision);
                 entry["line"] = json!(index);
                 entry["delivered"] = json!(micro_text(delivered));
                 entry["not_installed"] = json!(micro_text(
-                    delivered.saturating_sub(line.installed_from(lot))
+                    delivered.saturating_sub(line.installed_from(lot, item))
                 ));
                 entry["deliveries"] = json!(line
                     .deliveries
                     .iter()
-                    .filter(|delivery| &delivery.lot == lot)
+                    .filter(|entry| &entry.lot == lot && line.item_of(&entry.item) == item)
                     .collect::<Vec<_>>());
                 entry["units"] = json!(held);
                 entry["no_longer_in"] = json!(corrected);

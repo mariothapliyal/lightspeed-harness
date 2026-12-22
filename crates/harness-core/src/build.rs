@@ -605,6 +605,7 @@ impl BuildState {
                 reason,
             } => {
                 if let Some(found) = self.line_mut(build, *line) {
+                    found.keep_items();
                     found.substitution = (item != &found.planned.item).then(|| Substitution {
                         item: item.clone(),
                         reason: reason.clone(),

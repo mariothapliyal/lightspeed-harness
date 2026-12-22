@@ -85,7 +85,7 @@ fn correction() -> Value {
 fn deliveries() -> Value {
     rows(
         json!({"quantity": decimal(), "lot": name(), "source": build_source(), "reason": text(),
-        "signed": signed(), "corrected": correction()}),
+        "signed": signed(), "corrected": correction(), "item": item()}),
     )
 }
 
@@ -97,7 +97,7 @@ fn build_view() -> Value {
             "history": rows(json!({"status": build_status(), "by": name(), "at_ms": unsigned()})),
             "deliveries": deliveries(), "as_designed": flag(), "used": described(json!({})),
             "installed": rows(json!({"unit": name(), "lot": name(), "quantity": decimal(), "signed": signed(),
-                "corrected": correction()}))}))),
+                "corrected": correction(), "item": item()}))}))),
         "serials": array(name()), "units": rows(json!({"serial": name(),
             "lines": rows(json!({"line": unsigned(), "item": item(),
                 "lots": rows(json!({"lot": name(), "quantity": decimal()}))}))})),

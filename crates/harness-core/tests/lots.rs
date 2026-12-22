@@ -1118,6 +1118,80 @@ fn a_delivery_recorded_wrong_is_corrected_and_the_line_waits_for_the_rest() {
 }
 
 #[test]
+fn a_lot_is_named_by_the_item_it_was_after_the_line_uses_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = two_stands(&hub);
+    catalogue(
+        &hub,
+        "m5x20",
+        json!({ "name": "M5 x 20 screw", "class": "screw", "attributes": {} }),
+    );
+    ok(install(&hub, &f.screw, "s1", "lot-a", "4"));
+    ok(correct_install(&hub, "mario", &f, 0, true, None));
+    for delivery in [0, 1] {
+        ok(units(
+            &hub,
+            "mario",
+            UnitCommand::CorrectDelivery {
+                build: id("b1"),
+                line: on(&f.screw),
+                delivery,
+                reason: "Too short, sent back.".into(),
+                quantity: None,
+                lot: None,
+                source: None,
+            },
+        ));
+    }
+    let longer = Item::Catalogue(CatalogueId::parse("m5x20").unwrap());
+    ok(build(
+        &hub,
+        "mario",
+        BuildCommand::Substitute {
+            build: id("b1"),
+            line: on(&f.screw),
+            with: longer.clone(),
+            reason: "The stack is thicker.".into(),
+        },
+    ));
+    // The other screws come under the same lot number.
+    ok(receive(
+        &hub,
+        "mario",
+        &f.screw,
+        "8",
+        "lot-a",
+        stock("Shelf"),
+    ));
+    let found = ok(units(
+        &hub,
+        "mario",
+        UnitCommand::WhereLot { lot: lot("lot-a") },
+    ))
+    .metadata;
+    let names: Vec<&Value> = found["uses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["name"])
+        .collect();
+    assert_eq!(names, ["M5 x 16 screw", "M5 x 20 screw"], "{found:#?}");
+    let (old, new) = (&found["uses"][0], &found["uses"][1]);
+    assert_eq!(old["no_longer_in"][0]["serial"], "s1");
+    assert_eq!(
+        (&old["delivered"], &new["delivered"]),
+        (&json!("0"), &json!("8"))
+    );
+    assert_eq!(new["no_longer_in"], json!([]));
+    // None of the new lot was used up by what was taken out of the old.
+    assert_eq!(new["not_installed"], "8");
+    ok(install(&hub, &f.screw, "s1", "lot-a", "4"));
+    ok(install(&hub, &f.screw, "s2", "lot-a", "4"));
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
 fn a_finished_build_whose_deliveries_were_withdrawn_says_that_it_is_short() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
