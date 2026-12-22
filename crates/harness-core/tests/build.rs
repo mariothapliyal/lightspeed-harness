@@ -7,10 +7,10 @@
 
 use std::collections::BTreeMap;
 
-use harness_core::build::{BuildCommand, Source, Status};
+use harness_core::build::{BuildCommand, BuildEvent, PlannedLine, Source, Status};
 use harness_core::ledger::{ProcedureContent, RunEnvironmentInput};
-use harness_core::product::{Item, ProductCommand};
-use harness_core::sourcing::SourcingCommand;
+use harness_core::product::{Decimal, Item, ProductCommand, ProductEvent};
+use harness_core::sourcing::{CatalogueItem, SourcingCommand, SourcingEvent};
 use harness_core::{
     ActorId, CatalogueId, Command, Context, Digest, Hub, LedgerCommand, PartId, ProductId, RunId,
     RunLink, StepId, TenantId, ToolResult,
@@ -643,4 +643,148 @@ fn a_bad_build_command_is_refused_and_writes_nothing() {
         &build(&hub, &other, BuildCommand::AsBuilt { build: id("b1") }),
         "not found",
     );
+}
+
+#[test]
+fn a_forged_build_start_whose_lines_are_not_the_products_fails_replay() {
+    // One screw fewer, a line left out, no lines, and a digest of others.
+    let cases: [fn(&mut Vec<PlannedLine>) -> Option<Digest>; 4] = [
+        |lines| {
+            lines[1].need = Decimal::parse("1").unwrap();
+            None
+        },
+        |lines| {
+            lines.remove(0);
+            None
+        },
+        |lines| {
+            lines.clear();
+            None
+        },
+        |lines| {
+            lines.clear();
+            Some(Digest::of(b"other lines"))
+        },
+    ];
+    for change in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let f = fixture(&hub);
+        ok(build(
+            &hub,
+            &actor("mario"),
+            BuildCommand::Start {
+                build: id("honest"),
+                revision: f.pair.clone(),
+                quantity: 2,
+            },
+        ));
+        let state = hub.state(&actor("mario").tenant).unwrap();
+        let mut lines: Vec<PlannedLine> = state.products.builds.builds[&id("honest")]
+            .lines
+            .iter()
+            .map(|line| line.planned.clone())
+            .collect();
+        let lines_digest = change(&mut lines);
+        let error = forge(
+            dir.path(),
+            "mario",
+            ProductEvent::Build {
+                record: BuildEvent::Started {
+                    build: id("forged"),
+                    product_revision: f.pair,
+                    quantity: 2,
+                    run: None,
+                    lines,
+                    lines_digest,
+                },
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("are not the product revision's flattened lines"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_build_of_more_lines_than_one_entry_lists_is_started_and_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let mario = actor("mario");
+    ok(declare_policy(&hub, "mario", &["mario"]));
+    // Two sub-assemblies of 900 different screws: more than one entry holds.
+    let name = |sub: usize, at: usize| {
+        CatalogueId::parse(&format!("iso4762-m5x16-a2-70-{sub}-{at:03}")).unwrap()
+    };
+    let items = (0..2)
+        .flat_map(|sub| (0..900).map(move |at| (sub, at)))
+        .map(|(sub, at)| ProductEvent::Sourcing {
+            record: SourcingEvent::CatalogueItemAdded {
+                item: name(sub, at),
+                content: serde_json::from_value::<CatalogueItem>(
+                    json!({ "name": "Screw", "class": "screw", "attributes": {} }),
+                )
+                .unwrap(),
+            },
+        })
+        .collect();
+    append_forged(dir.path(), "mario", START, items);
+    let hub = common::hub(dir.path());
+    let make = |product_id: &str, lines: Value| {
+        let product_id = ProductId::parse(product_id).unwrap();
+        ok(product(
+            &hub,
+            &mario,
+            ProductCommand::Create {
+                product: product_id.clone(),
+                name: "Large".into(),
+            },
+        ));
+        common::digest(
+            &ok(product(
+                &hub,
+                &mario,
+                ProductCommand::Revise {
+                    change: None,
+                    product: product_id,
+                    parent: None,
+                    lines: serde_json::from_value(lines).unwrap(),
+                },
+            )),
+            "product_revision",
+        )
+    };
+    let subs: Vec<Value> = (0..2)
+        .map(|sub| {
+            let lines: Vec<Value> = (0..900)
+                .map(|at| json!({ "designator": format!("F{at:03}"), "item": { "catalogue": name(sub, at) }, "quantity": { "value": 2, "unit": "each" }, "route": "buy" }))
+                .collect();
+            let made = make(&format!("sub-{sub}"), json!(lines));
+            json!({ "designator": format!("S{sub}"), "item": { "product_revision": made }, "quantity": { "value": 1, "unit": "each" }, "route": "make" })
+        })
+        .collect();
+    let machine = make("machine", json!(subs));
+    ok(build(
+        &hub,
+        &mario,
+        BuildCommand::Start {
+            build: id("b1"),
+            revision: machine,
+            quantity: 3,
+        },
+    ));
+    // Read back from the log alone.
+    let reopened = common::hub(dir.path());
+    let built = ok(build(
+        &reopened,
+        &mario,
+        BuildCommand::AsBuilt { build: id("b1") },
+    ));
+    let lines = built.metadata["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1_800);
+    assert_eq!(lines[0]["need"]["value"], "6");
+    hub.verify(&mario.tenant).unwrap();
 }

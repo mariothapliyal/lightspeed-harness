@@ -29,6 +29,10 @@ use crate::verification::{VerificationCommand, VerificationEvent, VerificationSt
 /// Maximum number of lines in one product revision.
 pub const MAX_LINES: usize = 1024;
 
+/// The most bytes one product revision's contents may take in the log. An
+/// entry holds 256 KiB, with who wrote it, when, and the signature.
+const MAX_REVISION_BYTES: usize = 252 * 1024;
+
 const MICRO: u64 = 1_000_000;
 
 /// A non-negative decimal with at most six decimal places, held exactly.
@@ -643,6 +647,31 @@ impl ProductState {
                         format!("has more than {MAX_LINES} lines; split it into sub-assemblies"),
                     ));
                 }
+                let bytes = canonical::to_bytes(content)?.len();
+                if bytes > MAX_REVISION_BYTES {
+                    let mut sizes = Vec::new();
+                    for line in &content.lines {
+                        sizes.push((canonical::to_bytes(line)?.len(), line));
+                    }
+                    let largest = sizes.into_iter().max_by_key(|(size, _)| *size);
+                    let largest = largest.map_or_else(String::new, |(size, line)| {
+                        format!(
+                            "; the largest, {}, takes {} KB with {} placed copies",
+                            line.designator,
+                            size.div_ceil(1000),
+                            line.placements.len()
+                        )
+                    });
+                    return Err(Error::invalid(
+                        "product revision",
+                        format!(
+                            "its {} line(s) and their placements take {} KB of the {} KB one revision holds{largest}. Split it into sub-assemblies, each a product with a line here",
+                            content.lines.len(),
+                            bytes.div_ceil(1000),
+                            MAX_REVISION_BYTES / 1000
+                        ),
+                    ));
+                }
                 content
                     .lines
                     .iter()
@@ -885,7 +914,10 @@ impl ProductState {
     pub fn apply(&mut self, record: &ProductEvent, actor: &ActorId, at_ms: u64) {
         match record {
             ProductEvent::Sourcing { record } => self.sourcing.apply(record, actor, at_ms),
-            ProductEvent::Build { record } => self.builds.apply(record, actor, at_ms),
+            ProductEvent::Build { record } => {
+                let record = crate::build::with_lines(self, record);
+                self.builds.apply(&record, actor, at_ms);
+            }
             ProductEvent::Verification { record } => {
                 self.verification.apply(record, actor, at_ms);
                 self.note_answer(record);

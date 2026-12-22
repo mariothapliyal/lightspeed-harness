@@ -7,11 +7,13 @@
 //! differences from the design are computed, never typed in. See
 //! `docs/19-product-development.md`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::SerialId;
 use crate::ids::{ActorId, BuildId, Digest, ProcedureId, ProductId, RunId, StepId};
@@ -174,6 +176,11 @@ pub enum BuildEvent {
         quantity: u32,
         run: Option<RunId>,
         lines: Vec<PlannedLine>,
+        /// The digest of the lines, which are then left empty here, when
+        /// they are too many for one entry. The product revision gives them
+        /// again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines_digest: Option<Digest>,
     },
     StatusSet {
         build: BuildId,
@@ -370,6 +377,7 @@ impl BuildState {
                 quantity,
                 run,
                 lines,
+                lines_digest,
             } => {
                 if self.builds.contains_key(build) {
                     return Err(Error::invalid(
@@ -382,7 +390,12 @@ impl BuildState {
                         return Err(Error::not_found("run", run));
                     }
                 }
-                if &planned_lines(products, product_revision, *quantity)? != lines {
+                let planned = planned_lines(products, product_revision, *quantity)?;
+                let same = match lines_digest {
+                    None => lines == &planned,
+                    Some(digest) => lines.is_empty() && digest == &canonical::digest(&planned)?,
+                };
+                if !same {
                     return Err(Error::invalid(
                         "build",
                         "its lines are not the product revision's flattened lines at this quantity",
@@ -509,6 +522,7 @@ impl BuildState {
                 quantity,
                 run,
                 lines,
+                ..
             } => {
                 self.builds.insert(
                     build.clone(),
@@ -667,6 +681,35 @@ pub(crate) fn build_procedure(
     })
 }
 
+/// The most lines the entry that starts a build lists, well inside the size
+/// of a log entry. A longer list is named by its digest.
+const MAX_LISTED_LINES: usize = 1_000;
+
+/// `record` with its lines, where its entry names them only by digest.
+pub(crate) fn with_lines<'a>(
+    products: &ProductState,
+    record: &'a BuildEvent,
+) -> Cow<'a, BuildEvent> {
+    let BuildEvent::Started {
+        product_revision,
+        quantity,
+        lines_digest: Some(_),
+        ..
+    } = record
+    else {
+        return Cow::Borrowed(record);
+    };
+    let mut full = record.clone();
+    // The check before this read the same lines, so they are there.
+    if let (BuildEvent::Started { lines, .. }, Ok(planned)) = (
+        &mut full,
+        planned_lines(products, product_revision, *quantity),
+    ) {
+        *lines = planned;
+    }
+    Cow::Owned(full)
+}
+
 /// The flattened lines of a product revision, with each amount for `quantity` units.
 fn planned_lines(
     products: &ProductState,
@@ -720,6 +763,11 @@ impl ProductState {
                 .meta("build", build.as_str())
                 .meta("product_revision", revision.as_str())
                 .next("Set each line's status with build.set_status as items are ordered, received or made.");
+                let (lines, lines_digest) = if lines.len() > MAX_LISTED_LINES {
+                    (Vec::new(), Some(canonical::digest(&lines)?))
+                } else {
+                    (lines, None)
+                };
                 Ok((
                     event(BuildEvent::Started {
                         build,
@@ -727,6 +775,7 @@ impl ProductState {
                         quantity,
                         run: env.run.cloned(),
                         lines,
+                        lines_digest,
                     }),
                     result,
                 ))

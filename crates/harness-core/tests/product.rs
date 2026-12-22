@@ -901,3 +901,48 @@ fn a_revision_based_on_an_old_one_is_refused_naming_what_changed_since() {
         ],
     ));
 }
+
+#[test]
+fn a_revision_too_large_for_the_log_is_refused_with_advice_that_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("lightspeed");
+    let part = part_revision(&hub, &ctx, "bracket", None, b"bracket v1");
+    let turned = |x: usize| {
+        serde_json::from_value(json!({
+            "at": [format!("{x}.123456"), "-20.654321", "10.5"],
+            "rotation": [["0.707107", "-0.707107", "0"], ["0.707107", "0.707107", "0"], ["0", "0", "1"]]
+        }))
+        .unwrap()
+    };
+    let lines = |count: usize| -> Vec<Line> {
+        (0..count)
+            .map(|at| {
+                let mut line = made(&format!("A{at:04}"), &part, "1");
+                line.placements = vec![turned(at)];
+                line
+            })
+            .collect()
+    };
+    ok(create(&hub, &ctx, "big"));
+    let refusal = revise(&hub, &ctx, "big", None, lines(1_024));
+    refused(&refusal, "Split it into sub-assemblies");
+    assert!(
+        refusal.summary.contains("its 1024 line(s)"),
+        "{}",
+        refusal.summary
+    );
+    // The advice works: two halves are recorded, and hold each other.
+    ok(create(&hub, &ctx, "half"));
+    let half = revision_of(revise(&hub, &ctx, "half", None, lines(512)));
+    revision_of(revise(&hub, &ctx, "big", None, vec![sub("S1", &half, "2")]));
+
+    // One line with too many copies is named.
+    ok(create(&hub, &ctx, "copies"));
+    let mut copies = made("A1", &part, "2500");
+    copies.placements = (0..2_500).map(turned).collect();
+    refused(
+        &revise(&hub, &ctx, "copies", None, vec![copies]),
+        "the largest, A1, takes",
+    );
+}
