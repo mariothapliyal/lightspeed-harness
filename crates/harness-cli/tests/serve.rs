@@ -318,6 +318,16 @@ fn workspace_design_mcp_follows_open_revisions_without_restarting() {
             )
         );
     }
+    assert_eq!(
+        request("tools/call", call("design.changes", json!({"after_seq": 1})))["error"]["message"],
+        "Continuing design.changes requires the same explicit part as the initial read. Start at after_seq 0 for another part."
+    );
+    let continued = request(
+        "tools/call",
+        call("design.changes", json!({"part": "plate", "after_seq": 1})),
+    );
+    // The explicit filter reaches the hub, which rejects the cursor on an empty workspace.
+    assert_eq!(continued["result"]["isError"], true);
     for restricted in [
         context(&old),
         call("design.submit", json!({})),

@@ -507,6 +507,17 @@ fn handle_scoped_request(
                         "structuredContent": structured
                     }})));
                 }
+                if matches!(scope, Scope::Workspace(_))
+                    && name == "design.changes"
+                    && arguments.get("part").is_none()
+                    && arguments["after_seq"].as_u64().is_some_and(|seq| seq > 0)
+                {
+                    return Ok(Some(error(
+                        id,
+                        -32602,
+                        "Continuing design.changes requires the same explicit part as the initial read. Start at after_seq 0 for another part.",
+                    )));
+                }
                 resolved = scope.resolve_arguments(&designs, name, arguments);
                 let arguments = resolved.as_ref().unwrap_or(arguments);
                 if !scope.permits(&designs, name, arguments) {

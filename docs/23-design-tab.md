@@ -100,6 +100,8 @@ The prompt needs stored SolidCraft design JSON. For a STEP-only revision, open a
 
 For Claude Desktop, choose **Connect Claude Desktop** once per workspace and restart Claude Desktop once to load the new connection. The app adds or updates just that workspace's server in Claude's settings; it does not remove other servers. With a saved design open, use **Copy Claude prompt** to file a pinned request and paste the prompt in Claude. The same connection also supports requests typed directly in Claude: `design.active` discovers the saved parts and revisions open in Design. The local server reads that scope afresh on each call, so adopting or saving a new revision requires neither a configuration edit nor a Claude restart. All edits still go through sandboxed preflight and checked proposals, and only a person can adopt them. Unsaved editor content is not exposed.
 
+On this connection, `design.changes` can infer the part for an initial read at `after_seq: 0` when only one part is open. To continue, explicitly pass that same part with `next_seq`. For a different part, start again at `0`.
+
 Enter a JSON array with the runner's absolute executable path and its arguments. The app substitutes `{mcpConfig}` (the path to the generated MCP registration JSON) and either `{promptFile}` or `{prompt}`, without invoking a shell. For example, a runner that accepts a registration file and prompt file can use:
 
 ```json
