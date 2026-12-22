@@ -430,6 +430,7 @@ struct HarnessSmokeTest {
         precondition(changed.wait(timeout: .now() + 5) == .success, "A proposal from another client must wake the log watcher")
         let proposedCursor = try client.drainDesignChanges(afterSeq: requestChanges.nextSeq)
         precondition(proposedCursor.hasChanges && proposedCursor.nextSeq > requestChanges.nextSeq)
+        let optIn = try client.designAutoApplyStart()
         let (declined, _) = try propose("shorter", length: 15)
         let pending = try WorkspaceState(json: client.state())
         precondition(Set(pending.openDesignProposals.map(\.id)) == Set([id, declined]))
@@ -444,6 +445,9 @@ struct HarnessSmokeTest {
         precondition(proposal.author == "review-agent" && proposal.rationale == "Review longer" && proposal.base == base)
         let liveTarget = DesignAgentTarget(part: proposal.part, revision: base)
         let ledger = LedgerEvent.read(from: client.designLogURL)
+        precondition(optIn.afterSeq == proposedCursor.nextSeq && optIn.afterSeq > requestChanges.nextSeq)
+        precondition(optIn.next(in: pending.openDesignProposals, events: ledger, openRevisions: [base])?.id == declined,
+                     "A proposal already on the hub at opt-in must stay manual even if the inbox has not refreshed")
         var autoApply = DesignAutoApply(afterSeq: requestChanges.nextSeq)
         precondition(autoApply.next(in: pending.openDesignProposals, events: ledger, openRevisions: [base])?.id == id)
         precondition(autoApply.next(in: pending.openDesignProposals, events: ledger, openRevisions: []) == nil)

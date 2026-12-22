@@ -44,9 +44,10 @@ private struct DesignWorkspace: View {
                 ))
                 .toggleStyle(.switch).controlSize(.small)
                 .tint(Palette.accent)
-                .disabled(store.designAutoApply == nil && (actionsDisabled || !store.canEnableDesignAutoApply))
+                .disabled(store.designAutoApply == nil &&
+                          (actionsDisabled || !store.canEnableDesignAutoApply || store.isStartingDesignAutoApply))
                 .help("Adopt new checked proposals as \(store.actor) while Design is open and has no unsaved edits.")
-                if editor.busy { ProgressView().controlSize(.small) }
+                if editor.busy || store.isStartingDesignAutoApply { ProgressView().controlSize(.small) }
                 if !editor.ready, editor.failure == nil {
                     Text("Starting editor…").foregroundStyle(Palette.secondary)
                 }

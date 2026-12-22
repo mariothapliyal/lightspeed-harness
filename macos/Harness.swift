@@ -781,6 +781,11 @@ struct HarnessClient: Sendable {
         return page
     }
 
+    func designAutoApplyStart() throws -> DesignAutoApply {
+        guard let seq = try state()["seq"]?.int, seq >= 0 else { throw incomplete }
+        return DesignAutoApply(afterSeq: seq)
+    }
+
     func drainDesignChanges(afterSeq: Int) throws -> (nextSeq: Int, hasChanges: Bool) {
         var cursor = afterSeq
         var changed = false
