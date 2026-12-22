@@ -6,6 +6,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Machining
 
+- When a tool does not pass the tool check, the release gate gives the reason, instead of saying that the Tools tab has it.
 - The setup sheet lists each finding that was accepted, with its operation, who accepted it and the reason, so a reason such as "watch the load meter" reaches the operator.
 - A tool measured again at the same length no longer makes a released setup sheet say to run the job again. The sheet also gives each tool's measured diameter.
 - A mistyped field name in a job, setup or force data draft is a problem instead of being dropped, so a misspelt peck depth no longer drills a hole in one plunge. A value left from another kind of operation is noted as not used.

@@ -4061,7 +4061,7 @@ fn a_tool_that_no_longer_passes_the_tool_check_is_left_out_of_condition_7() {
     let read = case.gate();
     assert_eq!(
         failure_texts(&read, 7),
-        ["Tool t1 does not pass the tool check on mill-1 now, so it does not count. The Tools tab says why."]
+        ["Tool t1 does not pass the tool check on mill-1 now, so it does not count: not loaded on mill-1."]
     );
     assert!(case.engine.last_gate().shop_records.tool_records.is_empty());
     case.export_refused("Tool t1 does not pass the tool check on mill-1 now");

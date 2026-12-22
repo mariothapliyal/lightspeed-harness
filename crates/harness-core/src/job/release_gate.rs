@@ -24,7 +24,7 @@ use super::release::{
 use super::requirements;
 use super::stock::{part_size_agreement, size_agreement, StockRecord};
 use super::toolpath::envelope_corners;
-use super::{library_change_text, tool_check, JobFile, NO_SHOP};
+use super::{library_change_text, tool_check, JobFile, LibraryToolRef, NO_SHOP};
 use crate::error::{Error, Result};
 use crate::evidence::EvidenceContent;
 use crate::hub::{inspected_size, InspectedSize, INSPECT_CHECK};
@@ -956,6 +956,39 @@ fn build_evidence(
 
 /// A failure in the hub's words. Where the hub knows more than the gate's
 /// detail says, it says that; it never reads the detail text to decide.
+/// Why a library tool of the job does not pass the tool check now.
+fn tool_reasons(env: &GateEnv, facts: &Facts, assembly: &str) -> String {
+    let tools: Vec<LibraryToolRef> = facts
+        .content
+        .library
+        .iter()
+        .map(|entry| LibraryToolRef {
+            assembly: entry.assembly.clone(),
+            station: entry.station,
+        })
+        .collect();
+    let checked = env
+        .read
+        .shop
+        .map(|shop| tool_check(shop, facts.machine, &tools));
+    let reasons = match checked {
+        Some(ToolCheck::Checked { reasons, tools, .. }) => tools
+            .into_iter()
+            .find(|row| row.assembly.as_str() == assembly)
+            .map_or(reasons, |row| row.reasons),
+        _ => Vec::new(),
+    };
+    if reasons.is_empty() {
+        "the shop's records do not say why".to_owned()
+    } else {
+        reasons
+            .iter()
+            .map(|reason| reason.trim_end_matches('.'))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
 fn failure_text(
     failure: &GateFailure,
     env: &GateEnv,
@@ -1019,8 +1052,9 @@ fn failure_text(
                 format!("The {kind} record {record_id} is not checked: no shop is set.")
             }
             "tool" => format!(
-                "Tool {record_id} does not pass the tool check on {} now, so it does not count. The Tools tab says why.",
-                facts.machine.unwrap_or("the shop machine")
+                "Tool {record_id} does not pass the tool check on {} now, so it does not count: {}.",
+                facts.machine.unwrap_or("the shop machine"),
+                tool_reasons(env, facts, record_id)
             ),
             "stock" => format!("There is no stock record {record_id} in the shop. Declare it there."),
             "fixture" => {
