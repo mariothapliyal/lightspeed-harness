@@ -23,9 +23,9 @@ use crate::result::ToolResult;
 use crate::sourcing::Env;
 use crate::state::{nonblank, TenantState};
 
-/// Maximum number of steps in an assembly plan. Stored plans are checked
-/// against it on replay, so it is its own number, not derived from the run
-/// ledger's tunable limit.
+/// Maximum number of steps in an assembly plan, checked when a plan is
+/// recorded (not on replay, see `crate::rules`). It is its own number, not
+/// derived from the run ledger's tunable limit.
 pub const MAX_ASSEMBLY_STEPS: usize = 62;
 
 // The drafted procedure adds a start and a finish step, and must fit what the
@@ -308,7 +308,7 @@ impl BuildState {
                     .into_iter()
                     .map(|(item, _, _)| item)
                     .collect();
-                if steps.is_empty() || steps.len() > MAX_ASSEMBLY_STEPS {
+                if steps.is_empty() || crate::rules::over(steps.len(), MAX_ASSEMBLY_STEPS) {
                     return Err(Error::invalid(
                         "assembly plan",
                         format!("give 1 to {MAX_ASSEMBLY_STEPS} steps"),

@@ -85,7 +85,7 @@ impl AttrValue {
 }
 
 fn check_attributes(attributes: &BTreeMap<String, AttrValue>) -> Result<()> {
-    if attributes.len() > MAX_ATTRIBUTES {
+    if crate::rules::over(attributes.len(), MAX_ATTRIBUTES) {
         return Err(Error::invalid(
             "attributes",
             format!("more than {MAX_ATTRIBUTES} are given"),
@@ -101,7 +101,7 @@ fn check_attributes(attributes: &BTreeMap<String, AttrValue>) -> Result<()> {
             AttrValue::Text { text } => text,
         };
         for (what, text) in [("attribute name", key), ("attribute value", written)] {
-            if text.len() > MAX_FIELD_LEN {
+            if crate::rules::over(text.len(), MAX_FIELD_LEN) {
                 return Err(Error::invalid(
                     what,
                     format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
@@ -173,7 +173,7 @@ impl SourcingPolicy {
                 "name at least one person who may approve alternates",
             ));
         }
-        if self.approvers.len() > MAX_APPROVERS {
+        if crate::rules::over(self.approvers.len(), MAX_APPROVERS) {
             return Err(Error::invalid(
                 "approvers",
                 format!(
@@ -182,7 +182,7 @@ impl SourcingPolicy {
                 ),
             ));
         }
-        if self.fx.len() > MAX_EXCHANGE_RATES {
+        if crate::rules::over(self.fx.len(), MAX_EXCHANGE_RATES) {
             return Err(Error::invalid(
                 "exchange rates",
                 format!(

@@ -123,13 +123,13 @@ impl RunEnvironment {
                     .map(|(key, digest)| (key.as_str(), digest.as_str())),
             );
         for (index, (key, value)) in entries.enumerate() {
-            if index >= MAX_ENV_ENTRIES {
+            if crate::rules::over(index + 1, MAX_ENV_ENTRIES) {
                 return Err(Error::invalid(
                     "run environment",
                     format!("names more than {MAX_ENV_ENTRIES} entries"),
                 ));
             }
-            if key.len().saturating_add(value.len()) > MAX_ENV_ENTRY_BYTES {
+            if crate::rules::over(key.len().saturating_add(value.len()), MAX_ENV_ENTRY_BYTES) {
                 return Err(Error::invalid(
                     "run environment",
                     format!("entry exceeds {MAX_ENV_ENTRY_BYTES} bytes"),
@@ -511,7 +511,7 @@ pub enum RunFilter {
 }
 
 fn check_reason(reason: &str) -> Result<()> {
-    if reason.len() > MAX_REASON_BYTES {
+    if crate::rules::over(reason.len(), MAX_REASON_BYTES) {
         return Err(Error::invalid(
             "reason",
             format!("exceeds {MAX_REASON_BYTES} bytes"),
@@ -955,7 +955,7 @@ impl LedgerState {
                 if content.steps.is_empty() {
                     return Err(Error::invalid("procedure", "it names no steps"));
                 }
-                if content.steps.len() > MAX_PROCEDURE_STEPS {
+                if crate::rules::over(content.steps.len(), MAX_PROCEDURE_STEPS) {
                     return Err(Error::invalid(
                         "procedure",
                         format!("names more than {MAX_PROCEDURE_STEPS} steps"),

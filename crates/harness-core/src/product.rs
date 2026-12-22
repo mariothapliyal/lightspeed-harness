@@ -589,10 +589,12 @@ impl ProductState {
     }
 
     /// Checks that `record` is allowed, before it is written and on replay.
-    /// Product events have no history from before their size limits, so
-    /// replay holds them to the limits too.
+    /// Its size limits are checked only when it is written (see
+    /// [`crate::rules`]), so a limit can be tightened without breaking a log.
     pub fn check(&self, record: &ProductEvent, tenant: &TenantState) -> Result<()> {
-        Self::check_limits(record)?;
+        if crate::rules::admitting() {
+            Self::check_limits(record)?;
+        }
         match record {
             ProductEvent::Created { product, name } => {
                 if name.trim().is_empty() {

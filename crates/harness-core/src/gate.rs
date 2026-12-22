@@ -1364,7 +1364,7 @@ impl ProductState {
                     ));
                 }
                 statement("change reason", &content.reason)?;
-                if content.closes.len() > MAX_CLOSES {
+                if crate::rules::over(content.closes.len(), MAX_CLOSES) {
                     return Err(Error::invalid(
                         "change",
                         format!("it names more than {MAX_CLOSES} findings"),
@@ -1377,7 +1377,7 @@ impl ProductState {
                         || Digest::parse(key).is_ok_and(|digest| {
                             self.verification.requirements.contains_key(&digest)
                         });
-                    if !known || key.len() > MAX_FIELD_LEN {
+                    if !known || crate::rules::over(key.len(), MAX_FIELD_LEN) {
                         return Err(Error::invalid(
                             "change",
                             format!("{key} is not a gate finding key or a requirement"),

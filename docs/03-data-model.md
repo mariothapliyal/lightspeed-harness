@@ -1,7 +1,7 @@
 ---
 title: "Harness: data model"
 status: Current
-last_updated_utc: "2026-12-04"
+last_updated_utc: "2026-12-21"
 ---
 
 # Data model
@@ -50,6 +50,21 @@ Every arrow is a hash reference. Anyone can ask of a finished part: which requir
 5. **Outputs carry their recipe.** A drawing or program embeds or references the manifest that made it. Follows Draftwright.
 6. **Stable names for geometry.** Faces, edges and features get identifiers that survive edits where the kernel can support it; where it cannot, the edit reports that a reference changed. See [Geometry and CAD](05-geometry-and-cad.md).
 7. **Every record has a tenant.** No query crosses tenants without an explicit grant.
+
+## The event log on disk
+
+Each tenant's log holds one event per line, as a JSON object (`crates/harness-core/src/event.rs`).
+
+- **The log is kept in segments.** Segment 0 is `events.jsonl`, so a log written before segments is segment 0 and reads as before. When a batch of events would take the current segment past 16 MiB, the writer begins the next file: `events.1.jsonl`, `events.2.jsonl` and so on. A batch is never split. `events.head` names the newest event, in whichever segment.
+- **The segments are one chain.** The first event of a segment names the digest of the last event of the segment before, as every event names the one before it. A reader reads the segments in turn, so a missing, reordered or edited segment breaks the chain and `lsh verify` reports the log as damaged.
+- **The sizes are settings.** An event line is at most 256 KiB. A reader accepts a segment of up to 64 MiB, the most a whole log could hold before segments. A program using the hub can set all three (`LogLimits`, `Hub::with_log_limits`); `lsh` uses the defaults.
+- **Older readers.** An `lsh` from before segments reads `events.jsonl` alone, so it reports a tenant with a second segment as damaged: the head names events it cannot find. The Mac app also reads `events.jsonl` alone today (`macos/HarnessModels.swift`), so it would show only the events in segment 0. It has not been changed or run against a segmented log.
+
+- **Digests are over the stored JSON.** An event's digest is the SHA-256 of the canonical JSON (keys sorted, no spaces) of its line without the `digest` field. A reader checks it against the JSON as stored. It never writes today's Rust types out again to check it, so renaming, removing or adding a field cannot make old events stop matching.
+- **Each event has a format.** Format 1 is every event written before formats were numbered. It has no `format` field. A later format will write `"format": n`.
+- **Old formats are upgraded on read.** When a change to the event types would change how an old event reads, the format goes up by one, and a small function turns an event of the old format into the new one. These functions are kept forever. An event in a format newer than the reader knows is refused, never misread.
+- **Replay checks what happened, not whether it may happen again.** The hub checks every rule before it writes an event. Replay checks the chain, that ids are hashes, that references exist, the order of each record's life, and the rules on who may act and when. Size and text limits (how many, how long, not blank) are checked only before writing, so a tighter limit never stops an older log from reading (`crates/harness-core/src/rules.rs`). Some named-person, time and basis rules are still checked on replay on purpose: the product pages say which.
+- **A golden workspace proves it.** `crates/harness-core/tests/fixtures/golden-v1` was written by `lsh` at commit `5c9f5b0`. Tests replay it, run `lsh verify` on it and add to it.
 
 ## Standards at the edges
 

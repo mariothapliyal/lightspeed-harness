@@ -1,0 +1,24 @@
+{
+  "format": "lightspeed-job-draft-1",
+  "values": {
+    "corner_x": "0",
+    "corner_y": "0",
+    "corner_z": "0",
+    "job_id": "order-98313c0e4842",
+    "material": "none",
+    "origin_x": "0",
+    "origin_y": "0",
+    "origin_z": "0",
+    "part": "plate",
+    "revision": "e378b3cf20f6ef1ed5b5be61e34025c6fc429788c84885580850a0ebcd1353c3",
+    "x_axis_x": "1",
+    "x_axis_y": "0",
+    "x_axis_z": "0",
+    "z_axis_x": "0",
+    "z_axis_y": "0",
+    "z_axis_z": "1"
+  },
+  "fixtures": [],
+  "tools": [],
+  "operations": []
+}

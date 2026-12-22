@@ -319,7 +319,7 @@ fn reopening_reconciles_queue_add_and_drain_after_shop_publish_failure() {
 }
 
 #[test]
-fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
+fn a_shop_log_past_the_old_size_limit_goes_on_in_a_new_segment() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
     let hub = setup_hub(dir.path(), Arc::clone(&clock));
@@ -370,23 +370,19 @@ fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
     out.flush().unwrap();
     assert_eq!(remaining, 0);
 
+    // The log once held at most this much in all. Now the shop's next
+    // entries begin a second segment.
     let hub = reopen_hub(dir.path(), clock).with_geometry(Box::new(LocalGeometryWorker));
-    let error = hub
+    let confirmed = hub
         .try_execute(
             &pending,
             Command::Order(OrderCommand::Confirm {
                 order: pending_order.clone(),
             }),
         )
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            harness_core::Error::ShopQueueProjection(ref source)
-                if matches!(source.as_ref(), harness_core::Error::Invalid { what: "event log", .. })
-        ),
-        "{error:?}"
-    );
+        .unwrap();
+    assert!(confirmed.ok, "{}", confirmed.summary);
+    assert_eq!(FsEventLog::new(dir.path()).segment_files(&shop).len(), 2);
     let quote = hub.try_execute(
         &staff("new", "mario"),
         quote_submission(4, ServiceTier::Standard),
@@ -409,7 +405,7 @@ fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
     assert!(state
         .orders
         .queue_entry(&pending.tenant, &pending_order)
-        .is_none());
+        .is_some());
     assert_eq!(
         state
             .orders
@@ -2698,4 +2694,128 @@ fn proprietary_trial_onboarding_and_live_token_revocation() {
         hub.verify(&tenant(&trial_tenant)).unwrap();
         bg.join().unwrap();
     });
+}
+
+fn confirm_order(order: &Digest) -> Command {
+    Command::Order(OrderCommand::Confirm {
+        order: order.clone(),
+    })
+}
+
+/// A shop read keeps each customer's confirmed orders under the digest of the
+/// customer's newest entry, and does not read a customer's log again while
+/// that entry is unchanged and the queue shows its orders.
+#[test]
+fn a_shop_read_does_not_read_a_customer_log_that_has_not_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+    let shop = tenant("shop");
+    let first = staff("first", "mario");
+    let second = staff("second", "mario");
+    let (_, order_a) = record_plate_intent(&hub, &first, 4, ServiceTier::Standard);
+    assert!(hub.try_execute(&first, confirm_order(&order_a)).unwrap().ok);
+    let (_, order_b) = record_plate_intent(&hub, &second, 4, ServiceTier::Standard);
+    let quote = hub
+        .try_execute(
+            &staff("new", "mario"),
+            quote_submission(4, ServiceTier::Standard),
+        )
+        .unwrap();
+    assert!(quote.ok, "{quote:#?}");
+    assert!(dir.path().join("shop/shop-queue.cache.json").exists());
+    drop(hub);
+
+    // The first customer's oldest entry is changed; its head is not.
+    let log = dir.path().join("first/events.jsonl");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let (line, rest) = text.split_once('\n').unwrap();
+    let mut entry: Value = serde_json::from_str(line).unwrap();
+    entry["at_ms"] = json!(entry["at_ms"].as_u64().unwrap() + 1);
+    std::fs::write(&log, format!("{entry}\n{rest}")).unwrap();
+
+    // A fresh hub confirms the second order without reading the first log:
+    // the backlog it needs is the queue and what was kept.
+    let hub =
+        reopen_hub(dir.path(), Arc::clone(&clock)).with_geometry(Box::new(LocalGeometryWorker));
+    let confirmed = hub.try_execute(&second, confirm_order(&order_b)).unwrap();
+    assert!(confirmed.ok, "{confirmed:#?}");
+    let state = hub.state(&shop).unwrap();
+    assert!(state.orders.queue_entry(&first.tenant, &order_a).is_some());
+    assert!(state.orders.queue_entry(&second.tenant, &order_b).is_some());
+    assert!(matches!(
+        hub.state(&first.tenant),
+        Err(harness_core::Error::DamagedLog { seq: 1, .. })
+    ));
+
+    // Without what was kept, the shop reads every log and finds the damage.
+    drop(hub);
+    std::fs::remove_file(dir.path().join("shop/shop-queue.cache.json")).unwrap();
+    let hub = reopen_hub(dir.path(), clock).with_geometry(Box::new(LocalGeometryWorker));
+    let (_, order_c) =
+        record_plate_intent(&hub, &staff("third", "mario"), 4, ServiceTier::Standard);
+    let refused = hub
+        .try_execute(&staff("third", "mario"), confirm_order(&order_c))
+        .unwrap();
+    assert!(
+        refused
+            .summary
+            .contains("shop backlog could not be verified"),
+        "{refused:#?}"
+    );
+}
+
+/// What a shop read keeps only lets it skip a log. A changed file cannot put
+/// an order status in the queue that the customer's log does not hold.
+#[test]
+fn a_shop_queue_cache_that_disagrees_with_the_queue_is_read_past() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+    let shop = tenant("shop");
+    let first = staff("first", "mario");
+    let (_, order) = record_plate_intent(&hub, &first, 4, ServiceTier::Standard);
+    assert!(hub.try_execute(&first, confirm_order(&order)).unwrap().ok);
+    let quote = hub
+        .try_execute(
+            &staff("new", "mario"),
+            quote_submission(4, ServiceTier::Standard),
+        )
+        .unwrap();
+    assert!(quote.ok, "{quote:#?}");
+    let shop_seq = hub.state(&shop).unwrap().seq;
+    drop(hub);
+
+    let cache = dir.path().join("shop/shop-queue.cache.json");
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    assert_eq!(
+        kept["customers"]["first"]["orders"][0]["status"],
+        "confirmed"
+    );
+    kept["customers"]["first"]["orders"][0]["status"] = json!("dispatched");
+    std::fs::write(&cache, serde_json::to_vec(&kept).unwrap()).unwrap();
+
+    let hub = reopen_hub(dir.path(), clock).with_geometry(Box::new(LocalGeometryWorker));
+    let quote = hub
+        .try_execute(
+            &staff("other", "mario"),
+            quote_submission(4, ServiceTier::Standard),
+        )
+        .unwrap();
+    assert!(quote.ok, "{quote:#?}");
+    let state = hub.state(&shop).unwrap();
+    assert_eq!(state.seq, shop_seq);
+    assert_eq!(
+        state
+            .orders
+            .queue_entry(&first.tenant, &order)
+            .unwrap()
+            .status,
+        OrderStatus::Confirmed
+    );
+    let kept: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    assert_eq!(
+        kept["customers"]["first"]["orders"][0]["status"],
+        "confirmed"
+    );
 }

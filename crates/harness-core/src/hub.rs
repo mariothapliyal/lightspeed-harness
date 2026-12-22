@@ -19,7 +19,7 @@ use crate::build::BuildCommand;
 use crate::canonical;
 use crate::design::{DesignCommand, DesignWorker};
 use crate::error::{Error, Result};
-use crate::event::{EventKind, FsEventLog, RunLink, TailRead, TenantLock};
+use crate::event::{EventKind, FsEventLog, LogLimits, LogPosition, RunLink, TailRead, TenantLock};
 use crate::evidence::EvidenceContent;
 use crate::gate::GateCommand;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
@@ -55,6 +55,7 @@ mod job_record_commands;
 mod job_setup;
 mod order_commands;
 mod shop_commands;
+mod shop_index;
 mod trial_tokens;
 
 /// The media type the hub stores STEP geometry under.
@@ -775,9 +776,16 @@ impl Clock for SystemClock {
     }
 }
 
+/// How many times a command is planned on a copy with no lock held before
+/// it is planned holding the tenant's file lock (see `Hub::run_planned`).
+const UNLOCKED_PLANS: usize = 2;
+
 struct CachedTenant {
-    state: TenantState,
-    committed_len: u64,
+    /// Shared with plans made on a copy, so taking one costs no clone and
+    /// the slot is held only to take it (see [`Hub::snapshot`]).
+    state: Arc<TenantState>,
+    /// Where the entries this state was built from end in the log.
+    end: LogPosition,
     head_digest: Digest,
 }
 
@@ -819,6 +827,12 @@ impl Hub {
             states: Mutex::new(HashMap::new()),
             job_versions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Sets how large log entries and log segments may be (see [`LogLimits`]).
+    pub fn with_log_limits(mut self, limits: LogLimits) -> Self {
+        self.log = FsEventLog::with_settings(self.log.root().to_path_buf(), limits);
+        self
     }
 
     /// Gives the hub a geometry worker for the inspect and render commands.
@@ -934,6 +948,19 @@ impl Hub {
         Ok(self.loaded(&mut cached, tenant)?.clone())
     }
 
+    /// The tenant's current state and the digest of its newest entry, to plan
+    /// on with no lock held. The slot is held only while the state is brought
+    /// up to date, so a slow plan holds up no reader of the tenant.
+    fn snapshot(&self, tenant: &TenantId) -> Result<(Arc<TenantState>, Digest)> {
+        let slot = self.slot(tenant)?;
+        let mut cached = Self::lock(&slot)?;
+        self.loaded(&mut cached, tenant)?;
+        cached
+            .as_ref()
+            .map(|entry| (Arc::clone(&entry.state), entry.head_digest.clone()))
+            .ok_or_else(|| Error::not_found("tenant", tenant))
+    }
+
     /// Whether `actor` is a declared approver in the tenant's sourcing policy now.
     pub fn is_approver(&self, tenant: &TenantId, actor: &ActorId) -> Result<bool> {
         let slot = self.slot(tenant)?;
@@ -967,14 +994,14 @@ impl Hub {
 
     /// Rebuilds the tenant's state from the log on disk and checks that every
     /// recorded artifact is present and undamaged. Returns the rebuilt state.
+    /// The checks run with no lock held; the rebuilt state then replaces the
+    /// cached one, which goes on from where the rebuilt one ends.
     pub fn verify(&self, tenant: &TenantId) -> Result<TenantState> {
         {
             let mut versions = Self::lock(&self.job_versions)?;
             versions.retain(|(t, _), _| t != tenant);
         }
-        let slot = self.slot(tenant)?;
-        let mut cached = Self::lock(&slot)?;
-        let (events, committed_len, head_digest) = self.log.read_committed_with_offset(tenant)?;
+        let (events, end, head_digest) = self.log.read_committed_with_offset(tenant)?;
         let rebuilt = TenantState::replay(&events)?;
         for (digest, info) in &rebuilt.artifacts {
             let size = self.artifacts.verify(tenant, digest)?;
@@ -993,9 +1020,11 @@ impl Hub {
         for release in &rebuilt.jobs.releases {
             self.rederive_job_release(tenant, &rebuilt, release)?;
         }
+        let slot = self.slot(tenant)?;
+        let mut cached = Self::lock(&slot)?;
         *cached = Some(CachedTenant {
-            state: rebuilt.clone(),
-            committed_len,
+            state: Arc::new(rebuilt.clone()),
+            end,
             head_digest,
         });
         Ok(rebuilt)
@@ -1017,7 +1046,7 @@ impl Hub {
         &self,
         cached: &'a mut Option<CachedTenant>,
         tenant: &TenantId,
-    ) -> Result<&'a mut TenantState> {
+    ) -> Result<&'a TenantState> {
         // Another process may have committed since this state was read; tail only
         // the newly appended bytes when the hash chain continues cleanly.
         match cached {
@@ -1025,50 +1054,51 @@ impl Hub {
                 tenant,
                 entry.state.seq,
                 &entry.head_digest,
-                entry.committed_len,
+                entry.end,
             )? {
                 TailRead::UpToDate => {}
                 TailRead::Delta {
                     events,
-                    committed_len,
+                    end,
                     head_digest,
                 } => {
+                    // Copied first only when a plan still holds the old state.
+                    let state = Arc::make_mut(&mut entry.state);
                     for event in &events {
-                        if let Err(error) = entry.state.apply(event) {
+                        if let Err(error) = state.apply(event) {
                             *cached = None;
                             return Err(error);
                         }
                     }
-                    entry.committed_len = committed_len;
+                    entry.end = end;
                     entry.head_digest = head_digest;
                 }
                 TailRead::Full {
                     events,
-                    committed_len,
+                    end,
                     head_digest,
                 } => {
                     let state = TenantState::replay(&events)?;
                     *entry = CachedTenant {
-                        state,
-                        committed_len,
+                        state: Arc::new(state),
+                        end,
                         head_digest,
                     };
                 }
             },
             None => {
-                let (events, committed_len, head_digest) =
-                    self.log.read_committed_with_offset(tenant)?;
+                let (events, end, head_digest) = self.log.read_committed_with_offset(tenant)?;
                 let state = TenantState::replay(&events)?;
                 *cached = Some(CachedTenant {
-                    state,
-                    committed_len,
+                    state: Arc::new(state),
+                    end,
                     head_digest,
                 });
             }
         }
         cached
-            .as_mut()
-            .map(|entry| &mut entry.state)
+            .as_ref()
+            .map(|entry| &*entry.state)
             .ok_or_else(|| Error::not_found("tenant", tenant))
     }
 
@@ -1117,14 +1147,12 @@ impl Hub {
             idempotency_key, ..
         } = &command
         {
-            let slot = self.slot(&context.tenant)?;
-            let mut cached = Self::lock(&slot)?;
-            let state = self.loaded(&mut cached, &context.tenant)?;
+            let (state, _) = self.snapshot(&context.tenant)?;
             if state.quote_submissions.contains_key(idempotency_key) {
                 return Ok(self
                     .plan(
                         context,
-                        state,
+                        &state,
                         None,
                         command,
                         self.clock.now_ms(),
@@ -1152,37 +1180,86 @@ impl Hub {
                 .transpose()?
         };
         if command.is_read_only() {
-            let slot = self.slot(&context.tenant)?;
-            let mut cached = Self::lock(&slot)?;
-            let state = self.loaded(&mut cached, &context.tenant)?;
-            let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
+            let (state, _) = self.snapshot(&context.tenant)?;
+            let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(&*state)));
             let at_ms = self.clock.now_ms();
-            let plan = self.plan(context, state, shop, command.clone(), at_ms, via_gateway)?;
+            let plan = self.plan(context, &state, shop, command.clone(), at_ms, via_gateway)?;
             if plan.kinds.is_empty() && plan.store.is_empty() {
                 return Ok(plan.result);
             }
         }
-        // The tenant's file lock comes first and is held through commit; only this
-        // tenant's cache is locked after it, so other tenants never wait on it.
-        let writer = self.log.lock_tenant(&context.tenant)?;
-        let at_ms = self.clock.now_ms();
-        let shop_snapshot = if shop == Some(&context.tenant) && command.reads_queue() {
-            Some(
-                self.reconcile_shop_queue(&context.tenant, None, None)?
-                    .state,
-            )
-        } else {
-            shop_snapshot
-        };
-        let slot = self.slot(&context.tenant)?;
-        let mut cached = Self::lock(&slot)?;
-        let state = self.loaded(&mut cached, &context.tenant)?;
-        let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
-        let plan = self.plan(context, state, shop, command, at_ms, via_gateway)?;
-        if plan.kinds.is_empty() {
-            return Ok(plan.result);
+        // A command is planned on a copy of the state with no lock held, since
+        // planning can wait on a worker. It is committed under the tenant's
+        // file lock only if the log has not moved since. The last attempt holds
+        // the file lock while it plans, so a busy tenant cannot hold a command
+        // off for ever.
+        let own_queue = shop == Some(&context.tenant) && command.reads_queue();
+        for attempt in 0..=UNLOCKED_PLANS {
+            let mut writer = if attempt == UNLOCKED_PLANS {
+                Some(self.log.lock_tenant(&context.tenant)?)
+            } else {
+                None
+            };
+            let at_ms = self.clock.now_ms();
+            // The queue is the tenant's own, so it is read under its file lock.
+            let queue = if own_queue {
+                let _lock = match writer {
+                    Some(_) => None,
+                    None => Some(self.log.lock_tenant(&context.tenant)?),
+                };
+                Some(
+                    self.reconcile_shop_queue(&context.tenant, None, None)?
+                        .state,
+                )
+            } else {
+                None
+            };
+            let (state, head) = self.snapshot(&context.tenant)?;
+            let shop_view = shop.map(|shop| {
+                (
+                    shop,
+                    queue.as_ref().or(shop_snapshot.as_ref()).unwrap_or(&*state),
+                )
+            });
+            let plan = self.plan(
+                context,
+                &state,
+                shop_view,
+                command.clone(),
+                at_ms,
+                via_gateway,
+            )?;
+            if plan.kinds.is_empty() {
+                return Ok(plan.result);
+            }
+            let writer = match writer.take() {
+                Some(writer) => writer,
+                None => self.log.lock_tenant(&context.tenant)?,
+            };
+            if own_queue && attempt < UNLOCKED_PLANS {
+                let now = self.reconcile_shop_queue(&context.tenant, None, None)?;
+                if queue
+                    .as_ref()
+                    .is_none_or(|queue| queue.orders.shop_queue != now.state.orders.shop_queue)
+                {
+                    continue;
+                }
+            }
+            let slot = self.slot(&context.tenant)?;
+            let mut cached = Self::lock(&slot)?;
+            self.loaded(&mut cached, &context.tenant)?;
+            if cached
+                .as_ref()
+                .is_none_or(|entry| entry.head_digest != head)
+            {
+                continue;
+            }
+            return self.commit_plan(&mut cached, context, &writer, at_ms, plan);
         }
-        self.commit_plan(&mut cached, context, &writer, at_ms, plan)
+        Ok(ToolResult::refusal(
+            "The tenant changed while this command was being planned.",
+            "Retry the command against the latest records.",
+        ))
     }
 
     fn run_shop_bound(
@@ -1204,18 +1281,18 @@ impl Hub {
             };
             // One clock read: planning decides at the time the commit records.
             let at_ms = self.clock.now_ms();
-            let (base_seq, plan) = {
-                let mut cached = Self::lock(&customer_slot)?;
-                let state = self.loaded(&mut cached, &context.tenant)?;
+            // Planned on a copy with no lock held: see run_planned.
+            let (base_head, plan) = {
+                let (state, head) = self.snapshot(&context.tenant)?;
                 let plan = self.plan(
                     context,
-                    state,
+                    &state,
                     Some((shop, &shop_snapshot)),
                     command.clone(),
                     at_ms,
                     via_gateway,
                 )?;
-                (state.seq, plan)
+                (head, plan)
             };
             if !plan.result.ok {
                 return Ok(plan.result);
@@ -1240,7 +1317,11 @@ impl Hub {
                 continue;
             }
             let mut cached = Self::lock(&customer_slot)?;
-            if self.loaded(&mut cached, &context.tenant)?.seq != base_seq {
+            self.loaded(&mut cached, &context.tenant)?;
+            if cached
+                .as_ref()
+                .is_none_or(|entry| entry.head_digest != base_head)
+            {
                 if matches!(command, Command::SubmitQuote { .. }) {
                     continue;
                 }
@@ -1344,7 +1425,7 @@ impl Hub {
             .ok_or_else(|| Error::not_found("tenant", &context.tenant))?;
         // Every event must pass against the state the earlier ones leave
         // behind, before anything is written.
-        let mut trial = entry.state.clone();
+        let mut trial = TenantState::clone(&entry.state);
         for kind in &plan.kinds {
             TenantState::check_limits(kind)?;
             trial.apply_entry(
@@ -1427,7 +1508,7 @@ impl Hub {
             context.run.as_ref(),
             plan.kinds,
         );
-        let (events, committed_len) = match appended {
+        let (events, end) = match appended {
             Ok(outcome) => outcome,
             Err(error) => {
                 // The entries may or may not be on disk, so reload before the next command.
@@ -1438,15 +1519,15 @@ impl Hub {
         // `trial` already validated and applied the exact sequence of events that were appended.
         if let Some(last) = events.last() {
             entry.head_digest = last.digest.clone();
-            entry.committed_len = committed_len;
+            entry.end = end;
         }
-        entry.state = trial;
         for event in events {
-            entry.state.record_submission_event(&event);
+            trial.record_submission_event(&event);
             result = result
                 .meta("event_seq", event.body.seq)
                 .meta("event_digest", event.digest.as_str());
         }
+        entry.state = Arc::new(trial);
         Ok(result)
     }
 

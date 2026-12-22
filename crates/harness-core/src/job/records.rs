@@ -30,7 +30,7 @@ const MAX_DIFFERED: usize = 16;
 
 /// Refuses a job file that names more library tools than allowed.
 pub(crate) fn check_tool_count(count: usize) -> Result<()> {
-    if count > MAX_LIBRARY_TOOLS {
+    if crate::rules::over(count, MAX_LIBRARY_TOOLS) {
         return Err(Error::invalid(
             "job file",
             format!("it names {count} library tools; at most {MAX_LIBRARY_TOOLS} are allowed"),

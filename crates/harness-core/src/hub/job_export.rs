@@ -67,18 +67,18 @@ impl Hub {
             Some(shop) => self.shop_snapshot(&context.tenant, shop)?,
             None => None,
         };
-        let slot = self.slot(&context.tenant)?;
-        let mut cached = Self::lock(&slot)?;
-        let state = self.loaded(&mut cached, &context.tenant)?;
+        // The gate runs the engine, so it reads a copy: the file locks keep
+        // the log still, and readers of the tenant do not wait on the engine.
+        let (state, head) = self.snapshot(&context.tenant)?;
         if via_gateway && state.products.sourcing.is_approver(&context.actor) {
             return Ok(Self::gateway_approver_refusal(
                 &context.tenant,
                 &context.actor,
             ));
         }
-        self.checked_link(context, state, &command)?;
+        self.checked_link(context, &state, &command)?;
         let plan = {
-            let state: &TenantState = state;
+            let state: &TenantState = &state;
             let shop_view = match (&shop, &shop_now) {
                 (Some(tenant), Some(found)) => Some((tenant, found)),
                 (Some(tenant), None) => Some((tenant, state)),
@@ -89,6 +89,18 @@ impl Hub {
                 Err(refusal) => return Ok(refusal),
             }
         };
+        let slot = self.slot(&context.tenant)?;
+        let mut cached = Self::lock(&slot)?;
+        self.loaded(&mut cached, &context.tenant)?;
+        if cached
+            .as_ref()
+            .is_none_or(|entry| entry.head_digest != head)
+        {
+            return Err(Error::invalid(
+                "event log",
+                "it changed while its lock was held; read it again and retry",
+            ));
+        }
         self.commit_plan(&mut cached, context, &writer, at_ms, plan)
     }
 
