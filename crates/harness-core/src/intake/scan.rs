@@ -207,7 +207,46 @@ fn has_size(text: &str) -> bool {
 }
 
 fn has_tolerance(text: &str) -> bool {
-    text.contains('±') && text.contains(|c: char| c.is_ascii_digit())
+    text.contains('±') && text.contains(|c: char| c.is_ascii_digit()) || has_deviations(text)
+}
+
+/// Whether a text gives an upper and a lower deviation: "+0/-0.05".
+fn has_deviations(text: &str) -> bool {
+    text.match_indices(['+', '-']).any(|(at, _)| {
+        let (value, rest) = number(&text[at..]);
+        let other = rest.trim_start().strip_prefix('/').map(str::trim_start);
+        !text[..at].ends_with(char::is_alphanumeric)
+            && value.is_some()
+            && other.is_some_and(|other| {
+                starts_with_number(other.strip_prefix(['+', '-']).unwrap_or(other))
+            })
+    })
+}
+
+/// What follows a tolerance and makes it something else than a length: "%",
+/// "/m", "°" or a second figure. A word, a bracket, a stop or a dash goes on
+/// to something new.
+pub(super) fn after_a_tolerance(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    let next = text.chars().next()?;
+    let goes_on = match next {
+        '+' | '-' => !starts_with_number(&text[1..]),
+        '"' | '″' | '”' | ',' | ';' | ':' | '.' | '(' | ')' | '[' | ']' | '|' | '*' | '&' | '–' => {
+            true
+        }
+        _ => next.is_alphabetic(),
+    };
+    (!goes_on).then(|| text.split_whitespace().next().unwrap_or(text))
+}
+
+/// Whether a text says that its size is a radius: "radius" as a word, or the
+/// `R` of "R10" right before the number at `size`.
+pub(super) fn says_radius(text: &str, size: usize) -> bool {
+    let before = text[..size].trim_end();
+    has_word(text, &["radius", "radii"])
+        || before
+            .strip_suffix(['R', 'r'])
+            .is_some_and(|before| !before.ends_with(char::is_alphanumeric))
 }
 
 /// Whether a line with a number in it says anything about a part: a unit, a

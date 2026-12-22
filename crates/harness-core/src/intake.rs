@@ -14,8 +14,9 @@ use crate::ids::{Digest, PartId};
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::units::{Length, LengthUnit};
 use scan::{
-    concerns_a_part, find_word, has_diameter_sign, has_word, names_a_size, number,
-    number_or_fraction, starts_with_diameter_sign, starts_with_digit, unit, unit_word,
+    after_a_tolerance, concerns_a_part, find_word, has_diameter_sign, has_word, names_a_size,
+    number, number_or_fraction, says_radius, starts_with_diameter_sign, starts_with_digit, unit,
+    unit_word,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,6 +295,8 @@ fn material(line: &str, bare: &str) -> Option<Reading> {
         "tool",
     ];
     let (spec, set_apart) = after_keyword(bare, &["material"])?;
+    // "Material: 6061-T6." ends a sentence.
+    let spec = spec.trim_end_matches('.').trim_end();
     if spec.is_empty() {
         return Some(Reading::Question(format!(
             "The material is named but not given: {line:?}. Which material?"
@@ -565,13 +568,24 @@ fn read_dimension(line: &str, text: &str) -> std::result::Result<RequirementKind
             "{line:?} gives more than one size. Which one applies?"
         ));
     }
+    if let Some(other) = after_a_tolerance(rest) {
+        return Err(format!(
+            "{line:?} gives its tolerance with {other:?} after it, so it is not a plain length. What tolerance applies?"
+        ));
+    }
+    let measure = measure(text);
+    if measure == Some(Measure::Diameter) && says_radius(text, start) {
+        return Err(format!(
+            "{line:?} gives the radius of a hole. What is its diameter, and with what tolerance?"
+        ));
+    }
     let unit = tolerance_in(line, nominal_unit, tolerance_unit, unit_word(rest))?;
     let length = |value| Length::new(value, unit).map_err(|_| unread());
     Ok(RequirementKind::Dimension {
         nominal: length(nominal)?,
         upper: length(upper)?,
         lower: length(lower)?,
-        measure: measure(text),
+        measure,
     })
 }
 
@@ -732,6 +746,8 @@ mod tests {
                 vec![asks("more than one material")],
             ),
             ("Material mild steel", vec![made_of("mild steel")]),
+            ("Material: 6061-T6.", vec![made_of("6061-T6")]),
+            ("Material: .", vec![asks("not given")]),
             // More than one size on a line.
             (
                 "Length 100 ±0.1 mm, bore Ø20 ±0.05",
@@ -744,6 +760,45 @@ mod tests {
             (
                 "Length 100 ±0.1 mm; ⌀20 ±0.05",
                 vec![size(100.0, 0.1, "mm", length), asks("no unit")],
+            ),
+            // A tolerance that is not a plain length, and a second one.
+            ("Width 20 mm ±1%", vec![asks("not a plain length")]),
+            ("Length 100 mm ±0.05 mm/m", vec![asks("not a plain length")]),
+            ("Bore 20 mm ±0.5° ", vec![asks("not a plain length")]),
+            ("Length 25.4 mm ±0.1/0.2", vec![asks("not a plain length")]),
+            (
+                "Length 100 ±0.1 mm, +0/-0.05 on bore",
+                vec![asks("more than one size")],
+            ),
+            (
+                "Length 100 ±0.1 mm - deburr both ends",
+                vec![size(100.0, 0.1, "mm", length)],
+            ),
+            (
+                "Length 100 mm ±0.1 mm +0.2",
+                vec![asks("not a plain length")],
+            ),
+            (
+                "Length 100 ±0.1 mm - 2 off",
+                vec![size(100.0, 0.1, "mm", length)],
+            ),
+            (
+                "Length 100 ±0.1 mm | black",
+                vec![size(100.0, 0.1, "mm", length)],
+            ),
+            // A radius is not a diameter.
+            (
+                "Bore radius 10 mm ±0.05 mm",
+                vec![asks("the radius of a hole")],
+            ),
+            ("Bore R10 ±0.05 mm", vec![asks("the radius of a hole")]),
+            (
+                "Hole radii 3 mm ±0.1 mm",
+                vec![asks("the radius of a hole")],
+            ),
+            (
+                "Corner radius 5 mm ±0.1 mm",
+                vec![size(5.0, 0.1, "mm", None)],
             ),
             ("General tolerance ±0.1 mm", vec![asks("no size")]),
             ("4 holes Ø6 ±0.1 mm", vec![asks("more than one size")]),
