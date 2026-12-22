@@ -22,68 +22,8 @@ private struct DesignWorkspace: View {
     @State private var requestDraft: DesignRequestDraft?
 
     var body: some View {
-        let actionsDisabled = !editor.ready || editor.busy
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Text("Design").font(Typeface.headline).foregroundStyle(Palette.text)
-                Menu("Open in Design") {
-                    let revisions = store.state.designRevisions(events: store.events)
-                    Menu("Harness revision") {
-                        if revisions.isEmpty { Text("No design or STEP revisions") }
-                        ForEach(revisions) { revision in
-                            Button("\(revision.name) · Revision \(revision.number)") { select(.revision(revision)) }
-                        }
-                    }
-                    Button("Import STEP file…", action: chooseModel)
-                }
-                .disabled(actionsDisabled)
-                Spacer()
-                Toggle("Live auto-apply", isOn: Binding(
-                    get: { store.designAutoApply != nil },
-                    set: store.setDesignAutoApply
-                ))
-                .toggleStyle(.switch).controlSize(.small)
-                .tint(Palette.accent)
-                .disabled(store.designAutoApply == nil &&
-                          (actionsDisabled || !store.canEnableDesignAutoApply || store.isStartingDesignAutoApply))
-                .help("Adopt new checked proposals as \(store.actor) while Design is open and has no unsaved edits.")
-                if editor.busy || store.isStartingDesignAutoApply { ProgressView().controlSize(.small) }
-                if !editor.ready, editor.failure == nil {
-                    Text("Starting editor…").foregroundStyle(Palette.secondary)
-                }
-                if editor.isPreview {
-                    Text("Proposal preview").font(Typeface.caption).foregroundStyle(Palette.secondary)
-                } else if editor.documentVisible {
-                    Button("Request agent fix", action: startRequest)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(actionsDisabled || requestPins.isEmpty)
-                    Button("Save to harness") { run { _ in try await save() } }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(actionsDisabled)
-                }
-                Button { store.toggleDesignFullScreen() } label: {
-                    Label(store.designFullScreenTitle, systemImage: store.designFullScreen
-                          ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                        .labelStyle(.iconOnly)
-                }
-                .help("\(store.designFullScreenTitle) (⇧⌘F)")
-            }
-            .padding(.horizontal, 16)
-            .padding(.leading, store.designFullScreen ? 64 : 0)
-            .padding(.vertical, 9)
-            .background(Palette.card)
-            if let failure = editor.failure {
-                Text(failure).foregroundStyle(Palette.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-            }
-            if let note = store.designAutoApplyNote {
-                AlertRow(text: "Live auto-apply paused: \(note)", tone: .warning)
-                    .padding(.horizontal, 16).padding(.vertical, 6)
-            }
-            Divider()
-            editorPane
-        }
+        let content = AnyView(workspaceContent)
+        content
         .task(id: editor.ready ? dark : nil) {
             if editor.ready { _ = try? await editor.request("ui.set", ["dark": dark]) }
         }
@@ -95,30 +35,10 @@ private struct DesignWorkspace: View {
             }
         }
         .task(id: DesignTargetPublication(workspace: store.workspaceKey, targets: agentTargets)) {
-            let targets = agentTargets
-            let scope = store.workspaceKey
-            guard let client = store.client else { return }
-            while !Task.isCancelled, scope == store.workspaceKey, store.route == .design {
-                do { try client.publishDesignTargets(targets) }
-                catch {
-                    store.banner = Banner(error: error)
-                    return
-                }
-                if targets.isEmpty { return }
-                try? await Task.sleep(for: .seconds(2))
-            }
+            await publishAgentTargets()
         }
         .task(id: automaticProposal?.id) {
-            guard !Task.isCancelled, let proposal = automaticProposal else { return }
-            editor.markAutoPreviewed(proposal.id)
-            run { session in
-                if let mode = store.designAutoApply,
-                   mode.next(in: store.designProposals, events: store.events,
-                             openRevisions: editor.openSavedRevisions)?.id == proposal.id {
-                    if await autoApply(proposal, session: session, mode: mode.id) { return }
-                }
-                try await openPreview(proposal, session: session, automatically: true)
-            }
+            considerAutomaticProposal()
         }
         .confirmationDialog("Replace the current design?", isPresented: Binding(
             get: { replacement != nil },
@@ -170,6 +90,103 @@ private struct DesignWorkspace: View {
             draftToSave = nil
             declining = nil
             requestDraft = nil
+        }
+    }
+
+    private var workspaceContent: some View {
+        VStack(spacing: 0) {
+            toolbar
+            if let failure = editor.failure {
+                Text(failure).foregroundStyle(Palette.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            }
+            if let note = store.designAutoApplyNote {
+                AlertRow(text: "Live auto-apply paused: \(note)", tone: .warning)
+                    .padding(.horizontal, 16).padding(.vertical, 6)
+            }
+            Divider()
+            editorPane
+        }
+    }
+
+    private var toolbar: some View {
+        let actionsDisabled = !editor.ready || editor.busy
+        HStack(spacing: 10) {
+            Text("Design").font(Typeface.headline).foregroundStyle(Palette.text)
+            Menu("Open in Design") {
+                let revisions = store.state.designRevisions(events: store.events)
+                Menu("Harness revision") {
+                    if revisions.isEmpty { Text("No design or STEP revisions") }
+                    ForEach(revisions) { revision in
+                        Button("\(revision.name) · Revision \(revision.number)") { select(.revision(revision)) }
+                    }
+                }
+                Button("Import STEP file…", action: chooseModel)
+            }
+            .disabled(actionsDisabled)
+            Spacer()
+            Toggle("Live auto-apply", isOn: Binding(
+                get: { store.designAutoApply != nil },
+                set: store.setDesignAutoApply
+            ))
+            .toggleStyle(.switch).controlSize(.small)
+            .tint(Palette.accent)
+            .disabled(store.designAutoApply == nil &&
+                      (actionsDisabled || !store.canEnableDesignAutoApply || store.isStartingDesignAutoApply))
+            .help("Adopt new checked proposals as \(store.actor) while Design is open and has no unsaved edits.")
+            if editor.busy || store.isStartingDesignAutoApply { ProgressView().controlSize(.small) }
+            if !editor.ready, editor.failure == nil {
+                Text("Starting editor…").foregroundStyle(Palette.secondary)
+            }
+            if editor.isPreview {
+                Text("Proposal preview").font(Typeface.caption).foregroundStyle(Palette.secondary)
+            } else if editor.documentVisible {
+                Button("Request agent fix", action: startRequest)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(actionsDisabled || requestPins.isEmpty)
+                Button("Save to harness") { run { _ in try await save() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(actionsDisabled)
+            }
+            Button { store.toggleDesignFullScreen() } label: {
+                Label(store.designFullScreenTitle, systemImage: store.designFullScreen
+                      ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .labelStyle(.iconOnly)
+            }
+            .help("\(store.designFullScreenTitle) (⇧⌘F)")
+        }
+        .padding(.horizontal, 16)
+        .padding(.leading, store.designFullScreen ? 64 : 0)
+        .padding(.vertical, 9)
+        .background(Palette.card)
+    }
+
+    private func publishAgentTargets() async {
+        let targets = agentTargets
+        let scope = store.workspaceKey
+        guard let client = store.client else { return }
+        while !Task.isCancelled, scope == store.workspaceKey, store.route == .design {
+            do { try client.publishDesignTargets(targets) }
+            catch {
+                store.banner = Banner(error: error)
+                return
+            }
+            if targets.isEmpty { return }
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    private func considerAutomaticProposal() {
+        guard !Task.isCancelled, let proposal = automaticProposal else { return }
+        editor.markAutoPreviewed(proposal.id)
+        run { session in
+            if let mode = store.designAutoApply,
+               mode.next(in: store.designProposals, events: store.events,
+                         openRevisions: editor.openSavedRevisions)?.id == proposal.id {
+                if await autoApply(proposal, session: session, mode: mode.id) { return }
+            }
+            try await openPreview(proposal, session: session, automatically: true)
         }
     }
 
