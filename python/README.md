@@ -93,7 +93,7 @@ PYTHONPATH=python python3 -m lightspeed_agent.ledger_value measure --root ./data
 
 The JSON uses the first finished runs in start order (default 20) and the first approval decisions in event order (same limit). It includes sample counts. No finished runs yields a `null` share. Approval wait is the decision timestamp minus the timestamp of the event cited by `seen`, since proposals are not timestamped. A backwards clock yields a `null` wait. Reconstruction and affected-run lookup are timed by people.
 
-The JSON also reports `tier` for the tenant's `ledger-value` experiment. A hub-supported ledger arm is `gold` if the hub recorded at least 30% improvement on reconstruction time and `silver` otherwise. A concluded result that was not supported is `none`; a missing or unconcluded experiment yields `null`. If the conclusion has no recorded improvement percentage for the ledger arm, the command reports an error.
+The JSON also reports `tier` for the tenant's `ledger-value` experiment. A ledger arm the hub supported on measured trials of reconstruction time is `gold` from 30% improvement and `silver` from 20%. A concluded result that was not supported, or came from simulated trials, another metric or a smaller improvement, is `none`; a missing or unconcluded experiment yields `null`. If the conclusion has no recorded improvement percentage for the ledger arm, the command reports an error.
 
 ## SolidCraft edit worker
 
