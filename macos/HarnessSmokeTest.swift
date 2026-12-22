@@ -3464,6 +3464,32 @@ struct HarnessSmokeTest {
         }
         try? FileManager.default.removeItem(at: headURL)
 
+        // A log of more than one segment: entries go on in `<name>.1.jsonl`, one chain across both.
+        let segmentURL = root.appendingPathComponent("incremental-events.1.jsonl")
+        try Data((line1 + line2).utf8).write(to: logURL)
+        try Data(line3.utf8).write(to: segmentURL)
+        defer { try? FileManager.default.removeItem(at: segmentURL) }
+        precondition(LedgerEvent.segmentURLs(of: logURL).map(\.path) == [logURL.path, segmentURL.path], "Segments are found in order")
+        let s1 = LedgerEvent.readIncremental(from: logURL, cache: c3)
+        precondition(s1.events.map(\.seq) == [1, 2, 3] && s1.event(seq: 3)?.actor == "bob",
+                     "Every segment is read, in order")
+        precondition(LedgerEvent.readIncremental(from: logURL, cache: s1) == s1, "An unchanged log returns the same cache")
+        let line4 = #"{"seq":4,"at_ms":4000,"actor":"bob","prev":"d3","digest":"d4","kind":{"type":"quote_recorded"}}"# + "\n"
+        let grow = try FileHandle(forWritingTo: segmentURL)
+        try grow.seekToEnd()
+        try grow.write(contentsOf: Data(line4.utf8))
+        try grow.close()
+        let s2 = LedgerEvent.readIncremental(from: logURL, cache: s1)
+        precondition(s2.events.map(\.seq) == [1, 2, 3, 4] && s2.event(seq: 4)?.digest == "d4",
+                     "An entry appended to the last segment is read")
+        try Data(#"{"seq":3,"digest":"d3"}"#.utf8).write(to: headURL)
+        let s3 = LedgerEvent.readIncremental(from: logURL, cache: s2)
+        precondition(s3.events.map(\.seq) == [1, 2, 3], "Only the entries the head commits are kept across segments")
+        try? FileManager.default.removeItem(at: headURL)
+        try? FileManager.default.removeItem(at: segmentURL)
+        precondition(LedgerEvent.readIncremental(from: logURL, cache: s3).events.map(\.seq) == [1, 2],
+                     "With one segment again, the log is read as one file")
+
         // 6. JobEditorItem stable rowIDs across append, middle deletion, and cell edit.
         var item = JobEditorItem(values: ["id": "drill-1"], rows: [["10", "20"], ["30", "40"], ["50", "60"]])
         let beforeIDs = item.identifiedRows.map(\.id)

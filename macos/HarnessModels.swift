@@ -1962,7 +1962,15 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
     /// The hub commits entries by naming the newest one in `events.head`, and cuts the log back to
     /// that point before it appends, so lines past the head may be replaced. Like the hub, this reads
     /// the head first and keeps only the entries it commits; with no readable head it keeps every entry.
+    ///
+    /// A log longer than one segment goes on in `events.1.jsonl`, `events.2.jsonl` and so on, one
+    /// hash chain across them. Such a log is read whole, every segment in order, whenever its last
+    /// segment changed.
     static func readIncremental(from url: URL, cache: LedgerLogCache) -> LedgerLogCache {
+        let segments = segmentURLs(of: url)
+        if segments.count > 1 {
+            return readSegments(segments, of: url, cache: cache)
+        }
         let committed = committedSeq(beside: url)
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let sizeNum = attrs[.size] as? NSNumber else {
@@ -1971,10 +1979,11 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         let fileSize = sizeNum.uint64Value
         let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
         let modTime = attrs[.modificationDate] as? Date
-        if cache.url == url, cache.inode == inode, fileSize == cache.offset, cache.offset > 0, modTime == cache.modTime {
+        if cache.url == url, cache.segment == 0, cache.inode == inode, fileSize == cache.offset, cache.offset > 0,
+           modTime == cache.modTime {
             return cache
         }
-        if cache.url == url, cache.inode == inode, fileSize > cache.offset, cache.offset > 0,
+        if cache.url == url, cache.segment == 0, cache.inode == inode, fileSize > cache.offset, cache.offset > 0,
            let last = cache.events.last, committed.map({ $0 >= last.seq }) ?? true,
            let handle = try? FileHandle(forReadingFrom: url) {
             defer { try? handle.close() }
@@ -2011,6 +2020,61 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         return LedgerLogCache(
             url: url, inode: inode, modTime: modTime, offset: UInt64(offset),
             events: parsed, indexBySeq: index
+        )
+    }
+
+    /// The log's segment files in order: `url` itself, then `<name>.1.jsonl`, `<name>.2.jsonl` and
+    /// so on, up to the first that is missing.
+    static func segmentURLs(of url: URL) -> [URL] {
+        var urls = [url]
+        let folder = url.deletingLastPathComponent()
+        let name = url.lastPathComponent
+        guard name.hasSuffix(".jsonl") else { return urls }
+        let stem = String(name.dropLast(".jsonl".count))
+        var number = 1
+        while true {
+            let next = folder.appendingPathComponent("\(stem).\(number).jsonl")
+            guard FileManager.default.fileExists(atPath: next.path) else { return urls }
+            urls.append(next)
+            number += 1
+        }
+    }
+
+    /// Reads a log of more than one segment: the cache stands while the last segment and the number
+    /// of segments are unchanged, and otherwise every segment is read again in order. Like the hub,
+    /// it keeps only the entries the head commits, and stops at a line that does not follow the one
+    /// before it.
+    private static func readSegments(_ segments: [URL], of url: URL, cache: LedgerLogCache) -> LedgerLogCache {
+        let committed = committedSeq(beside: url)
+        let lastIndex = segments.count - 1
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: segments[lastIndex].path),
+              let sizeNum = attrs[.size] as? NSNumber else {
+            return LedgerLogCache(url: url)
+        }
+        let size = sizeNum.uint64Value
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        let modTime = attrs[.modificationDate] as? Date
+        if cache.url == url, cache.segment == lastIndex, cache.inode == inode, cache.offset == size,
+           modTime == cache.modTime, committed.map({ $0 == cache.events.last?.seq }) ?? true {
+            return cache
+        }
+        var parsed: [LedgerEvent] = []
+        var index: [Int: Int] = [:]
+        reading: for segment in segments {
+            guard let data = try? Data(contentsOf: segment) else { break }
+            for (line, _) in completeLines(data[...]) {
+                guard let event = LedgerEvent(line: Data(line)) else { continue }
+                if let committed, event.seq > committed { break reading }
+                if let previous = parsed.last, event.seq != previous.seq + 1 || event.prev != previous.digest {
+                    break reading
+                }
+                index[event.seq] = parsed.count
+                parsed.append(event)
+            }
+        }
+        return LedgerLogCache(
+            url: url, inode: inode, modTime: modTime, offset: size,
+            events: parsed, indexBySeq: index, segment: lastIndex
         )
     }
 
@@ -2062,6 +2126,9 @@ struct LedgerLogCache: Sendable, Equatable {
     var offset: UInt64 = 0
     var events: [LedgerEvent] = []
     var indexBySeq: [Int: Int] = [:]
+    /// Which segment `inode`, `modTime` and `offset` describe: 0 for `events.jsonl`, k for
+    /// `events.k.jsonl`, the last one when the log has more than one.
+    var segment: Int = 0
 
     func event(seq: Int) -> LedgerEvent? {
         guard let idx = indexBySeq[seq], idx < events.count else { return nil }
