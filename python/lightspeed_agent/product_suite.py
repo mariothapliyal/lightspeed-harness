@@ -44,12 +44,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from ._common import run_program
 from .hub import Hub, ToolResult
 
 SCHEMA = "lightspeed.product-suite.v1"
 WORKERS = Path(__file__).resolve().parents[1] / "workers"
 FIXTURES = Path(__file__).resolve().parents[2] / "crates" / "harness-geometry" / "tests" / "fixtures"
 LIVE_MODEL_FLAG = "--i-understand-this-calls-a-live-model"
+MODEL_TIMEOUT_S = 3600.0
 
 # What the stand-in agents know of the fixture shapes: the corners of each
 # one's box in its own frame, in mm.
@@ -426,15 +428,9 @@ class ModelAgent:
         shown = {"text": brief.text, "parts": dict(brief.parts), "arrangement": brief.arrangement,
                  "interfaces": list(brief.interfaces), "price_list": brief.price_list}
         try:
-            done = subprocess.run(
-                self.command,
-                input=json.dumps(shown).encode(),
-                capture_output=True,
-                timeout=3600,
-                check=False,
-            )
+            done = run_program(self.command, input=json.dumps(shown).encode(), timeout_s=MODEL_TIMEOUT_S)
         except subprocess.TimeoutExpired as error:
-            raise RuntimeError("model command timed out after 3600s") from error
+            raise RuntimeError(f"model command timed out after {MODEL_TIMEOUT_S:g}s") from error
         if done.returncode != 0:
             detail = done.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or ["no message"]
             raise RuntimeError(f"model command exited {done.returncode}: {detail[0][:300]}")

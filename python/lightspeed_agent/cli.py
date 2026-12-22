@@ -25,6 +25,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
+from ._common import run_program
 from .hub import Hub, HubError, Refused
 from .research import Evidence, ExperimentRunner, RunnerError, TrialOutput, TrialRequest
 from .run_ledger import LedgerRunner
@@ -55,16 +56,18 @@ def command_source(command: Sequence[str], work: Path, timeout_s: float):
     def run(request: TrialRequest) -> TrialOutput:
         folder = Path(tempfile.mkdtemp(prefix=f"{request.arm}-{request.attempt}-", dir=work))
         try:
-            done = subprocess.run(
+            done = run_program(
                 list(command),
                 input=json.dumps(dataclasses.asdict(request)).encode(),
-                capture_output=True,
                 env=_trial_env(folder),
-                timeout=timeout_s,
-                check=False,
+                timeout_s=timeout_s,
             )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise RunnerError(f"the trial command could not be run: {error}") from error
+        except OSError as error:
+            raise RunnerError(f"the trial command could not be started: {error}") from error
+        except subprocess.TimeoutExpired as error:
+            raise RunnerError(
+                f"the trial command ran past {timeout_s:g} s and was stopped, with everything it had started"
+            ) from error
         if done.returncode != 0:
             detail = done.stderr.decode("utf-8", "replace").strip()[-500:]
             raise RunnerError(f"the trial command exited {done.returncode}: {detail}")

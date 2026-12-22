@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -31,6 +32,8 @@ print(json.dumps({
 
 
 class Cli(HubCase):
+    trial_timeout = None
+
     def run_plan(self, times, **extra):
         script = self.folder / "trial.py"
         script.write_text(TRIAL)
@@ -52,6 +55,7 @@ class Cli(HubCase):
                     "--tenant=acme",
                     "--actor=agent-1",
                     f"--lsh={self.hub.lsh}",
+                    *([f"--trial-timeout-s={self.trial_timeout}"] if self.trial_timeout else []),
                 ]
             )
         return code, json.loads(printed.getvalue())
@@ -381,6 +385,23 @@ class Cli(HubCase):
         self.assertIn("trial command exited 3", out["error"])
         attempt, = self.hub.show_run("scrubbed")["attempts"]["trial"]
         self.assertIn("trial command exited 3", attempt["finish"]["reason"])
+
+    @unittest.skipUnless(os.name == "posix", "process groups are a POSIX idea")
+    def test_a_trial_past_its_time_leaves_nothing_running(self):
+        # The trial is a script that starts a solver, or a program that drives a machine.
+        beats = self.folder / "beats"
+        solver = self.folder / "solver.py"
+        solver.write_text(
+            f"import time\nfor _ in range(600):\n    open({str(beats)!r}, 'a').write('.')\n    time.sleep(0.05)\n"
+        )
+        script = self.folder / "trial.sh"
+        script.write_text(f'"{sys.executable}" "{solver}"\necho "{{}}"\n')
+        self.trial_timeout = "2"
+        _, out = self.run_plan({}, trial_command=["sh", str(script)], max_attempts_per_arm=1)
+        self.assertIn("ran past 2 s and was stopped", json.dumps(out) + json.dumps(self.hub.experiment("e1")))
+        size = beats.stat().st_size
+        time.sleep(0.5)
+        self.assertEqual(beats.stat().st_size, size, "the solver is still running")
 
     def test_malformed_spec_in_plan_returns_json_error(self):
         code, out = self.run_plan({}, spec=[])

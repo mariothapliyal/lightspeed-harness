@@ -72,6 +72,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Agents and contributors
 
+- A trial or model command that runs past its time, or is interrupted, is stopped with everything it started. Before, only the first program was, so a script's solver or machine program carried on.
 - `ledger_value measure` gives Silver only from a 20% gain in measured reconstruction times. Before, any supported result counted, such as 5% in simulated trials.
 - The STEP generator refuses a hole depth given without `through=False`, and any size that is not a finite number. Before, `HoleSpec(x, y, d, depth_mm=5)` drilled right through the part and said nothing.
 - The Python environment the README sets up in the repository no longer fails `check.sh`, and Git ignores it.
