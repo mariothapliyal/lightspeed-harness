@@ -8,11 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harness_core::order::{DeliveryDetails, DeliveryMethod, EvidenceLevel, OrderCommand};
+use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
 use harness_core::shop::{
     CuttingTool, ExpediteOption, LeadTimeSchedule, MachineProfile, MaterialPrice, PriceBook,
     ServiceTier,
 };
-use harness_core::{ActorId, Command, Context, Digest, Hub, PartId, Role, TenantId, ToolResult};
+use harness_core::{
+    ActorId, Command, Context, Digest, Hub, Length, PartId, Role, TenantId, ToolResult,
+};
 use harness_geometry::LocalGeometryWorker;
 
 const AL: &str = "6061-T6";
@@ -209,6 +212,228 @@ fn confirm(order: &Digest) -> Command {
     Command::Order(OrderCommand::Confirm {
         order: order.clone(),
     })
+}
+
+fn plate() -> PartId {
+    PartId::parse("plate").unwrap()
+}
+
+fn mm(value: f64) -> Length {
+    Length::mm(value).unwrap()
+}
+
+impl Shop {
+    /// The agent states a requirement of the plate; staff confirm it unless told not to.
+    fn require(
+        &self,
+        requirement: RequirementKind,
+        feature: Option<&str>,
+        confirm: bool,
+    ) -> Digest {
+        let added = ok(self.agent(
+            "acme",
+            Command::AddRequirement {
+                content: RequirementContent {
+                    part: plate(),
+                    feature: None,
+                    requirement,
+                    source: Source::Stated {
+                        by: ActorId::parse("agent").unwrap(),
+                        text: "as stated".to_owned(),
+                    },
+                },
+            },
+        ));
+        let requirement = digest(&added, "requirement");
+        if confirm {
+            ok(self.staff(
+                "acme",
+                Command::ConfirmRequirement {
+                    requirement: requirement.clone(),
+                    feature: feature.map(str::to_owned),
+                },
+            ));
+        }
+        requirement
+    }
+
+    fn create_plate(&self) {
+        ok(self.agent(
+            "acme",
+            Command::CreatePart {
+                part: plate(),
+                name: "Plate".to_owned(),
+            },
+        ));
+    }
+
+    /// A revision of the plate made with the granular tools, inspected and
+    /// checked against its requirements and the mill.
+    fn checked_revision(&self, quantity: Option<u32>, parent: Option<Digest>) -> Digest {
+        let file = ok(self.agent(
+            "acme",
+            Command::AddArtifact {
+                bytes: PLATE.to_vec(),
+                media_type: "model/step".to_owned(),
+                name: None,
+            },
+        ));
+        let revision = digest(
+            &ok(self.agent(
+                "acme",
+                Command::CreateRevision {
+                    part: plate(),
+                    parent,
+                    artifacts: BTreeMap::from([("geometry".to_owned(), file.artifacts[0].clone())]),
+                    material: Some(AL.to_owned()),
+                    quantity,
+                    units: BTreeMap::new(),
+                },
+            )),
+            "revision",
+        );
+        for command in [
+            Command::InspectGeometry {
+                revision: revision.clone(),
+                role: "geometry".to_owned(),
+                cross_check: None,
+            },
+            Command::CheckRequirements {
+                revision: revision.clone(),
+            },
+            Command::CheckDfm {
+                revision: revision.clone(),
+            },
+        ] {
+            ok(self.agent("acme", command));
+        }
+        revision
+    }
+
+    fn quote(&self, revision: &Digest, quantity: Option<u32>) -> ToolResult {
+        self.agent(
+            "acme",
+            Command::RequestQuote {
+                revision: revision.clone(),
+                quantity,
+                service_tier: None,
+            },
+        )
+    }
+}
+
+fn assumptions(quote: &ToolResult) -> String {
+    quote.metadata["record"]["assumptions"].to_string()
+}
+
+/// What the hub cannot read from the geometry does not stop the quote, by
+/// either path. The quote names it, so nobody takes it as checked or priced.
+#[test]
+fn a_thread_finish_and_note_are_quoted_and_named_as_not_checked_and_not_priced() {
+    let shop = Shop::new();
+    shop.create_plate();
+    let told = [
+        RequirementKind::Thread {
+            designation: "M6x0.75".to_owned(),
+        },
+        RequirementKind::SurfaceFinish {
+            ra_max: Length::parse("1.6 um").unwrap(),
+        },
+        RequirementKind::Note {
+            text: "Deburr all edges".to_owned(),
+        },
+        // An overall length: the reader finds no feature to tie it to.
+        RequirementKind::Dimension {
+            nominal: mm(100.0),
+            upper: mm(0.1),
+            lower: mm(-0.1),
+            measure: Some(Measure::Length),
+        },
+    ];
+    for requirement in told {
+        shop.require(requirement, None, true);
+    }
+    let revision = shop.checked_revision(Some(1), None);
+    let checked = ok(shop.agent(
+        "acme",
+        Command::CheckRequirements {
+            revision: revision.clone(),
+        },
+    ));
+    assert_eq!(checked.metadata["counts"]["not_checked"], 4);
+    assert_eq!(checked.metadata["counts"]["not_met"], 0);
+    let granular = ok(shop.quote(&revision, None));
+    let fast = ok(shop.agent("acme", submit("fast", 1, ServiceTier::Standard)));
+    for quote in [granular, fast] {
+        let said = assumptions(&quote);
+        for named in [
+            "Not checked and not priced: thread M6x0.75",
+            "Not checked and not priced: surface finish Ra at most 1.6 um",
+            "Not checked and not priced: note \\\"Deburr all edges\\\"",
+            "Not checked and not priced: length 100 mm +0.1 mm/-0.1 mm",
+        ] {
+            assert!(said.contains(named), "{named}: {said}");
+        }
+        assert!(!said.contains("Standard shop tolerances"), "{said}");
+    }
+    shop.verify();
+}
+
+#[test]
+fn a_requirement_not_met_not_confirmed_or_not_tied_still_stops_the_quote() {
+    let bore = |nominal| RequirementKind::Dimension {
+        nominal: mm(nominal),
+        upper: mm(0.021),
+        lower: mm(0.0),
+        measure: Some(Measure::Diameter),
+    };
+    let hole = {
+        let shop = Shop::new();
+        let seen = ok(shop.agent("acme", preflight(PLATE, 1)));
+        seen.metadata["features"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let thread = RequirementKind::Thread {
+        designation: "M6".to_owned(),
+    };
+    for (requirement, feature, confirm, why) in [
+        (bore(19.0), Some(hole.as_str()), true, "is not met"),
+        (thread, None, false, "is not confirmed"),
+        (bore(20.0), None, true, "names no hole or boss"),
+    ] {
+        let shop = Shop::new();
+        shop.create_plate();
+        // Staff tie a requirement to a hole an inspection has found.
+        let first = shop.checked_revision(Some(1), None);
+        shop.require(requirement, feature, confirm);
+        let revision = shop.checked_revision(Some(1), Some(first));
+        for answer in [
+            shop.quote(&revision, None),
+            shop.agent("acme", submit("fast", 1, ServiceTier::Standard)),
+        ] {
+            let answer = refused(answer);
+            assert_eq!(answer.findings.len(), 1, "{answer:#?}");
+            assert!(answer.findings[0].contains(why), "{why}: {answer:#?}");
+        }
+    }
+    // Tied and met, it is quoted and nothing is left unchecked.
+    let shop = Shop::new();
+    shop.create_plate();
+    shop.checked_revision(Some(1), None);
+    shop.require(bore(20.0), Some(&hole), true);
+    let quote = ok(shop.agent("acme", submit("fast", 1, ServiceTier::Standard)));
+    assert!(!assumptions(&quote).contains("Not checked"), "{quote:#?}");
+}
+
+#[test]
+fn a_check_of_a_part_with_no_requirements_does_not_stop_its_quote() {
+    let shop = Shop::new();
+    shop.create_plate();
+    let revision = shop.checked_revision(Some(1), None);
+    let quote = ok(shop.quote(&revision, None));
+    assert!(assumptions(&quote).contains("Standard shop tolerances assumed"));
 }
 
 /// Sixty plates are 1,201 minutes on the mill: three days. Each expedite order

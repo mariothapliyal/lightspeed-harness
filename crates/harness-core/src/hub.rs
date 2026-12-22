@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::artifact::{ArtifactStore, FsArtifactStore};
 use crate::assembly::{AssemblyCommand, AssemblyWorker};
@@ -32,7 +31,7 @@ use crate::lots::UnitCommand;
 use crate::order::OrderCommand;
 use crate::person_key::{ActSignature, SignedEntry};
 use crate::product::{ProductCommand, ProductEvent};
-use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
+use crate::requirement::{QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::research::ResearchCommand;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
@@ -59,6 +58,7 @@ mod job_record_commands;
 mod job_setup;
 mod order_commands;
 mod person_keys;
+mod requirement_check;
 mod shop_commands;
 mod shop_index;
 mod trial_tokens;
@@ -2555,140 +2555,6 @@ impl Hub {
         result.findings.clone_from(&inspection.findings);
         Ok(Plan::new(result))
     }
-
-    fn plan_requirements(
-        &self,
-        context: &Context,
-        state: &TenantState,
-        revision: Digest,
-    ) -> Result<Plan> {
-        let content = state
-            .revisions
-            .get(&revision)
-            .ok_or_else(|| Error::not_found("revision", &revision))?;
-        let inspection = state.passed_inspection(&revision)?;
-        let report: InspectionReport =
-            serde_json::from_slice(&self.artifacts.get(&context.tenant, &inspection.report)?)?;
-        let mut outcomes = Vec::new();
-        let mut all_met = true;
-        // What the hub can never check, and whether anything else is not met.
-        let mut never = Vec::new();
-        let mut blocked = false;
-        for (id, record) in state.requirements_of(&content.part) {
-            let (status, detail) = requirement_outcome(record, content, &report.primary);
-            if status != "met" {
-                all_met = false;
-            }
-            let confirmed = record.confirmed_by.is_some();
-            if !confirmed {
-                all_met = false;
-            }
-            if status != "met" && confirmed {
-                if let Some(what) = never_checkable(record, content) {
-                    never.push(format!("{what} (requirement {}): {detail}", id.as_str()));
-                } else {
-                    blocked = true;
-                }
-            } else if !confirmed {
-                blocked = true;
-            }
-            outcomes.push(json!({
-                "requirement": id.as_str(),
-                "confirmed": confirmed,
-                "status": status,
-                "detail": detail,
-            }));
-        }
-        let open: Vec<&str> = state
-            .open_questions(&content.part)
-            .map(|(id, _)| id.as_str())
-            .collect();
-        let passed = all_met && open.is_empty() && !outcomes.is_empty();
-        let mut findings: Vec<String> = outcomes
-            .iter()
-            .filter(|o| o["status"] != "met" || o["confirmed"] == false)
-            .map(|o| {
-                format!(
-                    "Requirement {}{}: {}",
-                    o["requirement"].as_str().unwrap_or_default(),
-                    if o["confirmed"] == true {
-                        ""
-                    } else {
-                        " (unconfirmed)"
-                    },
-                    o["detail"].as_str().unwrap_or_default()
-                )
-            })
-            .collect();
-        if !open.is_empty() {
-            findings.push(format!(
-                "{} questions about the part are still open.",
-                open.len()
-            ));
-        }
-        if outcomes.is_empty() {
-            findings.push("The part has no requirements to check.".to_owned());
-            never.push("The part has no requirements to check.".to_owned());
-        }
-        let unchecked = if passed || blocked || !open.is_empty() {
-            Vec::new()
-        } else {
-            never
-        };
-        let mut plan = Plan::new(ToolResult::success(""));
-        let report_digest = plan.add_artifact(
-            state,
-            serde_json::to_vec_pretty(&json!({
-                "revision": revision.as_str(),
-                "inspection": inspection.report.as_str(),
-                "inspection_evidence": inspection.id()?,
-                "outcomes": outcomes,
-                "open_questions": open,
-            }))?,
-            "application/json",
-            "requirements-check.json",
-        );
-        let evidence_content = EvidenceContent {
-            revision: revision.clone(),
-            check: REQUIREMENTS_CHECK.to_owned(),
-            worker: "harness-core".to_owned(),
-            worker_version: env!("CARGO_PKG_VERSION").to_owned(),
-            inputs: vec![inspection.report.clone()],
-            report: report_digest.clone(),
-            passed,
-            findings: findings.clone(),
-            features: Vec::new(),
-            unchecked,
-        };
-        let evidence = evidence_content.id()?;
-        let mut result = ToolResult::success(if passed {
-            format!(
-                "Revision {revision} meets every confirmed requirement of part {}.",
-                content.part
-            )
-        } else {
-            format!(
-                "Revision {revision} does not yet meet the requirements of part {}.",
-                content.part
-            )
-        })
-        .artifact(report_digest)
-        .meta("evidence", evidence.as_str())
-        .meta("passed", passed)
-        .meta("outcomes", outcomes);
-        result.findings = findings;
-        if !passed {
-            result = result.next(
-                "Confirm or correct the requirements, answer the open questions, or change the model, then check again.",
-            );
-        }
-        plan.result = result;
-        plan.kinds.push(EventKind::EvidenceRecorded {
-            evidence,
-            content: evidence_content,
-        });
-        Ok(plan)
-    }
 }
 
 /// A dimension tied to a feature must say what it measures, or it could never be checked.
@@ -2699,130 +2565,6 @@ fn check_measure_stated(requirement: &RequirementKind) -> Result<()> {
             "a dimension tied to a feature must say whether it is a diameter or a length",
         )),
         _ => Ok(()),
-    }
-}
-
-/// Whether one requirement is met: "met", "not_met" or "unchecked", and why.
-/// What `record` is, when the hub can never check it on this revision: a
-/// thread, a surface finish, a note, or a quantity on a revision that names
-/// none.
-fn never_checkable(
-    record: &crate::state::RequirementRecord,
-    revision: &RevisionContent,
-) -> Option<String> {
-    match &record.content.requirement {
-        RequirementKind::SurfaceFinish { ra_max } => {
-            Some(format!("surface finish Ra at most {} mm", ra_max.to_mm()))
-        }
-        RequirementKind::Thread { designation } => Some(format!("thread {designation}")),
-        RequirementKind::Note { .. } => Some("note".to_owned()),
-        RequirementKind::Quantity { count } if revision.quantity.is_none() => {
-            Some(format!("quantity {count} off"))
-        }
-        RequirementKind::Quantity { .. }
-        | RequirementKind::Dimension { .. }
-        | RequirementKind::Material { .. } => None,
-    }
-}
-
-fn requirement_outcome(
-    record: &crate::state::RequirementRecord,
-    revision: &RevisionContent,
-    geometry: &GeometryReport,
-) -> (&'static str, String) {
-    let feature = match &record.feature {
-        Some(id) => match geometry.features.iter().find(|f| &f.id == id) {
-            Some(feature) => Some(feature),
-            None => {
-                return (
-                    "not_met",
-                    format!("feature {id} is not in this revision's geometry"),
-                )
-            }
-        },
-        None => None,
-    };
-    match (&record.content.requirement, feature) {
-        (
-            RequirementKind::Dimension {
-                nominal,
-                upper,
-                lower,
-                measure,
-            },
-            Some(feature),
-        ) => {
-            let size = match measure {
-                Some(Measure::Diameter) => feature.diameter_mm,
-                Some(Measure::Length) => feature.length_mm,
-                None => {
-                    return (
-                        "unchecked",
-                        "it does not say whether it is a diameter or a length".to_owned(),
-                    )
-                }
-            };
-            let low = nominal.to_mm() + lower.to_mm();
-            let high = nominal.to_mm() + upper.to_mm();
-            // Allow for floating-point rounding in the model, not for machining.
-            let slack = 1e-6 * high.abs().max(1.0);
-            if size >= low - slack && size <= high + slack {
-                (
-                    "met",
-                    format!(
-                        "feature {} is {size:.6} mm, within {low:.6} to {high:.6} mm",
-                        feature.id
-                    ),
-                )
-            } else {
-                (
-                    "not_met",
-                    format!(
-                        "feature {} is {size:.6} mm, outside {low:.6} to {high:.6} mm",
-                        feature.id
-                    ),
-                )
-            }
-        }
-        (RequirementKind::Dimension { .. }, None) => (
-            "unchecked",
-            "it is not tied to a feature, so it cannot be checked against the geometry".to_owned(),
-        ),
-        (RequirementKind::Material { spec }, _) => match &revision.material {
-            Some(material) if material.trim().eq_ignore_ascii_case(spec.trim()) => {
-                ("met", format!("the revision's material is {material}"))
-            }
-            Some(material) => (
-                "not_met",
-                format!("the revision's material is {material}, not {spec}"),
-            ),
-            None => (
-                "not_met",
-                format!("the revision names no material; {spec} is required"),
-            ),
-        },
-        (RequirementKind::Quantity { count }, _) => match revision.quantity {
-            Some(quantity) if quantity == *count => {
-                ("met", format!("the revision is for {quantity} off"))
-            }
-            Some(quantity) => (
-                "not_met",
-                format!("the revision is for {quantity} off, not {count}"),
-            ),
-            None => (
-                "unchecked",
-                format!("the revision names no quantity, so {count} off cannot be checked"),
-            ),
-        },
-        (
-            RequirementKind::SurfaceFinish { .. }
-            | RequirementKind::Thread { .. }
-            | RequirementKind::Note { .. },
-            _,
-        ) => (
-            "unchecked",
-            "the geometry does not carry this; it is checked at planning or inspection".to_owned(),
-        ),
     }
 }
 

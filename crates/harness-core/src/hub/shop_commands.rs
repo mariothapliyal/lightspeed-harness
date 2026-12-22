@@ -4,6 +4,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
 
+use super::requirement_check::{self, RequirementsCheck};
 use super::{
     Context, Hub, InspectionReport, Plan, Role, CROSS_CHECK_ABSOLUTE_MM, CROSS_CHECK_RELATIVE,
     INSPECT_CHECK, REQUIREMENTS_CHECK,
@@ -75,6 +76,37 @@ fn price_book_required() -> Plan {
         "The shop has no declared price book.",
         "Ask shop staff to run declare_price_book.",
     )
+}
+
+/// Said on a quote for a part with no recorded requirement.
+const STANDARD_TOLERANCES: &str = "Standard shop tolerances assumed: no explicit drawing tolerances, threads or surface-finish requirements were declared on this part.";
+
+/// A refusal naming each requirement or question that stops a quote, if any does.
+fn requirements_refusal(check: &RequirementsCheck) -> Option<Plan> {
+    let blockers = check.blockers();
+    (!blockers.is_empty()).then(|| {
+        let mut refusal = ToolResult::refusal(
+            "This part's requirements stop the quote.",
+            "Settle each requirement below, or change the model, then check_requirements and ask again.",
+        );
+        refusal.findings = blockers;
+        Plan::new(refusal)
+    })
+}
+
+/// What a quote says about the requirements the hub could not check.
+fn not_priced(check: &RequirementsCheck) -> Vec<String> {
+    check
+        .not_checked()
+        .map(|outcome| {
+            format!(
+                "Not checked and not priced: {} (requirement {}). {}.",
+                outcome.what(),
+                outcome.requirement.short(),
+                outcome.detail
+            )
+        })
+        .collect()
 }
 
 fn inspection_required() -> Plan {
@@ -472,22 +504,19 @@ impl Hub {
             return Ok(inspection_required());
         };
         let has_requirements = state.requirements_of(&content.part).next().is_some();
-        let has_req_check = state.latest_check(&revision, REQUIREMENTS_CHECK).is_some();
-        if has_requirements || has_req_check {
-            let current_requirements = state
-                .latest_check(&revision, REQUIREMENTS_CHECK)
-                .filter(|evidence| evidence.passed)
-                .map(EvidenceContent::id)
-                .transpose()?;
-            let requirements = self.plan_requirements(context, state, revision.clone())?;
-            if current_requirements
-                .is_none_or(|id| requirements.result.metadata.get("evidence") != Some(&json!(id)))
-            {
+        let mut requirement_assumptions = vec![STANDARD_TOLERANCES.to_owned()];
+        if has_requirements {
+            let check = self.requirements_check(context, state, &revision)?;
+            if state.latest_check(&revision, REQUIREMENTS_CHECK) != Some(&check.evidence) {
                 return Ok(refused(
-                    "The revision has no current passing requirements check.",
-                    "Confirm the requirements and run check_requirements for the current revision.",
+                    "The revision has no current requirements check.",
+                    "Run check_requirements for this revision, then request the quote again.",
                 ));
             }
+            if let Some(refusal) = requirements_refusal(&check) {
+                return Ok(refusal);
+            }
+            requirement_assumptions = not_priced(&check);
         }
         let Some(price_book) = &shop.price_book else {
             return Ok(price_book_required());
@@ -581,12 +610,7 @@ impl Hub {
             .transpose()?;
         let mut assumptions = report.assumptions;
         assumptions.extend(excluded);
-        if !has_requirements {
-            assumptions.push(
-                "Standard shop tolerances assumed: no explicit drawing tolerances, threads or surface-finish requirements were declared on this part."
-                    .to_owned(),
-            );
-        }
+        assumptions.extend(requirement_assumptions);
         assumptions.extend([
             format!("Material: {material}. Uses the declared density, removal rate and time per hole; no toolpath has been generated."),
             "Material and machining are rounded to cents per part. Setup, material and machining are the only charged lines; GST is rounded on the job total.".to_owned(),
@@ -978,19 +1002,11 @@ impl Hub {
                 "Export an ISO 10303-21 STEP model (model/step) and call part.preflight before quote.submit.",
             ));
         }
-        if state.parts.contains_key(&part) {
-            if state.open_questions(&part).next().is_some() {
-                return Ok(refused(
-                    "The part still has open questions.",
-                    "Answer the open questions first.",
-                ));
-            }
-            if state.requirements_of(&part).next().is_some() {
-                return Ok(refused(
-                    "This part has explicit declared requirements; use revision.create and requirements.check before quote.request.",
-                    "Submit a new revision with revision.create, run geometry.inspect, requirements.check, dfm.check and quote.request.",
-                ));
-            }
+        if state.open_questions(&part).next().is_some() {
+            return Ok(refused(
+                "The part still has open questions.",
+                "Answer the open questions first.",
+            ));
         }
         let worker = self.worker()?;
         let primary = worker.inspect(&GeometryInput {
@@ -1152,7 +1168,7 @@ impl Hub {
         if !state.revisions.contains_key(&rev_digest) {
             plan.kinds.push(EventKind::RevisionCreated {
                 revision: rev_digest.clone(),
-                content: rev_content,
+                content: rev_content.clone(),
             });
         }
 
@@ -1191,8 +1207,27 @@ impl Hub {
         if state.latest_check(&rev_digest, INSPECT_CHECK) != Some(&inspect_evidence) {
             plan.kinds.push(EventKind::EvidenceRecorded {
                 evidence: inspect_evidence_id.clone(),
-                content: inspect_evidence,
+                content: inspect_evidence.clone(),
             });
+        }
+
+        // The part's requirements, checked on this revision in the same commit.
+        let mut requirement_assumptions = vec![STANDARD_TOLERANCES.to_owned()];
+        if state.requirements_of(&part).next().is_some() {
+            let check = requirement_check::check(
+                state,
+                &rev_digest,
+                &rev_content,
+                &inspect_evidence,
+                &primary,
+            )?;
+            if let Some(refusal) = requirements_refusal(&check) {
+                return Ok(refusal);
+            }
+            if state.latest_check(&rev_digest, REQUIREMENTS_CHECK) != Some(&check.evidence) {
+                check.record(state, &mut plan)?;
+            }
+            requirement_assumptions = not_priced(&check);
         }
 
         // DFM evidence.
@@ -1256,10 +1291,7 @@ impl Hub {
             .checked_add(validity_ms)
             .ok_or_else(|| Error::invalid("quote", "expiry timestamp overflowed"))?;
         let mut quote_assumptions = dfm_assumptions;
-        quote_assumptions.push(
-            "Standard shop tolerances assumed: no explicit drawing tolerances, threads or surface-finish requirements were declared on this part."
-                .to_owned(),
-        );
+        quote_assumptions.extend(requirement_assumptions);
         quote_assumptions.extend([
             format!("Material: {material}. Uses the declared density, removal rate and time per hole."),
             "Material and machining are rounded to cents per part. Setup, material and machining are the only charged lines; GST is rounded on the job total."

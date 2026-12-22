@@ -363,7 +363,9 @@ fn metadata(tool: &str) -> Option<Value> {
             "source": super::source_schema(true)})))})
         }
         "requirements.check" => json!({"evidence": digest(), "passed": flag(),
-            "outcomes": array(object(json!({"requirement": digest(), "confirmed": flag(), "status": text(), "detail": text()})))}),
+            "counts": object(json!({"met": unsigned(), "not_met": unsigned(), "not_checked": unsigned()})),
+            "outcomes": array(object(json!({"requirement": digest(), "what": text(), "confirmed": flag(),
+                "status": enumeration(&["met", "not_met", "unchecked"]), "detail": text()})))}),
         "question.answer" => json!({"question": digest()}),
         "question.list" => {
             json!({"questions": array(object(json!({"question": digest(), "part": name(),
