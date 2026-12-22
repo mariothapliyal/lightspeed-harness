@@ -36,7 +36,8 @@ Supply a tenant-local `idempotency_key` (or the HTTP `Idempotency-Key` header). 
 
 Implemented in `crates/harness-core/src/hub/shop_commands.rs` (`Hub::plan_submit_quote`):
 
-- Atomically creates the part (if new), attaches the STEP artifact, creates the next immutable revision (linking to the latest revision as `parent` if the part already exists), runs and records geometry inspection and DFM evidence, and records a binding NZD quote (`standard` or `expedite` tier) in **one single tenant commit** under the tenant lock.
+- Atomically creates the part (if new), attaches the STEP artifact, creates the next immutable revision (linking to the latest revision as `parent` if the part already exists), or reuses the latest one when the file and material are the same, runs and records geometry inspection and DFM evidence, and records a binding NZD quote (`standard` or `expedite` tier) in **one single tenant commit** under the tenant lock.
+- **Quotes of one file stand together**: asking again for the same file and material at another quantity or tier quotes the same revision, so every quote stays valid and can be compared or ordered. A changed file or material is a new revision. That voids the quotes given before it, and the reply names them (`voided_quotes`) and any order waiting to be confirmed on them (`stopped_orders`).
 - **All-or-nothing**: if geometry inspection fails, DFM is blocked, a requirement is not met or not confirmed, or a question is open, `quote.submit` refuses cleanly and **writes nothing** to disk.
 - A part with recorded requirements is checked against them in the same commit. A requirement the hub cannot check, such as a thread, is named in the quote as not checked and not priced.
 - Every emitted event (`PartCreated`, `ArtifactAdded`, `RevisionCreated`, `EvidenceRecorded` for inspection, requirements and DFM, `QuoteRecorded`) is standard, append-only, and replays identically under `lsh verify`.

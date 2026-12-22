@@ -19,6 +19,7 @@ use harness_core::{
 use harness_geometry::LocalGeometryWorker;
 
 const AL: &str = "6061-T6";
+const BLOCK: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/block.step");
 const PLATE: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/plate_with_hole.step");
 /// Monday 22 December 2025, 00:00 UTC.
 const MONDAY: u64 = 1_766_361_600_000;
@@ -621,6 +622,63 @@ fn a_grown_backlog_stops_the_quote_the_intent_and_the_confirm_alike() {
         assert!(answer.summary.contains(why), "{answer:#?}");
         assert!(answer.recovery_hint.unwrap().contains("fresh quote"));
     }
+}
+
+/// Comparing tiers and quantities is what a buyer does: one file gives one
+/// revision, and every quote of it stands.
+#[test]
+fn quotes_of_one_file_at_other_quantities_and_tiers_stand_beside_each_other() {
+    let shop = Shop::new();
+    let ask = |key: &str, quantity, tier| {
+        let answer = ok(shop.agent("acme", submit(key, quantity, tier)));
+        assert!(answer.findings.is_empty(), "{answer:#?}");
+        digest(&answer, "quote")
+    };
+    let one = ask("one", 1, ServiceTier::Standard);
+    let order = digest(&ok(shop.agent("acme", intent(&one, "o"))), "order");
+    let rush = ask("rush", 1, ServiceTier::Expedite);
+    let ten = ask("ten", 10, ServiceTier::Standard);
+    for quote in [&one, &rush, &ten] {
+        let seen = ok(shop.agent("acme", get_quote(quote)));
+        assert_eq!(seen.metadata["status"], "valid", "{seen:#?}");
+    }
+    let state = shop.hub.state(&TenantId::parse("acme").unwrap()).unwrap();
+    assert_eq!(state.revisions.len(), 1);
+    assert_eq!(
+        state.evidence_order.len(),
+        2,
+        "one inspection, one DFM check"
+    );
+    let quoted = &state.quotes[&ten].price;
+    assert_eq!(quoted.quantity, 10);
+    // $25.00 setup and ten times $22.08.
+    assert_eq!(quoted.total.ex_gst_cents, 2500 + 10 * 2208);
+    assert_eq!(quoted.total.incl_gst_cents, 28_267);
+    ok(shop.staff("acme", confirm(&order)));
+    shop.verify();
+}
+
+#[test]
+fn a_submission_that_changes_the_part_names_the_quotes_and_orders_it_ends() {
+    let shop = Shop::new();
+    let old = digest(
+        &ok(shop.agent("acme", submit("old", 1, ServiceTier::Standard))),
+        "quote",
+    );
+    let order = digest(&ok(shop.agent("acme", intent(&old, "o"))), "order");
+    let changed = ok(shop.agent(
+        "acme",
+        submit_file("new", "plate", BLOCK, 1, ServiceTier::Standard),
+    ));
+    assert_eq!(changed.metadata["voided_quotes"][0], old.as_str());
+    assert_eq!(changed.metadata["stopped_orders"][0], order.as_str());
+    let said = &changed.findings[0];
+    assert!(
+        said.contains(old.as_str()) && said.contains(order.as_str()),
+        "{said}"
+    );
+    let answer = refused(shop.staff("acme", confirm(&order)));
+    assert!(answer.summary.contains("newer revision"), "{answer:#?}");
 }
 
 /// Sixty plates are 1,201 minutes on the mill: three days. Each expedite order

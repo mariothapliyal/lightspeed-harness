@@ -15,7 +15,7 @@ use crate::event::EventKind;
 use crate::evidence::EvidenceContent;
 use crate::geometry::GeometryInput;
 use crate::ids::{Digest, PartId, TenantId};
-use crate::order::{evaluate_mandate, EvidenceLevel};
+use crate::order::{evaluate_mandate, EvidenceLevel, OrderStatus};
 use crate::requirement::RequirementKind;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
@@ -1150,69 +1150,95 @@ impl Hub {
             .unwrap_or_else(|| format!("{}.step", part.as_str()));
         let geom_digest = plan.add_artifact(state, bytes, &media_type, &geom_name);
 
-        let mut units = BTreeMap::new();
-        if let Some(u) = declared_unit {
-            units.insert("geometry".to_owned(), u);
-        }
-        let parent = state
+        // The same file in the same material is the same part: another
+        // quantity or tier is another quote of its latest revision, beside the
+        // ones already given. A quantity the part requires is the revision's.
+        let latest = state
             .parts
             .get(&part)
-            .and_then(|record| record.revisions.last())
-            .cloned();
-        let rev_content = RevisionContent {
-            part: part.clone(),
-            parent,
-            artifacts: BTreeMap::from([("geometry".to_owned(), geom_digest.clone())]),
-            material: Some(material.clone()),
-            quantity: Some(quantity),
-            units,
-        };
-        let rev_digest = rev_content.id()?;
-        if !state.revisions.contains_key(&rev_digest) {
-            plan.kinds.push(EventKind::RevisionCreated {
-                revision: rev_digest.clone(),
-                content: rev_content.clone(),
+            .and_then(|record| record.revisions.last());
+        let quantity_required = state.requirements_of(&part).any(|(_, record)| {
+            matches!(record.content.requirement, RequirementKind::Quantity { .. })
+        });
+        let same = latest
+            .and_then(|id| Some((id.clone(), state.revisions.get(id)?.clone())))
+            .filter(|(_, content)| {
+                content.artifacts.get("geometry") == Some(&geom_digest)
+                    && content.material.as_deref() == Some(material.as_str())
+                    && declared_unit.is_none_or(|unit| content.units.get("geometry") == Some(&unit))
+                    && (!quantity_required || content.quantity == Some(quantity))
             });
-        }
-
-        // Geometry inspection evidence.
-        let mut inspect_findings = primary.findings.clone();
-        inspect_findings.push(
-            "Measured by one method only; inspect again with a cross_check file before relying on the numbers."
-                .to_owned(),
-        );
-        let inspect_report = InspectionReport {
-            primary: primary.clone(),
-            second: None,
-            differences: Vec::new(),
-            relative_tolerance: CROSS_CHECK_RELATIVE,
-            absolute_tolerance_mm: CROSS_CHECK_ABSOLUTE_MM,
+        let inspected = same.as_ref().and_then(|(id, _)| {
+            self.inspection(state, id)
+                .filter(|evidence| evidence.inputs.first() == Some(&geom_digest))
+        });
+        let mut voided = Voided::default();
+        let (rev_digest, rev_content) = match same {
+            Some(same) => same,
+            None => {
+                voided = voided_by_a_revision(state, Some((tenant, shop)), &part, now_ms)?;
+                let content = RevisionContent {
+                    part: part.clone(),
+                    parent: latest.cloned(),
+                    artifacts: BTreeMap::from([("geometry".to_owned(), geom_digest.clone())]),
+                    material: Some(material.clone()),
+                    quantity: Some(quantity),
+                    units: declared_unit
+                        .map(|unit| ("geometry".to_owned(), unit))
+                        .into_iter()
+                        .collect(),
+                };
+                let revision = content.id()?;
+                plan.kinds.push(EventKind::RevisionCreated {
+                    revision: revision.clone(),
+                    content: content.clone(),
+                });
+                (revision, content)
+            }
         };
-        let inspect_report_digest = plan.add_artifact(
-            state,
-            serde_json::to_vec_pretty(&inspect_report)?,
-            "application/json",
-            "geometry-inspection.json",
-        );
-        let inspect_evidence = EvidenceContent {
-            revision: rev_digest.clone(),
-            check: INSPECT_CHECK.to_owned(),
-            worker: worker.name().to_owned(),
-            worker_version: worker.version().to_owned(),
-            inputs: vec![geom_digest.clone()],
-            report: inspect_report_digest.clone(),
-            passed: true,
-            findings: inspect_findings,
-            features: primary.features.iter().map(|f| f.id.clone()).collect(),
-            unchecked: Vec::new(),
+
+        // Geometry inspection evidence. One already recorded for this file
+        // stands: it may hold a cross-check this one does not make.
+        let inspect_evidence = match inspected {
+            Some(recorded) => recorded.clone(),
+            None => {
+                let mut findings = primary.findings.clone();
+                findings.push(
+                    "Measured by one method only; inspect again with a cross_check file before relying on the numbers."
+                        .to_owned(),
+                );
+                let report = plan.add_artifact(
+                    state,
+                    serde_json::to_vec_pretty(&InspectionReport {
+                        primary: primary.clone(),
+                        second: None,
+                        differences: Vec::new(),
+                        relative_tolerance: CROSS_CHECK_RELATIVE,
+                        absolute_tolerance_mm: CROSS_CHECK_ABSOLUTE_MM,
+                    })?,
+                    "application/json",
+                    "geometry-inspection.json",
+                );
+                let evidence = EvidenceContent {
+                    revision: rev_digest.clone(),
+                    check: INSPECT_CHECK.to_owned(),
+                    worker: worker.name().to_owned(),
+                    worker_version: worker.version().to_owned(),
+                    inputs: vec![geom_digest.clone()],
+                    report,
+                    passed: true,
+                    findings,
+                    features: primary.features.iter().map(|f| f.id.clone()).collect(),
+                    unchecked: Vec::new(),
+                };
+                plan.kinds.push(EventKind::EvidenceRecorded {
+                    evidence: evidence.id()?,
+                    content: evidence.clone(),
+                });
+                evidence
+            }
         };
         let inspect_evidence_id = inspect_evidence.id()?;
-        if state.latest_check(&rev_digest, INSPECT_CHECK) != Some(&inspect_evidence) {
-            plan.kinds.push(EventKind::EvidenceRecorded {
-                evidence: inspect_evidence_id.clone(),
-                content: inspect_evidence.clone(),
-            });
-        }
 
         // The part's requirements, checked on this revision in the same commit.
         let mut requirement_assumptions = vec![STANDARD_TOLERANCES.to_owned()];
@@ -1271,7 +1297,7 @@ impl Hub {
             check: DFM_CHECK.to_owned(),
             worker: "harness-core".to_owned(),
             worker_version: WORKER_VERSION.to_owned(),
-            inputs: vec![inspect_report_digest],
+            inputs: vec![inspect_evidence.report.clone()],
             report: dfm_report_digest,
             passed: true,
             findings: dfm_findings,
@@ -1360,6 +1386,12 @@ impl Hub {
         result = result.next(
             "Call order.intent with this quote digest and a unique idempotency key to place your order.",
         );
+        if !voided.quotes.is_empty() {
+            result.findings.push(voided.text(&part));
+            result = result
+                .meta("voided_quotes", serde_json::to_value(&voided.quotes)?)
+                .meta("stopped_orders", serde_json::to_value(&voided.orders)?);
+        }
         plan.result = result.clone();
         Ok(plan.event(EventKind::QuoteSubmissionRecorded {
             key: idempotency_key,
@@ -1586,6 +1618,63 @@ impl Standing {
             None => self.status.to_owned(),
         }
     }
+}
+
+/// What a new revision of a part puts an end to.
+#[derive(Default)]
+struct Voided {
+    quotes: Vec<Digest>,
+    /// Orders not yet confirmed on one of those quotes.
+    orders: Vec<Digest>,
+}
+
+impl Voided {
+    fn text(&self, part: &PartId) -> String {
+        let list = |ids: &[Digest], what| {
+            let ids: Vec<_> = ids.iter().map(Digest::to_string).collect();
+            super::bounded_list(&ids, ", ", what)
+        };
+        let mut text = format!(
+            "This is a new revision of part {part}, so it voids quote(s) given before it: {}.",
+            list(&self.quotes, "quote(s)")
+        );
+        if !self.orders.is_empty() {
+            text.push_str(&format!(
+                " Order(s) waiting to be confirmed on them can no longer be: {}. Record a new order.intent on this quote if it is still wanted.",
+                list(&self.orders, "order(s)")
+            ));
+        }
+        text
+    }
+}
+
+fn voided_by_a_revision(
+    state: &TenantState,
+    shop: ShopRef<'_>,
+    part: &PartId,
+    now: u64,
+) -> Result<Voided> {
+    let mut voided = Voided::default();
+    for (id, quote) in &state.quotes {
+        let of_part = state
+            .revisions
+            .get(&quote.revision)
+            .is_some_and(|revision| &revision.part == part);
+        if of_part && quote_standing(state, shop, quote, now)?.is_valid() {
+            voided.quotes.push(id.clone());
+        }
+    }
+    voided.orders = state
+        .orders
+        .orders
+        .values()
+        .filter(|order| {
+            order.status == OrderStatus::IntentRecorded
+                && voided.quotes.contains(&order.content.quote)
+        })
+        .map(|order| order.order.clone())
+        .collect();
+    Ok(voided)
 }
 
 pub(super) fn quote_standing(

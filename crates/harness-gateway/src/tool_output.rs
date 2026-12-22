@@ -274,6 +274,7 @@ fn metadata(tool: &str) -> Option<Value> {
             json!({"quote": digest(), "status": quote_status(), "record": quote_record(),
             "part": name(), "revision": digest(), "geometry_artifact": digest(), "dfm_evidence": digest(),
             "mandate_evaluation": mandate_evaluation(), "idempotent_replay": flag(),
+            "voided_quotes": array(digest()), "stopped_orders": array(digest()),
             "passed": flag(), "geometry_valid": flag(), "report": geometry_report(), "profiles": dfm_checks()})
         }
         "quote.request" | "quote.get" => {
