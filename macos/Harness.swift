@@ -554,17 +554,12 @@ protocol ActSigner: Sendable {
     var actor: String { get }
     /// The SEC1 public key, uncompressed, in lower-case hex.
     var publicKeyHex: String { get }
-    /// A DER signature over `message`. A key that asks the person first
-    /// shows `reason`.
+    /// A DER signature over `message`. A key that asks the person asks for
+    /// every signature, and shows `reason`: nobody signs what they were not told.
     func sign(_ message: Data, reason: String) throws -> Data
-    /// This key for the commands of one thing the person asked for: a key
-    /// that asks the person first asks once for all of them.
-    func forOneAction() -> any ActSigner
 }
 
 extension ActSigner {
-    func forOneAction() -> any ActSigner { self }
-
     /// The key's digest, as the hub names it.
     var keyDigest: String { SigningKeyState.digest(of: publicKeyHex) ?? "" }
 }
@@ -675,13 +670,17 @@ struct HarnessClient: Sendable {
         )
     }
 
-    /// The client for one thing the person asked for, which may take several commands: they are asked
-    /// for their key once.
-    var forOneAction: HarnessClient { with(tenant: tenant, signer: signer?.forOneAction()) }
-
-    /// Who the app writes as when nobody asked for the change, such as drawing a part to show it: never
-    /// a person, so it asks for no key.
+    /// Who the app writes as when what it writes is nobody's statement: a drawing made to show a part, a
+    /// file kept for the act that will name it, the measurement that follows a new revision by itself.
+    /// Never a person, so it asks for no key, and the one question an act does ask is about the act.
     static let appActor = "mac-app"
+    var asApp: HarnessClient { with(tenant: tenant, actor: Self.appActor) }
+
+    /// Stores a file the person chose, as the app. Nothing rests on it until an act names its digest, and
+    /// that act is theirs.
+    func storeFile(_ file: URL, mediaType: String) throws -> String {
+        try asApp.addArtifact(file, mediaType: mediaType)
+    }
 
     // MARK: Signing keys
 
@@ -1262,12 +1261,14 @@ struct HarnessClient: Sendable {
         guard signer.actor == actor else {
             throw HarnessError.message("This Mac’s signing key is \(signer.actor)’s, not \(actor)’s. Open Settings → General to make a key for \(actor).")
         }
+        var asked = 0
         return try run([LshOption.flag("sign-with-caller").argument] + arguments) { question in
+            asked += 1
             guard let message = question["message_hex"]?.string.flatMap(Hex.decode) else {
                 return .object(["refused": .string("the app could not read what to sign")])
             }
             do {
-                let signature = try signer.sign(message, reason: Self.signingReason(question))
+                let signature = try signer.sign(message, reason: Self.signingReason(question, again: asked > 1))
                 return .object(["public_key": .string(signer.publicKeyHex), "signature": .string(Format.hexString(signature))])
             } catch {
                 return .object(["refused": .string(error.localizedDescription)])
@@ -1275,11 +1276,15 @@ struct HarnessClient: Sendable {
         }
     }
 
-    /// What the Touch ID prompt says after "Lightspeed Harness is trying to".
-    static func signingReason(_ question: JSON) -> String {
-        let summary = question["summary"]?.string ?? "a change"
-        let shown = summary.count > 160 ? String(summary.prefix(160)) + "…" : summary
-        return "sign as \(question["actor"]?.string ?? "you") in \(question["tenant"]?.string ?? "this workspace"): \(shown)"
+    /// What the Touch ID prompt says after "Lightspeed Harness is trying to". Digests are cut as they are on
+    /// screen, so that the prompt has room for the whole act. The hub asks `again` within one command only
+    /// when the act is no longer the one just signed, or was signed too late.
+    static func signingReason(_ question: JSON, again: Bool = false) -> String {
+        let summary = (question["summary"]?.string ?? "a change").replacing(/[0-9a-f]{64}/) { "\($0.output.prefix(12))…" }
+        let shown = summary.count > 200 ? String(summary.prefix(200)) + "…" : summary
+        let who = "as \(question["actor"]?.string ?? "you") in \(question["tenant"]?.string ?? "this workspace")"
+        return again ? "sign again \(who), because something it rests on changed, or too long passed, while you signed: \(shown)"
+            : "sign \(who): \(shown)"
     }
 
     private var identity: [LshOption] {
@@ -1434,7 +1439,7 @@ extension HarnessClient {
     func measureTool(_ assembly: String, _ draft: ToolMeasureDraft, evidence file: URL) throws -> Reply {
         guard draft.options != nil else { throw HarnessError.message("The measurement is not complete.") }
         var draft = draft
-        draft.evidence = try addArtifact(file, mediaType: ToolMeasureDraft.evidenceMediaType(file))
+        draft.evidence = try storeFile(file, mediaType: ToolMeasureDraft.evidenceMediaType(file))
         return try measureTool(assembly, draft)
     }
 
@@ -1585,7 +1590,7 @@ extension HarnessClient {
     /// Stores the evidence file in this tenant (the job's), then records the qualification step naming
     /// its digest. Two hub commands: a refused step leaves the stored file behind, which changes nothing else.
     func jobQualify(_ result: String, step: Int, evidenceFile file: URL, note: String?) throws -> Reply {
-        let evidence = try addArtifact(file, mediaType: ToolMeasureDraft.evidenceMediaType(file))
+        let evidence = try storeFile(file, mediaType: ToolMeasureDraft.evidenceMediaType(file))
         return try jobQualify(result, step: step, evidence: evidence, note: note)
     }
 

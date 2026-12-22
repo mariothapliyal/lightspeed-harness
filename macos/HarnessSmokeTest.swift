@@ -204,6 +204,8 @@ struct HarnessSmokeTest {
         private let key: SoftwareActSigner
         private let cancels: Bool
         private(set) var reasons: [String] = []
+        /// What somebody else does while the next prompt is on screen.
+        var meanwhile: (() throws -> Void)?
 
         init(_ key: SoftwareActSigner, cancels: Bool = false) {
             self.key = key
@@ -215,6 +217,9 @@ struct HarnessSmokeTest {
 
         func sign(_ message: Data, reason: String) throws -> Data {
             reasons.append(reason)
+            let other = meanwhile
+            meanwhile = nil
+            try other?()
             if cancels { throw HarnessError.message("The prompt was cancelled.") }
             return try key.sign(message, reason: reason)
         }
@@ -253,6 +258,10 @@ struct HarnessSmokeTest {
         precondition(keys["mario"]?.count == 2 && keys["mario"]?.contains(hex) == true, "Both keys read back as mario's: \(keys)")
         precondition(HarnessClient.signingReason(.object(["actor": .string("mario"), "tenant": .string("acme"), "summary": .string("Created part plate.")]))
                      == "sign as mario in acme: Created part plate.", "The prompt says who signs what, where")
+        let long = "Approved job job-face-plate-release: manifest \(String(repeating: "4d", count: 32)) and program \(String(repeating: "08", count: 32)), as mario."
+        precondition(HarnessClient.signingReason(.object(["actor": .string("mario"), "tenant": .string("acme"), "summary": .string(long)]))
+                     == "sign as mario in acme: Approved job job-face-plate-release: manifest 4d4d4d4d4d4d… and program 080808080808…, as mario.",
+                     "Digests are cut, so that the prompt holds the whole act")
         let summary = try refusal("An unsigned change by a person with a key is refused") {
             try unsigned.command(["create-part"], positionals: ["plate", "Plate"])
         }
@@ -264,6 +273,11 @@ struct HarnessSmokeTest {
         let state = WorkspaceState(json: try signed.state())
         precondition(state.parts.contains { $0.id == "plate" } && state.personKeys["mario"]?.contains(hex) == true && counting.reasons.count == 1,
                      "The signed change is recorded, and a read asks for nothing")
+        // Each act has its own prompt, and a file stored for one asks for none.
+        _ = try signed.storeFile(policyFile, mediaType: "application/json")
+        _ = try signed.command(["create-part"], positionals: ["cover", "Cover"])
+        precondition(counting.reasons.count == 2 && counting.reasons.last == "sign as mario in acme: Created part cover.",
+                     "The prompt is about the act: \(counting.reasons)")
         // A person who cancels the prompt writes nothing, and reads why.
         let cancelled = try refusal("A cancelled prompt writes nothing") {
             try unsigned.with(tenant: "acme", signer: CountingSigner(key, cancels: true)).command(["create-part"], positionals: ["lid", "Lid"])
@@ -3489,7 +3503,7 @@ struct HarnessSmokeTest {
     /// export written by `lsh` and read back, the stored sheet read after release, and a job whose gate
     /// always fails refused.
     static func releaseFlow(app: URL, root: URL, fixtures: URL) throws {
-        let workspace = HarnessClient(
+        var workspace = HarnessClient(
             executable: app.appendingPathComponent("Contents/MacOS/lsh"),
             root: root.appendingPathComponent("Release data"), tenant: "acme", actor: "mario", shop: "shop"
         )
@@ -3625,6 +3639,13 @@ struct HarnessSmokeTest {
                      && gate.allows("qualify")?.step == 1 && gate.allows("approve")?.allowed == true,
                      "With the records and the policy, qualification and approval remain: \(recorded.metadata.prettyText)")
 
+        // From here mario signs: every act asks once, in words that name it.
+        let counting = CountingSigner(SoftwareActSigner(actor: "mario"))
+        _ = try workspace.registerPersonKey(counting, recovery: nil)
+        workspace = workspace.with(tenant: "acme", signer: counting)
+        precondition(counting.reasons.count == 1 && counting.reasons[0].hasPrefix("sign as mario in acme: Registered"),
+                     "Registering a key says so: \(counting.reasons)")
+
         // The four qualification steps, each with its evidence stored first, the step from the hub.
         let outOfOrder = try refusalInFull("A step out of order is refused") {
             try workspace.jobQualify(result, step: 2, evidenceFile: evidenceFile, note: nil)
@@ -3636,13 +3657,28 @@ struct HarnessSmokeTest {
             let evidence = try write("step-\(step)", .object(["step": .number(Double(step)), "passed": .bool(true)]))
             _ = try workspace.jobQualify(result, step: step, evidenceFile: evidence, note: step == 1 ? "Decoder agreement checked by hand" : nil)
         }
+        let steps = counting.reasons.dropFirst()
+        precondition(steps.count == 4 && zip(steps, 1...4).allSatisfy { $0.hasPrefix("sign as mario in acme: Recorded qualification step \($1) of 4 (") },
+                     "One prompt for each step, and it names the step, not the file stored for it: \(steps)")
         let qualified = JobGate(metadata: try workspace.jobGate(result).metadata)
         precondition(qualified.qualification.status == "qualified" && qualified.qualification.steps.allSatisfy { $0.recorded && $0.by == "mario" }
                      && qualified.qualification.steps.first?.note == "Decoder agreement checked by hand"
                      && qualified.allows("qualify")?.allowed == false && qualified.allows("qualify")?.done == true
                      && qualified.conditions.filter { $0.state == "failed" }.map(\.id) == [8],
                      "Four steps recorded, only the approval remains: \(qualified)")
+        // While the approver reads the prompt, an agent asks and answers a question about the part. The approval
+        // rests on the answers, so the person is asked again, and told so; nothing is signed unseen.
+        counting.meanwhile = {
+            let agent = workspace.with(tenant: "acme", actor: "agent")
+            let raised = try agent.command(["raise-question"], [.value("said", "supplier's email")], positionals: ["plate", "May the bottom stay as sawn?"])
+            guard let question = raised.metadata["question"]?.string else { preconditionFailure("A question names itself: \(raised.metadata.prettyText)") }
+            _ = try agent.answerQuestion(question, answer: "Yes, as sawn.")
+        }
         _ = try workspace.jobApprove(result)
+        let approvals = Array(counting.reasons.dropFirst(5))
+        precondition(approvals.count == 2 && approvals[0].hasPrefix("sign as mario in acme: Approved job job-face-plate-release: manifest ")
+                     && approvals[1].hasPrefix("sign again as mario in acme, because something it rests on changed, or too long passed, while you signed: Approved job "),
+                     "An approval that changed while it was signed asks again: \(approvals)")
         let approvedTwice = try refusalInFull("The same person approves once") { try workspace.jobApprove(result) }
         precondition(approvedTwice.summary.contains("already approved"), "The second approval is refused: \(approvedTwice)")
 

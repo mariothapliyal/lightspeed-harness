@@ -302,8 +302,8 @@ final class WorkspaceStore: ObservableObject {
     var shopClient: HarnessClient? { client?.with(tenant: shopTenant, signer: signer(registeredIn: shopState)) }
 
     /// This Mac's signing key for the actor, when the tenant holds it as the
-    /// actor's key: then every command is signed, asking for Touch ID once
-    /// for each thing the person asks for.
+    /// actor's key: then every act is signed, and asks for Touch ID in its
+    /// own words.
     private func signer(registeredIn state: WorkspaceState) -> (any ActSigner)? {
         guard let key = SigningKeys.enclaveKey(actor: actor),
               state.personKeys[actor]?.contains(key.publicKeyHex) == true else { return nil }
@@ -875,7 +875,7 @@ final class WorkspaceStore: ObservableObject {
     private func render(_ revision: RevisionRecord, geometry: String) async {
         // A drawing is made to be looked at, not a change the person asked for, so it is not made in
         // their name and never asks for their key.
-        guard let client = client?.with(tenant: tenant, actor: HarnessClient.appActor) else {
+        guard let client = client?.asApp else {
             rendering.remove(geometry)
             renderGate.failed(geometry, seq: state.seq)
             return
@@ -918,7 +918,7 @@ final class WorkspaceStore: ObservableObject {
         as identity: HarnessClient? = nil,
         _ work: @escaping @Sendable (HarnessClient) throws -> T
     ) async -> T? {
-        guard let runner = (identity ?? client)?.forOneAction else {
+        guard let runner = identity ?? client else {
             banner = .missingHarness
             commandFailure = banner
             return nil
@@ -980,13 +980,13 @@ final class WorkspaceStore: ObservableObject {
         let isNew = existing == nil
         let revision: String? = await perform("import", "Importing \(file.lastPathComponent)…") { client in
             let kind = try GeometryKind(file: file)
-            let artifact = try client.addArtifact(file, mediaType: kind.mediaType)
+            let artifact = try client.storeFile(file, mediaType: kind.mediaType)
             if isNew { try client.createPart(partID, name: name) }
             let revision = try client.createRevision(
                 part: partID, artifacts: ["geometry": artifact], parent: parent?.id,
                 material: material, quantity: quantity, units: units
             )
-            _ = try client.inspect(revision)
+            _ = try client.asApp.inspect(revision)
             return revision
         }
         guard let revision else { return false }
@@ -1020,11 +1020,11 @@ final class WorkspaceStore: ObservableObject {
         let quantity = revision.quantity
         let created: (revision: String, reply: Reply)? = await perform("inspect:\(revision.id)", "Cross-checking with \(mesh.lastPathComponent)…") { client in
             var artifacts = existing
-            artifacts["mesh"] = try client.addArtifact(mesh, mediaType: "model/stl")
+            artifacts["mesh"] = try client.storeFile(mesh, mediaType: "model/stl")
             let next = try client.createRevision(
                 part: part, artifacts: artifacts, parent: parent, material: material, quantity: quantity, units: units
             )
-            let reply = try client.inspect(next, crossCheck: "mesh")
+            let reply = try client.asApp.inspect(next, crossCheck: "mesh")
             return (next, reply)
         }
         guard let created else { return false }
@@ -1043,7 +1043,7 @@ final class WorkspaceStore: ObservableObject {
             let next = try client.createRevision(
                 part: part, artifacts: artifacts, parent: parent, material: material, quantity: quantity, units: units
             )
-            let reply = try client.inspect(next)
+            let reply = try client.asApp.inspect(next)
             return (next, reply)
         }
         if let created {
@@ -1078,7 +1078,7 @@ final class WorkspaceStore: ObservableObject {
 
     func readIntake(part: String, file: URL) async {
         let reply: Reply? = await perform("requirements:\(part)", "Reading \(file.lastPathComponent)…") { client in
-            let artifact = try client.addArtifact(file, mediaType: "text/plain")
+            let artifact = try client.storeFile(file, mediaType: "text/plain")
             return try client.readIntake(part: part, artifact: artifact)
         }
         if let reply { banner = Banner(kind: .success, title: reply.summary) }

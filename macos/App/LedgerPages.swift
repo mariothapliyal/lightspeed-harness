@@ -432,7 +432,7 @@ private struct SigningKeySection: View {
                 }
                 .sheet(isPresented: $admitting) { AdmitKeySheet(actor: store.actor) }
         } footer: {
-            Text("Once anyone registers a key here, nothing is written in an approver’s name without their signature. Each thing you ask for asks for Touch ID or your login password once and says what it does. The key never leaves this Mac.")
+            Text("Once anyone registers a key here, nothing is written in an approver’s name without their signature. Each act asks for Touch ID or your login password and says what it does. Files you choose and measurements of a new revision are recorded as the app, unsigned. The key never leaves this Mac.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -511,7 +511,7 @@ private struct SigningKeySection: View {
         guard let key else { return }
         run("Registering your signing key…", success: "Your signing key is registered.") { client in
             if let recovery { try client.newKeyFile(at: recovery) }
-            return try client.registerPersonKey(key.forOneAction(), recovery: recovery)
+            return try client.registerPersonKey(key, recovery: recovery)
         }
     }
 

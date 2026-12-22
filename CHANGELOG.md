@@ -151,7 +151,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - The setup sheet names the frame a fixture's converted corners are in, such as machine coordinates. Before, their column was headed as the work offset's frame, which they are not.
 - The app shows what others write to the workspace or the shop within a second or so, on every page. Before, it followed only design changes, so an inspection, a job run or a new price made elsewhere stayed hidden until you ran a command.
 - Revising a machine or the price book keeps every declared field the form does not show, such as wall limits, lead times and physics pricing, and lists them. Before, a revision deleted them.
-- One thing you ask for asks for Touch ID once, however many commands it takes, and says what it does. Drawing a part never asks.
+- Every signature has its own Touch ID prompt, which names the act: recording a qualification step says which step, not which file was stored for it. If something the act rests on changes while you sign, you are asked again and told so. Drawing a part, storing a file you chose and measuring a new revision never ask: the app records them in its own name.
 - The unit picker for an STL file names each unit in words. Before, micrometres showed as "MM" beside "MM".
 - The activity feed and Design tab read every segment of a tenant's log, so they keep seeing new events after the log passes 16 MiB.
 - The Design tab says plainly that it needs Apple's Command Line Tools for Python, and how to install them, instead of failing behind a system dialog.
