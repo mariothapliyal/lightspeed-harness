@@ -466,7 +466,7 @@ private struct SigningKeySection: View {
 
     /// Everyone's registered keys, the actor's own first.
     private var people: [(person: String, digest: String)] {
-        store.state.personKeys.sorted { ($0.key != store.actor, $0.key) < ($1.key != store.actor, $1.key) }
+        store.state.personKeys.sorted { ($0.key == store.actor ? 0 : 1, $0.key) < ($1.key == store.actor ? 0 : 1, $1.key) }
             .flatMap { person, keys in keys.compactMap(SigningKeyState.digest(of:)).map { (person: person, digest: $0) } }
     }
 

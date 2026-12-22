@@ -3931,7 +3931,7 @@ struct HarnessSmokeTest {
 }
 
 /// A value a main actor task hands back to the test.
-@MainActor private final class MainBox<T> {
+@MainActor final class MainBox<T> {
     var value: T?
 }
 
