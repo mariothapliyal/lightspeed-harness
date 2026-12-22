@@ -432,7 +432,7 @@ class Recording(HubCase):
                               sha256=fake.sha256, known_answers=lambda: PASSED)
 
 
-class Structure(HubCase):
+class StructureCase(HubCase):
     """A part of a product revision, so the hub can read a stored report about it."""
 
     def setUp(self):
@@ -462,6 +462,8 @@ class Structure(HubCase):
     def structural(self):
         return self.hub.state().get("products", {}).get("verification", {}).get("structural", [])
 
+
+class Structure(StructureCase):
     def test_a_converged_report_is_stored_and_read_by_the_hub(self):
         fake = Fake(self.folder, reference=0.41, k=0.01, p=2)
         report = record_structure(self.hub, fake.path, self.product, self.spec(),
@@ -815,7 +817,7 @@ class DfmCheck(unittest.TestCase):
         self.assertTrue(finding["negative_deflection_warning"])
         self.assertTrue(finding["converged"])
 
-        # Balanced opposing clamping loads (total_force == [0, 0, 0]) are accepted and solved.
+        # Balanced opposing clamping loads are accepted and solved.
         clamped = BlockSpec.parse({
             **WALL,
             "supports": [{"face": "zmin", "type": "fixed"}],
@@ -824,10 +826,94 @@ class DfmCheck(unittest.TestCase):
                 {"face": "xmax", "force_n": [-100, 0, 0]},
             ],
         })
-        self.assertEqual(clamped.total_force(), (0.0, 0.0, 0.0))
         engine = Fake(self.folder, reference=0.1, k=0.5, p=1)
         sim = simulate(engine.path, clamped, sha256=engine.sha256)
         self.assertIn("between 1x and 2x divisions", sim["failed"])
+
+
+# A stand-in engine that moves each loaded face as told, so the worker's own sums are what is tested.
+MOVES = textwrap.dedent('''\
+    #!{python}
+    import json, sys
+    MOVES, COMMANDS = {moves!r}, {commands!r}
+    for line in sys.stdin:
+        message = json.loads(line)
+        if "id" not in message:
+            continue
+        if message["method"] == "initialize":
+            print(json.dumps({{"id": message["id"], "result": {{}}}}), flush=True)
+            continue
+        name, arguments = message["params"]["name"], message["params"]["arguments"]
+        if name == "list_commands":
+            reply = [{{"id": command}} for command in COMMANDS]
+        elif arguments["command"] == "solve.probe":
+            reply = {{"nodes": [{{"displacement": MOVES[arguments["params"]["set"]]}}]}}
+        else:
+            farthest = max(sum(c * c for c in move) ** 0.5 for move in MOVES.values())
+            reply = {{"max_displacement": {{"value": farthest}}, "max_von_mises": {{"value": 50.0}}}}
+        content = [{{"type": "text", "text": json.dumps(reply)}}]
+        print(json.dumps({{"id": message["id"], "result": {{"content": content}}}}), flush=True)
+''')
+CUT = {"face": "zmax", "force_n": [0, 50, 0]}
+JAWS = [{"face": "xmin", "force_n": [1000, 0, 0]}, {"face": "xmax", "force_n": [-1000, 0, 0]}]
+
+
+class LoadedFaces(StructureCase):
+    """How far each loaded face moved is what counts, however many loads there are."""
+
+    def moved(self, loads, moves):
+        engine = self.folder / "fieldcraft-cli"
+        engine.write_text(MOVES.format(python=sys.executable, moves=moves, commands=list(ANALYSIS_COMMANDS)))
+        engine.chmod(0o700)
+        spec = BlockSpec.parse({**WALL, "revision": self.part, "loads": loads, "modes": 0,
+                                "supports": [{"face": "zmin", "type": "fixed"}]})
+        return record_structure(self.hub, engine, self.product, spec, sha256=file_digest(engine),
+                                known_answers=lambda: PASSED)
+
+    def requirement(self, limit):
+        policy = self.folder / "policy.json"
+        policy.write_text(json.dumps({"offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["agent-1"]}))
+        self.hub.command(["offer", "policy", str(policy)]).require()
+        path = self.folder / "requirement.json"
+        path.write_text(json.dumps({
+            "product": "stand", "statement": f"The side wall moves at most {limit} mm.", "source": "brief",
+            "method": "analysis", "check": {"check": "deflection_at_most", "feature": "side wall", "mm": limit}}))
+        added = self.hub.command(["requirement", "add", str(path)]).require().metadata["requirement"]
+        self.hub.command(["requirement", "confirm", added]).require()
+
+    def state(self):
+        self.hub.command(["requirement", "check", self.product])
+        [row] = self.hub.command(["requirement", "matrix", self.product]).metadata["requirements"]
+        return row["state"]
+
+    def test_a_clamp_does_not_make_a_wall_that_moves_too_far_pass(self):
+        self.requirement("0.02")
+        alone = self.moved([CUT], {"zmax": [0, 0.03, 0]})
+        self.assertAlmostEqual(alone["measurements"]["deflection_mm"], 0.03)
+        self.assertEqual(self.state(), "failed")
+        # The same cut, held between two jaws whose faces do not move: once 0.01 mm, and verified.
+        self.moved([CUT, *JAWS], {"zmax": [0, 0.03, 0], "xmin": [0, 0, 0], "xmax": [0, 0, 0]})
+        self.assertEqual(self.state(), "failed")
+        # And with jaws that squeeze the part by more than the cut moves it.
+        squeezed = self.moved([CUT, *JAWS], {"zmax": [0, 0.03, 0], "xmin": [0.1, 0, 0], "xmax": [-0.1, 0, 0]})
+        self.assertAlmostEqual(squeezed["measurements"]["deflection_mm"], 0.1)
+        self.assertEqual(self.state(), "failed")
+        self.moved([CUT, *JAWS], {"zmax": [0, 0.015, 0], "xmin": [0.01, 0, 0], "xmax": [-0.01, 0, 0]})
+        self.assertEqual(self.state(), "verified_by_analysis")
+
+    def test_the_largest_movement_does_not_depend_on_the_forces_cancelling(self):
+        moves = {"xmin": [0.1, 0, 0], "xmax": [-0.1, 0, 0]}
+        for force in (-1000, -999.9):
+            report = self.moved([JAWS[0], {"face": "xmax", "force_n": [force, 0, 0]}], moves)
+            self.assertAlmostEqual(report["measurements"]["deflection_mm"], 0.1)
+            self.assertTrue(report["converged"])
+        # A slanting force moves a wall mostly the way it is weak: the whole movement counts.
+        slanted = self.moved([{"face": "zmax", "force_n": [10, 0, 10]}], {"zmax": [0.4, 0, 0.001]})
+        self.assertAlmostEqual(slanted["measurements"]["deflection_mm"], 0.4, places=5)
+        stored = json.loads(self.hub.artifact(slanted["report"]))
+        [face] = stored["meshes"][1]["loaded_faces"]
+        self.assertEqual(face["face"], "zmax")
+        self.assertAlmostEqual(face["along_force_mm"], 0.401 / math.sqrt(2))
 
 
 class RoundBase(unittest.TestCase):

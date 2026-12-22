@@ -111,7 +111,9 @@ pub struct Engine {
 /// The numbers of a structural report, held exactly to six decimal places.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructuralMeasurements {
-    /// Along the total load; its sign says which way.
+    /// How far the loaded face that moved most moved. In records made before
+    /// the worker judged each face, the mean over the loaded faces along the
+    /// net force, whose sign said which way.
     pub deflection_mm: SignedDecimal,
     pub max_displacement_mm: Decimal,
     /// Reported for reference only: it is not held to the mesh check.

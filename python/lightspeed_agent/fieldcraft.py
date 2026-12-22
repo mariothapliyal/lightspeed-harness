@@ -587,9 +587,6 @@ class BlockSpec:
                    tuple(parsed_supports), tuple(parsed_loads), modes)
         return spec
 
-    def total_force(self) -> tuple[float, float, float]:
-        return tuple(sum(force[axis] for _, force in self.loads) for axis in range(3))
-
     def script(self, refinement: int) -> list[tuple[str, dict]]:
         faces = {FACES[face]: face for face, _ in (*self.supports, *self.loads)}
         divisions = [n * refinement for n in self.divisions]
@@ -627,34 +624,30 @@ def solve_block(binary: Path, spec: BlockSpec, refinement: int, *, sha256: str, 
     by_command: dict[str, list] = {}
     for (command, _), reply in zip(script, replies):
         by_command.setdefault(command, []).append(reply)
-    total = spec.total_force()
-    length = math.hypot(*total)
-    if length > 0:
-        along = [component / length for component in total]
-        deflections = [sum(mean(probe, "displacement", axis) * along[axis] for axis in range(3))
-                       for probe in by_command["solve.probe"]]
-    else:
-        # Balanced opposing loads (for example symmetric clamping): project each face's mean
-        # displacement along its own applied force direction.
-        deflections = []
-        for (_, force), probe in zip(spec.loads, by_command["solve.probe"]):
-            flen = math.hypot(*force)
-            along = [component / flen for component in force]
-            deflections.append(sum(mean(probe, "displacement", axis) * along[axis] for axis in range(3)))
+    # Each loaded face is judged by how far it moved itself. Averaged over the faces, or taken along the net
+    # force, a second load would hide the first: a pair of clamp forces cancels out and adds two still faces.
+    faces = []
+    for (face, force), probe in zip(spec.loads, by_command["solve.probe"]):
+        moved = [mean(probe, "displacement", axis) for axis in range(3)]
+        faces.append({"face": face, "moved_mm": math.hypot(*moved),
+                      "along_force_mm": sum(m * f for m, f in zip(moved, force)) / math.hypot(*force)})
     solved = by_command["solve.static"][0]
-    results = {"deflection_mm": sum(deflections) / len(deflections),
+    results = {"deflection_mm": max(face["moved_mm"] for face in faces),
                "max_displacement_mm": peak(solved, "max_displacement"),
                "peak_von_mises_mpa": peak(solved, "max_von_mises")}
     if spec.modes:
         results["first_frequency_hz"] = first_frequency(by_command["solve.frequency"][0])
     return {"refinement": refinement, "script": [{"command": c, "params": p} for c, p in script],
-            "static": solved, "frequency": by_command.get("solve.frequency", [None])[0], "results": results}
+            "static": solved, "frequency": by_command.get("solve.frequency", [None])[0], "loaded_faces": faces,
+            "results": results}
 
 
 def simulate(binary: Path, spec: BlockSpec, *, sha256: str = FIELDCRAFT_SHA256,
              timeout_s: float = DEFAULT_TIMEOUT_S, scratch: str | None = None) -> dict:
     """Solves the declared block at its divisions and at twice them; reports the fine mesh.
 
+    `deflection_mm` is how far the loaded face that moved most moved: the size of its mean displacement.
+    Each face's own movement, and its part along the force on that face, is under `loaded_faces`.
     Deflection and frequency must change by at most 1% between the two meshes. Peak stress
     is reported with its change but not held to it: at a fixed edge it grows with refinement.
     """
