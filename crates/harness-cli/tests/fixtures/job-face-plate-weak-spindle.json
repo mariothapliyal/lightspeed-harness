@@ -23,6 +23,7 @@
       "linear_decimals": 4,
       "post_version": "0.1.0",
       "rotary_decimals": 4,
+      "safe_retract_machine_z_mm": 118.0,
       "spindle_decimals": 0,
       "use_tool_length_comp": true,
       "work_coordinate_code": "G54"

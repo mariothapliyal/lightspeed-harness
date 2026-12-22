@@ -44,6 +44,18 @@ pub enum PlanError {
     CuttingPhysics { op_id: String, source: CuttingError },
     #[error("operation {op_id:?} generated zero moves")]
     EmptyOperation { op_id: String },
+    #[error(
+        "operation {op_id:?} ends at the home position, where tool {tool_number} puts machine Z \
+         at {home_machine_z_mm} mm; the safe retract height, machine Z {safe_machine_z_mm} mm, is \
+         not above it, so G53 G00 Z would not lift the tool. Lower the home position or raise the \
+         safe retract height"
+    )]
+    RetractNotAboveHome {
+        op_id: String,
+        tool_number: u32,
+        home_machine_z_mm: f64,
+        safe_machine_z_mm: f64,
+    },
     #[error("canonical digest failure: {0}")]
     Canonical(String),
 }
@@ -87,6 +99,15 @@ pub struct PlannedMove {
     pub duration_s: f64,
     pub near_pole: bool,
     pub singular: bool,
+    /// The retract to the dialect's safe machine Z that ends an operation
+    /// before a tool change or the program end: only the Z axis moves, and
+    /// the post writes it as `G53 G00 Z`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub machine_retract: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Cutting physics summary for one planned operation, derived from `harness-cutting`.
@@ -152,7 +173,7 @@ pub fn plan_job(compiled: &CompiledManifest) -> Result<PlannedJob, PlanError> {
     let mut planned_ops = Vec::with_capacity(manifest.operations.len());
     let mut total_time_s = 0.0_f64;
 
-    for op in &manifest.operations {
+    for (at, op) in manifest.operations.iter().enumerate() {
         let tool =
             compiled
                 .tool_by_id(&op.tool_record_id)
@@ -160,8 +181,16 @@ pub fn plan_job(compiled: &CompiledManifest) -> Result<PlannedJob, PlanError> {
                     op_id: op.id.clone(),
                     tool_id: op.tool_record_id.clone(),
                 })?;
+        // The spindle is retracted before every tool change and before the
+        // program end, so after the last operation of each tool.
+        let next_tool = manifest
+            .operations
+            .get(at + 1)
+            .and_then(|next| compiled.tool_by_id(&next.tool_record_id))
+            .map(|next| next.declaration.tool_number);
+        let retract = next_tool != Some(tool.declaration.tool_number);
 
-        let planned = plan_single_operation(compiled, op, tool)?;
+        let planned = plan_single_operation(compiled, op, tool, retract)?;
         for mv in &planned.moves {
             total_time_s += mv.duration_s;
         }
@@ -256,8 +285,8 @@ pub fn move_bound(compiled: &CompiledManifest) -> f64 {
                     holes_xy_mm.len() as f64 * (2.0 * pecks + 4.0)
                 }
             };
-            // The return to home.
-            per_op + 2.0
+            // The return to home and the retract to the safe machine Z.
+            per_op + 3.0
         })
         .sum()
 }
@@ -380,6 +409,7 @@ fn plan_single_operation(
     compiled: &CompiledManifest,
     op: &OperationDeclaration,
     tool: &CompiledTool,
+    retract: bool,
 ) -> Result<PlannedOperation, PlanError> {
     let manifest = compiled.manifest();
     let home = manifest.home_position_part_mm;
@@ -864,10 +894,22 @@ fn plan_single_operation(
             duration_s,
             near_pole: solved.near_pole,
             singular: solved.singular,
+            machine_retract: false,
         });
 
         current_tip = wp.tip_mm;
         current_joints = solved.joints;
+    }
+
+    if retract {
+        moves.push(plan_retract(
+            compiled,
+            op,
+            tool,
+            moves.len(),
+            current_tip,
+            &current_joints,
+        )?);
     }
 
     if moves.is_empty() {
@@ -894,5 +936,68 @@ fn plan_single_operation(
         home_joints: home_solved.joints,
         cutting_summary: summary,
         moves,
+    })
+}
+
+/// The retract that ends an operation before a tool change or the program
+/// end: from the home position straight up to the dialect's safe machine Z,
+/// with every other axis held. Compile has checked that Z moves the tool
+/// along +Z and that the height is inside its travel; this refuses a height
+/// that does not lift the tool from home by at least one posted unit.
+fn plan_retract(
+    compiled: &CompiledManifest,
+    op: &OperationDeclaration,
+    tool: &CompiledTool,
+    index: usize,
+    start_tip: Vec3,
+    start: &JointPose,
+) -> Result<PlannedMove, PlanError> {
+    let manifest = compiled.manifest();
+    let motion = |source: MotionSolveError| PlanError::Motion {
+        op_id: op.id.clone(),
+        source,
+    };
+    let z_index = compiled.safe_retract_z_index();
+    let safe_z = compiled.safe_retract_machine_z_mm();
+    let home_z = start.linear_mm[z_index];
+    let unit = 10_f64.powi(-i32::from(manifest.dialect.linear_decimals));
+    if safe_z - home_z < unit {
+        return Err(PlanError::RetractNotAboveHome {
+            op_id: op.id.clone(),
+            tool_number: tool.declaration.tool_number,
+            home_machine_z_mm: home_z,
+            safe_machine_z_mm: safe_z,
+        });
+    }
+    let mut end = start.clone();
+    end.linear_mm[z_index] = safe_z;
+    let end_tip = compiled
+        .machine()
+        .forward(&end, &tool.assembly, &manifest.work_offset)
+        .map_err(|source| motion(MotionSolveError::Kinematics(source)))?
+        .tip_mm;
+    let duration_s = compute_move_duration_s(
+        compiled.machine(),
+        &tool.assembly,
+        &manifest.work_offset,
+        start,
+        &end,
+        MotionMode::Rapid,
+        None,
+    )
+    .map_err(motion)?;
+    Ok(PlannedMove {
+        index,
+        kind: PlannedMoveKind::RapidTraverse,
+        start_part_tip_mm: start_tip,
+        end_part_tip_mm: end_tip,
+        tool_axis_part: manifest.tool_axis_part,
+        start_joints: start.clone(),
+        end_joints: end,
+        feed_mm_min: None,
+        duration_s,
+        near_pole: false,
+        singular: false,
+        machine_retract: true,
     })
 }

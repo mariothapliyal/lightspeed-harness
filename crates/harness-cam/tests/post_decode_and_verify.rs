@@ -5,7 +5,8 @@ mod common;
 use harness_cam::{
     compare_decoded_to_plan, decode_program, execute_cam_stages, plan_job, post_program,
     reverify_decoded, verify_plan, DeclaredBodyFrame, DecodeError, DrillRetract, FindingCode,
-    FindingSeverity, FixtureDeclaration, MillingDirection, PostError, RecordedScope, Strategy3Axis,
+    FindingSeverity, FixtureDeclaration, JobManifest, MillingDirection, PlannedMoveKind, PostError,
+    RapidMotion, RecordedScope, Strategy3Axis,
 };
 use harness_kinematics::{RotaryAxis, RotaryKind, Side, Travel, Vec3};
 
@@ -232,8 +233,9 @@ fn independent_decoder_rejects_unsafe_modal_states_and_catches_coordinate_tamper
     let stage5 = verify_plan(&compiled, &plan).unwrap();
     let posted = post_program(&compiled, &plan).unwrap();
 
-    // 1. G01 cut while spindle is stopped (M05 inserted before G01)
-    let stopped_spindle = posted.text.replacen("G01 ", "M05\nG01 ", 1);
+    // 1. G01 cut while spindle is stopped (M05 for M03 at the tool change,
+    // where the spindle is still retracted, so M05 itself is allowed)
+    let stopped_spindle = posted.text.replacen("M03", "M05", 1);
     assert!(matches!(
         decode_program(&compiled, &stopped_spindle),
         Err(DecodeError::ModalState { reason, .. }) if reason.contains("spindle stopped")
@@ -364,20 +366,27 @@ fn round_bar_stock_contour_boss_and_incremental_g91_concatenated_gcode_decode_an
 %\n\
 N10 G90G21G17G94G40G49G80\n\
 N20 G54\n\
+N25 G53G00Z118.0000\n\
 N30 T1\n\
 N40 M06\n\
 N50 G43H1\n\
 N60 S10000M03\n\
-N70 G00X0.0000Y0.0000Z35.0000\n\
+N62 G53G00Z118.0000\n\
+N64 G00X0.0000Y0.0000\n\
+N70 G00Z35.0000\n\
 N80 G91G00Z-15.0000\n\
 N90 G01X10.0000Y5.0000F600.0\n\
 N100 G90G00X0.0000Y0.0000Z35.0000\n\
+N105 G53G00Z118.0000\n\
 N110 M05\n\
 N120 G49\n\
 N130 M30\n\
 %\n";
     let decoded = decode_program(&artifacts.compiled, hand_iso).unwrap();
-    assert_eq!(decoded.total_moves, 3);
+    // The approach after the tool change is read but is not one of the moves:
+    // the segment starts at home, where the descent ends.
+    assert_eq!(decoded.total_moves, 4);
+    assert_eq!(decoded.segments[0].home_joints.linear_mm[2], -5.0);
     assert_eq!(
         decoded.segments[0].moves[0].end_part_tip_mm,
         Vec3(0.0, 0.0, 20.0)
@@ -390,6 +399,12 @@ N130 M30\n\
         decoded.segments[0].moves[2].end_part_tip_mm,
         Vec3(0.0, 0.0, 35.0)
     );
+    // The retract: machine Z 118 puts the tip of a 50 mm tool under a gauge
+    // line at machine Z 90 at part Z 90 - 50 + 118 = 158.
+    let retract = &decoded.segments[0].moves[3];
+    assert!(retract.machine_retract && retract.is_rapid);
+    assert_eq!(retract.end_part_tip_mm, Vec3(0.0, 0.0, 158.0));
+    assert_eq!(retract.end_joints.linear_mm[2], 118.0);
 }
 
 #[test]
@@ -520,5 +535,486 @@ fn a_rotary_away_from_zero_is_refused_by_the_post_and_by_the_independent_reader(
             assert!(reason.contains("rotary B"), "{reason}");
         }
         other => panic!("expected a turned-frame refusal, got {other:?}"),
+    }
+}
+
+/// The sample face job, then two bores with a second tool.
+fn two_tool_manifest() -> harness_cam::JobManifest {
+    let mut manifest = sample_facing_manifest();
+    manifest.tools.push(flat_endmill("tool-em6-3f", 2, 6.0));
+    manifest.target.inner = [Vec3(0.0, 0.0, 0.0), Vec3(40.0, 30.0, 5.8)];
+    let mut drill = manifest.operations[0].clone();
+    drill.id = "op2-drill-bores".into();
+    drill.tool_record_id = "tool-em6-3f".into();
+    drill.cutting.spindle_rpm = 8000.0;
+    drill.cutting.feed_mm_min = 600.0;
+    drill.cutting.plunge_feed_mm_min = 180.0;
+    drill.heights.top_z_mm = 10.0;
+    drill.heights.retract_z_mm = 12.5;
+    drill.strategy = Strategy3Axis::Drill {
+        holes_xy_mm: vec![[12.0, 15.0], [28.0, 15.0]],
+        bottom_z_mm: 6.0,
+        peck_depth_mm: Some(2.0),
+        retract: DrillRetract::Rapid,
+    };
+    manifest.operations.push(drill);
+    manifest
+}
+
+/// The program's lines that are not comments, trimmed.
+fn blocks(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('('))
+        .collect()
+}
+
+#[test]
+fn the_spindle_retracts_to_the_safe_machine_z_before_every_stop_change_and_end() {
+    let artifacts = execute_cam_stages(&two_tool_manifest()).unwrap();
+    assert!(
+        artifacts.decode_agreement.matched,
+        "{:?}",
+        artifacts.decode_agreement
+    );
+    assert!(
+        artifacts.stage8.agreed_with_stage5,
+        "{:?}",
+        artifacts.stage8
+    );
+    let lines = blocks(&artifacts.posted.text);
+    let retract = "G53 G00 Z118.0000";
+
+    // At the start, before the first tool change, from wherever the spindle is.
+    let first_change = lines.iter().position(|l| *l == "T1 M06").unwrap();
+    assert_eq!(lines[first_change - 1], retract);
+    // After each tool change, the approach: to the safe machine Z from
+    // wherever the change left the spindle, across over home, then down.
+    for (change, tool) in [("T1 M06", "H1"), ("T2 M06", "H2")] {
+        let at = lines.iter().position(|l| *l == change).unwrap();
+        assert_eq!(lines[at + 1], format!("G43 {tool}"));
+        assert!(lines[at + 2].ends_with(" M03"), "{}", lines[at + 2]);
+        assert_eq!(
+            lines[at + 3..at + 6],
+            [retract, "G00 X0.0000 Y0.0000", "G00 Z35.0000"]
+        );
+    }
+    // Before the change to tool 2: retract, stop, cancel, change.
+    let second_change = lines.iter().position(|l| *l == "T2 M06").unwrap();
+    assert_eq!(
+        lines[second_change - 3..second_change],
+        [retract, "M05", "G49"]
+    );
+    // Before the end, the same.
+    let end = lines.iter().position(|l| *l == "M30").unwrap();
+    assert_eq!(lines[end - 3..end], [retract, "M05", "G49"]);
+    assert_eq!(lines.iter().filter(|l| **l == retract).count(), 5);
+
+    // The plan holds the two retracts with a known start, each the last move
+    // of the last operation of its tool: machine Z alone goes from home to 118.
+    for op in &artifacts.plan.operations {
+        let last = op.moves.last().unwrap();
+        assert!(last.machine_retract, "{}", op.operation_id);
+        assert_eq!(last.end_joints.linear_mm[2], 118.0);
+        assert_eq!(last.end_joints.linear_mm[0], last.start_joints.linear_mm[0]);
+        assert_eq!(last.end_joints.linear_mm[1], last.start_joints.linear_mm[1]);
+        assert!(last.end_joints.linear_mm[2] > last.start_joints.linear_mm[2]);
+        assert_eq!(
+            op.moves.iter().filter(|m| m.machine_retract).count(),
+            1,
+            "{}",
+            op.operation_id
+        );
+    }
+    // The reader reads them back as retracts, at the same places.
+    let decoded: Vec<_> = artifacts
+        .decoded
+        .segments
+        .iter()
+        .map(|s| s.moves.last().unwrap().machine_retract)
+        .collect();
+    assert_eq!(decoded, [true, true]);
+}
+
+#[test]
+fn the_reader_refuses_a_stop_change_or_end_without_the_retract_and_any_other_machine_move() {
+    let manifest = two_tool_manifest();
+    let artifacts = execute_cam_stages(&manifest).unwrap();
+    let text = &artifacts.posted.text;
+    let compiled = &artifacts.compiled;
+    let lines: Vec<&str> = text.lines().collect();
+    let retract = "G53 G00 Z118.0000";
+    let positions: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| **l == retract)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(positions.len(), 5);
+
+    // Each retract taken out on its own: the next word is refused. The two
+    // after a tool change start its approach, so the move after is refused.
+    for (at, word) in positions
+        .iter()
+        .zip(["M06", "approach", "M05", "approach", "M05"])
+    {
+        let mut cut = lines.clone();
+        cut.remove(*at);
+        let tampered = cut.join("\n") + "\n";
+        match (word, decode_program(compiled, &tampered)) {
+            ("approach", Err(DecodeError::Approach { reason, .. })) => {
+                assert!(
+                    reason.contains("first move must be G53 G00 Z118"),
+                    "{reason}"
+                );
+            }
+            (_, Err(DecodeError::MissingRetract { word: found, .. })) => assert_eq!(found, word),
+            (_, other) => panic!("expected a missing retract before {word}, got {other:?}"),
+        }
+    }
+    // A G49 that cancels compensation needs it too.
+    let cancel_first = text.replacen(
+        &format!("{retract}\n(OP: op2-drill-bores)\nM05\nG49\n"),
+        &format!("G49\n{retract}\n(OP: op2-drill-bores)\nM05\n"),
+        1,
+    );
+    assert_ne!(&cancel_first, text);
+    assert!(matches!(
+        decode_program(compiled, &cancel_first),
+        Err(DecodeError::MissingRetract { word: "G49", .. })
+    ));
+    // A machine move to anywhere but the declared height, or with any other
+    // axis, is not read.
+    for (from, to, says) in [
+        (
+            retract,
+            "G53 G00 Z100.0000",
+            "not the declared safe machine Z",
+        ),
+        (
+            retract,
+            "G53 G00 X0.0000 Z118.0000",
+            "with a Z word and nothing else",
+        ),
+        (retract, "G53 G01 Z118.0000 F500.0", "only with G00"),
+    ] {
+        match decode_program(compiled, &text.replacen(from, to, 1)) {
+            Err(DecodeError::Retract { reason, .. }) => assert!(reason.contains(says), "{reason}"),
+            other => panic!("expected {to:?} refused, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn stock_and_collision_checks_follow_the_column_over_home_up_to_the_safe_machine_z() {
+    // A bar across the machine above the work, part Z 130 to 140 over home:
+    // clear of the tool at home (its nose reaches part Z 105) and of every
+    // cut, but in the way of the column from home up to machine Z 118 (tip
+    // at part Z 158). The plan returns to home before the retract, so the
+    // retract runs up that column, and the approach after the tool change
+    // runs down it first: the descent is caught before the first move.
+    let mut manifest = sample_facing_manifest();
+    manifest.fixtures.push(FixtureDeclaration {
+        record_id: "overhead-bar".into(),
+        frame: DeclaredBodyFrame::Part,
+        min_mm: Vec3(-30.0, -30.0, 130.0),
+        max_mm: Vec3(30.0, 30.0, 140.0),
+        allow_stock_contact: false,
+    });
+    let artifacts = execute_cam_stages(&manifest).unwrap();
+    let op = &artifacts.plan.operations[0];
+    let retract = op.moves.last().unwrap();
+    assert!(retract.machine_retract);
+    let home = manifest.home_position_part_mm;
+    assert_eq!(
+        (retract.start_part_tip_mm.0, retract.start_part_tip_mm.1),
+        (home.0, home.1)
+    );
+    for (stage, findings) in [
+        ("stage 5", &artifacts.stage5.findings),
+        ("stage 8", &artifacts.stage8.findings),
+    ] {
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.code == FindingCode::FixtureCollision
+                    && f.move_index.is_none()
+                    && f.detail.starts_with("descent from the safe machine Z")),
+            "{stage}: {findings:?}"
+        );
+    }
+    assert!(
+        artifacts.stage8.agreed_with_stage5,
+        "{:?}",
+        artifacts.stage8
+    );
+}
+
+/// A part-frame cube, half `half` mm wide, centred on `centre`.
+fn cube(id: &str, centre: Vec3, half: f64) -> FixtureDeclaration {
+    FixtureDeclaration {
+        record_id: id.into(),
+        frame: DeclaredBodyFrame::Part,
+        min_mm: Vec3(centre.0 - half, centre.1 - half, centre.2 - half),
+        max_mm: Vec3(centre.0 + half, centre.1 + half, centre.2 + half),
+        allow_stock_contact: false,
+    }
+}
+
+fn stage5(manifest: &JobManifest) -> Vec<harness_cam::CamFinding> {
+    let compiled = manifest.compile().unwrap();
+    let plan = plan_job(&compiled).unwrap();
+    verify_plan(&compiled, &plan).unwrap().findings
+}
+
+#[test]
+fn a_rapid_is_checked_over_the_box_between_its_ends_unless_the_dialect_interpolates_rapids() {
+    // Home off to one side, so the rapids to and from it move X and Y
+    // together over open table.
+    let mut manifest = sample_facing_manifest();
+    manifest.home_position_part_mm = Vec3(-60.0, -60.0, 35.0);
+    assert_eq!(manifest.dialect.rapid_motion, RapidMotion::Independent);
+    let plan = plan_job(&manifest.compile().unwrap()).unwrap();
+    // A small block at a corner of the box of a rapid that moves X and Y
+    // together, a little above the tip: off the straight line, so a
+    // controller that interpolates rapids misses it, but on the path of one
+    // that moves X first. The first corner no straight move touches is used.
+    let mut chosen = None;
+    'search: for op in &plan.operations {
+        for mv in &op.moves {
+            let (a, b) = (mv.start_part_tip_mm, mv.end_part_tip_mm);
+            if mv.kind != PlannedMoveKind::RapidTraverse
+                || (a.0 - b.0).abs() < 10.0
+                || (a.1 - b.1).abs() < 10.0
+                || a.2 != b.2
+            {
+                continue;
+            }
+            for corner in [Vec3(b.0, a.1, a.2 + 0.5), Vec3(a.0, b.1, a.2 + 0.5)] {
+                let mut interpolated = manifest.clone();
+                interpolated.dialect.rapid_motion = RapidMotion::Interpolated;
+                interpolated
+                    .fixtures
+                    .push(cube("corner-block", corner, 0.5));
+                if stage5(&interpolated).is_empty() {
+                    chosen = Some((interpolated, mv.index));
+                    break 'search;
+                }
+            }
+        }
+    }
+    let (interpolated, index) = chosen.expect("a rapid in X and Y with a clear corner");
+    let artifacts = execute_cam_stages(&interpolated).unwrap();
+    assert!(artifacts.stage5.findings.is_empty());
+    assert!(artifacts.stage8.findings.is_empty());
+
+    // The same job on a controller that moves each axis at its own rate.
+    let mut independent = interpolated.clone();
+    independent.dialect.rapid_motion = RapidMotion::Independent;
+    let artifacts = execute_cam_stages(&independent).unwrap();
+    for (stage, findings) in [
+        ("stage 5", &artifacts.stage5.findings),
+        ("stage 8", &artifacts.stage8.findings),
+    ] {
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.code == FindingCode::FixtureCollision
+                    && f.severity == FindingSeverity::Uncertain
+                    && f.move_index == Some(index)),
+            "{stage}: {findings:?}"
+        );
+    }
+    assert!(artifacts.stage8.agreed_with_stage5);
+    // Left out, the declaration reads as independent, and the digest is the
+    // same as when it says so.
+    let mut json = serde_json::to_value(&independent).unwrap();
+    assert!(json["dialect"].get("rapid_motion").is_none());
+    json["dialect"]["rapid_motion"] = serde_json::json!("independent");
+    let restated: JobManifest = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        restated.compile().unwrap().digest(),
+        independent.compile().unwrap().digest()
+    );
+}
+
+#[test]
+fn the_approach_after_a_tool_change_is_checked_from_anywhere_at_or_above_the_safe_machine_z() {
+    // A tower far from the work, rising above the tip at the safe machine Z
+    // (part Z 158): no planned move comes near it, but after a tool change
+    // the spindle may stand over it before it goes across to home.
+    let mut manifest = sample_facing_manifest();
+    assert!(execute_cam_stages(&manifest)
+        .unwrap()
+        .stage5
+        .findings
+        .is_empty());
+    manifest.fixtures.push(FixtureDeclaration {
+        record_id: "tower".into(),
+        frame: DeclaredBodyFrame::Part,
+        min_mm: Vec3(100.0, -10.0, 0.0),
+        max_mm: Vec3(110.0, 10.0, 200.0),
+        allow_stock_contact: false,
+    });
+    let artifacts = execute_cam_stages(&manifest).unwrap();
+    for (stage, findings) in [
+        ("stage 5", &artifacts.stage5.findings),
+        ("stage 8", &artifacts.stage8.findings),
+    ] {
+        assert!(!findings.is_empty(), "{stage}");
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.code == FindingCode::FixtureCollision
+                    && f.move_index.is_none()
+                    && f.operation_id
+                        .as_deref()
+                        .is_some_and(|op| op.ends_with("op1-face-top"))
+                    && f.detail.starts_with(
+                        "approach from the tool change, anywhere at or above the safe machine Z"
+                    )),
+            "{stage}: {findings:?}"
+        );
+    }
+    assert!(artifacts.stage8.agreed_with_stage5);
+
+    // Lower than the tip at the safe machine Z, the tower is clear.
+    manifest.fixtures.last_mut().unwrap().max_mm.2 = 150.0;
+    assert!(execute_cam_stages(&manifest)
+        .unwrap()
+        .stage5
+        .findings
+        .is_empty());
+}
+
+#[test]
+fn the_reader_refuses_a_tool_change_approach_that_is_not_up_across_and_down() {
+    let artifacts = execute_cam_stages(&sample_facing_manifest()).unwrap();
+    let text = &artifacts.posted.text;
+    let compiled = &artifacts.compiled;
+    let approach = "G53 G00 Z118.0000\nG00 X0.0000 Y0.0000\nG00 Z35.0000\n";
+    assert!(text.contains(approach), "{text}");
+    for (to, says) in [
+        (
+            "G00 X0.0000 Y0.0000 Z35.0000\n",
+            "the first move must be G53 G00 Z118",
+        ),
+        (
+            "G53 G00 Z118.0000\nG00 X0.0000 Y0.0000 Z35.0000\n",
+            "X and Y and no Z",
+        ),
+        ("G53 G00 Z118.0000\nG00 Z35.0000\n", "X and Y and no Z"),
+        (
+            "G53 G00 Z118.0000\nG00 X0.0000 Y0.0000\nG00 X1.0000 Z35.0000\n",
+            "straight down with G00 Z alone",
+        ),
+        (
+            "G53 G00 Z118.0000\nG00 X0.0000 Y0.0000\n",
+            "straight down with G00 Z alone",
+        ),
+        (
+            "G53 G00 Z118.0000\nG01 X0.0000 Y0.0000 F600.0\nG00 Z35.0000\n",
+            "absolute G90 G00",
+        ),
+    ] {
+        match decode_program(compiled, &text.replacen(approach, to, 1)) {
+            Err(DecodeError::Approach { reason, .. }) => {
+                assert!(reason.contains(says), "{to:?}: {reason}");
+            }
+            other => panic!("expected {to:?} refused, got {other:?}"),
+        }
+    }
+}
+
+/// The reader is separate code from the planner: it solves no pose with the
+/// planner's solver and times no move with the planner's timing, so a fault
+/// in either shows as a disagreement instead of being read back the same.
+#[test]
+fn the_reader_shares_no_pose_solver_or_move_timing_with_the_planner() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/decode.rs");
+    let source = std::fs::read_to_string(path).unwrap();
+    for shared in [
+        "crate::motion",
+        "crate::post::",
+        "use crate::post",
+        "solve_part_pose",
+        "compute_move_duration_s",
+        "joints_differ",
+        ".machine()",
+        ".forward(",
+        ".inverse(",
+    ] {
+        assert!(!source.contains(shared), "the reader uses {shared}");
+    }
+}
+
+/// The reader's own axis model, checked against numbers worked by hand on a
+/// work offset shifted to (5, -3, 2). X and Y move the table toward -X and
+/// -Y, so they move the tool toward +X and +Y; Z moves the head up. The tip
+/// of the 50 mm tool under a gauge line at machine Z 90 is then at part
+/// (X + 5, Y - 3, Z + 2 - 90 + 50) negated per axis: joints = (x + 5, y - 3,
+/// z - 38).
+#[test]
+fn the_reader_turns_words_into_axis_positions_and_times_with_its_own_maths() {
+    let mut manifest = sample_facing_manifest();
+    manifest.work_offset.origin_mm = Vec3(5.0, -3.0, 2.0);
+    let compiled = manifest.compile().unwrap();
+    let program = |feed_line: &str| {
+        format!(
+            "%\nG90G21G17G94G40G49G80\nG54\nG53G00Z118.0000\nT1\nM06\nG43H1\nS10000M03\n\
+             G53G00Z118.0000\nG00X0.0000Y0.0000\nG00Z35.0000\n{feed_line}\nG00Z45.0000\n\
+             G53G00Z118.0000\nM05\nG49\nM30\n%\n"
+        )
+    };
+    let decoded = decode_program(&compiled, &program("G01X10.0000F600.0")).unwrap();
+    let segment = &decoded.segments[0];
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+    let joints = |pose: &harness_kinematics::JointPose| pose.linear_mm;
+    assert_eq!(joints(&segment.home_joints), [5.0, -3.0, -3.0]);
+    let [feed, up, retract] = segment.moves.as_slice() else {
+        panic!("{:?}", segment.moves);
+    };
+    assert_eq!(joints(&feed.end_joints), [15.0, -3.0, -3.0]);
+    assert_eq!(joints(&up.end_joints), [15.0, -3.0, 7.0]);
+    assert_eq!(joints(&retract.end_joints), [15.0, -3.0, 118.0]);
+    assert_eq!(retract.end_part_tip_mm, Vec3(10.0, 0.0, 156.0));
+
+    // Rest to rest, every axis at a share of its rate and acceleration.
+    // Each time carries a guard of 1e-8.
+    let rest_to_rest = |speed_per_s: f64, accel_per_s2: f64| {
+        if speed_per_s * speed_per_s >= accel_per_s2 {
+            2.0 / accel_per_s2.sqrt()
+        } else {
+            1.0 / speed_per_s + speed_per_s / accel_per_s2
+        }
+    };
+    // 10 mm of X at F600 (10 mm/s): the feed, not the 100 mm/s X rate,
+    // bounds the speed; X accelerates at 500 mm/s^2.
+    let feed_s = rest_to_rest(10.0 / 10.0, 500.0 / 10.0) * (1.0 + 1e-8);
+    assert!(
+        close(feed.duration_s, feed_s),
+        "{} {feed_s}",
+        feed.duration_s
+    );
+    assert!(close(feed_s, 1.02 * (1.0 + 1e-8)));
+    // 10 mm of Z at 4000 mm/min and 400 mm/s^2: too short to reach speed.
+    let up_s = rest_to_rest(4000.0 / 60.0 / 10.0, 400.0 / 10.0) * (1.0 + 1e-8);
+    assert!(close(up.duration_s, up_s), "{} {up_s}", up.duration_s);
+    assert!(close(up_s, 2.0 / 40.0_f64.sqrt() * (1.0 + 1e-8)));
+    // 111 mm of Z up to the safe machine Z.
+    let retract_s = rest_to_rest(4000.0 / 60.0 / 111.0, 400.0 / 111.0) * (1.0 + 1e-8);
+    assert!(close(retract.duration_s, retract_s));
+
+    // A word that needs an axis past its travel inside the margin (X at
+    // 145 + 5 = 150 against 148) is refused by the reader itself.
+    match decode_program(&compiled, &program("G01X145.0000F600.0")) {
+        Err(DecodeError::Axes { reason, .. }) => {
+            assert!(reason.contains("axis X at 150"), "{reason}");
+            assert!(
+                reason.contains("outside its travel -148 to 148"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected an axis refusal, got {other:?}"),
     }
 }

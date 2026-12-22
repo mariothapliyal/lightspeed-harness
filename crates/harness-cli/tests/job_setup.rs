@@ -235,6 +235,56 @@ fn the_empty_setup_form_comes_whole_from_the_hub_and_writes_nothing() {
 }
 
 #[test]
+fn the_safe_retract_height_is_filled_from_the_top_of_the_z_travel_and_checked_on_its_field() {
+    let lsh = Lsh::new();
+    shop_with_travel(&lsh, [400, 300, 300]);
+    let before = lsh.shop_seq();
+    // Filled from the typed Z travel less its margin, with its source named.
+    let answer = lsh.setup_form(&sample_setup());
+    let controller = section(&answer, "controller");
+    let safe_z = field(&controller["fields"], "safe_retract_z");
+    assert_eq!(safe_z["unit"], "mm");
+    assert_eq!(safe_z["fill"]["value"], "118");
+    assert_eq!(
+        safe_z["fill"]["from"],
+        "The top of the Z travel inside its margin"
+    );
+    assert!(safe_z["help"].as_str().unwrap().contains("G53 G00 Z"));
+    // The template does not ask how rapids move: they are read the safe way.
+    let rapids = controller["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["label"] == "Rapid moves")
+        .unwrap();
+    assert_eq!(
+        rapids["value"],
+        "Each axis at its own rate: each rapid is checked over the whole box between its ends"
+    );
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+    let spec = &answer["metadata"]["declare"]["spec"];
+    assert_eq!(spec["dialect"]["safe_retract_machine_z_mm"], json!(118.0));
+    // A typed height outside the travel, or past the linear decimals, is
+    // placed on its field and nothing is ready.
+    for (typed, needle) in [
+        (
+            "119",
+            "The safe retract height must be inside the Z travel less its margin, -118 to 118 mm.",
+        ),
+        (
+            "117.00001",
+            "The safe retract height must have at most 4 decimals, the linear decimals.",
+        ),
+    ] {
+        let mut draft = sample_setup();
+        draft["values"]["safe_retract_z"] = json!(typed);
+        let answer = lsh.setup_form(&draft);
+        has_finding(&answer, "controller", None, Some("safe_retract_z"), needle);
+    }
+    assert_eq!(lsh.shop_seq(), before);
+}
+
+#[test]
 fn the_sample_setup_typed_in_declares_the_sample_jobs_machine_fields() {
     let lsh = Lsh::new();
     shop_with_travel(&lsh, [400, 300, 300]);
@@ -750,6 +800,9 @@ fn the_hubs_copies_of_the_limits_agree_with_the_engines_compile() {
         ("profile_id", &"P".repeat(64)),
         ("profile_version", "a.b-c_D"),
         ("max_rpm", "10000"),
+        ("safe_retract_z", "118"),
+        ("safe_retract_z", "-4"),
+        ("safe_retract_z", "117.0001"),
     ] {
         let mut draft = sample_setup();
         draft["values"][key] = json!(value);
@@ -779,6 +832,21 @@ fn the_hubs_copies_of_the_limits_agree_with_the_engines_compile() {
         ("/machine_profile_version", json!("1 0"), "profile_version"),
         ("/spindle_limits/min_rpm", json!(18001.0), "min_rpm"),
         ("/spindle_limits/max_power_kw", json!(0.0), "max_power_kw"),
+        (
+            "/dialect/safe_retract_machine_z_mm",
+            json!(118.0001),
+            "safe_retract_z",
+        ),
+        (
+            "/dialect/safe_retract_machine_z_mm",
+            json!(-118.0001),
+            "safe_retract_z",
+        ),
+        (
+            "/dialect/safe_retract_machine_z_mm",
+            json!(117.00001),
+            "safe_retract_z",
+        ),
     ] {
         let mut spec = sample.clone();
         *spec.pointer_mut(pointer).unwrap() = value.clone();
