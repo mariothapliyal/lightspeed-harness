@@ -653,6 +653,18 @@ fn push_lift(
     });
 }
 
+/// Whether the program writes two positions the same, at its decimals.
+fn written_alike(a: Vec3, b: Vec3, decimals: u8) -> bool {
+    let unit = 10_f64.powi(-i32::from(decimals));
+    let written = |value: f64| {
+        let value = if value.abs() < 0.5 * unit { 0.0 } else { value };
+        format!("{value:.*}", usize::from(decimals))
+    };
+    [(a.0, b.0), (a.1, b.1), (a.2, b.2)]
+        .into_iter()
+        .all(|(a, b)| a == b || ((a - b).abs() <= unit && written(a) == written(b)))
+}
+
 fn plan_single_operation(
     compiled: &CompiledManifest,
     op: &OperationDeclaration,
@@ -1066,6 +1078,10 @@ fn plan_single_operation(
     let mut current_joints = home_solved.joints.clone();
 
     for wp in waypoints {
+        // Nearer than the program can write is where the tool already is.
+        if written_alike(current_tip, wp.tip_mm, manifest.dialect.linear_decimals) {
+            continue;
+        }
         let solved = solve_part_pose(
             compiled.machine(),
             &tool.assembly,

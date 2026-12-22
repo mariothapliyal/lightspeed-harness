@@ -437,8 +437,7 @@ impl MetalLeft {
             }
         }
         (over > 0).then(|| DownCut {
-            // One point more, so a share is never under the true one by the
-            // spacing of the points.
+            // One point more, for the metal between the points.
             share: ((over + 1) as f64 / UNDER_POINTS as f64).min(1.0),
             feed_mm_min: mv.feed_mm_min.unwrap_or(0.0),
             depth_mm: depth_mm.min((mv.start_part_tip_mm.2 - at.2).max(0.0)),
@@ -464,7 +463,7 @@ impl MetalLeft {
             else {
                 return 0.0;
             };
-            let up = |mm: f64| (mm / ROUND_UP_MM - 0.02).ceil() * ROUND_UP_MM;
+            let up = |mm: f64| (mm / ROUND_UP_MM - 0.02).ceil().max(1.0) * ROUND_UP_MM;
             met.add_side(SideCut {
                 radial_mm: up(radial).min(2.0 * radius),
                 axial_mm: up(axial),

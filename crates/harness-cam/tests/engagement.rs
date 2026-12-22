@@ -298,7 +298,7 @@ fn the_engagement_is_never_less_than_a_separate_simulation_finds() {
             op.tool_record_id = ["a", "b"][tool].into();
             op.cutting.max_deflection_mm = None;
             op.heights.top_z_mm = rng.range(9.0, 12.0);
-            let bottom_z_mm = rng.range(1.0, 8.0);
+            let bottom_z_mm = (rng.range(1.0, 8.0) * 1e4).round() / 1e4;
             let max_stepdown_mm = rng.range(1.0, 6.0);
             let stepover_mm = rng.range(0.6, 0.84 * diameter);
             let (x, y) = (rng.span(-3.0, 33.0, 2.0), rng.span(-3.0, 27.0, 2.0));

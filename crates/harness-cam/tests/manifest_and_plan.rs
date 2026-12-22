@@ -1042,3 +1042,39 @@ fn compile_refuses_a_hole_deeper_than_the_flutes() {
         "{refused}"
     );
 }
+
+/// Two heights closer than the program's last decimal are one place to the
+/// machine, and a cut thinner than the engagement is rounded to is still a
+/// cut: neither stops a job.
+#[test]
+fn distances_too_small_to_write_or_to_measure_do_not_stop_a_job() {
+    let mut manifest = sample_facing_manifest();
+    manifest.target.check_leftover = false;
+    manifest.operations[0].heights.clearance_z_mm = 14.000_03;
+    let near = execute_cam_stages(&manifest).unwrap();
+    assert!(near.decode_agreement.matched);
+    assert!(near.stage8.agreed_with_stage5);
+    assert!(near.stage5.findings.is_empty(), "{:?}", near.stage5);
+
+    // A pocket down to the face, then the same 1.5 millionths of a
+    // millimetre lower.
+    let pocket = |axial_stock_to_leave_mm: f64| Strategy3Axis::PocketRect {
+        min_xy_mm: [5.0, 5.0],
+        max_xy_mm: [35.0, 25.0],
+        bottom_z_mm: 9.9,
+        max_stepdown_mm: 2.0,
+        stepover_mm: 5.0,
+        radial_stock_to_leave_mm: 0.0,
+        axial_stock_to_leave_mm,
+        direction: MillingDirection::Climb,
+    };
+    let mut again = manifest.operations[0].clone();
+    again.id = "op2-again".into();
+    manifest.operations[0].strategy = pocket(0.1);
+    again.strategy = pocket(0.099_998_5);
+    manifest.operations.push(again);
+    let plan = plan_job(&manifest.compile().unwrap()).unwrap();
+    let summary = &plan.operations[1].cutting_summary;
+    assert_eq!(summary.max_axial_engagement_mm, Some(1e-4));
+    assert!(summary.cutting_power_kw.unwrap() > 0.0);
+}
