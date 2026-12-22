@@ -1,5 +1,6 @@
 import json
 import pathlib
+import shutil
 import tempfile
 import textwrap
 import unittest
@@ -72,6 +73,94 @@ class PythonCallsTest(unittest.TestCase):
         problems = run(python='class H:\n    def f(self):\n        return self._command(["job"])\n')
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("needs one of: run, list", problems[0])
+
+
+    def test_calls_by_every_route_are_read(self):
+        source = """
+        class Suite:
+            def direct(self, person, job):
+                person.command(["job", "stop"])
+                self._run_lsh("shop", "mario", "job", "halt")
+            def looped(self):
+                for cmd in (("make-part", "x"), ("job", "list")):
+                    self._run_lsh("shop", "mario", *cmd)
+            def joined(self, version):
+                args = ["job", "run"]
+                return self._ask(args + (["--edition", version] if version else []))
+            def grown(self, job):
+                args = ["job", "run"]
+                args.append(f"--revision={job}")
+                args += [f"--each={j}" for j in job]
+                return self._command([*args, "--", job])
+            def server(self):
+                cmd = [str(self.lsh_bin), "--root", "r", "serve"]
+                cmd.extend(["--port", "1"])
+                Popen([self.lsh, "--rooot", "r", "job", "list"])
+        """
+        self.assertEqual(
+            sorted(problem.split(": ", 1)[1] for problem in run(python=source)),
+            [
+                "`lsh job list` has no flag --rooot",
+                "`lsh job run` has no flag --each",
+                "`lsh job run` has no flag --edition",
+                "`lsh job run` has no flag --revision",
+                "`lsh job` has no command `halt`",
+                "`lsh job` has no command `stop`",
+                "lsh has no command `make-part`",
+                "lsh has no command `serve`",
+            ],
+        )
+
+    def test_a_call_built_at_run_time_is_counted_not_hidden(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "schema").mkdir()
+            (root / "schema" / "commands.json").write_text(json.dumps(CATALOGUE), encoding="utf-8")
+            package = root / "python" / "lightspeed_agent"
+            package.mkdir(parents=True)
+            (package / "hub.py").write_text(
+                "class H:\n    def f(self, args):\n        self._command(args)\n        self._command(['job', 'list'])\n",
+                encoding="utf-8",
+            )
+            counts = {}
+            self.assertEqual(check_clients.check(root, counts), [])
+            self.assertEqual(counts, {"read": 1, "unread": 1})
+
+
+# Eight renames once planted in the real agent. The check, which then read only `_ask` and
+# `_command`, saw two of them. Each names the file, what is written there and what to write instead.
+PLANTED = (
+    ("product_suite.py", '"requirement", "matrix"', '"requirement", "gone"', "has no command `gone`"),
+    ("product_suite.py", '"autonomy", "run"', '"autonomy", "vanished"', "has no command `vanished`"),
+    ("product_suite.py", '"--media-type", "text/plain"', '"--no-such-flag", "text/plain"', "--no-such-flag"),
+    ("product_suite.py", '"--design-worker", self', '"--renamed-worker", self', "--renamed-worker"),
+    ("agent_conversion.py", '"order", "declare-mandate"', '"order", "gone"', "has no command `gone`"),
+    ("agent_conversion.py", '"order", "queue"', '"order", "gone"', "has no command `gone`"),
+    ("agent_conversion.py", '("declare-price-book"', '("price-book-gone"', "no command `price-book-gone`"),
+    ("agent_conversion.py", '"serve-mcp",', '"serve-gone",', "no command `serve-gone`"),
+)
+
+
+class PlantedRenamesTest(unittest.TestCase):
+    """Renames a command or flag in a copy of the real agent and expects the check to say so."""
+
+    def test_every_planted_rename_is_caught(self):
+        real = check_clients.ROOT
+        for name, old, new, said in PLANTED:
+            with self.subTest(name=name, old=old), tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                (root / "schema").mkdir()
+                shutil.copy(real / check_clients.CATALOGUE, root / check_clients.CATALOGUE)
+                package = root / "python" / "lightspeed_agent"
+                package.mkdir(parents=True)
+                source = (real / "python" / "lightspeed_agent" / name).read_text(encoding="utf-8")
+                self.assertIn(old, source, "the planted rename no longer matches the source; plant it again")
+                (package / name).write_text(source, encoding="utf-8")
+                self.assertEqual(check_clients.check(root), [])
+                (package / name).write_text(source.replace(old, new), encoding="utf-8")
+                problems = check_clients.check(root)
+                self.assertTrue(problems, f"nothing was said about {new}")
+                self.assertIn(said, problems[0])
 
 
 class SwiftCallsTest(unittest.TestCase):

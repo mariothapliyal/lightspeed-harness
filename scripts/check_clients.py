@@ -5,14 +5,15 @@ The list of what exists is schema/commands.json, written by `lsh commands`
 (and kept current by a test in crates/harness-cli/tests/commands.rs). This
 reads the calls as written in the source, without running anything:
 
-- Python: every list passed to `_command(...)` or `_ask(...)` in
-  python/lightspeed_agent/, and every list a function assigns to a name it
-  then passes with `*name`.
+- Python, in python/lightspeed_agent/: every list passed to `_command(...)`,
+  `_ask(...)` or `.command(...)`, the words given to `_run_lsh(tenant, actor,
+  ...)`, and every list that starts with the `lsh` program itself. A name the
+  function assigns, loops over, appends to or extends is followed.
 - Swift: every `command([...])` and `execute([...])` in macos/, and the
   `.value("name", ...)` and `.flag("name")` options in the same function.
 
 A call whose words cannot be read from the source (built at run time) is
-skipped. Exits 1 on any problem.
+counted and said to be unread. Exits 1 on any problem.
 """
 import argparse
 import ast
@@ -25,7 +26,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 CATALOGUE = pathlib.Path("schema/commands.json")
 PYTHON_SOURCES = (pathlib.Path("python/lightspeed_agent"),)
 SWIFT_SOURCES = (pathlib.Path("macos"),)
-PYTHON_CALLS = ("_command", "_ask")
+# Methods that take one list of `lsh` arguments, and those that take a tenant,
+# an actor and then the arguments one by one.
+PYTHON_CALLS = ("_command", "_ask", "command")
+PYTHON_SPREAD_CALLS = {"_run_lsh": 2}
+# Attributes that hold the `lsh` program, at the head of an argument list.
+PYTHON_PROGRAMS = ("lsh", "lsh_bin")
 
 SWIFT_FUNC = re.compile(r"\bfunc\s+\w+")
 SWIFT_CALL = re.compile(r"\b(?:command|execute|execute\(Lsh\.arguments)\(\s*\[([^\]]*)\]")
@@ -77,8 +83,20 @@ def _flag_name(text):
     return text.split("=", 1)[0]
 
 
+def _literal(element):
+    """The start of an element as written: (text, whether that is all of it), or (None, False)."""
+    if isinstance(element, ast.Constant) and isinstance(element.value, str):
+        return element.value, True
+    if isinstance(element, ast.JoinedStr) and element.values:
+        first = element.values[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            return first.value, False
+    return None, False
+
+
 def _python_words(elements):
-    """(words, flags) from a list's elements: leading string words, and every `--flag`."""
+    """(words, flags) from an argument list: the leading words, and every `--flag`. `words` is
+    None when something unreadable comes before the first word."""
     words, flags, reading_words = [], [], True
     skip_value = False
     for element in elements:
@@ -86,65 +104,124 @@ def _python_words(elements):
             # The value of a leading global flag, such as `--design-worker PATH`.
             skip_value = False
             continue
-        text = None
-        if isinstance(element, ast.Constant) and isinstance(element.value, str):
-            text = element.value
-        elif isinstance(element, ast.JoinedStr) and element.values:
-            first = element.values[0]
-            if isinstance(first, ast.Constant) and isinstance(first.value, str):
-                text = first.value if first.value.startswith("--") else None
-        if not words and text is not None and text.startswith("--") and "=" not in text and text != "--":
-            flags.append(text)
-            skip_value = True
-            continue
-        if text is None or text == "--" or text.startswith("-"):
+        text, whole = _literal(element)
+        if text is not None and text.startswith("--") and (text != "--" or not whole):
+            if "=" in text:
+                flags.append(_flag_name(text))
+            elif whole:
+                flags.append(text)
+                if not words and reading_words:
+                    skip_value = True
+                    continue
+            # Else the flag's own name is built at run time, so it cannot be read.
+            if words:
+                reading_words = False
+        elif text == "--" and whole:
+            break
+        elif text is None or not whole or text.startswith("-"):
+            if not words:
+                return None, flags
             reading_words = False
         elif reading_words:
             words.append(text)
-            continue
-        if text is not None and text.startswith("--") and text != "--":
-            flags.append(_flag_name(text))
-        if text == "--":
-            break
-    return words, flags
+    return words or None, flags
 
 
-def python_calls(source, name="<source>"):
-    """Each lsh call in Python source, as (line, words, flags)."""
-    tree = ast.parse(source, filename=str(name))
-    calls = []
-    for function in ast.walk(tree):
-        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        assigned = {}
+class _Lists:
+    """What the lists a function builds hold, as far as its source says."""
+
+    def __init__(self, function):
+        self.values, self.added = {}, {}
         for node in ast.walk(function):
-            if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.List):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
                     if isinstance(target, ast.Name):
-                        assigned.setdefault(target.id, []).append(node.value)
-        for node in ast.walk(function):
-            if not (
+                        self.values.setdefault(target.id, []).append(node.value)
+            elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                if isinstance(node.iter, (ast.Tuple, ast.List)):
+                    self.values.setdefault(node.target.id, []).extend(node.iter.elts)
+            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                self.added.setdefault(node.target.id, []).append(node.value)
+            elif (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
-                and node.func.attr in PYTHON_CALLS
+                and node.func.attr in ("append", "extend")
+                and isinstance(node.func.value, ast.Name)
                 and node.args
-                and isinstance(node.args[0], ast.List)
             ):
-                continue
-            elements = node.args[0].elts
-            if elements and isinstance(elements[0], ast.Starred):
-                starred = elements[0].value
-                if not isinstance(starred, ast.Name) or starred.id not in assigned:
+                value = node.args[0]
+                if node.func.attr == "append":
+                    value = ast.List(elts=[value], ctx=ast.Load())
+                self.added.setdefault(node.func.value.id, []).append(value)
+
+    def spellings(self, value, seen=()):
+        """Each list of elements `value` may stand for. An element that cannot be read is None."""
+        if isinstance(value, (ast.List, ast.Tuple)):
+            found = [[]]
+            for element in value.elts:
+                parts = (
+                    self.spellings(element.value, seen) if isinstance(element, ast.Starred) else [[element]]
+                )
+                found = [before + part for before in found for part in parts]
+            return found
+        if isinstance(value, ast.ListComp):
+            return [[value.elt]]
+        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add):
+            return [
+                left + right
+                for left in self.spellings(value.left, seen)
+                for right in self.spellings(value.right, seen)
+            ]
+        if isinstance(value, ast.IfExp):
+            return self.spellings(value.body, seen) + self.spellings(value.orelse, seen)
+        if isinstance(value, ast.Name) and value.id in self.values and value.id not in seen:
+            seen = (*seen, value.id)
+            found = [spelling for held in self.values[value.id] for spelling in self.spellings(held, seen)]
+            for more in self.added.get(value.id, []):
+                # Added elements may only bring options, which are the same wherever they stand.
+                found = [before + part for before in found for part in self.spellings(more, seen)]
+            return found
+        return [[None]]
+
+
+def _is_program(element):
+    """Whether an element is the `lsh` program: `self.lsh`, `str(self.lsh_bin)`."""
+    if isinstance(element, ast.Call) and getattr(element.func, "id", "") == "str" and len(element.args) == 1:
+        element = element.args[0]
+    return isinstance(element, ast.Attribute) and element.attr in PYTHON_PROGRAMS
+
+
+def python_calls(source, name="<source>"):
+    """Each lsh call in Python source, as (line, words, flags); words is None where they cannot be read."""
+    calls = {}
+    for function in ast.walk(ast.parse(source, filename=str(name))):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        lists, assigned = _Lists(function), set()
+        for node in ast.walk(function):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr in PYTHON_CALLS and node.args:
+                    value = node.args[0]
+                elif node.func.attr in PYTHON_SPREAD_CALLS:
+                    value = ast.List(elts=node.args[PYTHON_SPREAD_CALLS[node.func.attr]:], ctx=ast.Load())
+                else:
                     continue
-                for prefix in assigned[starred.id]:
-                    words, flags = _python_words(prefix.elts)
-                    _, more = _python_words(elements[1:])
-                    calls.append((prefix.lineno, words, flags + more))
+                spellings = lists.spellings(value)
+            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.List):
+                # An argument list for a process, under the name it is then added to.
+                if not node.value.elts or not _is_program(node.value.elts[0]):
+                    continue
+                assigned.add(id(node.value))
+                spellings = [spelling[1:] for spelling in lists.spellings(node.targets[0])]
+            elif isinstance(node, ast.List) and id(node) not in assigned and node.elts and _is_program(node.elts[0]):
+                spellings = [spelling[1:] for spelling in lists.spellings(node)]
+            else:
                 continue
-            words, flags = _python_words(elements)
-            calls.append((node.lineno, words, flags))
-    return calls
+            for spelling in spellings:
+                words, flags = _python_words(spelling)
+                calls.setdefault((node.lineno, tuple(words or ()), tuple(flags)))
+    return [(line, list(words) or None, list(flags)) for line, words, flags in calls]
 
 
 def _without_build_only(body):
@@ -186,8 +263,11 @@ def swift_calls(source):
     return calls
 
 
-def check(root=ROOT):
+def check(root=ROOT, counts=None):
+    """Problems found, as lines. `counts`, if given, gets how many calls were read and how many were not."""
     problems = []
+    counts = {} if counts is None else counts
+    counts.update(read=0, unread=0)
     try:
         catalogue = Catalogue(json.loads((root / CATALOGUE).read_text(encoding="utf-8")))
     except (OSError, ValueError, KeyError) as error:
@@ -197,18 +277,26 @@ def check(root=ROOT):
         for path in sorted((root / folder).rglob("*.py")):
             rel = path.relative_to(root)
             for line, words, flags in python_calls(path.read_text(encoding="utf-8"), rel):
-                command, problem = catalogue.resolve(words)
-                if problem:
-                    problems.append(f"{rel}:{line}: {problem}")
-                    continue
+                if words is None:
+                    # The command is chosen at run time; what stands before it is a global option.
+                    counts["unread"] += 1
+                    allowed, called = catalogue.globals, "lsh"
+                else:
+                    counts["read"] += 1
+                    command, problem = catalogue.resolve(words)
+                    if problem:
+                        problems.append(f"{rel}:{line}: {problem}")
+                        continue
+                    allowed, called = catalogue.flags_of(command), f"lsh {' '.join(words)}"
                 for flag in flags:
-                    if flag not in catalogue.flags_of(command):
-                        problems.append(f"{rel}:{line}: `lsh {' '.join(words)}` has no flag {flag}")
+                    if flag not in allowed:
+                        problems.append(f"{rel}:{line}: `{called}` has no flag {flag}")
 
     for folder in SWIFT_SOURCES:
         for path in sorted((root / folder).rglob("*.swift")):
             rel = path.relative_to(root)
             for line, words, options, siblings in swift_calls(path.read_text(encoding="utf-8")):
+                counts["read"] += 1
                 command, problem = catalogue.resolve(words)
                 if problem:
                     problems.append(f"{rel}:{line}: {problem}")
@@ -221,15 +309,20 @@ def check(root=ROOT):
                 for flag in options:
                     if flag not in allowed:
                         problems.append(f"{rel}:{line}: no command called here has the flag {flag}")
-    return problems
+    # One call may be read in several ways, such as with and without an option.
+    return list(dict.fromkeys(problems))
 
 
 def main(argv=()):
     argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False).parse_args(argv)
-    problems = check(ROOT)
+    counts = {}
+    problems = check(ROOT, counts)
     for line in problems:
         print(line)
-    print(f"lsh calls checked against {CATALOGUE}: {len(problems)} problem(s)")
+    print(
+        f"{counts.get('read', 0)} lsh calls checked against {CATALOGUE}: {len(problems)} problem(s); "
+        f"{counts.get('unread', 0)} built at run time, so only their global options were"
+    )
     return 1 if problems else 0
 
 
