@@ -598,7 +598,9 @@ impl<'a> HttpServer<'a> {
         Some(address_key(peer))
     }
 
-    /// Handles at most one connection; do not call concurrently with `serve`.
+    /// Handles at most one connection, for tests. Do not call it while `serve`
+    /// or another `serve_next` runs: they would share how the listener blocks,
+    /// and one of them could wait for ever.
     pub fn serve_next(&self, timeout: Duration) -> io::Result<bool> {
         let start = Instant::now();
         self.listener.set_nonblocking(true)?;
