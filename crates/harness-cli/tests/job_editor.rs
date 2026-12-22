@@ -1640,3 +1640,96 @@ fn the_form_asks_whether_a_cutter_cuts_at_its_centre_only_when_the_library_does_
         "{refused:#}"
     );
 }
+
+/// Tool `<cutter>-a` in the shop, on a cutter of this kind whose record says
+/// what `centre` gives about cutting at its centre.
+fn tool_of(lsh: &Lsh, cutter: &str, kind: &str, centre: Option<bool>) {
+    let mut records = read_fixture("job-shop-records.json");
+    records["cutter"]["kind"] = json!(kind);
+    if let Some(centre) = centre {
+        records["cutter"]["centre_cutting"] = json!(centre);
+    }
+    records["assembly"]["cutter"] = json!(cutter);
+    records["assembly"]["serial"] = json!(format!("{cutter}-001"));
+    let spec = lsh.write("cutter.json", &records["cutter"]);
+    lsh.ok("shop", &["tooling", "define-cutter", cutter, &spec]);
+    let spec = lsh.write("assembly.json", &records["assembly"]);
+    let assembly = format!("{cutter}-a");
+    lsh.ok("shop", &["tooling", "assemble", &assembly, &spec]);
+}
+
+/// The sample job with one more operation before its face: tool `assembly`
+/// goes straight down through the 2 mm of stock the face then takes off. The
+/// job says `centre` about that tool cutting at its centre.
+fn plunging_job(job: &str, assembly: &str, centre: Option<bool>) -> Value {
+    let mut file = read_fixture("job-face-plate.json");
+    file["manifest"]["job_id"] = json!(job);
+    let mut tool = file["library_tools"][0].clone();
+    tool["assembly"] = json!(assembly);
+    tool["station"] = json!(2);
+    if let Some(centre) = centre {
+        tool["centre_cutting"] = json!(centre);
+    }
+    file["library_tools"].as_array_mut().unwrap().push(tool);
+    let mut plunge = file["manifest"]["operations"][0].clone();
+    plunge["id"] = json!("plunge");
+    plunge["tool_record_id"] = json!(assembly);
+    plunge["strategy"] = json!({
+        "kind": "drill", "holes_xy_mm": [[20.0, 15.0]], "bottom_z_mm": 10.0,
+        "peck_depth_mm": 1.0, "retract": {"mode": "feed", "feed_mm_min": 300.0},
+    });
+    file["manifest"]["operations"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, plunge);
+    file
+}
+
+/// Runs the latest version of a job, and gives the summary and findings.
+fn run_text(lsh: &Lsh, job: &str) -> String {
+    let (_, run) = lsh.run("acme", &["job", "run", job]);
+    assert_eq!(run["ok"], true, "{run:#}");
+    format!("{} {}", run["summary"], run["findings"])
+}
+
+/// A job that says a ball cutter does not cut at its centre was refused the
+/// plunge, and its next version, which said nothing, made it.
+#[test]
+fn a_new_version_keeps_that_a_cutter_does_not_cut_at_its_centre() {
+    let lsh = Lsh::new();
+    setup(&lsh);
+    tool_of(&lsh, "ball10", "ball", None);
+    let path = lsh.write(
+        "job.json",
+        &plunging_job("job-ball", "ball10-a", Some(false)),
+    );
+    lsh.ok("acme", &["job", "import", &path]);
+    let refused = "is not declared to cut at its centre";
+    assert!(run_text(&lsh, "job-ball").contains(refused));
+
+    let from = lsh.ok("acme", &["job", "draft", "--from", "job-ball"]);
+    let mut draft = from["metadata"]["draft"].clone();
+    assert_eq!(draft["tools"][0]["values"]["centre_cutting"], Value::Null);
+    assert_eq!(draft["tools"][1]["values"]["centre_cutting"], "false");
+    // Nothing is lost on the way: unchanged, it is the same job file.
+    has_finding(&from, "job", None, None, "nothing has changed");
+    // The form plans what it composes, so it says so before anything runs.
+    draft["values"]["home_z"] = json!("34");
+    has_finding(
+        &lsh.draft(&draft),
+        "operations",
+        Some(0),
+        Some("tool"),
+        refused,
+    );
+
+    // Said the other way it is in the file; not said, the file says nothing.
+    for (said, kept) in [("true", json!(true)), ("", Value::Null)] {
+        draft["tools"][1]["values"]["centre_cutting"] = json!(said);
+        let answer = lsh.draft(&draft);
+        let file = answer["metadata"]["job_file"].as_str().unwrap();
+        let file: Value = serde_json::from_str(file).unwrap();
+        assert_eq!(file["library_tools"][1]["centre_cutting"], kept);
+        assert_eq!(file["library_tools"][0]["centre_cutting"], Value::Null);
+    }
+}

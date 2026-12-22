@@ -921,10 +921,16 @@ impl<'a> Reader<'a> {
     /// A toggle: blank or `false` is off, `true` is on, and anything else is
     /// a problem on its field, read as off.
     fn toggle(&mut self, key: &str, label: &str) -> bool {
+        self.said(key, label).unwrap_or(false)
+    }
+
+    /// What a person said under a key that takes yes or no: none while it is
+    /// blank, which is not the same as no.
+    fn said(&mut self, key: &str, label: &str) -> Option<bool> {
         match self.raw(key).map(str::to_owned) {
-            None => false,
-            Some(text) if text == TOGGLE_ON => true,
-            Some(text) if text == TOGGLE_OFF => false,
+            None => None,
+            Some(text) if text == TOGGLE_ON => Some(true),
+            Some(text) if text == TOGGLE_OFF => Some(false),
             Some(text) => {
                 self.problem(
                     Some(key),
@@ -932,7 +938,7 @@ impl<'a> Reader<'a> {
                         "\"{text}\" is not a value for \"{label}\": it is {TOGGLE_ON} or {TOGGLE_OFF}."
                     ),
                 );
-                false
+                None
             }
         }
     }
@@ -2510,8 +2516,9 @@ struct Tool {
     assembly: String,
     station: u32,
     sections: Vec<[f64; 4]>,
-    /// The person says so, where the tool library does not.
-    centre_cutting: bool,
+    /// What the person says, where the tool library does not. None when they
+    /// say nothing: the plan then goes by the shape of the cutter's end.
+    centre_cutting: Option<bool>,
 }
 
 const CENTRE_LABEL: &str = "Cuts at its centre";
@@ -2717,7 +2724,9 @@ fn tools_section(
             .is_some_and(|cutter| {
                 !cutter.spec.kind.is_drill() && cutter.spec.centre_cutting.is_none()
             });
-        let centre_cutting = asks_centre && reader.toggle("centre_cutting", CENTRE_LABEL);
+        let centre_cutting = asks_centre
+            .then(|| reader.said("centre_cutting", CENTRE_LABEL))
+            .flatten();
         ok &= reader.ok;
         let rows = read_rows(item, "tools", index, "section", &labels, findings);
         ok &= rows.is_some();
@@ -3711,8 +3720,8 @@ fn compose(
         .iter()
         .map(|tool| {
             let mut value = json!({"assembly": tool.assembly, "station": tool.station});
-            if let (true, Value::Object(object)) = (tool.centre_cutting, &mut value) {
-                object.insert("centre_cutting".to_owned(), json!(true));
+            if let (Some(said), Value::Object(object)) = (tool.centre_cutting, &mut value) {
+                object.insert("centre_cutting".to_owned(), json!(said));
             }
             if !tool.sections.is_empty() {
                 if let Value::Object(object) = &mut value {
@@ -4358,8 +4367,12 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
         let mut item = DraftItem::default();
         put(&mut item.values, "assembly", tool.assembly.as_str());
         put(&mut item.values, "station", tool.station.to_string());
-        if tool.centre_cutting == Some(true) {
-            put(&mut item.values, "centre_cutting", TOGGLE_ON);
+        if let Some(said) = tool.centre_cutting {
+            put(
+                &mut item.values,
+                "centre_cutting",
+                if said { TOGGLE_ON } else { TOGGLE_OFF },
+            );
         }
         match carried_sections(tool) {
             Ok(rows) => item.rows = rows,
