@@ -1852,13 +1852,7 @@ pub(crate) fn reverify_decoded_with_grids(
             let mut max_plunge: Option<f64> = None;
             for op in &manifest.operations {
                 if op.tool_record_id == tool.declaration.record_id {
-                    let op_feed = match &op.strategy {
-                        crate::manifest::Strategy3Axis::Drill {
-                            retract: crate::manifest::DrillRetract::Feed { feed_mm_min },
-                            ..
-                        } => op.cutting.feed_mm_min.max(*feed_mm_min),
-                        _ => op.cutting.feed_mm_min,
-                    };
+                    let op_feed = op.fastest_feed_mm_min();
                     max_feed = Some(max_feed.map_or(op_feed, |cur| cur.max(op_feed)));
                     max_plunge = Some(max_plunge.map_or(op.cutting.plunge_feed_mm_min, |cur| {
                         cur.max(op.cutting.plunge_feed_mm_min)

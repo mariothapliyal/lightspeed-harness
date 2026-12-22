@@ -3,8 +3,8 @@
 mod common;
 
 use harness_cam::{
-    plan_job, verify_plan, CompileError, DrillRetract, FindingCode, FindingSeverity, JobManifest,
-    MillingDirection, PlannedMoveKind, Strategy3Axis,
+    execute_cam_stages, plan_job, verify_plan, CompileError, DrillRetract, FindingCode,
+    FindingSeverity, JobManifest, MillingDirection, PlannedMoveKind, Strategy3Axis,
 };
 use harness_kinematics::{ProfilePoint, Vec3};
 
@@ -699,4 +699,26 @@ fn compile_refuses_axes_whose_directions_the_post_cannot_write_and_names_them() 
     let mut listed = sample_facing_manifest();
     listed.machine_profile.linear.swap(0, 2);
     listed.compile().unwrap();
+}
+
+/// A drill cuts at its plunge feed, so a cutting feed below it is no excess.
+#[test]
+fn a_plunge_or_drill_feed_above_the_cutting_feed_is_allowed() {
+    let mut manifest = sample_facing_manifest();
+    manifest.target.inner[1].2 = 5.8;
+    manifest.target.check_leftover = false;
+    manifest.operations[0].cutting.feed_mm_min = 100.0;
+    manifest.operations[0].cutting.plunge_feed_mm_min = 300.0;
+    let face = execute_cam_stages(&manifest).unwrap();
+    assert!(face.stage5.findings.is_empty(), "{:?}", face.stage5);
+    manifest.operations[0].strategy = Strategy3Axis::Drill {
+        holes_xy_mm: vec![[20.0, 15.0]],
+        bottom_z_mm: 6.0,
+        peck_depth_mm: None,
+        retract: DrillRetract::Rapid,
+    };
+    let drill = execute_cam_stages(&manifest).unwrap();
+    assert!(drill.stage5.findings.is_empty(), "{:?}", drill.stage5);
+    assert!(drill.stage8.agreed_with_stage5);
+    assert!(drill.posted.text.contains("Z6.0000 F300.0"));
 }

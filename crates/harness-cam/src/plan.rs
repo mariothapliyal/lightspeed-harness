@@ -1031,20 +1031,12 @@ fn plan_single_operation(
         });
     }
 
-    let max_feed_mm_min = match &op.strategy {
-        Strategy3Axis::Drill {
-            retract: DrillRetract::Feed { feed_mm_min },
-            ..
-        } => op.cutting.feed_mm_min.max(*feed_mm_min),
-        _ => op.cutting.feed_mm_min,
-    };
-
     Ok(PlannedOperation {
         operation_id: op.id.clone(),
         tool_record_id: op.tool_record_id.clone(),
         tool_number: tool.declaration.tool_number,
         spindle_rpm: op.cutting.spindle_rpm,
-        max_feed_mm_min,
+        max_feed_mm_min: op.fastest_feed_mm_min(),
         max_plunge_feed_mm_min: op.cutting.plunge_feed_mm_min,
         home_joints: home_solved.joints,
         cutting_summary: summary,

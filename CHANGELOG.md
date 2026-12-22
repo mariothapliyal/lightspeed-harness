@@ -61,6 +61,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - The whole modal state is written again after every tool change.
 - A job whose linear axes are not named X, Y and Z, or whose axis moves the tool another way than its word means, is refused with the axis named. Before, an imported job with X the wrong way round passed every check and would have cut a mirrored part.
 - The reader refuses a position or feed written with no decimal point.
+- A drill or plunge feed above the cutting feed no longer fails the job.
 
 ### Storage and speed
 

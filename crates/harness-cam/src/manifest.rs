@@ -376,6 +376,24 @@ pub struct OperationDeclaration {
     pub strategy: Strategy3Axis,
 }
 
+impl OperationDeclaration {
+    /// The fastest feed any move of the operation is declared at: the
+    /// cutting feed, the plunge feed or a drill's feed retract.
+    pub fn fastest_feed_mm_min(&self) -> f64 {
+        let retract = match &self.strategy {
+            Strategy3Axis::Drill {
+                retract: DrillRetract::Feed { feed_mm_min },
+                ..
+            } => *feed_mm_min,
+            _ => 0.0,
+        };
+        self.cutting
+            .feed_mm_min
+            .max(self.cutting.plunge_feed_mm_min)
+            .max(retract)
+    }
+}
+
 /// Complete, self-contained Phase 4 job manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

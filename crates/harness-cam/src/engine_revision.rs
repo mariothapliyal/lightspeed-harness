@@ -141,9 +141,10 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // Compile and the reader refuse axes that are not named X, Y and Z or
     // that move the tool another way than their words say. The reader
     // refuses a position or feed with no decimal point.
+    // A plunge or drill feed above the cutting feed is no longer a finding.
     (
         16,
-        "70aa0a66493f6bc512c252bb50c036fc041f210087f88036e4273dc72227d533",
+        "89064506249c240a5d4e6b6fae75ac60b176d8bde84939729a09cfb78d3bedb2",
     ),
 ];
 
