@@ -6,6 +6,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Machining
 
+- The job editor's answer no longer slows down with every job version ever imported, and one damaged old job file no longer stops every draft: the answer names it. A machine setup imported for one machine is offered for a second machine that has the same one.
 - The release gate and the setup sheet name a tool with less life left than the job plans to use. It does not stop the release.
 - The setup sheet gives the floor a pocket or contour is cut to when stock is left on it, leaves out a drill's feed because only its plunge feed is used, and never prints -0.
 - A job for a part revision that is no longer the latest is told so in the job editor, on import and on run, not first by the release gate after the run.

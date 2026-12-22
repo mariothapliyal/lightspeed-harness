@@ -1292,3 +1292,197 @@ fn a_job_for_an_older_revision_of_the_part_is_told_so_before_it_runs() {
     let run = lsh.ok("acme", &["job", "run", "job-old"]);
     assert_eq!(run["findings"], json!([says]));
 }
+
+/// Imports the sample job file as `job` at `rpm`, on `machine`. Returns its
+/// digest.
+fn import_at(lsh: &Lsh, job: &str, rpm: u32, machine: &str) -> String {
+    let mut file = read_fixture("job-face-plate.json");
+    file["manifest"]["job_id"] = json!(job);
+    file["machine"] = json!(machine);
+    file["manifest"]["operations"][0]["cutting"]["spindle_rpm"] = json!(rpm);
+    let path = lsh.write("version.json", &file);
+    lsh.ok("acme", &["job", "import", &path])["metadata"]["version"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Changes one byte of the stored file of `digest`.
+fn damage(lsh: &Lsh, digest: &str) {
+    let mut folders = vec![lsh.root.path().to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.to_str().unwrap().replace('/', "").ends_with(digest) {
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[10] ^= 1;
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&path, bytes).unwrap();
+                return;
+            }
+        }
+    }
+    panic!("no stored file {digest}");
+}
+
+/// The setups and force data a draft's answer offers.
+fn offers(answer: &Value) -> [Vec<String>; 2] {
+    [("machine", "setup"), ("stock", "material")]
+        .map(|(key, name)| choice_values(field(&section(answer, key)["fields"], name)))
+}
+
+#[test]
+fn a_draft_opens_no_old_job_file_it_does_not_need_and_a_damaged_one_stops_nothing() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    let first = import_at(&lsh, "job-a", 9000, "mill-1");
+    let (setup_id, material) = offered(&lsh, &revision);
+    let draft = draft_from_nothing("job-new", &revision, &setup_id, &material);
+    let before = lsh.draft(&draft);
+    assert_eq!(before["metadata"]["ready"], true, "{before:#}");
+    // Twelve more versions with the same setup and force data. With each of
+    // their files damaged the answer is the same, so none of them is opened,
+    // and an answer takes as long with many versions as with one.
+    let later: Vec<String> = (1..=12)
+        .map(|n| import_at(&lsh, "job-a", 9000 + n * 10, "mill-1"))
+        .collect();
+    for version in &later {
+        damage(&lsh, version);
+    }
+    assert_eq!(lsh.draft(&draft), before);
+
+    // The first file is where the setup is read from. Damaged, it is named
+    // in a note, and the setup is read from the next version that has it.
+    let good = import_at(&lsh, "job-b", 9500, "mill-1");
+    damage(&lsh, &first);
+    let answer = lsh.draft(&draft);
+    assert_eq!(offers(&answer), offers(&before));
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+    let notes = answer["metadata"]["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 13, "{notes:#?}");
+    assert!(
+        notes[0].as_str().unwrap().starts_with(
+            "Version 1 of job job-a cannot be read, so a machine setup or force data that only it carries is not offered: "
+        ),
+        "{notes:#?}"
+    );
+    // Filling a new version from a damaged one is refused by name.
+    let args = ["job", "draft", "--from", "job-a", "--version", &first];
+    let (code, refused) = lsh.run("acme", &args);
+    assert_eq!(code, 1);
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("version 1 of job job-a cannot be read"),
+        "{refused:#}"
+    );
+    assert!(lsh
+        .run(
+            "acme",
+            &["job", "draft", "--from", "job-b", "--version", &good]
+        )
+        .1["ok"]
+        .as_bool()
+        .unwrap());
+}
+
+#[test]
+fn the_same_setup_on_a_second_machine_is_offered_for_it_too() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    let second = lsh.write(
+        "mill-2.json",
+        &json!({"name": "mill-2", "travel_mm": [300, 200, 150], "materials": ["6061-T6"],
+                "tools": [{"diameter_mm": 10, "reach_mm": 30}]}),
+    );
+    lsh.ok("shop", &["declare-machine-profile", &second]);
+    import_at(&lsh, "job-a", 9000, "mill-1");
+    import_at(&lsh, "job-b", 9000, "mill-2");
+    for machine in ["mill-1", "mill-2"] {
+        let mut draft = draft_from_nothing("job-new", &revision, "", "");
+        draft["values"]["machine"] = json!(machine);
+        let [setups, _] = offers(&lsh.draft(&draft));
+        assert_eq!(setups.len(), 1, "{machine}");
+    }
+}
+
+#[test]
+fn a_version_recorded_without_its_index_is_read_and_a_wrong_index_fails_verify() {
+    use harness_core::event::{EventKind, FsEventLog};
+    use harness_core::ids::{ActorId, Digest, JobId, TenantId};
+    use harness_core::job::{JobEvent, VersionIndex};
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    import_at(&lsh, "job-a", 9000, "mill-1");
+    let acme = TenantId::parse("acme").unwrap();
+    // The hub's own log, wherever it keeps it under the root.
+    let log = FsEventLog::new(lsh.root.path());
+    let events = log.read(&acme).unwrap();
+    let (template, at_ms) = events
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.body.kind {
+            EventKind::Job {
+                record: record @ JobEvent::JobImported { index: Some(_), .. },
+            } => Some((record.clone(), entry.body.at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    // The record an older hub made: the same file, as another version's
+    // record without the index.
+    let append = |change: &dyn Fn(&mut JobId, &mut Digest, &mut Option<VersionIndex>)| {
+        let mut record = template.clone();
+        if let JobEvent::JobImported {
+            job,
+            version,
+            index,
+            ..
+        } = &mut record
+        {
+            change(job, version, index);
+        }
+        log.append(
+            &acme,
+            &ActorId::parse("mario").unwrap(),
+            at_ms + 1,
+            EventKind::Job { record },
+        )
+        .unwrap();
+    };
+    // Two job files stored but not imported, each with a setup of its own.
+    let stored = |max_rpm: u32| {
+        let mut other = read_fixture("job-face-plate.json");
+        other["manifest"]["job_id"] = json!("job-old");
+        other["manifest"]["spindle_limits"]["max_rpm"] = json!(max_rpm);
+        let path = lsh.write("old.json", &other);
+        let args = ["add-artifact", &path, "--media-type", "application/json"];
+        let stored = lsh.ok("acme", &args)["artifacts"][0].clone();
+        Digest::parse(stored.as_str().unwrap()).unwrap()
+    };
+    let (old, wrong) = (stored(17000), stored(16000));
+    append(&|job, version, index| {
+        *job = JobId::parse("job-old").unwrap();
+        *version = old.clone();
+        *index = None;
+    });
+    // Its file is opened, so its own setup is offered beside the first.
+    let draft = draft_from_nothing("job-new", &revision, "", "");
+    assert_eq!(offers(&lsh.draft(&draft))[0].len(), 2);
+    lsh.ok("acme", &["verify"]);
+    append(&|job, version, _| {
+        *job = JobId::parse("job-old").unwrap();
+        *version = wrong.clone();
+    });
+    let (code, refused) = lsh.run("acme", &["verify"]);
+    assert_ne!(code, 0);
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("the index of version 2 of job job-old is not that of its stored job file"),
+        "{refused:#}"
+    );
+}

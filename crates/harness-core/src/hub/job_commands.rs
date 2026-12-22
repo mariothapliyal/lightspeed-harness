@@ -17,6 +17,7 @@ use super::{Command, Context, Hub, Plan, Role};
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::ids::{Digest, JobId, TenantId};
+use crate::job::editor::StoredVersion;
 use crate::job::reads::{self, ReadEnv};
 use crate::job::release_gate::{self, GateEnv};
 use crate::job::reports::{self, Outputs};
@@ -264,6 +265,7 @@ impl Hub {
             .and_then(|record| record.number(&version))
             .map(|number| format!(" It is the job file of version {number} again."))
             .unwrap_or_default();
+        let index = StoredVersion::read(job.clone(), versions, version.clone(), &bytes)?.index()?;
         let mut plan = Plan::new(ToolResult::success(""));
         plan.add_artifact(state, bytes, "application/json", "job-file.json");
         let summary_digest = plan.add_artifact(
@@ -311,6 +313,7 @@ impl Hub {
                 machine: file.machine.clone(),
                 library_tools: file.tool_refs(),
                 summary: summary_digest,
+                index: Some(index),
             },
         });
         Ok(plan)

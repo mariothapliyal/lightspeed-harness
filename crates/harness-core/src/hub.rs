@@ -1120,6 +1120,12 @@ impl Hub {
                 ));
             }
         }
+        // The digests a job version is compared by must be its file's own.
+        for (job, record) in &rebuilt.jobs.jobs {
+            for (at, version) in record.versions.iter().enumerate() {
+                self.rederive_job_index(tenant, job, at + 1, version)?;
+            }
+        }
         // A job result's findings and facts must follow from its stored reports.
         for (id, record) in &rebuilt.jobs.results {
             self.rederive_job_result(tenant, id, &record.content)?;

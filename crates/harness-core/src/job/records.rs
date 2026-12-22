@@ -271,6 +271,9 @@ pub enum JobEvent {
         library_tools: Vec<LibraryToolRef>,
         /// An artifact holding the manifest summary and its display rows.
         summary: Digest,
+        /// Absent in records made before the hub wrote it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<VersionIndex>,
     },
     JobPipelineRecorded {
         result: Digest,
@@ -564,6 +567,8 @@ pub struct QualificationStep {
 /// One imported job file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobVersion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<VersionIndex>,
     pub version: Digest,
     pub revision: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -573,6 +578,23 @@ pub struct JobVersion {
     pub summary: Digest,
     pub by: ActorId,
     pub at_ms: u64,
+}
+
+/// Digests of what a job file holds, recorded when it is imported, so the
+/// job editor can compare every version without opening each stored file.
+/// `lsh verify` works them out again from the file. How they are worked out
+/// must not change: a new way needs a new field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionIndex {
+    /// The whole file, whatever its spacing, key order or spelling of numbers.
+    pub meaning: Digest,
+    /// The machine setup it carries, when it names a shop machine and a
+    /// spindle nose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<Digest>,
+    /// The cutting force data it carries, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forces: Option<Digest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -961,6 +983,7 @@ impl JobState {
                 machine,
                 library_tools,
                 summary,
+                index: _,
             } => {
                 recorded(env, version)?;
                 recorded(env, summary)?;
@@ -1429,6 +1452,7 @@ impl JobState {
                 machine,
                 library_tools,
                 summary,
+                index,
             } => {
                 let part = env
                     .revisions
@@ -1441,6 +1465,7 @@ impl JobState {
                     results: Vec::new(),
                 });
                 entry.versions.push(JobVersion {
+                    index: index.clone(),
                     version: version.clone(),
                     revision: revision.clone(),
                     machine: machine.clone(),

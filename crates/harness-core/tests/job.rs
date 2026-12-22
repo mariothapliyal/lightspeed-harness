@@ -1784,6 +1784,7 @@ fn a_hand_written_import_is_refused_on_replay_by_each_rule() {
             machine: machine.map(str::to_owned),
             library_tools: tools,
             summary,
+            index: None,
         }
     };
     // The same record with good values is accepted, so each refusal below

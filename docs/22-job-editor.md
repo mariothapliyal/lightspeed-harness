@@ -46,7 +46,7 @@ The draft is a small file the app writes to a temporary folder for each read:
  "operations": [{"values": {"id": "op1-face-top", "kind": "face", "...": "..."}}]}
 ```
 
-`from` is there only for a new version. Every value is text. The hub reads every number, choice and toggle (`true`, `false` or blank), and a value it cannot read becomes a problem on its field, never a refusal of the whole read. A key inside `values` that is not a field of the form is ignored, as a value left over from another strategy is.
+`from` is there only for a new version. Every value is text. The hub reads every number, choice and toggle (`true`, `false` or blank), and a value it cannot read becomes a problem on its field, never a refusal of the whole read. A key inside `values` that no field of the form has is a problem on its section or item; a value left over from another strategy is a note.
 
 The whole read is refused for: a format other than `lightspeed-job-draft-1`, a key the draft or an item does not have, a `from` that names no stored version, more than 32 fixtures, more than 64 operations, and a draft file over 8 MiB (`MAX_DRAFT_BYTES`; a draft holds every value as text, so it is larger than the job file it makes). These are problems, not refusals: more than 16 tools, more than 2000 rows in one list, and a composed job file over the 1 MiB a job file may be ("Use fewer holes or operations.").
 
@@ -69,7 +69,7 @@ In the app, the help of fields that share a row (an axis's travel, rate and marg
 | Section | Fields | Where the choices come from |
 |---|---|---|
 | Job | Job id, part, revision | The tenant's parts and their revisions |
-| Machine and controller | Shop machine, machine setup | The shop's declared machines; the setups declared in the shop for that machine, then those of job versions already imported for it ([decision 1](#decisions-for-mario)) |
+| Machine and controller | Shop machine, machine setup | The shop's declared machines; the setups declared in the shop for that machine, then those of job versions already imported for it, each once for each machine ([decision 1](#decisions-for-mario)) |
 | Work offset | Work coordinate (G54 to G59), origin, X and Z directions, home position | Fixed list from the hub |
 | Stock and grid | Stock record, lower corner, inner margin, grid divisions, refinement, verification subdivisions, cutting data of the material | The shop's stock records (box stock only); the force data declared in the shop for the stock's material, then that of imported versions, or none. The boxes are worked in decimals from what was typed: a blank 12.7 tall with its corner at -12 tops out at 0.7, not 0.6999999999999993 |
 | Finished part envelope | Protected box, outer box, whether to report leftover stock | Typed |
@@ -222,6 +222,7 @@ Not seen after the fix pass: the clash problem and the twin choice on screen (bo
 
 ## Limits
 
+- **Old job files are not opened.** `job_imported` records the digests of the file's meaning, its machine setup and its force data (`VersionIndex` in `crates/harness-core/src/job/records.rs`), and `lsh verify` works them out from the file again. An answer opens one file for each different setup or force data it offers, and the version a draft was filled from. A version imported before the index was recorded is still opened on every answer. A file that cannot be read is a note naming its job and version, and stops no draft.
 - The editor proves that a draft becomes a job file import accepts and compile accepts. It does not prove the job is a good one: the pipeline run and the release gate still decide that.
 - Compile problems come one at a time: compile stops at its first problem. So do import-check problems, placed against a section only.
 - Compile has one refusal for the stock and the finished part envelope together ("invalid stock or target declaration"), and it names the blank. The editor shows it against the Stock and grid section with no field, even when the field to change is in the envelope.

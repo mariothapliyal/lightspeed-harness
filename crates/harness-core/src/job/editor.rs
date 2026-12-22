@@ -9,13 +9,16 @@
 //! never typed: the hub offers the machine setups of job versions already
 //! imported for the chosen shop machine.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use harness_kinematics::{ProfilePoint, ToolSegment};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::reads::quantity_text;
+use super::records::{JobVersion, VersionIndex};
 use super::{check_import, CamEngine, JobFile, GRID_CAP, JOB_FILE_FORMAT};
 use super::{MAX_JOB_FILE_BYTES, MAX_LIBRARY_TOOLS};
 use crate::canonical;
@@ -190,8 +193,6 @@ pub struct StoredVersion {
     /// The whole job file as JSON.
     pub whole: Value,
     pub manifest: Value,
-    /// Precomputed digest of `whole`'s canonical meaning (spacing/key-order invariant).
-    content_digest: Digest,
 }
 
 impl StoredVersion {
@@ -215,7 +216,6 @@ impl StoredVersion {
             Some(_) => whole.get("manifest").cloned().unwrap_or(Value::Null),
             None => whole.clone(),
         };
-        let content_digest = meaning(&whole)?;
         Ok(Self {
             job,
             number,
@@ -223,14 +223,149 @@ impl StoredVersion {
             file,
             whole,
             manifest,
-            content_digest,
         })
     }
 
-    /// The digest of the file's meaning, whatever its spacing, key order or
-    /// the spelling of its numbers.
-    fn content(&self) -> &Digest {
-        &self.content_digest
+    /// The digests the import records, so that later answers need not open
+    /// the file to compare it.
+    pub fn index(&self) -> Result<VersionIndex> {
+        Ok(VersionIndex {
+            meaning: meaning(&self.whole)?,
+            setup: setup_of(self)?.map(|(_, digest, _)| digest),
+            forces: forces_of(self)?.map(|(digest, _)| digest),
+        })
+    }
+}
+
+/// One job version as the log has it, before its file is opened.
+struct Entry<'a> {
+    job: &'a JobId,
+    number: usize,
+    record: &'a JobVersion,
+}
+
+/// Reads one stored job version: its job, its number and its file's digest.
+pub type OpenVersion<'a> = dyn Fn(&JobId, usize, &Digest) -> Result<Arc<StoredVersion>> + 'a;
+
+/// The tenant's job versions. Each stored file is opened only when an answer
+/// needs what only the file holds, so an answer does not slow down with
+/// every version ever imported, and a damaged old file stops no draft.
+pub struct Versions<'a> {
+    state: &'a TenantState,
+    open: &'a OpenVersion<'a>,
+    /// Why each file that an answer needed could not be read.
+    unreadable: RefCell<BTreeMap<VersionRef, String>>,
+}
+
+impl<'a> Versions<'a> {
+    pub fn new(state: &'a TenantState, open: &'a OpenVersion<'a>) -> Self {
+        Self {
+            state,
+            open,
+            unreadable: RefCell::default(),
+        }
+    }
+
+    /// Every version, by job and oldest first. A job file imported again is
+    /// listed once, at its last place.
+    fn entries(&self) -> Vec<Entry<'a>> {
+        let mut out = Vec::new();
+        for (job, record) in &self.state.jobs.jobs {
+            let last: BTreeMap<&Digest, usize> = record
+                .versions
+                .iter()
+                .enumerate()
+                .map(|(at, version)| (&version.version, at))
+                .collect();
+            for (at, version) in record.versions.iter().enumerate() {
+                if last.get(&version.version) == Some(&at) {
+                    out.push(Entry {
+                        job,
+                        number: at + 1,
+                        record: version,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The version's file, or none when it cannot be read, which the answer
+    /// then says in a note.
+    fn read(&self, entry: &Entry) -> Option<Arc<StoredVersion>> {
+        match (self.open)(entry.job, entry.number, &entry.record.version) {
+            Ok(found) => Some(found),
+            Err(error) => {
+                self.unreadable
+                    .borrow_mut()
+                    .insert((entry.job.clone(), entry.number), error.to_string());
+                None
+            }
+        }
+    }
+
+    /// The place of the version of `job` whose file is `version`.
+    fn find(&self, job: &JobId, version: &Digest) -> Result<VersionRef> {
+        self.state
+            .jobs
+            .jobs
+            .get(job)
+            .and_then(|record| record.number(version))
+            .map(|number| (job.clone(), number))
+            .ok_or_else(|| Error::not_found("job version", version))
+    }
+
+    /// The version of `job` whose file is `version`, to fill a draft from.
+    pub fn named(&self, job: &JobId, version: &Digest) -> Result<Arc<StoredVersion>> {
+        let (_, number) = self.find(job, version)?;
+        (self.open)(job, number, version).map_err(|error| {
+            Error::invalid(
+                "job version",
+                format!("version {number} of job {job} cannot be read: {error}"),
+            )
+        })
+    }
+
+    /// A version by its place, or none when it cannot be read.
+    fn at(&self, (job, number): &VersionRef) -> Option<Arc<StoredVersion>> {
+        let record = self.state.jobs.jobs.get(job)?;
+        let version = record.versions.get(number.checked_sub(1)?)?;
+        self.read(&Entry {
+            job,
+            number: *number,
+            record: version,
+        })
+    }
+
+    /// The number of `job`'s latest version, when a file of digest
+    /// `meaning` means the same as it.
+    fn same_as_latest(&self, job: &JobId, meaning_of_draft: &Digest) -> Result<Option<usize>> {
+        let Some(record) = self.state.jobs.jobs.get(job) else {
+            return Ok(None);
+        };
+        let number = record.versions.len();
+        let Some(latest) = record.latest() else {
+            return Ok(None);
+        };
+        let meaning = match &latest.index {
+            Some(index) => index.meaning.clone(),
+            None => match self.at(&(job.clone(), number)) {
+                Some(stored) => meaning(&stored.whole)?,
+                None => return Ok(None),
+            },
+        };
+        Ok((&meaning == meaning_of_draft).then_some(number))
+    }
+
+    /// A note for each file an answer needed and could not read.
+    fn notes(&self) -> Vec<String> {
+        self.unreadable
+            .borrow()
+            .iter()
+            .map(|((job, number), why)| {
+                format!("Version {number} of job {job} cannot be read, so a machine setup or force data that only it carries is not offered: {why}.")
+            })
+            .collect()
     }
 }
 
@@ -243,7 +378,7 @@ pub struct EditorEnv<'a> {
     /// The shop's declared machines, by name.
     pub machines: Vec<MachineProfile>,
     /// Every job version of the tenant, oldest job first.
-    pub versions: &'a [std::sync::Arc<StoredVersion>],
+    pub versions: &'a Versions<'a>,
     pub cam: &'a dyn CamEngine,
     pub check: Option<&'a dyn ManifestCheck>,
     /// Reads a stored artifact of this tenant: the geometry inspection's
@@ -1097,6 +1232,16 @@ fn setup_of(version: &StoredVersion) -> Result<Option<(String, Digest, Value)>> 
     Ok(Some((machine, id, value)))
 }
 
+/// The cutting force data a stored version carries, with its digest.
+fn forces_of(version: &StoredVersion) -> Result<Option<(Digest, Value)>> {
+    version
+        .manifest
+        .get("material_cutting")
+        .filter(|v| !v.is_null())
+        .map(|value| Ok((canonical::digest(value)?, value.clone())))
+        .transpose()
+}
+
 /// The machine and setup value a stored version declares, when it names a
 /// shop machine and a spindle nose.
 fn setup_value_of(version: &StoredVersion) -> Option<(String, Value)> {
@@ -1122,17 +1267,32 @@ fn setup_value_of(version: &StoredVersion) -> Option<(String, Value)> {
 }
 
 /// What the stored versions offer: the value `pick` takes from each version,
-/// by its digest, each one once, from the first version that has it.
+/// by its digest, each one once, from the first version that has it. With
+/// `by_machine`, once for each shop machine. `indexed` is the same digest
+/// from the version's index: a file is opened only for a value not seen yet,
+/// or when the version has no index.
 fn offered<T>(
     env: &EditorEnv,
+    by_machine: bool,
+    indexed: impl Fn(&VersionIndex) -> Option<&Digest>,
     pick: impl Fn(&StoredVersion) -> Result<Option<(Digest, T)>>,
 ) -> Result<Vec<(Digest, T, VersionRef)>> {
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<(Option<&str>, Digest)> = BTreeSet::new();
     let mut out = Vec::new();
-    for version in env.versions {
-        if let Some((id, value)) = pick(version)? {
-            if seen.insert(id.clone()) {
-                out.push((id, value, (version.job.clone(), version.number)));
+    for entry in env.versions.entries() {
+        let machine = entry.record.machine.as_deref().filter(|_| by_machine);
+        if let Some(index) = &entry.record.index {
+            let new = indexed(index).is_some_and(|id| !seen.contains(&(machine, id.clone())));
+            if !new {
+                continue;
+            }
+        }
+        let Some(stored) = env.versions.read(&entry) else {
+            continue;
+        };
+        if let Some((id, value)) = pick(&stored)? {
+            if seen.insert((machine, id.clone())) {
+                out.push((id, value, (entry.job.clone(), entry.number)));
             }
         }
     }
@@ -1145,9 +1305,12 @@ fn offered<T>(
 /// and is offered only to a draft that names it already.
 fn setups(env: &EditorEnv) -> Result<Vec<Setup>> {
     let mut out = declared_setups(env)?;
-    let offered = offered(env, |version| {
-        Ok(setup_of(version)?.map(|(machine, id, value)| (id, (machine, value))))
-    })?;
+    let offered = offered(
+        env,
+        true,
+        |index| index.setup.as_ref(),
+        |version| Ok(setup_of(version)?.map(|(machine, id, value)| (id, (machine, value)))),
+    )?;
     for (id, (machine, value), from) in offered {
         let meaning = numbers_as_floats(&value);
         let twin = declared_like(&out, &machine, &meaning).and_then(declared_setup_id);
@@ -1368,14 +1531,7 @@ impl Material {
 /// offered only to a draft that names it already.
 fn materials(env: &EditorEnv) -> Result<Vec<Material>> {
     let mut out = declared_materials(env);
-    let offered = offered(env, |version| {
-        version
-            .manifest
-            .get("material_cutting")
-            .filter(|v| !v.is_null())
-            .map(|value| Ok((canonical::digest(value)?, value.clone())))
-            .transpose()
-    })?;
+    let offered = offered(env, false, |index| index.forces.as_ref(), forces_of)?;
     for (id, value, from) in offered {
         let meaning = numbers_as_floats(&value);
         let twin = declared_material_like(&out, &meaning).and_then(|m| match &m.source {
@@ -1709,7 +1865,7 @@ fn keys_of(
 /// the words name both the same. Values that differ only in how they are
 /// written, such as a missing `pole_cone_deg` against `null`, give the same
 /// key, and nothing is said.
-fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Option<String> {
+fn imported_clash(env: &EditorEnv, setups: &[Setup], chosen: &Setup) -> Option<String> {
     let text = |value: &Value, key: &str| {
         value
             .get(key)
@@ -1721,24 +1877,22 @@ fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Option<String> {
         text(&chosen.value, "machine_profile_id"),
         text(&chosen.value, "machine_profile_version"),
     );
-    env.versions.iter().find_map(|stored| {
-        // `setup_value_of` copies the machine and the profile id and
-        // version from these, so a version that differs is passed over
-        // before its setup is built.
-        if stored.file.machine.as_deref() != Some(chosen.machine.as_str())
-            || text(&stored.manifest, "machine_profile_id") != id
-            || text(&stored.manifest, "machine_profile_version") != version
+    // Every setup an imported version carries is in the list, each once.
+    setups.iter().find_map(|setup| {
+        let SetupSource::Imported(from) = &setup.source else {
+            return None;
+        };
+        if setup.machine != chosen.machine
+            || text(&setup.value, "machine_profile_id") != id
+            || text(&setup.value, "machine_profile_version") != version
+            || setup.meaning == chosen.meaning
         {
             return None;
         }
-        let (_, value) = setup_value_of(stored)?;
-        let meaning = numbers_as_floats(&value);
-        if meaning == chosen.meaning {
-            return None;
-        }
-        let (theirs, ours) = keys_of(env, stored, &chosen.value)?;
+        let stored = env.versions.at(from)?;
+        let (theirs, ours) = keys_of(env, &stored, &chosen.value)?;
         let same = theirs == ours
-            && meaning.get("spindle_nose_mm") == chosen.meaning.get("spindle_nose_mm");
+            && setup.meaning.get("spindle_nose_mm") == chosen.meaning.get("spindle_nose_mm");
         (!same).then(|| {
             format!(
                 "Version {} of job {} uses profile {id} version {version} with other values. Their qualification steps are counted apart, but the gate and the qualification words name both the same.",
@@ -1850,7 +2004,7 @@ fn machine_section<'s>(
                     );
                 }
             }
-            help = imported_clash(env, chosen);
+            help = imported_clash(env, setups, chosen);
         }
     }
     let setup_field = Field::choice("setup", "Machine setup", setup_choices).action(Action::new(
@@ -2897,11 +3051,8 @@ fn lookup<'a>(env: &EditorEnv<'a>, draft: &Draft) -> Lookup<'a> {
         .map(str::to_owned);
     let mut stored_cutters = BTreeMap::new();
     if let (Some(from), Some(tooling)) = (&draft.from, tooling) {
-        if let Some(source) = env
-            .versions
-            .iter()
-            .find(|v| v.job == from.job && v.version == from.version)
-        {
+        let source = env.versions.find(&from.job, &from.version).ok();
+        if let Some(source) = source.and_then(|place| env.versions.at(&place)) {
             for op in source
                 .manifest
                 .get("operations")
@@ -3657,26 +3808,16 @@ fn check_composed(
         }
     };
     let content = meaning(file)?;
-    // Compared with each job's latest version only: a draft that is an
+    // Compared with the job's latest version only: a draft that is an
     // earlier one again is how a person goes back to it.
-    let latest = env.versions.iter().filter(|version| {
-        env.state
-            .jobs
-            .jobs
-            .get(&version.job)
-            .and_then(|record| record.latest())
-            .is_some_and(|latest| latest.version == version.version)
-    });
-    for version in latest {
-        if version.content() == &content {
-            findings.push(Finding::general(
-                "job",
-                format!(
-                    "This is the same job file as version {} of job {}: nothing has changed.",
-                    version.number, version.job
-                ),
-            ));
-        }
+    let job = JobId::parse(&checked.summary.job_id)?;
+    if let Some(number) = env.versions.same_as_latest(&job, &content)? {
+        findings.push(Finding::general(
+            "job",
+            format!(
+                "This is the same job file as version {number} of job {job}: nothing has changed."
+            ),
+        ));
     }
     let (compiled, planned) = match env.check {
         Some(check) => {
@@ -3769,6 +3910,7 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
         operations_form,
     ];
     notes.extend(draft_keys(draft, &sections, &mut findings));
+    notes.extend(env.versions.notes());
     // The field says it too; a caller that reads only the notes and problems
     // is told as well.
     notes.extend(
@@ -3905,15 +4047,13 @@ fn put_number(values: &mut BTreeMap<String, String>, key: &str, value: Option<&V
 /// what the editor could not carry over. Read again on every answer, so they
 /// stay in front of the person until the draft is recorded.
 fn source_notes(env: &EditorEnv, from: &DraftSource) -> Result<Vec<String>> {
-    let Some(source) = env
-        .versions
-        .iter()
-        .find(|v| v.job == from.job && v.version == from.version)
-    else {
-        return Err(Error::not_found("job version", &from.version));
+    let place = env.versions.find(&from.job, &from.version)?;
+    // One that cannot be read is a note of its own; the draft goes on.
+    let Some(source) = env.versions.at(&place) else {
+        return Ok(Vec::new());
     };
-    let (_, notes) = draft_from(env, source)?;
-    Ok(headed_notes(source, notes))
+    let (_, notes) = draft_from(env, &source)?;
+    Ok(headed_notes(&source, notes))
 }
 
 /// What filling from a stored version could not carry over, after the line

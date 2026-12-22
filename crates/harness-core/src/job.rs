@@ -47,8 +47,9 @@ pub use engine::{
 pub use records::{
     library_digest, Acceptance, Approval, FindingCounts, JobEnv, JobEvent, JobRecord, JobState,
     JobVersion, LibraryEntry, LibraryToolRef, MeasurementRef, PipelineResult, QualificationKey,
-    QualificationStep, Release, ResultRecord, StageRecord, ToolCheck, ToolCheckRow, WorkRecord,
-    MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
+    QualificationStep, Release, ResultRecord, StageRecord, ToolCheck, ToolCheckRow, VersionIndex,
+    WorkRecord, MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS,
+    QUALIFY_BEFORE_PHASE_5,
 };
 pub use reports::{Facts, FindingRow, ReportDigests};
 pub use stock::{
