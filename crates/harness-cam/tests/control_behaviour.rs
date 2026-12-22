@@ -4,10 +4,8 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-
-use common::controller::{every_control, run, AtG53, Control, Registers};
-use common::{flat_endmill, sample_facing_manifest};
+use common::controller::{every_control, run, AtG53, Control};
+use common::{flat_endmill, registers, sample_facing_manifest, set_gauge};
 use harness_cam::{
     decode_program, execute_cam_stages, DecodeError, DrillRetract, JobManifest, PipelineArtifacts,
     Strategy3Axis,
@@ -18,14 +16,8 @@ use harness_kinematics::Vec3;
 fn two_tools() -> JobManifest {
     let mut manifest = sample_facing_manifest();
     let mut second = flat_endmill("tool-em6-3f", 2, 6.0);
-    // 12.5 mm longer than the first: the holder and nose move up with it.
-    second.gauge_length_mm += 12.5;
-    second.shank.profile[1].z_mm += 12.5;
-    for segment in [&mut second.holder, &mut second.spindle_nose] {
-        for point in &mut segment.profile {
-            point.z_mm += 12.5;
-        }
-    }
+    // 12.5 mm longer than the first.
+    set_gauge(&mut second, 62.5);
     second.structural_sections.clear();
     manifest.tools.push(second);
     manifest.target.inner = [Vec3(0.0, 0.0, 0.0), Vec3(40.0, 30.0, 5.8)];
@@ -45,29 +37,6 @@ fn two_tools() -> JobManifest {
     manifest.operations.push(drill);
     manifest.work_offset.origin_mm = Vec3(7.0, -11.0, 3.0);
     manifest
-}
-
-/// What the operator sets for the sample machine, by hand: each axis reads
-/// 0 with the gauge line at machine Z 90, and X, Y and Z words move the tool
-/// toward +X, +Y and +Z. With the gauge line on the part zero the axes read
-/// the work offset less the gauge line point. With no length offsets the one
-/// tool's length is in the Z register instead.
-fn registers(manifest: &JobManifest) -> Registers {
-    let origin = manifest.work_offset.origin_mm;
-    let nose = manifest.machine_profile.spindle_nose_mm;
-    let mut work = [origin.0 - nose.0, origin.1 - nose.1, origin.2 - nose.2];
-    let mut length = BTreeMap::new();
-    for tool in &manifest.tools {
-        let gauge = tool
-            .settings
-            .measured_gauge_mm
-            .unwrap_or(tool.gauge_length_mm);
-        length.insert(tool.tool_number, gauge);
-        if !manifest.dialect.use_tool_length_comp {
-            work[2] += gauge;
-        }
-    }
-    Registers { work, length }
 }
 
 fn close(a: [f64; 3], b: [f64; 3]) -> bool {

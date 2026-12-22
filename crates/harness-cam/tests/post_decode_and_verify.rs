@@ -1030,3 +1030,126 @@ fn the_reader_turns_words_into_axis_positions_and_times_with_its_own_maths() {
         other => panic!("expected an axis refusal, got {other:?}"),
     }
 }
+
+/// Stage 7 compares each word that matters. One is changed at a time in a
+/// program that still reads, and the mismatch names what differs.
+#[test]
+fn the_comparison_catches_a_wrong_tool_speed_mode_and_feed_one_by_one() {
+    let mut manifest = two_tool_manifest();
+    // Station 3 holds a twin of tool 2, so only its number tells them apart.
+    let mut twin = manifest.tools[1].clone();
+    twin.record_id = "tool-em6-twin".into();
+    twin.tool_number = 3;
+    manifest.tools.push(twin);
+    let compiled = manifest.compile().unwrap();
+    let plan = plan_job(&compiled).unwrap();
+    let text = post_program(&compiled, &plan).unwrap().text;
+    let compare = |text: &str| {
+        let decoded = decode_program(&compiled, text).unwrap();
+        compare_decoded_to_plan(&compiled, &plan, &decoded).unwrap()
+    };
+    let agreed = compare(&text);
+    assert!(agreed.matched && agreed.mismatches.is_empty());
+    let across = "G01 X46.0000 Y0.0000 Z11.0000 F1200.0";
+    for (from, to, says) in [
+        ("T2 M06", "T3 M06", "planned T2 vs decoded T3"),
+        ("S8000 M03", "S7999 M03", "planned S8000 vs decoded S7999"),
+        (
+            across,
+            "G00 X46.0000 Y0.0000 Z11.0000",
+            "planned FeedCut vs decoded rapid=true",
+        ),
+        (
+            "G00 X-6.0000 Y0.0000 Z14.0000",
+            "G01 X-6.0000 Y0.0000 Z14.0000 F300.0",
+            "planned RapidTraverse vs decoded rapid=false",
+        ),
+        (
+            across,
+            "G01 X46.0000 Y0.0000 Z11.0000 F1200.1",
+            "planned F1200 vs decoded F1200.1",
+        ),
+        (
+            across,
+            "G01 X46.0002 Y0.0000 Z11.0000 F1200.0",
+            "tip error 0.000200 mm",
+        ),
+    ] {
+        assert!(text.contains(from), "{from}");
+        let mut changed = text.replacen(from, to, 1);
+        if to.starts_with("T3") {
+            changed = changed.replace("G43 H2", "G43 H3");
+        }
+        let report = compare(&changed);
+        assert!(!report.matched, "{to}");
+        let first = &report.mismatches[0];
+        assert!(first.contains(says), "{to}: {first}");
+    }
+    // A cut left out is a different count.
+    let short = compare(&text.replacen(&format!("{across}\n"), "", 1));
+    assert!(short.mismatches[0].contains("move count mismatch"));
+}
+
+/// A program for another work coordinate would cut on another vise.
+#[test]
+fn the_reader_refuses_a_work_coordinate_the_job_does_not_name() {
+    let mut manifest = sample_facing_manifest();
+    manifest.dialect.work_coordinate_code = "G56".into();
+    let compiled = manifest.compile().unwrap();
+    let text = post_program(&compiled, &plan_job(&compiled).unwrap())
+        .unwrap()
+        .text;
+    assert_eq!(text.matches("\nG56\n").count(), 2, "{text}");
+    decode_program(&compiled, &text).unwrap();
+    let (before, after) = text.split_once("T1 M06").unwrap();
+    let changed = format!("{before}T1 M06{}", after.replacen("G56", "G54", 1));
+    let refused = decode_program(&compiled, &changed).unwrap_err().to_string();
+    assert!(
+        refused.contains("active work coordinate Some(\"G54\") does not match manifest \"G56\""),
+        "{refused}"
+    );
+}
+
+/// The second verification compares what is left of the stock, not only the
+/// findings: a face cut 0.05 mm high is inside every tolerance and touches
+/// nothing, and leaves 40 x 30 x 0.05 = 60 mm3 more.
+#[test]
+fn the_second_verification_disagrees_when_only_the_stock_left_differs() {
+    let artifacts = execute_cam_stages(&sample_facing_manifest()).unwrap();
+    let high = artifacts.posted.text.replace("Z10.0000", "Z10.0500");
+    let decoded = decode_program(&artifacts.compiled, &high).unwrap();
+    let report = reverify_decoded(
+        &artifacts.compiled,
+        &artifacts.plan,
+        &decoded,
+        &artifacts.stage5,
+    )
+    .unwrap();
+    assert!(report.simulation_completed);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(!report.agreed_with_stage5);
+    assert_eq!(report.disagreements.len(), 1);
+    assert!(
+        report.disagreements[0].contains("final stock volume"),
+        "{:?}",
+        report.disagreements
+    );
+}
+
+/// The header ties the paper program to its records.
+#[test]
+fn the_program_header_names_the_manifest_plan_and_revision_it_was_made_from() {
+    let artifacts = execute_cam_stages(&sample_facing_manifest()).unwrap();
+    let manifest = artifacts.compiled.manifest();
+    let header: Vec<&str> = artifacts.posted.text.lines().skip(2).take(5).collect();
+    assert_eq!(
+        header,
+        [
+            format!("(MANIFEST_SHA256: {})", artifacts.compiled.digest()),
+            format!("(PLAN_SHA256: {})", artifacts.plan.plan_digest),
+            format!("(REVISION_SHA256: {})", manifest.revision),
+            "(PROFILE_ID: mill-3x-v1 VERSION: 1.0.0)".to_owned(),
+            "(DIALECT: iso-rs274-g54 POST_VERSION: 0.1.0)".to_owned(),
+        ]
+    );
+}

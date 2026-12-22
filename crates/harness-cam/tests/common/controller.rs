@@ -60,7 +60,14 @@ pub struct Registers {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
     pub line: String,
+    /// The operation named by the last `(OP: …)` comment. A control does not
+    /// read it; the tests use it to know which declaration a block answers to.
+    pub op: String,
     pub tool: u32,
+    /// The work coordinate code in force.
+    pub work: String,
+    /// The spindle speed, or none while it stands still.
+    pub spindle: Option<f64>,
     /// `G53`: a machine position.
     pub machine_move: bool,
     pub rapid: bool,
@@ -93,8 +100,13 @@ pub fn run(text: &str, registers: &Registers, control: Control, start_offset: f6
     let mut returning: Option<f64> = None;
     let (mut tool, mut staged) = (0, 0);
     let (mut rapid, mut feed) = (true, f64::NAN);
+    let (mut speed, mut turning) = (0.0, false);
+    let (mut op, mut work) = (String::new(), String::new());
     let mut steps = Vec::new();
     for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix("(OP: ") {
+            op = name.trim_end_matches(')').to_owned();
+        }
         if line.is_empty() || line.starts_with('(') || line == "%" {
             continue;
         }
@@ -127,6 +139,18 @@ pub fn run(text: &str, registers: &Registers, control: Control, start_offset: f6
         }
         if let Some(f) = get('F') {
             feed = f;
+        }
+        if let Some(s) = get('S') {
+            speed = s;
+        }
+        if has('M', 3.0) || has('M', 5.0) {
+            turning = has('M', 3.0);
+        }
+        if let Some((_, code)) = words
+            .iter()
+            .find(|(letter, n)| *letter == 'G' && (54.0..=59.0).contains(n))
+        {
+            work = format!("G{code}");
         }
         if has('G', 49.0) {
             offset = 0.0;
@@ -164,7 +188,10 @@ pub fn run(text: &str, registers: &Registers, control: Control, start_offset: f6
         {
             steps.push(Step {
                 line: line.to_owned(),
+                op: op.clone(),
                 tool,
+                work: work.clone(),
+                spindle: turning.then_some(speed),
                 machine_move,
                 rapid,
                 feed,

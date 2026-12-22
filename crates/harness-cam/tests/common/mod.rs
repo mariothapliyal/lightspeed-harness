@@ -128,6 +128,44 @@ pub fn flat_endmill(record_id: &str, tool_number: u32, diameter_mm: f64) -> Tool
     }
 }
 
+/// Gives a tool of [`flat_endmill`]'s shape another gauge length: the shank is
+/// longer or shorter, and the holder and spindle nose move with it.
+pub fn set_gauge(tool: &mut ToolDeclaration, gauge_length_mm: f64) {
+    let by = gauge_length_mm - tool.gauge_length_mm;
+    tool.gauge_length_mm = gauge_length_mm;
+    if let Some(end) = tool.shank.profile.last_mut() {
+        end.z_mm += by;
+    }
+    for segment in [&mut tool.holder, &mut tool.spindle_nose] {
+        for point in &mut segment.profile {
+            point.z_mm += by;
+        }
+    }
+}
+
+/// What the operator sets for the sample machine, by hand: each axis reads
+/// 0 with the gauge line at machine Z 90, and X, Y and Z words move the tool
+/// toward +X, +Y and +Z. With the gauge line on the part zero the axes read
+/// the work offset less the gauge line point. With no length offsets the one
+/// tool's length is in the Z register instead.
+pub fn registers(manifest: &JobManifest) -> controller::Registers {
+    let origin = manifest.work_offset.origin_mm;
+    let nose = manifest.machine_profile.spindle_nose_mm;
+    let mut work = [origin.0 - nose.0, origin.1 - nose.1, origin.2 - nose.2];
+    let mut length = BTreeMap::new();
+    for tool in &manifest.tools {
+        let gauge = tool
+            .settings
+            .measured_gauge_mm
+            .unwrap_or(tool.gauge_length_mm);
+        length.insert(tool.tool_number, gauge);
+        if !manifest.dialect.use_tool_length_comp {
+            work[2] += gauge;
+        }
+    }
+    controller::Registers { work, length }
+}
+
 /// Baseline single-operation facing manifest: faces a `40 x 30 x 12 mm` blank
 /// down to `z = 10.00 mm` inside a `[9.92, 10.08] mm` target tolerance band,
 /// clamped by two side vise jaws below `z = 8.0 mm`.

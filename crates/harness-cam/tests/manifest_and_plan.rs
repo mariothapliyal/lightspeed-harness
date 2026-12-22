@@ -945,3 +945,100 @@ fn compile_refuses_sections_that_do_not_reach_from_the_tip_to_the_holder() {
         .contains("32 mm out"));
     compiled(&[32.0], Some(52.0)).unwrap();
 }
+
+/// The corners of the last loop on the floor, in order, worked by hand for a
+/// 10 mm cutter that may be 0.1 mm oversize, with 0.3 mm left on the walls
+/// and 0.2 mm on the floor.
+#[test]
+fn the_last_loop_runs_the_declared_way_and_leaves_the_declared_stock() {
+    let climb = MillingDirection::Climb;
+    let conventional = MillingDirection::Conventional;
+    let pocket = |direction| Strategy3Axis::PocketRect {
+        min_xy_mm: [5.0, 3.0],
+        max_xy_mm: [35.0, 27.0],
+        bottom_z_mm: 10.0,
+        max_stepdown_mm: 1.0,
+        stepover_mm: 4.0,
+        radial_stock_to_leave_mm: 0.3,
+        axial_stock_to_leave_mm: 0.2,
+        direction,
+    };
+    let contour = |direction| Strategy3Axis::ContourRect {
+        boss_min_xy_mm: [15.0, 12.0],
+        boss_max_xy_mm: [25.0, 18.0],
+        bottom_z_mm: 10.0,
+        max_stepdown_mm: 1.0,
+        radial_offset_passes: 2,
+        stepover_mm: 4.0,
+        radial_stock_to_leave_mm: 0.3,
+        axial_stock_to_leave_mm: 0.2,
+        direction,
+    };
+    // The centre keeps 5 + 0.05 + 0.3 = 5.35 mm off every wall. M03 turns the
+    // cutter clockwise seen from above. Climb milling, where the edge meets
+    // the wall going against the feed, is then anticlockwise inside a pocket
+    // and clockwise round a boss.
+    let inside = [(29.65, 8.35), (29.65, 21.65), (10.35, 21.65), (10.35, 8.35)];
+    let round = [(9.65, 6.65), (9.65, 23.35), (30.35, 23.35), (30.35, 6.65)];
+    let backwards = |c: [(f64, f64); 4]| [c[0], c[3], c[2], c[1]];
+    for (strategy, corners) in [
+        (pocket(climb), inside),
+        (pocket(conventional), backwards(inside)),
+        (contour(climb), round),
+        (contour(conventional), backwards(round)),
+    ] {
+        let mut manifest = sample_facing_manifest();
+        manifest.tools[0].cutter_radial_tolerance_mm = [0.0, 0.05];
+        manifest.operations[0].strategy = strategy.clone();
+        let plan = plan_job(&manifest.compile().unwrap()).unwrap();
+        let on_the_floor: Vec<&harness_cam::PlannedMove> = plan.operations[0]
+            .moves
+            .iter()
+            .filter(|m| m.kind == PlannedMoveKind::FeedCut)
+            .filter(|m| m.start_part_tip_mm.2 == 10.2 && m.end_part_tip_mm.2 == 10.2)
+            .collect();
+        // The lead-off is the last move on the floor; the four before it are
+        // the loop, back to where it began.
+        let at = on_the_floor.len() - 5;
+        let ends: Vec<Vec3> = on_the_floor[at..at + 4]
+            .iter()
+            .map(|m| m.end_part_tip_mm)
+            .collect();
+        for (end, corner) in ends
+            .iter()
+            .zip([corners[1], corners[2], corners[3], corners[0]])
+        {
+            assert!(
+                (end.0 - corner.0).abs() < 1e-9 && (end.1 - corner.1).abs() < 1e-9,
+                "{strategy:?}: {ends:?}"
+            );
+        }
+        // No move goes under the floor with its stock left on.
+        assert!(plan.operations[0]
+            .moves
+            .iter()
+            .all(|m| m.end_part_tip_mm.2 >= 10.2));
+    }
+}
+
+/// Above its flutes a drill has no edges, and the chips have no way out.
+#[test]
+fn compile_refuses_a_hole_deeper_than_the_flutes() {
+    let hole = |bottom_z_mm: f64| {
+        let mut manifest = sample_facing_manifest();
+        // The sample cutter cuts over 15 mm; the metal starts at Z 12.
+        manifest.operations[0].strategy = Strategy3Axis::Drill {
+            holes_xy_mm: vec![[20.0, 15.0]],
+            bottom_z_mm,
+            peck_depth_mm: Some(2.0),
+            retract: DrillRetract::Rapid,
+        };
+        manifest.compile().map(|_| ()).map_err(|e| e.to_string())
+    };
+    hole(-3.0).unwrap();
+    let refused = hole(-3.1).unwrap_err();
+    assert!(
+        refused.contains("exceeds declared tool cutting_length_mm (15 mm)"),
+        "{refused}"
+    );
+}
