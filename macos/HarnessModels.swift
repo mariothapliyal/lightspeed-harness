@@ -3233,6 +3233,7 @@ struct ProductLine: Identifiable, Sendable, Equatable {
 struct ProductRevisionRecord: Identifiable, Sendable, Equatable {
     let id: String
     let product: String
+    let parent: String?
     let lines: [ProductLine]
 }
 
@@ -3354,6 +3355,8 @@ struct ProductsModel: Sendable, Equatable {
     let builds: [BuildRecord]
     /// The highest gate level each product revision holds.
     let heldLevels: [String: String]
+    /// The revisions recorded as a change, with its reason.
+    private let changedRevisions: Set<String>
     let structuralResults: [StructuralResult]
     private let productsByItem: [ItemRef: Set<String>]
     /// Offers approved or rejected, requirements confirmed and assumptions answered, as the state now shows.
@@ -3378,6 +3381,7 @@ struct ProductsModel: Sendable, Equatable {
         revisions = (json["revisions"]?.object ?? [:]).reduce(into: [:]) { result, entry in
             result[entry.key] = ProductRevisionRecord(
                 id: entry.key, product: entry.value["product"]?.string ?? "",
+                parent: entry.value["parent"]?.string,
                 lines: (entry.value["lines"]?.array ?? []).compactMap(ProductLine.init(json:))
             )
         }
@@ -3436,6 +3440,7 @@ struct ProductsModel: Sendable, Equatable {
             held[revision] = level
         }
         heldLevels = held
+        changedRevisions = Set((json["gates"]?["changes"]?.object ?? [:]).keys)
         var settled: Set<String> = []
         func settle(_ records: JSON?, when fields: [String]) {
             for (id, record) in records?.object ?? [:] where fields.contains(where: { !(record[$0]?.isNull ?? true) }) {
@@ -3472,10 +3477,22 @@ struct ProductsModel: Sendable, Equatable {
         }
     }
 
-    /// Whether a new revision of this product is a change that needs a reason:
-    /// the hub asks for one once the latest revision holds a gate level.
+    /// The revision whose gate level makes a new revision of this product a change that needs a reason, as
+    /// the hub asks for it: the latest or one it came from, unless a change was recorded since. Where the
+    /// latest came from none that holds a level, any other revision of the product that does.
+    func baseline(of product: ProductRecord) -> String? {
+        var next = product.revisions.last
+        var seen: Set<String> = []
+        while let id = next, seen.insert(id).inserted {
+            if heldLevels[id] != nil { return id }
+            if changedRevisions.contains(id) { return nil }
+            next = revisions[id]?.parent
+        }
+        return product.revisions.last { heldLevels[$0] != nil }
+    }
+
     func changeNeedsReason(_ product: ProductRecord) -> Bool {
-        product.revisions.last.map { heldLevels[$0] != nil } ?? false
+        baseline(of: product) != nil
     }
 
     func latestRevision(of product: ProductRecord) -> ProductRevisionRecord? {

@@ -1275,6 +1275,23 @@ struct HarnessSmokeTest {
         precondition(gated.heldLevel(of: "r2") == "prototype" && gated.heldLevel(of: "r1") == "pilot"
                      && gated.heldLevel(of: "r3") == nil, "The highest level a revision holds is read from the state")
         precondition(gated.product("p").map(gated.changeNeedsReason) == true, "A new revision after a held level needs a reason")
+        // r1 passed concept after r2 was made from it; r3 is r2 changed, with a reason.
+        func baseline(_ ids: [String], changes: [String: JSON], parents: [String: String] = ["r2": "r1", "r3": "r2"]) -> String? {
+            let model = ProductsModel(json: .object([
+                "products": .object(["p": .object(["name": .string("P"), "revisions": .array(ids.map(JSON.string))])]),
+                "revisions": .object(Dictionary(uniqueKeysWithValues: ids.map { id in
+                    (id, .object(["product": .string("p"), "parent": parents[id].map(JSON.string) ?? .null, "lines": .array([])]))
+                })),
+                "gates": .object([
+                    "passes": .array([.object(["product_revision": .string("r1"), "level": .string("concept")])]),
+                    "changes": .object(changes)
+                ])
+            ]))
+            return model.product("p").flatMap(model.baseline)
+        }
+        precondition(baseline(["r1", "r2"], changes: [:]) == "r1", "A level behind the latest revision asks for a reason")
+        precondition(baseline(["r1", "r2", "r3"], changes: ["r3": .object([:])]) == nil, "A recorded change is gone on with")
+        precondition(baseline(["r1", "r2"], changes: [:], parents: [:]) == "r1", "So does a level beside it")
         let settled = ProductsModel(json: .object([
             "sourcing": .object(["offers": .object([
                 "o1": .object(["approved_by": .string("ann")]), "o2": .object(["approved_by": .null, "rejected": .null]),

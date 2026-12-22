@@ -1330,7 +1330,7 @@ extension HarnessClient {
     }
 
     /// Adds the rows of a bom.toml, CSV or Markdown parts list to a product.
-    /// A product whose latest revision holds a gate level needs the reason for the change.
+    /// A baselined product needs the reason for the change (`ProductsModel.baseline`).
     func importPartsList(product: String, file: URL, reason: String? = nil) throws -> Reply {
         try command(["product", "import"], reason.map { [.value("reason", $0)] } ?? [], positionals: [product, file.path])
     }

@@ -293,10 +293,12 @@ struct ProductPage: View {
 
     private func reasonSheet(_ request: ChangeRequest) -> some View {
         let product = request.product
-        let held = product.revisions.last.flatMap { store.state.products.heldLevel(of: $0) } ?? "a gate level"
+        let baseline = store.state.products.baseline(of: product)
+        let held = baseline.flatMap { store.state.products.heldLevel(of: $0) } ?? "a gate level"
+        let number = (baseline.flatMap { product.revisions.firstIndex(of: $0) } ?? product.revisions.count - 1) + 1
         return TextPromptSheet(
             title: "Why is this change made?",
-            message: "Rev \(product.revisions.count) of \(product.name) holds \(held), so the hub records a new revision only as a change with its reason. The reason is recorded with your name.",
+            message: "Rev \(number) of \(product.name) holds \(held), so the hub records a new revision only as a change with its reason. The reason is recorded with your name.",
             placeholder: "Supplier changed the bracket", action: "Record the change"
         ) { reason in
             switch request.kind {
