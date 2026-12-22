@@ -208,6 +208,8 @@ final class WorkspaceStore: ObservableObject {
     private var newestRead: Task<Void, Never>?
     /// At most one quote status read runs; one asked for meanwhile runs once more when it ends.
     private var statusFlight = SingleFlight()
+    /// Where the logs stood when the statuses on screen were asked for.
+    private var statusRead: QuoteStatusRead?
     private var wakeObservers: [NSObjectProtocol] = []
     /// Asks for quote statuses again when the next valid quote runs out.
     private var expiryCheck: Task<Void, Never>?
@@ -348,8 +350,9 @@ final class WorkspaceStore: ObservableObject {
         guard wakeObservers.isEmpty else { return }
         let ask: @Sendable (Notification) -> Void = { [weak self] _ in
             Task { @MainActor in
-                if let self { self.queueLogCheck(self.logWatchID) }
-                await self?.refreshQuoteStatuses()
+                guard let self else { return }
+                self.queueLogCheck(self.logWatchID)
+                self.updateQuoteStatuses()
             }
         }
         wakeObservers = [
@@ -393,7 +396,6 @@ final class WorkspaceStore: ObservableObject {
         loadRenderIndex()
         await refresh()
         startLogWatch()
-        await refreshQuoteStatuses()
         if case .part(let id) = route, state.part(id) == nil { route = .parts }
         if case .product(let id) = route, state.products.product(id) == nil { route = .products }
         if case .tool = route { route = .tools }
@@ -540,10 +542,7 @@ final class WorkspaceStore: ObservableObject {
         armLogWatch([log, shopLog], id: id)
         let now = await Task.detached { LogHeads.read(workspace: log, shop: shopLog) }.value
         guard id == logWatchID else { return }
-        if now != shownHeads {
-            await refresh()
-            await refreshQuoteStatuses()
-        }
+        if now != shownHeads { await refresh() }
         guard id == logWatchID else { return }
         logChecking = false
         if logCheckAgain {
@@ -623,10 +622,7 @@ final class WorkspaceStore: ObservableObject {
             shopReadError = snapshot.shopError ?? "The shop could not be read."
         }
         if moved { invalidateProductInfo() }
-        // A quote that arrived without a command of ours (a render, another writer) has no status yet.
-        if state.quotes.contains(where: { quoteStatus[$0.id] == nil }) {
-            Task { await self.refreshQuoteStatuses() }
-        }
+        updateQuoteStatuses()
     }
 
     nonisolated private static func loadSnapshot(
@@ -857,7 +853,6 @@ final class WorkspaceStore: ObservableObject {
     func perform<T: Sendable>(
         _ key: String, _ message: String, success: String? = nil,
         as identity: HarnessClient? = nil,
-        changesState: Bool = true,
         _ work: @escaping @Sendable (HarnessClient) throws -> T
     ) async -> T? {
         guard let runner = (identity ?? client)?.forOneAction else {
@@ -874,8 +869,6 @@ final class WorkspaceStore: ObservableObject {
         }
         busy[key] = message
         defer { busy[key] = nil }
-        // Taken before the command runs: another read may land its event while it works.
-        let seen = (state.seq, shopState.seq)
         let outcome = await Task.detached { Result { try work(runner) } }.value
         // The banner is set before the state is read again, whether the command worked or not.
         let value: T?
@@ -891,11 +884,8 @@ final class WorkspaceStore: ObservableObject {
             value = nil
             failure = shown
         }
+        // A command can fail after part of it was recorded, such as an import whose inspection failed.
         await refresh()
-        // Any change can void or replace a quote: the hub is asked again, after the command returns, so
-        // the command's own wait does not include one status read per quote. A command can also fail after
-        // part of it was recorded, such as an import whose inspection failed.
-        if changesState, (state.seq, shopState.seq) != seen { Task { await self.refreshQuoteStatuses() } }
         // Set in the step that returns, so a sheet reads this command's own refusal: the shared banner may
         // meanwhile have been replaced by another command or cleared by its timer.
         commandFailure = failure
@@ -1076,35 +1066,29 @@ final class WorkspaceStore: ObservableObject {
         return true
     }
 
-    /// Asks the hub whether each quote is valid, expired or void. A quote it could not
-    /// be asked about is "unknown", never left showing an older answer.
+    /// Asks for the quotes' statuses, behind what is on screen, when something may have changed one since
+    /// they were last asked for (`QuoteStatusRead`).
+    private func updateQuoteStatuses() {
+        let known = statusRead.map {
+            !$0.isOld(workspace: workspaceKey, heads: shownHeads, quotes: state.quotes, statuses: quoteStatus, now: Date())
+        } ?? state.quotes.isEmpty
+        if !known { Task { await self.refreshQuoteStatuses() } }
+    }
+
+    /// Asks the hub whether each quote is valid, expired or void, in one `lsh` process for all of them. A
+    /// quote it could not be asked about is "unknown", never left showing an older answer.
     func refreshQuoteStatuses() async {
         guard statusFlight.request() else { return }
         repeat {
             // The client is read with the workspace each time round: a rerun for a new workspace must not ask the old one.
-            let workspace = workspaceKey
+            let asking = QuoteStatusRead(workspace: workspaceKey, heads: shownHeads)
             let ids = state.quotes.map(\.id)
             if let client {
-                // At most six `lsh` queries run at once, however many quotes there are.
-                let gate = ConcurrencyGate(limit: 6)
-                let statuses = await withTaskGroup(of: (String, String).self, returning: [String: String].self) { group in
-                    for id in ids {
-                        group.addTask {
-                            await gate.acquire()
-                            let status = await Task.detached {
-                                (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
-                            }.value
-                            await gate.release()
-                            return (id, status)
-                        }
-                    }
-                    var result: [String: String] = Dictionary(minimumCapacity: ids.count)
-                    for await (id, status) in group { result[id] = status }
-                    return result
-                }
+                let statuses = await Task.detached { (try? client.quoteStatuses(ids)) ?? [:] }.value
                 // A read asked for meanwhile runs next and lands instead.
-                if workspace == workspaceKey, !statusFlight.dirty {
-                    quoteStatus = statuses
+                if asking.workspace == workspaceKey, !statusFlight.dirty {
+                    quoteStatus = Dictionary(uniqueKeysWithValues: ids.map { ($0, statuses[$0] ?? QuoteRecord.unknownStatus) })
+                    statusRead = asking
                     scheduleExpiryCheck()
                 }
             }
@@ -1189,7 +1173,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func verify() async {
-        let result: VerifyResult? = await perform("verify", "Verifying the log and stored files…", changesState: false) { client in
+        let result: VerifyResult? = await perform("verify", "Verifying the log and stored files…") { client in
             try client.verify()
         }
         if let result {

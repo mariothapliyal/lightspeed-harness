@@ -1327,6 +1327,19 @@ struct HarnessSmokeTest {
                      == Date(timeIntervalSince1970: 2), "The status is asked again when the next valid quote runs out")
         precondition(QuoteRecord.nextExpiry(quotes, statuses: ["a": QuoteRecord.unknownStatus]) == nil,
                      "A quote whose status is unknown is not treated as valid")
+        let heads = LogHeads(workspace: LogHead(seq: 4, digest: "d4"), shop: LogHead(seq: 2, digest: "s2"))
+        let read = QuoteStatusRead(workspace: "w", heads: heads)
+        func old(_ statuses: [String: String], at seconds: Double, workspace: String = "w", heads now: LogHeads? = nil) -> Bool {
+            read.isOld(workspace: workspace, heads: now ?? heads, quotes: quotes, statuses: statuses, now: Date(timeIntervalSince1970: seconds))
+        }
+        let known = ["a": "valid", "b": "void", "c": "expired"]
+        precondition(!old(known, at: 4), "Nothing moved and none ran out: the statuses stand")
+        precondition(old(known, at: 5), "A valid quote that ran out is asked about again")
+        precondition(old(["a": "valid", "b": "void"], at: 4) && old(["a": "valid", "b": "void", "c": QuoteRecord.unknownStatus], at: 4),
+                     "A quote with no status, or an unknown one, is asked about")
+        precondition(old(known, at: 4, workspace: "other")
+                     && old(known, at: 4, heads: LogHeads(workspace: heads.workspace, shop: LogHead(seq: 3, digest: "s3"))),
+                     "A change in the shop, or another workspace, asks again")
 
         func record(_ check: String, _ passed: Bool, _ findings: [String]) -> JSON {
             .object(["revision": .string("r"), "check": .string(check), "passed": .bool(passed), "findings": .array(findings.map(JSON.string))])
@@ -1589,7 +1602,12 @@ struct HarnessSmokeTest {
         precondition(created.workspace?.seq == first.seq && first.seq > 0 && created.shop == nil,
                      "A log's head names the newest entry the hub committed")
 
-        let store = try openStore(other)
+        // The store's own `lsh` calls are noted, so that how many it makes can be counted.
+        let calls = root.appendingPathComponent("store-calls.txt")
+        let noting = root.appendingPathComponent("noting-lsh")
+        try "#!/bin/sh\necho \"$*\" >> '\(calls.path)'\nexec '\(lsh.path)' \"$@\"\n".write(to: noting, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: noting.path)
+        let store = try openStore(HarnessClient(executable: noting, root: data, tenant: other.tenant, actor: other.actor, shop: other.shop))
         precondition(store.state.part("plate") != nil, "The store reads the workspace it is opened on")
 
         let file = try other.addArtifact(step, mediaType: "model/step")
@@ -1640,11 +1658,28 @@ struct HarnessSmokeTest {
         let bookFile = root.appendingPathComponent("store-book.json")
         try JSONEncoder().encode(book).write(to: bookFile)
         _ = try shop.declarePriceBook(bookFile)
-        try staleCheckFlow(store: store, client: other, shop: shop, revision: revision, profile: taller, profileFile: profileFile)
+        try staleCheckFlow(store: store, client: other, shop: shop, revision: revision, profile: taller, profileFile: profileFile, calls: calls)
+    }
+
+    /// How many of the noted `lsh` calls hold `word`, once the store has made none for a second.
+    @MainActor static func callsWhenQuiet(_ calls: URL, _ word: String) throws -> Int {
+        func lines() -> [Substring] { ((try? String(contentsOf: calls, encoding: .utf8)) ?? "").split(separator: "\n") }
+        var count = lines().count
+        var since = Date()
+        let quiet = settles {
+            let now = lines().count
+            if now != count {
+                count = now
+                since = Date()
+            }
+            return Date().timeIntervalSince(since) > 1
+        }
+        guard quiet else { throw HarnessError.message("The store never stopped calling lsh.") }
+        return lines().filter { $0.contains(word) }.count
     }
 
     /// Two quotes that differ in service and price, as the app shows them.
-    @MainActor static func quoteFlow(store: WorkspaceStore, client: HarnessClient, revision: String) throws {
+    @MainActor static func quoteFlow(store: WorkspaceStore, client: HarnessClient, revision: String, calls: URL) throws {
         _ = try client.requestQuote(revision, quantity: 4)
         _ = try client.command(["request-quote"], [.value("quantity", "4"), .value("service-tier", "expedite")], positionals: [revision])
         let priced = settles { store.state.quotes.count == 2 }
@@ -1654,11 +1689,24 @@ struct HarnessSmokeTest {
                      && lead.allSatisfy { $0.shipText != nil && ($0.shipsAt ?? .distantPast) > Date() },
                      "A quote says which service it is for and when it would ship: \(lead)")
         precondition(LeadTime(nil) == nil && LeadTime(.null) == nil, "A book with no lead times gives a quote with none")
+
+        // One process answers for every quote, and only when something may have changed one.
+        let ids = store.state.quotes.map(\.id)
+        let missing = String(repeating: "0", count: 64)
+        let answered = try client.quoteStatuses(ids + [missing])
+        precondition(answered == [ids[0]: "valid", ids[1]: "valid"], "One lsh answers for every quote, and none for one it does not hold: \(answered)")
+        let valid = settles { ids.allSatisfy { store.quoteStatus[$0] == "valid" } }
+        let reads = try callsWhenQuiet(calls, "serve-mcp")
+        let single = try callsWhenQuiet(calls, "get-quote")
+        precondition(valid && reads > 0 && single == 0, "The store never runs one lsh for each quote")
+        _ = finishes { await store.refresh() }
+        let readsAfter = try callsWhenQuiet(calls, "serve-mcp")
+        precondition(readsAfter == reads, "With neither log moved, no status is asked for again")
     }
 
     /// A check is out of date once something it rested on has changed, though its evidence still says it passed.
     @MainActor static func staleCheckFlow(store: WorkspaceStore, client: HarnessClient, shop: HarnessClient, revision: String,
-                                          profile: MachineProfile, profileFile: URL) throws {
+                                          profile: MachineProfile, profileFile: URL, calls: URL) throws {
         guard let record = store.state.revisions[revision],
               let hole = store.state.latestEvidence("geometry.inspect", for: revision)?.features.first,
               let bore = DimensionDraft(nominal: "20", upper: "0.05", lower: "0", unit: "mm").arguments,
@@ -1675,7 +1723,7 @@ struct HarnessSmokeTest {
                 && store.staleRequirements(record) == nil && store.staleManufacturability(record) == nil
         }
         precondition(checked, "Checks run a moment ago hold: \(store.staleRequirements(record) ?? "") \(store.staleManufacturability(record) ?? "")")
-        try quoteFlow(store: store, client: client, revision: revision)
+        try quoteFlow(store: store, client: client, revision: revision, calls: calls)
 
         let second = try client.addDimension(part: "plate", nominal: wider.nominal, upper: wider.upper, lower: wider.lower,
                                              measure: "diameter", feature: hole, said: "Bore 20.5 mm")
@@ -1692,6 +1740,8 @@ struct HarnessSmokeTest {
         let moved = settles { store.staleManufacturability(record) == "The shop's machines or price book changed after this check." }
         precondition(moved && store.state.latestEvidence("dfm.check", for: revision)?.passed == true,
                      "A machine declared again since the check is not covered by its pass")
+        let void = settles { store.quoteStatus.count == 2 && store.quoteStatus.values.allSatisfy { $0 == "void" } }
+        precondition(void, "A machine somebody else declares again voids the quotes on screen: \(store.quoteStatus)")
         print("A check that something has overtaken says to check again.")
     }
 

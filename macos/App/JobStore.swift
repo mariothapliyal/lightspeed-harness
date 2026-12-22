@@ -94,7 +94,7 @@ extension WorkspaceStore {
     /// the hub refused or could not be asked; nothing is then printed, and the banner says why.
     func setupSheetForPaper(_ result: String) async -> PaperSheet? {
         let asked = Date()
-        let reply: Reply? = await perform(Self.paperKey(result), "Reading the setup sheet…", changesState: false) {
+        let reply: Reply? = await perform(Self.paperKey(result), "Reading the setup sheet…") {
             try $0.jobSetupSheet(result)
         }
         return reply.map { PaperSheet(sheet: JobSetupSheet(metadata: $0.metadata, findings: $0.findings), readAt: asked) }

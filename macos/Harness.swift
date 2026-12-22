@@ -792,29 +792,7 @@ struct HarnessClient: Sendable {
     }
 
     private func designMCP(_ name: String, _ args: [String: JSON]) throws -> Reply {
-        let calls: [JSON] = [
-            .object(["jsonrpc": .string("2.0"), "id": .number(1), "method": .string("initialize"),
-                     "params": .object(["protocolVersion": .string("2025-06-18"), "capabilities": .object([:]),
-                                        "clientInfo": .object(["name": .string("Lightspeed Harness"), "version": .string("1")])])]),
-            .object(["jsonrpc": .string("2.0"), "method": .string("notifications/initialized")]),
-            .object(["jsonrpc": .string("2.0"), "id": .number(2), "method": .string("tools/call"),
-                     "params": .object(["name": .string(name), "arguments": .object(args)])])
-        ]
-        var input = Data()
-        for call in calls {
-            input.append(try JSONEncoder().encode(call))
-            input.append(10)
-        }
-        let promptClient = with(tenant: tenant, actor: "design-prompt")
-        let server = Lsh.arguments(identity: promptClient.identity, ["serve-mcp"], options: [.flag("staff")])
-        let output = try Lsh.run(executable, server,
-                                 in: root, timeoutSeconds: 30, input: input)
-        guard output.exited, output.status == 0 else {
-            throw HarnessError.message("Could not start the local Design MCP server. \(output.stderr)")
-        }
-        let responses = try output.stdout.split(separator: 10).map { try JSON.parse(Data($0)) }
-        guard responses.first(where: { $0["id"]?.int == 1 })?["result"]?["protocolVersion"]?.string == "2025-06-18",
-              let response = responses.first(where: { $0["id"]?.int == 2 }) else { throw incomplete }
+        let response = try with(tenant: tenant, actor: "design-prompt").mcp([(name: name, arguments: args)], staff: true, timeoutSeconds: 30)[0]
         if let error = response["error"]?["message"]?.string { throw HarnessError.message(error) }
         guard let structured = response["result"]?["structuredContent"] else { throw incomplete }
         let reply = try Reply(json: structured, exitCode: 0)
@@ -822,6 +800,41 @@ struct HarnessClient: Sendable {
             throw HarnessError.refused(summary: reply.summary, hint: reply.recoveryHint, findings: reply.findings)
         }
         return reply
+    }
+
+    /// Calls the hub's agent tools in order through one `lsh serve-mcp` process, and gives each call's
+    /// response as it came. Many small reads cost one process and one read of the logs, not one each.
+    private func mcp(_ tools: [(name: String, arguments: [String: JSON])], staff: Bool, timeoutSeconds: Double) throws -> [JSON] {
+        var calls: [JSON] = [
+            .object(["jsonrpc": .string("2.0"), "id": .number(1), "method": .string("initialize"),
+                     "params": .object(["protocolVersion": .string("2025-06-18"), "capabilities": .object([:]),
+                                        "clientInfo": .object(["name": .string("Lightspeed Harness"), "version": .string("1")])])]),
+            .object(["jsonrpc": .string("2.0"), "method": .string("notifications/initialized")])
+        ]
+        for (index, tool) in tools.enumerated() {
+            calls.append(.object(["jsonrpc": .string("2.0"), "id": .number(Double(index + 2)), "method": .string("tools/call"),
+                                  "params": .object(["name": .string(tool.name), "arguments": .object(tool.arguments)])]))
+        }
+        var input = Data()
+        for call in calls {
+            input.append(try JSONEncoder().encode(call))
+            input.append(10)
+        }
+        let server = Lsh.arguments(identity: identity, ["serve-mcp"], options: staff ? [.flag("staff")] : [])
+        let output = try Lsh.run(executable, server, in: root, timeoutSeconds: timeoutSeconds, input: input)
+        guard output.exited, output.status == 0 else {
+            throw HarnessError.message("Could not start the local MCP server. \(output.stderr)")
+        }
+        var responses: [Int: JSON] = [:]
+        for line in output.stdout.split(separator: 10) {
+            let response = try JSON.parse(Data(line))
+            if let id = response["id"]?.int { responses[id] = response }
+        }
+        guard responses[1]?["result"]?["protocolVersion"]?.string == "2025-06-18" else { throw incomplete }
+        return try tools.indices.map { index in
+            guard let response = responses[index + 2] else { throw incomplete }
+            return response
+        }
     }
 
     // MARK: Parts, files and revisions
@@ -1006,6 +1019,18 @@ struct HarnessClient: Sendable {
 
     func getQuote(_ quote: String) throws -> Reply {
         try command(["get-quote"], positionals: [quote])
+    }
+
+    /// The status the hub gives each of these quotes now, all read by one `lsh` process. A quote the hub
+    /// refused to answer for is left out.
+    func quoteStatuses(_ quotes: [String]) throws -> [String: String] {
+        guard !quotes.isEmpty else { return [:] }
+        let responses = try mcp(quotes.map { (name: "quote.get", arguments: ["quote": JSON.string($0)]) }, staff: false, timeoutSeconds: 120)
+        var statuses: [String: String] = [:]
+        for (quote, response) in zip(quotes, responses) {
+            statuses[quote] = response["result"]?["structuredContent"]?["metadata"]?["status"]?.string
+        }
+        return statuses
     }
 
     // MARK: Requirements and questions

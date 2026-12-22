@@ -2549,6 +2549,22 @@ struct LogHead: Sendable, Equatable {
     }
 }
 
+/// Where the logs stood when the quotes' statuses were last asked for. A quote becomes void when its part or
+/// the shop's prices or machine change, and each of those moves a log; it expires at a time it carries. So
+/// the hub is asked again only then, and for a quote whose status is not known.
+struct QuoteStatusRead: Sendable, Equatable {
+    let workspace: String
+    let heads: LogHeads
+
+    func isOld(workspace: String, heads: LogHeads, quotes: [QuoteRecord], statuses: [String: String], now: Date) -> Bool {
+        guard self == QuoteStatusRead(workspace: workspace, heads: heads) else { return true }
+        return quotes.contains { quote in
+            guard let status = statuses[quote.id], status != QuoteRecord.unknownStatus else { return true }
+            return status == "valid" && quote.expiresAt.map { $0 <= now } ?? false
+        }
+    }
+}
+
 /// The heads of the workspace's log and the shop's. The app is not the only writer: an agent, a
 /// script or another person may write to either. The heads the screens were read at are compared with
 /// the heads now, and the screens are read again when either differs, whatever kind of entry it was.
