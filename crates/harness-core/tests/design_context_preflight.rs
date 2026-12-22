@@ -785,6 +785,7 @@ fn proposal_lifecycle_verifies_predictions_estimates_and_same_millisecond_feed()
                 revision: Some(base.clone()),
                 quote: None,
                 order: None,
+                again: None,
             },
         }),
     ));
@@ -1157,6 +1158,7 @@ fn design_context_returns_full_part_state_and_scopes_to_requested_revision() {
                 revision: Some(rev1.clone()),
                 quote: Some(quote_id.clone()),
                 order: None,
+                again: None,
             },
         }),
     ));

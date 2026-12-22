@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harness_core::order::{
-    DeliveryDetails, DeliveryMethod, EvidenceLevel, OrderCommand, OrderMandateContent, OrderStatus,
+    DeliveryDetails, DeliveryMethod, EvidenceLevel, HandoffContent, OrderCommand,
+    OrderMandateContent, OrderStatus,
 };
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
 use harness_core::shop::{
@@ -1283,6 +1284,107 @@ fn an_order_carries_its_requirements_into_the_shop() {
     assert_eq!(state.requirements_of(&shop_part(&second)).count(), 0);
     assert_eq!(state.requirements_of(&shop_part(&first)).count(), 1);
     shop.verify();
+}
+
+fn ask_for_a_person() -> Command {
+    Command::Order(OrderCommand::RequestHandoff {
+        content: HandoffContent {
+            topic: "call_me".to_owned(),
+            summary: "Please phone us about our account.".to_owned(),
+            part: None,
+            revision: None,
+            quote: None,
+            order: None,
+            again: None,
+        },
+    })
+}
+
+/// The same words sent again after the first request was dealt with reach a
+/// person again; sent twice while it is open, they are one request.
+#[test]
+fn asking_for_a_person_again_after_an_answer_asks_again() {
+    let shop = Shop::new();
+    let open = || {
+        ok(shop.staff(
+            "acme",
+            Command::Order(OrderCommand::ListHandoffs { open_only: true }),
+        ))
+        .metadata["handoffs"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let asked = digest(&ok(shop.agent("acme", ask_for_a_person())), "handoff");
+        let retried = ok(shop.agent("acme", ask_for_a_person()));
+        assert_eq!(retried.metadata["idempotent_replay"], true);
+        assert_eq!(open(), 1);
+        assert!(!seen.contains(&asked));
+        ok(shop.staff(
+            "acme",
+            Command::Order(OrderCommand::ResolveHandoff {
+                handoff: asked.clone(),
+                resolution: "Called on Monday.".to_owned(),
+            }),
+        ));
+        assert_eq!(open(), 0);
+        seen.push(asked);
+        shop.wait(30 * DAY);
+    }
+    shop.verify();
+}
+
+/// One read shows staff everything that waits for them, whichever customer it
+/// is from, and nobody else may make it.
+#[test]
+fn the_shops_inbox_shows_what_waits_for_a_person_across_customers() {
+    let shop = Shop::new();
+    let inbox = || Command::Order(OrderCommand::ShopInbox);
+    let empty = ok(shop.staff("shop", inbox()));
+    assert_eq!(
+        empty.summary,
+        "0 request(s) and 0 order(s) wait for a person."
+    );
+    ok(shop.agent("beta", ask_for_a_person()));
+    shop.wait(HOUR);
+    let quote = digest(
+        &ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+        "quote",
+    );
+    let order = digest(&ok(shop.agent("acme", intent(&quote, "o"))), "order");
+    let seen = ok(shop.staff("shop", inbox()));
+    assert_eq!(seen.metadata["requests"][0]["customer"], "beta");
+    let waiting = &seen.metadata["orders"][0];
+    assert_eq!(waiting["customer"], "acme");
+    assert_eq!(waiting["order"], order.as_str());
+    assert_eq!(waiting["total"]["ex_gst_cents"], 4708);
+    assert_eq!(waiting["total"]["incl_gst_cents"], 5414);
+    assert_eq!(waiting["orderable"], true);
+    // Confirmed, or its quote void, an order no longer waits.
+    ok(shop.staff("acme", confirm(&order)));
+    let second = digest(&ok(shop.agent("acme", intent_again(&quote, "o2"))), "order");
+    ok(shop.staff(
+        "shop",
+        Command::DeclareMachineProfile {
+            content: mill_with_small_tools(),
+        },
+    ));
+    let seen = ok(shop.staff("shop", inbox()));
+    assert!(
+        seen.metadata["orders"].as_array().unwrap().is_empty(),
+        "{second}: {seen:#?}"
+    );
+    assert!(seen.findings[0].contains("1 more order(s) wait on a quote that is void"));
+    for answer in [
+        shop.agent("acme", inbox()),
+        shop.agent("shop", inbox()),
+        shop.hub.execute_via_gateway(&staff("shop"), inbox()),
+        shop.staff("acme", inbox()),
+    ] {
+        refused(answer);
+    }
 }
 
 /// Sixty plates are 1,201 minutes on the mill: three days. Each expedite order

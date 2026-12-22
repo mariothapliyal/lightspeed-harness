@@ -28,7 +28,7 @@ use super::order_commands::QueueCamImport;
 
 /// Raise when what is kept, or how it is used, changes: an older file is then
 /// ignored and rebuilt.
-const CACHE_FORMAT: u32 = 2;
+const CACHE_FORMAT: u32 = 3;
 
 const FILE_NAME: &str = "shop-queue.cache.json";
 
@@ -49,6 +49,9 @@ pub(super) struct KeptCustomer {
     seq: u64,
     head: Digest,
     orders: Vec<KeptOrder>,
+    /// Whether a handoff request is open or an order waits to be confirmed,
+    /// so the shop's inbox reads this customer's log.
+    needs_person: bool,
 }
 
 impl KeptCustomer {
@@ -73,7 +76,16 @@ impl KeptCustomer {
                 shop_revision: shop_revision(record),
             })
             .collect();
-        Self { seq, head, orders }
+        Self {
+            seq,
+            head,
+            orders,
+            needs_person: customer.orders.needs_person(),
+        }
+    }
+
+    pub(super) fn needs_person(&self) -> bool {
+        self.needs_person
     }
 
     /// Whether the customer's head is still the one these orders were read at.

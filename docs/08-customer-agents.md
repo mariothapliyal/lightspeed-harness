@@ -59,7 +59,7 @@ The built transports share one `OnceLock`-cached tool registry (`crates/harness-
 | Handoff | `handoff.request`, `handoff.list` | Structured, append-only escalation to shop staff (e.g. when manual order approval is required or an order is `on_hold`) |
 | Read | `part.list`, `part.get`, `artifact.get`, `requirement.list`, `question.list`, `quote.list` | Read-only views of the caller's tenant; `artifact.get` returns files up to 4 MiB inline |
 
-Requirement confirmation, spending mandate declarations (`lsh order declare-mandate`), production milestone updates (`lsh order advance`), shop queue reads (`lsh order queue`), auto-drafted shop CAM job briefs (`lsh order job-draft`), credential issuance/revocation (`lsh auth`), and handoff resolution (`lsh order resolve-handoff`) are kept off the gateway and run only by authorised staff on the hub.
+Requirement confirmation, spending mandate declarations (`lsh order declare-mandate`), production milestone updates (`lsh order advance`), shop queue and inbox reads (`lsh order queue`, `lsh order inbox`), auto-drafted shop CAM job briefs (`lsh order job-draft`), credential issuance/revocation (`lsh auth`), and handoff resolution (`lsh order resolve-handoff`) are kept off the gateway and run only by authorised staff on the hub.
 
 ## What a customer agent can never do
 

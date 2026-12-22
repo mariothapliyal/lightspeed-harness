@@ -1374,7 +1374,8 @@ fn registry() -> &'static [Tool] {
                             revision: maybe_digest("revision")?,
                             quote: maybe_digest("quote")?,
                             order: maybe_digest("order")?,
-                        },
+ again: None,
+},
                     }))
                 },
             ),

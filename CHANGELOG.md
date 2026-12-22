@@ -21,6 +21,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - An order that asked for an inspection report or full traceability is not dispatched until an evidence file is recorded, or staff give a reason the customer reads (`lsh order advance --without-evidence`). The shop queue shows what each order asked for.
 - The job drafted from an order places the stock round the model as it was drawn, names the machine and a matching stock record, and drafts only holes that open upward; the others are named as needing another setup. Before, the hole of a plate drawn about its centre was drafted 21 mm out, and a hole in the underside was drafted right through from the top.
 - An order carries the part's requirements and answered questions into the shop. The release gate waits until a person in the shop confirms each requirement.
+- `lsh order inbox` lists what waits for a person across every customer: open handoff requests and orders to confirm. A request repeated after it was resolved is asked again; before, it reached nobody.
 
 ### Machining
 

@@ -248,7 +248,8 @@ fn order_row() -> Value {
 
 fn handoff_content() -> Value {
     object(
-        json!({"topic": text(), "summary": text(), "part": name(), "revision": digest(), "quote": digest(), "order": digest()}),
+        json!({"topic": text(), "summary": text(), "part": name(), "revision": digest(), "quote": digest(), "order": digest(),
+        "again": count()}),
     )
 }
 

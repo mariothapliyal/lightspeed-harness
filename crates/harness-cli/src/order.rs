@@ -86,6 +86,8 @@ pub(super) enum Action {
     },
     /// Inspect the shop's live production queue and committed backlog by profile (staff only).
     Queue,
+    /// List what waits for a person across every customer: open handoff requests and orders to confirm (staff only).
+    Inbox,
     /// Read the auto-drafted CAM job brief and `lightspeed-job-draft-1` JSON for a confirmed order (staff only).
     JobDraft {
         order: String,
@@ -198,6 +200,7 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
             without_evidence,
         },
         Action::Queue => OrderCommand::ShopQueue,
+        Action::Inbox => OrderCommand::ShopInbox,
         Action::JobDraft { order, customer } => OrderCommand::JobDraft {
             order: Digest::parse(&order)?,
             customer: customer.as_deref().map(TenantId::parse).transpose()?,
@@ -217,6 +220,7 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
                 revision: revision.as_deref().map(Digest::parse).transpose()?,
                 quote: quote.as_deref().map(Digest::parse).transpose()?,
                 order: order.as_deref().map(Digest::parse).transpose()?,
+                again: None,
             },
         },
         Action::Handoffs { open_only } => OrderCommand::ListHandoffs { open_only },

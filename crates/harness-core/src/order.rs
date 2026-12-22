@@ -717,6 +717,10 @@ pub struct HandoffContent {
     pub quote: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<Digest>,
+    /// Which time this same request is made, from 2. The hub sets it when an
+    /// earlier one was resolved, so that asking again asks again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<u32>,
 }
 
 impl HandoffContent {
@@ -861,6 +865,9 @@ pub enum OrderCommand {
     },
     /// Staff reads the shop's live production queue and committed backlog by profile.
     ShopQueue,
+    /// Staff reads what waits for a person across every customer: open
+    /// handoff requests, and orders waiting to be confirmed.
+    ShopInbox,
     /// Staff reads the auto-drafted CAM job brief and `lightspeed-job-draft-1`
     /// artifact prepared for a confirmed order.
     JobDraft {
@@ -886,6 +893,7 @@ command_names! {
         Self::List { .. } => "order.list" reads,
         Self::Advance { .. } => "order.advance",
         Self::ShopQueue => "order.queue" reads,
+        Self::ShopInbox => "order.inbox" reads,
         Self::JobDraft { .. } => "order.job_draft" reads,
         Self::RequestHandoff { .. } => "handoff.request",
         Self::ListHandoffs { .. } => "handoff.list" reads,
@@ -933,6 +941,15 @@ impl OrderState {
             && self.shop_queue.is_empty()
             && self.queue_intents.is_empty()
             && self.handoffs.is_empty()
+    }
+
+    /// Whether a handoff request is open or an order waits to be confirmed.
+    pub fn needs_person(&self) -> bool {
+        self.handoffs.values().any(|h| h.resolved_by.is_none())
+            || self
+                .orders
+                .values()
+                .any(|order| order.status == OrderStatus::IntentRecorded)
     }
 
     /// What has been confirmed under a mandate, leaving out `except`: over the

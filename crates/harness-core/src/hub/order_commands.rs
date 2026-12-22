@@ -647,7 +647,7 @@ impl Hub {
             && !via_gateway
             && matches!(
                 command,
-                OrderCommand::ShopQueue | OrderCommand::JobDraft { .. }
+                OrderCommand::ShopQueue | OrderCommand::ShopInbox | OrderCommand::JobDraft { .. }
             );
         let Some(shop) = self
             .shop
@@ -698,6 +698,9 @@ impl Hub {
                     }
                 }
             }
+        }
+        if matches!(command, OrderCommand::ShopInbox) {
+            return self.shop_inbox(shop, &shop_snapshot.state, at_ms);
         }
         let customer_slot = self.slot(&context.tenant)?;
         let result = {
@@ -772,6 +775,107 @@ impl Hub {
             .map_err(|error| Error::ShopQueueProjection(Box::new(error)))?;
         }
         Ok(Try::Done(result))
+    }
+
+    /// What waits for a person, across every customer, oldest first. Called
+    /// holding the shop's lock, when the kept customers are up to date.
+    fn shop_inbox(
+        &self,
+        shop: &TenantId,
+        shop_state: &TenantState,
+        now_ms: u64,
+    ) -> Result<ToolResult> {
+        let kept = ShopQueueCache::load(self.log.root(), shop);
+        let mut requests = Vec::new();
+        let mut orders = Vec::new();
+        let mut stale = 0_u32;
+        for customer in self.log.tenants()? {
+            let quiet = kept.customer(&customer).is_some_and(|kept| {
+                !kept.needs_person()
+                    && self
+                        .log
+                        .committed_head(&customer)
+                        .is_ok_and(|head| kept.is_at(head.as_ref()))
+            });
+            if quiet {
+                continue;
+            }
+            // A log that cannot be read is reported by the queue it is left out of.
+            let Ok(state) = self.state(&customer) else {
+                continue;
+            };
+            for request in state.orders.handoffs.values() {
+                if request.resolved_by.is_none() {
+                    requests.push((
+                        request.created_at_ms,
+                        json!({
+                            "customer": customer,
+                            "handoff": request.handoff,
+                            "topic": request.content.topic,
+                            "summary": request.content.summary,
+                            "part": request.content.part,
+                            "order": request.content.order,
+                            "created_by": request.created_by,
+                            "created_at_ms": request.created_at_ms,
+                        }),
+                    ));
+                }
+            }
+            for order in state.orders.orders.values() {
+                if order.status != OrderStatus::IntentRecorded || &order.content.shop != shop {
+                    continue;
+                }
+                let shop_ref = Some((shop, shop_state));
+                let Some(quote) = state.quotes.get(&order.content.quote) else {
+                    continue;
+                };
+                if !quote_standing(&state, shop_ref, quote, now_ms)?.is_valid() {
+                    stale += 1;
+                    continue;
+                }
+                let behind = self
+                    .lead_time_now(&state, shop_ref, quote, now_ms)?
+                    .and_then(|now| slipped(quote, &now));
+                orders.push((
+                    order.created_at_ms,
+                    json!({
+                        "customer": customer,
+                        "order": order.order,
+                        "part": order.content.part,
+                        "quantity": order.content.quantity,
+                        "total": order.content.price.total,
+                        "evidence_level": order.content.evidence_level,
+                        "quote_expires_at_ms": quote.expires_at_ms,
+                        "orderable": behind.is_none(),
+                        "created_by": order.created_by,
+                        "created_at_ms": order.created_at_ms,
+                    }),
+                ));
+            }
+        }
+        let in_order = |mut rows: Vec<(u64, serde_json::Value)>| {
+            rows.sort_by_key(|(at_ms, _)| *at_ms);
+            rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>()
+        };
+        let mut result = ToolResult::success(format!(
+            "{} request(s) and {} order(s) wait for a person.",
+            requests.len(),
+            orders.len()
+        ));
+        if stale > 0 {
+            result.findings.push(format!(
+                "{stale} more order(s) wait on a quote that is void or expired. They cannot be confirmed; the customer needs a fresh quote."
+            ));
+        }
+        if !requests.is_empty() || !orders.is_empty() {
+            result = result.next(
+                "In the customer's tenant, confirm an order with order.confirm and close a request with handoff.resolve.",
+            );
+        }
+        Ok(result
+            .meta("requests", in_order(requests))
+            .meta("orders", in_order(orders))
+            .meta("as_of_ms", now_ms))
     }
 
     /// Project the latest customer order states while holding the shop lock,
@@ -1877,6 +1981,14 @@ impl Hub {
                 .meta("entries", serde_json::to_value(&active_entries)?);
                 Ok((Plan::new(result), None))
             }
+            // Answered in `run_order_command` for staff at the hub, who alone may.
+            OrderCommand::ShopInbox => Ok((
+                refused(
+                    "Reading what waits for a person across customers is for shop staff on the hub.",
+                    "Ask shop staff to run lsh order inbox on the shop tenant.",
+                ),
+                None,
+            )),
             OrderCommand::JobDraft { order, customer } => {
                 if context.role != Role::Staff || via_gateway {
                     return Ok((
@@ -1979,7 +2091,8 @@ impl Hub {
                 }
                 Ok((Plan::new(result), None))
             }
-            OrderCommand::RequestHandoff { content } => {
+            OrderCommand::RequestHandoff { mut content } => {
+                content.again = None;
                 content.validate()?;
                 if let Some(part) = &content.part {
                     if !state.parts.contains_key(part) {
@@ -2001,7 +2114,18 @@ impl Hub {
                         return Err(Error::not_found("order", order));
                     }
                 }
-                let handoff = content.id()?;
+                // A request asked before and since resolved is asked again, as a
+                // new one; one still open is not asked twice.
+                let mut handoff = content.id()?;
+                while state
+                    .orders
+                    .handoffs
+                    .get(&handoff)
+                    .is_some_and(|earlier| earlier.resolved_by.is_some())
+                {
+                    content.again = Some(content.again.unwrap_or(1).saturating_add(1));
+                    handoff = content.id()?;
+                }
                 if let Some(existing) = state.orders.handoffs.get(&handoff) {
                     let result =
                         ToolResult::success(format!("Handoff {handoff} is already recorded."))
