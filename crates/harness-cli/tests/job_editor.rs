@@ -1841,3 +1841,45 @@ fn what_the_library_decides_about_cutting_at_the_centre_is_a_note() {
         "Tool 2: T2 dr10-a: what is said here about cutting at its centre is not used. A drill always does.",
     );
 }
+
+/// A form opened from one version, while somebody records the next, says so:
+/// recording it would undo their change without a word.
+#[test]
+fn a_draft_filled_from_a_version_that_is_not_the_latest_says_what_came_since() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    let mut file = read_fixture("job-face-plate.json");
+    let path = lsh.write("job.json", &file);
+    lsh.ok("acme", &["job", "import", &path]);
+    assert_eq!(file["manifest"]["revision"], json!(revision));
+    let job = file["manifest"]["job_id"].as_str().unwrap().to_owned();
+    let opened = lsh.ok("acme", &["job", "draft", "--from", &job]);
+    let first_note = |answer: &Value| answer["metadata"]["notes"][0].as_str().unwrap().to_owned();
+    assert_eq!(
+        first_note(&opened),
+        format!("Filled from version 1 of job {job}. Change what the next version changes, then record it.")
+    );
+
+    let mut record = |rpm: u32, by: &str| {
+        file["manifest"]["operations"][0]["cutting"]["spindle_rpm"] = json!(rpm);
+        let path = lsh.write("job.json", &file);
+        let (code, said) = lsh.run_as("acme", by, &["job", "import", &path]);
+        assert_eq!(code, 0, "{said:#}");
+    };
+    let mut draft = opened["metadata"]["draft"].clone();
+    draft["values"]["home_z"] = json!("34");
+    record(9000, "ana");
+    let answer = lsh.draft(&draft);
+    assert_eq!(
+        first_note(&answer),
+        format!("Filled from version 1 of job {job}. Version 2 was recorded since, by ana; what it changed is not filled in here. Change what the next version changes, then record it.")
+    );
+    record(8000, "ben");
+    assert!(first_note(&lsh.draft(&draft))
+        .contains(" Versions 2 to 3 were recorded since, the last by ben; what they changed is not filled in here. "));
+    // Going back is allowed, and then this draft's version is the latest.
+    let (code, recorded) = lsh.record(&draft);
+    assert_eq!(code, 0, "{recorded:#}");
+    let from = lsh.ok("acme", &["job", "draft", "--from", &job]);
+    assert!(!first_note(&from).contains("since"));
+}

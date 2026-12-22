@@ -3987,7 +3987,7 @@ pub fn answer(env: &EditorEnv, draft: &Draft) -> Result<ToolResult> {
 /// its notes are the ones filling it gave.
 pub fn answer_for_version(env: &EditorEnv, source: &StoredVersion) -> Result<ToolResult> {
     let (draft, notes) = draft_from(env, source)?;
-    answer_with(env, &draft, Some(headed_notes(source, notes)))
+    answer_with(env, &draft, Some(headed_notes(env, source, notes)))
 }
 
 /// `notes` are a new version's notes when the caller has them already;
@@ -4197,20 +4197,41 @@ fn source_notes(env: &EditorEnv, from: &DraftSource) -> Result<Vec<String>> {
         return Ok(Vec::new());
     };
     let (_, notes) = draft_from(env, &source)?;
-    Ok(headed_notes(&source, notes))
+    Ok(headed_notes(env, &source, notes))
 }
 
 /// What filling from a stored version could not carry over, after the line
 /// that names the version.
-fn headed_notes(source: &StoredVersion, mut notes: Vec<String>) -> Vec<String> {
+fn headed_notes(env: &EditorEnv, source: &StoredVersion, mut notes: Vec<String>) -> Vec<String> {
     notes.insert(
         0,
         format!(
-            "Filled from version {} of job {}. Change what the next version changes, then record it.",
-            source.number, source.job
+            "Filled from version {} of job {}. {}Change what the next version changes, then record it.",
+            source.number,
+            source.job,
+            newer_text(env, source).unwrap_or_default()
         ),
     );
     notes
+}
+
+/// Which versions of the job were recorded after `source`, and by whom, for a
+/// draft filled from `source`: recorded as it is, it puts back what they
+/// changed. It is not refused, since that is how a person goes back.
+fn newer_text(env: &EditorEnv, source: &StoredVersion) -> Option<String> {
+    let versions = &env.state.jobs.jobs.get(&source.job)?.versions;
+    let last = versions.len();
+    let by = &versions.last().filter(|_| last > source.number)?.by;
+    Some(if last == source.number + 1 {
+        format!(
+            "Version {last} was recorded since, by {by}; what it changed is not filled in here. "
+        )
+    } else {
+        format!(
+            "Versions {} to {last} were recorded since, the last by {by}; what they changed is not filled in here. ",
+            source.number + 1
+        )
+    })
 }
 
 /// A draft filled from a stored version, and what the editor could not carry
