@@ -393,10 +393,6 @@ pub(crate) fn tools() -> Vec<Tool> {
         audience: Audience::Everyone,
         ..staff(name, description, fields, command)
     };
-    let exactly_one_field = |mut tool: Tool, left, right| {
-        tool.schema["oneOf"] = json!([{"required": [left]}, {"required": [right]}]);
-        tool
-    };
     use crate::registry::field::{count, digest, name, rev, text};
     let base64 = || json!({"type": "string", "contentEncoding": "base64"});
     let files_schema = || json!({"type": "object", "additionalProperties": base64()});
@@ -1022,20 +1018,20 @@ pub(crate) fn tools() -> Vec<Tool> {
                 proposal: maybe_digest(a, "proposal")?,
             }),
         ),
-        exactly_one_field(customer(
+        customer(
             "design.changes",
-            "Read tenant design changes. Start with after_seq 0, then pass next_cursor as cursor with the same part filter.",
+            "Read tenant design changes from the beginning by default, or resume with next_cursor and the same part filter.",
             &[
                 ("part", name(), false),
-                ("after_seq", json!({"type": "integer", "const": 0}), false),
-                ("cursor", text(), false),
+                ("after_seq", json!({"type": "integer", "const": 0, "description": "Optional explicit start at the beginning. Do not send with cursor."}), false),
+                ("cursor", json!({"type": "string", "description": "Resume with the returned next_cursor and the same part filter. Do not send with after_seq."}), false),
             ],
             |a, _| {
                 let cursor = a.maybe_text("cursor")?;
                 match (a.0.get("after_seq"), cursor) {
-                    (None, None) => return Err(invalid("Missing argument: give after_seq 0 or cursor")),
+                    (Some(_), Some(_)) => return Err(invalid("Do not send both after_seq and cursor.")),
                     (Some(seq), None) if seq.as_u64() == Some(0) => {}
-                    (None, Some(_)) => {}
+                    (None, _) => {}
                     _ => return Err(invalid("Start with after_seq 0, or resume with next_cursor as cursor and the same part filter; do not send a numeric continuation.")),
                 }
                 design(DesignCommand::ChangesCursor {
@@ -1043,7 +1039,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                     cursor: cursor.map(str::to_owned),
                 })
             },
-        ), "after_seq", "cursor"),
+        ),
         staff(
             "interface.define",
             "Define how two lines of a product meet.",
