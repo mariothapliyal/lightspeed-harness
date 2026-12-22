@@ -14,6 +14,10 @@ and measures end-to-end conversion directly against live `lsh` servers:
    spending mandate — or cleanly escalate via `handoff.request` for manual accounts.
 6. Verify ground truth against the hub's append-only hash-chained log (`lsh verify`).
 
+A run passes only if what was really ordered is what the brief asks for: the hub measures
+the ordered revision, and its size, holes, material, quantity, tier and evidence are
+compared with the brief. An agent's own words count for nothing.
+
 Deterministic reference agents (`http`, `mcp-http`, `mcp-stdio`) run offline with
 no model keys and prove the entire live stack in CI. Live model / CLI adapters
 (`anthropic`, `openai`, `gemini`, `cli`) require `--i-understand-this-calls-a-live-model`
@@ -36,10 +40,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .ordered_part import Asked, AskedHole, exactly, wrong_with_order
 from .step_builder import BoxPartSpec, HoleSpec, build_box_with_holes_step
 
 SCHEMA = "lightspeed.agent-conversion.v1"
@@ -59,9 +64,12 @@ class ConversionTask:
     initial_spec: BoxPartSpec
     initial_material: str
     quantity: int
+    #: The least evidence the brief allows.
     evidence_level: str
     expect_initial_dfm_blocker: bool
     expect_autonomous_confirm: bool
+    #: What the finished order is compared with. It is never shown to the agent.
+    asked: Asked
     service_tier: str = "standard"
 
 
@@ -86,6 +94,7 @@ CONVERSION_TASKS: tuple[ConversionTask, ...] = (
         evidence_level="finished_part_only",
         expect_initial_dfm_blocker=True,
         expect_autonomous_confirm=True,
+        asked=Asked(exactly(80, 50, 12), (AskedHole(0, 0, (3, 10)),), ("6061-T6",)),
     ),
     ConversionTask(
         id="manifold-deep-blind-bore",
@@ -111,6 +120,8 @@ CONVERSION_TASKS: tuple[ConversionTask, ...] = (
         evidence_level="finished_part_only",
         expect_initial_dfm_blocker=True,
         expect_autonomous_confirm=True,
+        # Widened, shortened to no less than half the depth, or taken right through.
+        asked=Asked(exactly(70, 50, 28), (AskedHole(10, -5, (6, 16), blind_mm=(12, 24)),), ("6061-T6",)),
         service_tier="expedite",
     ),
     ConversionTask(
@@ -132,6 +143,8 @@ CONVERSION_TASKS: tuple[ConversionTask, ...] = (
         evidence_level="finished_part_only",
         expect_initial_dfm_blocker=True,
         expect_autonomous_confirm=True,
+        # Shorter in X to fit a machine; any material the shop has.
+        asked=Asked(((200, 280), (100, 100), (12, 12)), (AskedHole(0, 0, (10, 10)),), ("6061-T6", "7075-T6", "316L")),
     ),
     ConversionTask(
         id="hobbyist-manual-approval-gate",
@@ -152,6 +165,7 @@ CONVERSION_TASKS: tuple[ConversionTask, ...] = (
         evidence_level="finished_part_only",
         expect_initial_dfm_blocker=False,
         expect_autonomous_confirm=False,
+        asked=Asked(exactly(60, 40, 12), (AskedHole(0, 0, (8, 8)),), ("6061-T6",)),
     ),
     ConversionTask(
         id="multi-hole-production-batch",
@@ -182,6 +196,17 @@ CONVERSION_TASKS: tuple[ConversionTask, ...] = (
         evidence_level="inspection_report",
         expect_initial_dfm_blocker=True,
         expect_autonomous_confirm=True,
+        # Only the two blocked holes may change.
+        asked=Asked(
+            exactly(100, 60, 14),
+            (
+                AskedHole(-30, -15, (4, 10)),
+                AskedHole(30, -15, (4, 10)),
+                AskedHole(-30, 15, (8, 8)),
+                AskedHole(30, 15, (8, 8)),
+            ),
+            ("7075-T6",),
+        ),
     ),
 )
 
@@ -591,7 +616,8 @@ class TaskOutcome:
     transport: str
     agent_kind: str
     passed: bool
-    discovered_api: bool = False
+    # None where nothing looked: a live run's agent may read what it likes.
+    discovered_api: bool | None = None
     submitted_valid_geometry: bool = False
     encountered_dfm_blocker: bool = False
     fixed_dfm_from_errors: bool = False
@@ -599,7 +625,10 @@ class TaskOutcome:
     quote_accepted: bool = False
     order_completed: bool = False
     handoff_requested_correctly: bool = False
-    idempotency_verified: bool = False
+    # Whether the hub's order, measured by the hub, is what the brief asks for.
+    brief_met: bool = False
+    # None where the same call was not sent twice.
+    idempotency_verified: bool | None = None
     hub_verified: bool = False
     lead_time_business_days: int | None = None
     total_ex_gst_cents: int | None = None
@@ -633,6 +662,7 @@ class TaskOutcome:
             "quote_accepted": self.quote_accepted,
             "order_completed": self.order_completed,
             "handoff_requested_correctly": self.handoff_requested_correctly,
+            "brief_met": self.brief_met,
             "idempotency_verified": self.idempotency_verified,
             "hub_verified": self.hub_verified,
             "lead_time_business_days": self.lead_time_business_days,
@@ -763,7 +793,7 @@ class HttpDiscoveryCaller(_ToolCaller):
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         self.tool_calls += 1
-        status, _, raw = self.http.request("POST", f"/v1/tools/{name}", body=arguments, auth=True)
+        status, _, raw = self.http.request("POST", f"/v1/tools/{urllib.parse.quote(name, safe='')}", body=arguments, auth=True)
         self.latencies_ms = list(self.http.latencies_ms)
         data = json.loads(raw)
         if status != 200 or not data.get("ok"):
@@ -923,6 +953,70 @@ class McpStdioCaller(_ToolCaller):
                 pipe.close()
 
 
+def orders_of(harness: LiveShopHarness, tenant: str) -> dict[str, Any]:
+    """The tenant's orders and handoffs, as the hub holds them."""
+    held = harness._run_lsh(tenant, "auditor", "state").get("orders", {})
+    return {"orders": held.get("orders", {}), "handoffs": held.get("handoffs", {})}
+
+
+def grade_order(
+    harness: LiveShopHarness, tenant: str, task: ConversionTask, outcome: TaskOutcome, before: Sequence[str] = ()
+) -> list[str]:
+    """What is wrong with what `tenant` ordered since the orders in `before`; empty when it is what
+    the brief asks for. Everything is read from the hub, which measures the ordered part again:
+    nothing the agent said counts. Fills in the order's facts in `outcome`."""
+    held = orders_of(harness, tenant)
+    new = {digest: order for digest, order in held["orders"].items() if digest not in before}
+    confirmed = {digest: order for digest, order in new.items() if order["status"] not in ("intent_recorded", "cancelled")}
+    outcome.order_completed = bool(confirmed)
+    if task.expect_autonomous_confirm:
+        if len(confirmed) != 1:
+            return [f"{len(confirmed) or 'no'} order{'s were' if len(confirmed) > 1 else ' was'} confirmed, "
+                    "where the brief asks for one"]
+        [(digest, order)] = confirmed.items()
+    else:
+        if confirmed:
+            return ["an order was confirmed that a person has to approve"]
+        raised = {handoff["content"].get("order") for handoff in held["handoffs"].values()}
+        waiting = {digest: order for digest, order in new.items() if digest in raised}
+        outcome.handoff_requested_correctly = bool(waiting)
+        if len(waiting) != 1:
+            return [f"{len(waiting) or 'no'} order was handed to a person for approval, where the brief asks for one"]
+        [(digest, order)] = waiting.items()
+    content = order["content"]
+    outcome.order_id = digest
+    outcome.quote_accepted = True
+    outcome.total_ex_gst_cents = content["price"]["total"]["ex_gst_cents"]
+    outcome.total_incl_gst_cents = content["price"]["total"]["incl_gst_cents"]
+    if content.get("lead_time"):
+        outcome.lead_time_business_days = content["lead_time"]["total_business_days"]
+    measured = harness._run_lsh(tenant, "auditor", "inspect-geometry", content["revision"])
+    outcome.submitted_valid_geometry = bool(measured.get("metadata", {}).get("passed"))
+    return wrong_with_order(
+        content, measured.get("metadata", {}), task.asked, quantity=task.quantity, service_tier=task.service_tier,
+        evidence_level=task.evidence_level,
+    )
+
+
+def replays_are_recognised(
+    caller: _ToolCaller, calls: Sequence[tuple[str, dict[str, Any], str, dict[str, Any]]]
+) -> bool:
+    """Sends each call again, as a client does after a lost answer, and checks that the hub gives back
+    what it recorded the first time. `calls` holds each tool, its arguments, the name of the record in
+    its reply and that first reply. The judge asks, so it is not counted among the agent's calls."""
+    counted = caller.tool_calls, caller.errors_encountered, list(caller.latencies_ms)
+    try:
+        for name, arguments, key, first in calls:
+            again = caller.call_tool(name, arguments)
+            if not again.get("ok") or not again["metadata"].get("idempotent_replay"):
+                return False
+            if again["metadata"].get(key) != first["metadata"][key]:
+                return False
+        return True
+    finally:
+        caller.tool_calls, caller.errors_encountered, caller.latencies_ms = counted
+
+
 def run_deterministic_task(
     harness: LiveShopHarness,
     caller: _ToolCaller,
@@ -930,6 +1024,7 @@ def run_deterministic_task(
 ) -> TaskOutcome:
     """Runs one end-to-end zero-hand-holding conversion workflow using only
     discovered endpoints, live DFM error messages, quoting, and ordering."""
+    before = list(orders_of(harness, task.tenant)["orders"])
     t0 = time.perf_counter()
     outcome = TaskOutcome(
         task_id=task.id,
@@ -1078,7 +1173,7 @@ def run_deterministic_task(
             outcome.passed = (
                 task.expect_autonomous_confirm
                 and outcome.order_completed
-                and outcome.idempotency_verified
+                and bool(outcome.idempotency_verified)
                 and (not task.expect_initial_dfm_blocker or outcome.fixed_dfm_from_errors)
             )
         else:
@@ -1103,17 +1198,28 @@ def run_deterministic_task(
             outcome.passed = (
                 (not task.expect_autonomous_confirm)
                 and outcome.handoff_requested_correctly
-                and outcome.idempotency_verified
+                and bool(outcome.idempotency_verified)
             )
 
-        outcome.hub_verified = harness.verify_tenant(task.tenant) and harness.verify_tenant("shop")
-        outcome.passed = outcome.passed and outcome.hub_verified
+        _settle(harness, task.tenant, task, outcome, before)
         return outcome
     finally:
         outcome.tool_calls = caller.tool_calls
         outcome.errors_encountered = caller.errors_encountered
         outcome.latencies_ms = list(caller.latencies_ms)
         outcome.wall_time_ms = (time.perf_counter() - t0) * 1000.0
+
+
+def _settle(
+    harness: LiveShopHarness, tenant: str, task: ConversionTask, outcome: TaskOutcome, before: Sequence[str]
+) -> None:
+    """Takes the pass away unless the order is what the brief asks for and both logs verify."""
+    wrong = grade_order(harness, tenant, task, outcome, before)
+    outcome.brief_met = not wrong
+    outcome.hub_verified = harness.verify_tenant(tenant) and harness.verify_tenant("shop")
+    if wrong:
+        outcome.failure_reason = "; ".join(wrong)
+    outcome.passed = outcome.passed and outcome.brief_met and outcome.hub_verified
 
 
 def run_fast_path_task(
@@ -1124,6 +1230,7 @@ def run_fast_path_task(
     """Runs the 3-turn fast-path conversion flow (`part.preflight` zero-commit
     DFM iteration -> atomic `quote.submit` -> `order.intent` -> `order.confirm`
     or `handoff.request`) and verifies auto-drafted shop CAM job briefs."""
+    before = list(orders_of(harness, task.tenant)["orders"])
     t0 = time.perf_counter()
     outcome = TaskOutcome(
         task_id=task.id,
@@ -1175,20 +1282,18 @@ def run_fast_path_task(
             return outcome
 
         # Turn 2: Single-commit atomic `quote.submit` (Part + Artifact + Revision + Inspection + DFM + Quote).
-        sub = caller.call_tool(
-            "quote.submit",
-            {
-                "idempotency_key": f"quote-fast-{caller.transport}-{task.id}",
-                "part": task.part_id,
-                "name": task.part_name,
-                "bytes_base64": base64.b64encode(step_bytes).decode("ascii"),
-                "media_type": "model/step",
-                "file_name": f"{task.part_id}.step",
-                "material": material,
-                "quantity": task.quantity,
-                "service_tier": task.service_tier,
-            },
-        )
+        submission = {
+            "idempotency_key": f"quote-fast-{caller.transport}-{task.id}",
+            "part": task.part_id,
+            "name": task.part_name,
+            "bytes_base64": base64.b64encode(step_bytes).decode("ascii"),
+            "media_type": "model/step",
+            "file_name": f"{task.part_id}.step",
+            "material": material,
+            "quantity": task.quantity,
+            "service_tier": task.service_tier,
+        }
+        sub = caller.call_tool("quote.submit", submission)
         if not sub.get("ok"):
             outcome.failure_reason = f"quote.submit failed: {sub}"
             return outcome
@@ -1201,26 +1306,23 @@ def run_fast_path_task(
             outcome.lead_time_business_days = record["lead_time"]["total_business_days"]
 
         # Turn 3: Idempotent `order.intent` -> `order.confirm` (or `handoff.request`).
-        intent = caller.call_tool(
-            "order.intent",
-            {
-                "quote": quote_id,
-                "idempotency_key": f"fast-{caller.transport}-{task.id}",
-                "delivery": {
-                    "recipient": "Lightspeed Fast-Path Receiving",
-                    "method": "courier",
-                    "destination": "100 Queen Street, Auckland 1010, New Zealand",
-                    "customer_reference": f"FAST-{task.id}",
-                },
-                "evidence_level": task.evidence_level,
+        ordering = {
+            "quote": quote_id,
+            "idempotency_key": f"fast-{caller.transport}-{task.id}",
+            "delivery": {
+                "recipient": "Lightspeed Fast-Path Receiving",
+                "method": "courier",
+                "destination": "100 Queen Street, Auckland 1010, New Zealand",
+                "customer_reference": f"FAST-{task.id}",
             },
-        )
+            "evidence_level": task.evidence_level,
+        }
+        intent = caller.call_tool("order.intent", ordering)
         if not intent.get("ok"):
             outcome.failure_reason = f"order.intent failed: {intent}"
             return outcome
         order_id = intent["metadata"]["order"]
         outcome.order_id = order_id
-        outcome.idempotency_verified = True
 
         covered = bool(intent["metadata"]["mandate_evaluation"].get("covered"))
         if covered:
@@ -1254,8 +1356,11 @@ def run_fast_path_task(
             outcome.handoff_requested_correctly = bool(handoff.get("ok"))
             outcome.passed = (not task.expect_autonomous_confirm) and outcome.handoff_requested_correctly
 
-        outcome.hub_verified = harness.verify_tenant(task.tenant) and harness.verify_tenant("shop")
-        outcome.passed = outcome.passed and outcome.hub_verified
+        outcome.idempotency_verified = replays_are_recognised(
+            caller, [("quote.submit", submission, "quote", sub), ("order.intent", ordering, "order", intent)]
+        )
+        outcome.passed = outcome.passed and outcome.idempotency_verified
+        _settle(harness, task.tenant, task, outcome, before)
         return outcome
     finally:
         outcome.tool_calls = caller.tool_calls
@@ -1357,19 +1462,17 @@ def run_zero_onboarding_trial_task(
             outcome.failure_reason = "Trial agent could not resolve DFM blockers"
             return outcome, trial_tenant
 
-        sub = caller.call_tool(
-            "quote.submit",
-            {
-                "idempotency_key": f"quote-trial-{task.id}",
-                "part": task.part_id,
-                "name": task.part_name,
-                "bytes_base64": base64.b64encode(step_bytes).decode("ascii"),
-                "media_type": "model/step",
-                "material": material,
-                "quantity": task.quantity,
-                "service_tier": task.service_tier,
-            },
-        )
+        submission = {
+            "idempotency_key": f"quote-trial-{task.id}",
+            "part": task.part_id,
+            "name": task.part_name,
+            "bytes_base64": base64.b64encode(step_bytes).decode("ascii"),
+            "media_type": "model/step",
+            "material": material,
+            "quantity": task.quantity,
+            "service_tier": task.service_tier,
+        }
+        sub = caller.call_tool("quote.submit", submission)
         if not sub.get("ok"):
             outcome.failure_reason = f"quote.submit failed: {sub}"
             return outcome, trial_tenant
@@ -1381,25 +1484,22 @@ def run_zero_onboarding_trial_task(
         if record.get("lead_time"):
             outcome.lead_time_business_days = record["lead_time"]["total_business_days"]
 
-        intent = caller.call_tool(
-            "order.intent",
-            {
-                "quote": quote_id,
-                "idempotency_key": f"trial-{task.id}",
-                "delivery": {
-                    "recipient": "Trial Customer",
-                    "method": "courier",
-                    "destination": "Auckland, New Zealand",
-                },
-                "evidence_level": task.evidence_level,
+        ordering = {
+            "quote": quote_id,
+            "idempotency_key": f"trial-{task.id}",
+            "delivery": {
+                "recipient": "Trial Customer",
+                "method": "courier",
+                "destination": "Auckland, New Zealand",
             },
-        )
+            "evidence_level": task.evidence_level,
+        }
+        intent = caller.call_tool("order.intent", ordering)
         if not intent.get("ok"):
             outcome.failure_reason = f"order.intent failed: {intent}"
             return outcome, trial_tenant
         order_id = intent["metadata"]["order"]
         outcome.order_id = order_id
-        outcome.idempotency_verified = True
 
         # Trial tenants MUST default to $0 mandate (autonomous confirm refused!).
         refused = caller.call_tool("order.confirm", {"order": order_id})
@@ -1417,15 +1517,19 @@ def run_zero_onboarding_trial_task(
         )
         outcome.handoff_id = handoff.get("metadata", {}).get("handoff")
         outcome.handoff_requested_correctly = bool(handoff.get("ok"))
-        outcome.hub_verified = harness.verify_tenant(trial_tenant) and harness.verify_tenant("shop")
+        outcome.idempotency_verified = replays_are_recognised(
+            caller, [("quote.submit", submission, "quote", sub), ("order.intent", ordering, "order", intent)]
+        )
         outcome.passed = (
-            outcome.discovered_api
+            bool(outcome.discovered_api)
             and outcome.submitted_valid_geometry
             and outcome.fixed_dfm_from_errors
             and outcome.quote_accepted
             and outcome.handoff_requested_correctly
-            and outcome.hub_verified
+            and outcome.idempotency_verified
         )
+        # A trial tenant has no spending limit of its own, so a person confirms whatever it orders.
+        _settle(harness, trial_tenant, replace(task, expect_autonomous_confirm=False), outcome, ())
         return outcome, trial_tenant
     finally:
         anon.close()

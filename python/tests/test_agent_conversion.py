@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from lightspeed_agent import agent_conversion as conversion
 from lightspeed_agent.agent_conversion import (
     CONVERSION_TASKS,
     HttpDiscoveryCaller,
@@ -24,8 +25,6 @@ from lightspeed_agent.step_builder import BoxPartSpec, HoleSpec, build_box_with_
 
 class DefaultLshBinaryTests(unittest.TestCase):
     def test_the_newest_build_is_used_so_a_stale_release_build_does_not_hide_a_change(self) -> None:
-        import lightspeed_agent.agent_conversion as conversion
-
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             package = root / "python" / "lightspeed_agent"
@@ -166,6 +165,7 @@ class AgentConversionSuiteTests(unittest.TestCase):
             self.assertTrue(row["quote_accepted"])
             self.assertTrue(row["idempotency_verified"])
             self.assertTrue(row["hub_verified"])
+            self.assertTrue(row["brief_met"])
             self.assertIsNotNone(row["lead_time_business_days"])
             self.assertGreater(row["total_incl_gst_cents"], row["total_ex_gst_cents"])
             if row["task_id"] == "hobbyist-manual-approval-gate":
@@ -271,6 +271,35 @@ class AgentConversionSuiteTests(unittest.TestCase):
             self.assertTrue(outcome.handoff_requested_correctly)
             self.assertFalse(outcome.order_completed)
             self.assertTrue(outcome.hub_verified)
+
+
+class ReplayTests(unittest.TestCase):
+    def test_replays_are_sent_and_a_second_order_is_noticed(self) -> None:
+        """The fast and trial paths once said idempotency was verified after one call."""
+        calls: list[str] = []
+
+        class Forgets(HttpDiscoveryCaller):
+            forget = False
+
+            def call_tool(self, name, arguments):
+                calls.append(name)
+                if self.forget and name == "order.intent" and calls.count(name) > 1:
+                    arguments = {**arguments, "idempotency_key": "another"}
+                return super().call_tool(name, arguments)
+
+        for forget in (False, True):
+            with self.subTest(forget=forget), LiveShopHarness() as harness:
+                calls.clear()
+                caller = Forgets(harness.start_http(), harness.token_for("pro-buyer"))
+                caller.forget = forget
+                try:
+                    outcome = conversion.run_fast_path_task(harness, caller, CONVERSION_TASKS[0])
+                finally:
+                    caller.close()
+                self.assertEqual((calls.count("quote.submit"), calls.count("order.intent")), (2, 2))
+                self.assertEqual(outcome.idempotency_verified, not forget)
+                self.assertEqual(outcome.passed, not forget)
+                self.assertLessEqual(outcome.tool_calls, 5)
 
 
 if __name__ == "__main__":

@@ -155,6 +155,21 @@ Implemented in `python/lightspeed_agent/step_builder.py` and `python/lightspeed_
 - **Deterministic zero-knowledge reference agents (CI-safe)** across all three live transports (`http`, `mcp-http`, `mcp-stdio`) starting only from public discovery or MCP `initialize`.
 - **Pluggable live-model runners**: `--provider openai`, `--provider anthropic`, `--provider gemini`, and `--provider cli` (external coding/engineering agent CLI) strictly gated behind `--i-understand-this-calls-a-live-model` so tests never call a paid API accidentally.
 
+### How a run is judged
+
+A run of the deterministic, fast or trial path passes only if what was really ordered is what the brief asks for (`python/lightspeed_agent/ordered_part.py`). Everything is read from the hub, and the hub measures the ordered revision again; what an agent says counts for nothing.
+
+| Compared | How |
+|---|---|
+| Overall size | Each side within 0.05 mm of the brief, or inside the room the brief leaves (the base plate may be 200 to 280 mm long). The part may lie anywhere in its file and be turned by quarter turns, but not mirrored |
+| Holes | Number, place from the middle of the part, diameter, and through or blind with its depth. A blocked hole may change as far as its brief says; the others may not |
+| Volume | Within 5% of the block less its holes, so a pocket nobody asked for is seen |
+| Material, quantity, tier | As the brief says. `standard` when it names no tier |
+| Evidence level | At least the one the brief names |
+| Number of orders | One confirmed order; for the hobbyist task none confirmed, and one handed to a person |
+
+- The deterministic, fast and trial paths each send `quote.submit` or `order.intent` again and check that the hub gives back what it recorded. The judge sends the repeats of the fast and trial paths, so they are not in `tool_calls`.
+
 ### Observed deterministic benchmark results
 
 Run locally against the compiled `target/debug/lsh` binary (`PYTHONPATH=python python3 -m lightspeed_agent.agent_conversion`):
@@ -172,5 +187,6 @@ Run locally against the compiled `target/debug/lsh` binary (`PYTHONPATH=python p
 ## Limits of proof
 
 - All automated runs above used the deterministic zero-knowledge reference agents (`--provider deterministic`, the default) against a local `lsh serve-http` and `lsh serve-mcp` process. **No live external LLM API (`openai`, `anthropic`, `gemini`) or external third-party coding-agent CLI has been executed in this repository.** Running live models requires supplying provider credentials and explicitly passing `--i-understand-this-calls-a-live-model`.
+- The judge reads round holes only, and does not compare tolerances, finishes or anything the brief says in words alone.
 - `lsh serve-http` was tested on loopback (`127.0.0.1`) and has not yet been tested behind a public internet-facing TLS reverse proxy.
 - Expiring/delegated OAuth customer credentials and real payment-processor settlement are not part of this milestone; ordering is governed by hub-recorded spending mandates and append-only order records.

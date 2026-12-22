@@ -73,6 +73,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Agents and contributors
 
+- The agent conversion suite compares what its scripted agents really ordered with the brief, as the hub measures and holds it, and its fast and trial paths really test that a repeated call is recognised.
 - The product task suite measures each part's size and holes against the brief and each recorded price against the listing, and takes only an assumption about the gap itself. Before, an agent that invented a price qualified for a higher design level than the honest one.
 - A fault in `lsh` or a worker during the product task suite is not scored and nothing is recorded. Before, it counted as the agent's failure and could lower a class's level. The suite also checks the policy and class before the first model call, and always prints its report.
 - One result counts as one trial. The hub refuses a measured trial that rests on a file another trial of the experiment used, and a simulated one that brings no new file. Before, one report given three times could be promoted as a measured practice.
