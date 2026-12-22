@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -397,6 +398,33 @@ class LiveRunTests(unittest.TestCase):
         slow = run("sleep 60", agent_timeout_s=1)
         self.assertIn("ran past 1 s and was stopped", slow.failure_reason)
         self.assertFalse(run("exit 75").scored)
+
+    def test_a_server_that_is_gone_or_hung_when_the_agent_ends_is_a_fault_of_the_tools(self) -> None:
+        """An outside agent only sees its calls fail, so it was once scored for ordering nothing."""
+        real = conversion._run_cli_agent
+        for ends, said in ((signal.SIGKILL, "stopped while the agent worked"), (signal.SIGSTOP, "no longer answers")):
+            harnesses: list[LiveShopHarness] = []
+            started = LiveShopHarness.start_http
+
+            def noted(harness: LiveShopHarness, *args, **kwargs) -> str:
+                harnesses.append(harness)
+                return started(harness, *args, **kwargs)
+
+            def agent(*args) -> str | None:
+                server = harnesses[0].server_proc
+                server.send_signal(ends)
+                if ends == signal.SIGKILL:
+                    server.wait()
+                return real(*args)
+
+            with self.subTest(ends=ends.name), mock.patch.object(LiveShopHarness, "start_http", noted), \
+                    mock.patch.object(conversion, "_run_cli_agent", agent), \
+                    mock.patch.object(conversion, "SERVER_ANSWER_S", 1.0):
+                outcome = run_live_agent_task("cli", "unnamed", CONVERSION_TASKS[0], allow_live_model=True,
+                                              cli_command_template="exit 1")
+                self.assertEqual((outcome.scored, outcome.passed), (False, False))
+                self.assertIn("Not scored", outcome.failure_reason)
+                self.assertIn(said, outcome.failure_reason)
 
     def test_the_agent_is_not_told_where_our_hub_is_and_is_graded_on_its_order(self) -> None:
         outcome = self.run_agent("environment", CONVERSION_TASKS[0])

@@ -56,6 +56,8 @@ API_KEYS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemin
 MAX_REPLY_TOKENS = 8192
 # An agent command exits with this (EX_TEMPFAIL) to say that it could not reach its model.
 AGENT_UNREACHABLE = 75
+# How long the server a run started gets to answer once the agent has finished.
+SERVER_ANSWER_S = 30.0
 
 
 class NotScored(Exception):
@@ -452,6 +454,23 @@ class LiveShopHarness:
             raise RuntimeError(f"lsh serve-http failed to start: {err}")
         self.base_url = ready.removeprefix("Listening on ").strip()
         return self.base_url
+
+    def require_server(self) -> None:
+        """Raises NotScored when the server given to the agent no longer answers: whatever the agent then
+        did or did not order says nothing about the agent."""
+        assert self.server_proc is not None and self.base_url is not None
+        stopped = self.server_proc.poll()
+        if stopped is not None:
+            raise NotScored(f"the server started for the agent stopped while the agent worked (exit {stopped})")
+        # Any answer will do. Asked straight, never through a proxy named in the environment.
+        connection = http.client.HTTPConnection(urllib.parse.urlsplit(self.base_url).netloc, timeout=SERVER_ANSWER_S)
+        try:
+            connection.request("GET", "/llms.txt")
+            connection.getresponse().read()
+        except (OSError, http.client.HTTPException) as error:
+            raise NotScored(f"the server started for the agent no longer answers: {error}") from error
+        finally:
+            connection.close()
 
     def spawn_mcp_stdio(self, tenant: str, actor: str) -> subprocess.Popen[str]:
         env = dict(os.environ)
@@ -1769,6 +1788,7 @@ def run_live_agent_task(
                         task=task,
                         max_turns=max_turns,
                     )
+                harness.require_server()
             finally:
                 outcome.wall_time_ms = (time.perf_counter() - t0) * 1000.0
                 outcome.tool_calls = caller.tool_calls
