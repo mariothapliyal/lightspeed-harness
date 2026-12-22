@@ -89,6 +89,8 @@ What changed for people and agents that use the harness. Each pull request adds 
 - An open or rejected assumption on a sub-assembly stops the gates of every product that holds it. So does an open assumption that a result names.
 - `production` no longer counts a part requirements check made before the part's requirements or questions last changed.
 - `pilot` reports a substituted part in any unit that was measured, and a unit that failed what another passed. A measurement stops counting once its unit is changed.
+- A screwed joint is judged from the real stack along its axis: where the head sits, any gap, which way the hole opens and whether the hole suits the thread. Before, an M5 screw passed into a 1 mm hole, into a 4.95 mm hole and across a gap. What the hub cannot tell is uncertain, not a pass. Assembly checks with a fastener need running again.
+- Screws and dowels between the same two parts, and counterbored holes, are told apart. Before, such a joint could only fail.
 - A design proposal that was declined, or that nobody has adopted, can no longer be put in a product, priced or bought. Lines already recorded still read, and the `concept` gate names them.
 
 ### Signed acts

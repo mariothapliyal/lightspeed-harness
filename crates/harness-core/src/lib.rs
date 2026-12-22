@@ -14,6 +14,7 @@
 //! - [`lots`]: deliveries, lots, serial numbers and the order of assembly.
 //! - [`design`]: design submissions and the worker that rebuilds them.
 //! - [`assembly`]: placements, interfaces and assembly checks.
+//! - [`joint`]: screwed joints, judged from the stack along each hole's axis.
 //! - [`study`]: design studies, ranking and the review packet.
 //! - [`gate`]: maturity gates and change impact.
 //! - [`autonomy`]: design classes, design autonomy levels and product task suite results.
@@ -91,6 +92,7 @@ pub mod hub;
 pub mod ids;
 pub mod intake;
 pub mod job;
+pub mod joint;
 pub mod ledger;
 pub mod lots;
 pub mod order;

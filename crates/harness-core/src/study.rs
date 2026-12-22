@@ -812,16 +812,21 @@ impl ProductState {
                     }
                 })
             }
-            MeasureKind::Mass => match self.assembly.latest(revision) {
-                None => Err("no assembly check is recorded for this revision".to_owned()),
-                // As the mass check decides: an out-of-date check decides nothing.
-                Some(_) if !self.assembly.is_current(revision, &self.revision(revision)?.product) => {
-                    Err("the product's interfaces changed after the latest assembly check of this revision; run assembly.check again".to_owned())
+            MeasureKind::Mass => {
+                let product = &self.revision(revision)?.product;
+                match (
+                    self.assembly.latest(revision),
+                    self.assembly.out_of_date(revision, product),
+                ) {
+                    (None, _) => Err("no assembly check is recorded for this revision".to_owned()),
+                    // As the mass check decides: an out-of-date check decides nothing.
+                    (_, Some(why)) => Err(format!("{why}; run assembly.check again")),
+                    (Some(record), None) => record
+                        .content
+                        .mass_mg
+                        .ok_or_else(|| "the assembly check could not weigh every line".to_owned()),
                 }
-                Some(record) => record.content.mass_mg.ok_or_else(|| {
-                    "the assembly check could not weigh every line".to_owned()
-                }),
-            },
+            }
             MeasureKind::DistinctItems => {
                 let items: BTreeSet<_> = self
                     .flatten(revision)?
@@ -1219,8 +1224,8 @@ impl ProductState {
                 Some(record) => {
                     // As the prototype gate reports it: out of date once the
                     // product's interfaces changed after the check.
-                    if !self.assembly.is_current(revision, &content.product) {
-                        not_proven.push(format!("Candidate {label}: the assembly check was run before the product's interfaces last changed, so it is out of date; run assembly.check again."));
+                    if let Some(why) = self.assembly.out_of_date(revision, &content.product) {
+                        not_proven.push(format!("Candidate {label}: the assembly check is out of date: {why}; run assembly.check again."));
                     }
                     for check in record.content.checks.iter().filter(|check| check.outcome != Outcome::Passed) {
                         not_proven.push(format!("Candidate {label}: assembly check {} is {:?}: {}", cell(&check.check), check.outcome, cell(&check.finding)));

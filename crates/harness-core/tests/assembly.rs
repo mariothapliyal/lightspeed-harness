@@ -1748,3 +1748,184 @@ fn a_part_name_the_worker_gives_blank_or_too_long_refuses_the_import_and_names_t
         assert_eq!(hub.state(&mario().tenant).unwrap().seq, seq);
     }
 }
+
+/// A block of the base's or the cover's size with these holes at each corner,
+/// each as [bottom, diameter, length] from the block's middle.
+fn cornered(thickness: f64, steps: &[[f64; 3]], more: &[[f64; 5]]) -> Vec<u8> {
+    let mut holes: Vec<[f64; 5]> = PITCH
+        .iter()
+        .flat_map(|p| steps.iter().map(|s| [p[0], p[1], s[0], s[1], s[2]]))
+        .collect();
+    holes.extend(more);
+    block([100.0, 60.0, thickness], &holes)
+}
+
+#[test]
+fn a_fastener_check_passes_only_a_joint_whose_stack_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    catalogue(
+        &hub,
+        "m5x20",
+        json!({ "name": "m5x20", "class": "screw", "attributes": { "thread": { "text": "M5" }, "length": { "value": 20, "unit": "mm" } } }),
+    );
+    catalogue(
+        &hub,
+        "csk",
+        json!({ "name": "Countersunk screw", "class": "screw", "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" } } }),
+    );
+    let fastener = "fastener:cover-to-base";
+    let expect = |base: &Digest, at: f64, screw: &str, state: &str, says: &str| {
+        let (_, checked) = check(&hub, base, &f.cover, json!([0, 0, at]), screw);
+        let (found, finding) = outcome(&checked, fastener);
+        assert_eq!(found, state, "{finding}");
+        assert!(finding.contains(says), "{finding}");
+        // The holes are in line in every case.
+        assert!(passed(&checked, "interface:cover-to-base"));
+    };
+    expect(
+        &f.base,
+        11.0,
+        "m5x16",
+        "passed",
+        "engage side A1 by 6.000 mm, at least 5 mm",
+    );
+    // A pilot hole no M5 screw enters, and one that leaves it no thread.
+    let small = part(
+        &hub,
+        "base",
+        cornered(12.0, &[[-4.0, 1.0, 10.0]], &[]),
+        Some(f.base.clone()),
+    );
+    expect(
+        &small,
+        11.0,
+        "m5x16",
+        "failed",
+        "too small for an M5 thread",
+    );
+    let large = part(
+        &hub,
+        "base",
+        cornered(12.0, &[[-4.0, 4.95, 10.0]], &[]),
+        Some(small),
+    );
+    expect(&large, 11.0, "m5x16", "failed", "leaves 0.025 mm of thread");
+    // 4 mm between the parts: 16 - 10 - 4 = 2 mm. A longer screw reaches
+    // across it, but nothing says what is there.
+    expect(&f.base, 15.0, "m5x16", "failed", "leaving 2.000 mm");
+    expect(
+        &f.base,
+        15.0,
+        "m5x20",
+        "uncertain",
+        "4.000 mm between the two holes",
+    );
+    expect(&f.base, 1011.0, "m5x16", "failed", "leaving 0.000 mm");
+    // Under the base, whose blind holes open at the top.
+    expect(&f.base, -11.0, "m5x20", "uncertain", "solid metal");
+    expect(&f.base, 11.0, "csk", "uncertain", "countersunk");
+}
+
+#[test]
+fn screws_dowels_and_counterbores_between_two_parts_are_each_judged_as_what_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    // Two 5 mm dowels beside the four screws, a counterbore for each screw
+    // head, and relief cut round each thread.
+    let dowels = |bottom: f64| {
+        [
+            [-40.0, 0.0, bottom, 5.0, 10.0],
+            [40.0, 0.0, bottom, 5.0, 10.0],
+        ]
+    };
+    let base = part(
+        &hub,
+        "base",
+        cornered(12.0, &[[-4.0, 4.2, 9.5], [5.5, 5.5, 0.5]], &dowels(-4.0)),
+        Some(f.base.clone()),
+    );
+    let cover = part(
+        &hub,
+        "cover",
+        cornered(10.0, &[[-5.0, 5.5, 4.5], [-0.5, 10.0, 5.5]], &dowels(-5.0)),
+        Some(f.cover.clone()),
+    );
+    let (_, screwed) = check(&hub, &base, &cover, json!([0, 0, 11]), "m5x12");
+    let (state_of, finding) = outcome(&screwed, "interface:cover-to-base");
+    assert_eq!(state_of, "passed", "{finding}");
+    assert!(
+        finding.contains("2 other pair(s) in line are not part of it"),
+        "{finding}"
+    );
+    // 12 mm less 4.5 mm of cover under the head and 0.5 mm of relief.
+    let (state_of, finding) = outcome(&screwed, "fastener:cover-to-base");
+    assert_eq!(state_of, "passed", "{finding}");
+    assert!(finding.contains("by 7.000 mm"), "{finding}");
+
+    // The dowels have an interface of their own, named from either side.
+    ok(assembly(
+        &hub,
+        AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(
+                json!({ "product": "box", "name": "dowels", "a": "A1", "b": "A2", "holes": 2 }),
+            )
+            .unwrap(),
+        },
+    ));
+    let (_, both) = check(&hub, &base, &cover, json!([0, 0, 11.0]), "m5x16");
+    for name in ["interface:cover-to-base", "interface:dowels"] {
+        assert!(passed(&both, name), "{name}: {both:#?}");
+    }
+    // A pattern that is wrong still fails: one screw hole is missing.
+    let three = PITCH[..3]
+        .iter()
+        .map(|p| [p[0], p[1], -4.0, 4.2, 10.0])
+        .chain(dowels(-4.0))
+        .collect::<Vec<[f64; 5]>>();
+    let short = part(&hub, "base", block([100.0, 60.0, 12.0], &three), Some(base));
+    let (_, wrong) = check(&hub, &short, &cover, json!([0, 0, 11]), "m5x12");
+    let (state_of, finding) = outcome(&wrong, "interface:cover-to-base");
+    assert_eq!(state_of, "failed", "{finding}");
+    assert!(
+        finding.starts_with(
+            "5 pair(s) of holes are in line between A2 and A1, 3 of which take an M5 screw"
+        ),
+        "{finding}"
+    );
+}
+
+#[test]
+fn an_assembly_check_whose_joints_were_judged_by_earlier_rules_is_out_of_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    let (revision, _) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16");
+    let mut content = hub
+        .state(&mario().tenant)
+        .unwrap()
+        .products
+        .assembly
+        .latest(&revision)
+        .unwrap()
+        .content
+        .clone();
+    assert_eq!(content.rules, 1);
+    content.rules = 0;
+    let stored = serde_json::to_value(&content).unwrap();
+    assert!(stored.get("rules").is_none(), "as earlier builds wrote it");
+    let state = forge(dir.path(), "mario", AssemblyEvent::Checked { content }).unwrap();
+    assert!(!state
+        .products
+        .assembly
+        .is_current(&revision, &ProductId::parse("box").unwrap()));
+    let reopened = self::hub(dir.path(), Some(StandIn { broken: false }));
+    let shown = ok(assembly(&reopened, AssemblyCommand::Show { revision }));
+    assert_eq!(shown.metadata["current"], false);
+    assert!(
+        shown.findings[0].contains("judged its screwed joints by earlier rules"),
+        "{shown:#?}"
+    );
+}

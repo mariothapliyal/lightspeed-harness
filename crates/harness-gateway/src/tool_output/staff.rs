@@ -666,7 +666,7 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         "assembly.show" => {
             json!({"current": flag(), "record": object(json!({"by": name(), "at_ms": unsigned(),
             "content": object(json!({"product_revision": digest(), "worker": worker(), "facts": digest(),
-                "price_book": nullable(digest()), "checks": assembly_checks(), "mass_mg": nullable(unsigned()), "interfaces": digest()}))}))})
+                "price_book": nullable(digest()), "checks": assembly_checks(), "mass_mg": nullable(unsigned()), "interfaces": digest(), "rules": unsigned()}))}))})
         }
         "assembly.import_step" => {
             json!({"product": name(), "product_revision": digest(), "not_carried_over": strings(),

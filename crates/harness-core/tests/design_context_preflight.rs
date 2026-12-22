@@ -2220,7 +2220,10 @@ fn a_proposal_nobody_adopted_is_no_line_no_offer_and_passes_no_gate() {
     )
     .unwrap();
     let key = format!("part:{declined}:not_adopted");
-    assert_eq!(missing(&hub, &old, Level::Concept), [key.clone()]);
+    assert_eq!(
+        missing(&hub, &old, Level::Concept),
+        std::slice::from_ref(&key)
+    );
     refused(
         &product(
             &hub,

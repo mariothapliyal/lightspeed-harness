@@ -1229,16 +1229,15 @@ impl ProductState {
         };
         let check = canonical::digest(&record.content)?;
         // A check judged against interfaces that have changed since decides nothing.
-        let (outcome, finding) = if self
+        let outdated = self
             .assembly
-            .is_current(revision, &self.revision(revision)?.product)
-        {
-            decide(record)
-        } else {
-            (
+            .out_of_date(revision, &self.revision(revision)?.product);
+        let (outcome, finding) = match outdated {
+            None => decide(record),
+            Some(why) => (
                 Outcome::Uncertain,
-                "The product's interfaces changed after the latest assembly check of this revision; run assembly.check again, then verification.check.".to_owned(),
-            )
+                format!("The assembly check no longer counts: {why}; run assembly.check again, then verification.check."),
+            ),
         };
         let suffix = format!(" (assembly facts {})", record.content.facts);
         Ok((

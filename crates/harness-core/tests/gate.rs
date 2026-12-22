@@ -1796,7 +1796,7 @@ fn the_packet_says_when_a_finalists_assembly_check_predates_the_interfaces() {
     define_joint(hub, 4);
     let packet = packet_of(hub, "fit", &first);
     assert!(
-        packet.contains("the assembly check was run before the product's interfaces last changed"),
+        packet.contains("the assembly check is out of date: the product's interfaces changed"),
         "{packet}"
     );
 }

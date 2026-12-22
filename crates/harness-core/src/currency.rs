@@ -272,14 +272,12 @@ impl ProductState {
             == bound.assembly_check)
     }
 
-    /// Whether an assembly check of `revision` is recorded, and was judged
-    /// against interfaces that have changed since.
-    fn assembly_out_of_date(&self, revision: &Digest) -> bool {
-        self.assembly.latest(revision).is_some()
-            && !self
-                .revisions
-                .get(revision)
-                .is_some_and(|content| self.assembly.is_current(revision, &content.product))
+    /// Why the latest assembly check of `revision` no longer counts, if it
+    /// does not. The first gate rules looked at the interfaces only.
+    fn assembly_out_of_date(&self, revision: &Digest, first_rules: bool) -> Option<&'static str> {
+        let product = &self.revisions.get(revision)?.product;
+        let why = self.assembly.out_of_date(revision, product)?;
+        (!first_rules || !self.assembly.has_current_interfaces(revision, product)).then_some(why)
     }
 
     /// Why a requirement's latest result no longer counts, tested in this
@@ -315,16 +313,20 @@ impl ProductState {
         }
         let causes = match against {
             Against::Now(env) | Against::First(Some(env)) => {
-                self.bound_changes(check, revision, &result.bound, env)?
+                let first = matches!(against, Against::First(_));
+                let mut causes = self.read_changes(check, revision, &result.bound, first)?;
+                causes.extend(self.sourcing_changes(&result.bound, env)?);
+                causes.extend(self.pick_changes(check, revision, &result.bound, env));
+                causes
             }
-            Against::Records => self.read_changes(check, revision, &result.bound)?,
+            Against::Records => self.read_changes(check, revision, &result.bound, false)?,
             Against::First(None) => Vec::new(),
         };
         let reads_assembly = matches!(
             check,
             Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. })
         );
-        let remedy = if reads_assembly && self.assembly_out_of_date(revision) {
+        let remedy = if reads_assembly && self.assembly_out_of_date(revision, false).is_some() {
             RECHECK_ASSEMBLY
         } else {
             RUN_CHECKS
@@ -356,21 +358,6 @@ impl ProductState {
                 format!("line {index} of build {id} was substituted after it was measured")
             })
             .collect()
-    }
-
-    /// What a hub result was computed from that is no longer current:
-    /// everything `read_changes` and `sourcing_changes` list.
-    fn bound_changes(
-        &self,
-        check: Option<&Check>,
-        revision: &Digest,
-        bound: &Bound,
-        env: &Env<'_>,
-    ) -> Result<Vec<String>> {
-        let mut causes = self.read_changes(check, revision, bound)?;
-        causes.extend(self.sourcing_changes(bound, env)?);
-        causes.extend(self.pick_changes(check, revision, bound, env));
-        Ok(causes)
     }
 
     /// Whether the roll-up, run again now for a cost or lead-time check's
@@ -414,6 +401,7 @@ impl ProductState {
         check: Option<&Check>,
         revision: &Digest,
         bound: &Bound,
+        first_rules: bool,
     ) -> Result<Vec<String>> {
         let mut causes = Vec::new();
         match check {
@@ -437,11 +425,8 @@ impl ProductState {
                     );
                 }
                 // A check judged against interfaces that have changed since is not current.
-                if self.assembly_out_of_date(revision) {
-                    causes.push(
-                        "the product's interfaces changed after the latest assembly check"
-                            .to_owned(),
-                    );
+                if let Some(why) = self.assembly_out_of_date(revision, first_rules) {
+                    causes.push(why.to_owned());
                 }
             }
             Some(

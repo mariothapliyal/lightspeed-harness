@@ -45,7 +45,7 @@ pub const GATE_RULES: u32 = 1;
 
 /// Whether a gate rules number is that of the first rules, left out of a record.
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
-fn is_first_rules(rules: &u32) -> bool {
+pub(crate) fn is_first_rules(rules: &u32) -> bool {
     *rules == 0
 }
 
@@ -869,22 +869,34 @@ impl ProductState {
         &self,
         content: &ProductRevisionContent,
         revision: &Digest,
+        judge: Judge<'_>,
         out: &mut Collect,
     ) {
+        let outdated = if judge.first_rules() {
+            (!self
+                .assembly
+                .has_current_interfaces(revision, &content.product))
+            .then_some(
+                "the product's interfaces changed after the latest assembly check of this revision",
+            )
+        } else {
+            self.assembly.out_of_date(revision, &content.product)
+        };
         match self.assembly.latest(revision) {
             None => out.missing(
                 "assembly:not_checked",
                 "No assembly check is recorded for this exact revision. Run assembly.check on it.",
             ),
-            Some(record) if !self.assembly.is_current(revision, &content.product) => {
-                out.assembly_check = Some(record.content.facts.clone());
-                out.missing(
-                    "assembly:out_of_date",
-                    "The latest assembly check of this revision was run before the product's interfaces or fasteners last changed. Run the assembly check again.",
-                );
-            }
             Some(record) => {
                 out.assembly_check = Some(record.content.facts.clone());
+                if let Some(why) = outdated {
+                    return out.missing(
+                        "assembly:out_of_date",
+                        format!(
+                            "The assembly check no longer counts: {why}. Run assembly.check again."
+                        ),
+                    );
+                }
                 let check_digest = canonical::digest(&record.content).ok();
                 let mut all = true;
                 for check in &record.content.checks {
@@ -938,7 +950,7 @@ impl ProductState {
         judge: Judge<'_>,
         out: &mut Collect,
     ) {
-        self.gate_assembly(content, revision, out);
+        self.gate_assembly(content, revision, judge, out);
         if let Some(env) = judge.prices {
             self.gate_cost(revision, true, tenant, env, out);
         }
@@ -1707,7 +1719,12 @@ impl ProductState {
                     Level::Concept => None,
                     Level::Prototype => {
                         let mut out = Collect::default();
-                        self.gate_assembly(revision, &content.product_revision, &mut out);
+                        self.gate_assembly(
+                            revision,
+                            &content.product_revision,
+                            Judge::ACCEPTANCE,
+                            &mut out,
+                        );
                         out.missing
                             .into_iter()
                             .find(|condition| condition.key == content.key)
@@ -2239,7 +2256,7 @@ impl ProductState {
                             .collect(),
                         Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
                             let mut causes = touching(&["item", "quantity", "placement"]);
-                            causes.extend(self.read_changes(record.content.check.as_ref(), from, &result.content.bound)?);
+                            causes.extend(self.read_changes(record.content.check.as_ref(), from, &result.content.bound, false)?);
                             causes
                         }
                         Some(Check::DeflectionAtMost { feature, .. } | Check::FirstFrequencyAtLeast { feature, .. }) => {
@@ -2256,7 +2273,7 @@ impl ProductState {
                                 )],
                                 _ => Vec::new(),
                             };
-                            causes.extend(self.read_changes(record.content.check.as_ref(), from, &result.content.bound)?);
+                            causes.extend(self.read_changes(record.content.check.as_ref(), from, &result.content.bound, false)?);
                             causes
                         }
                         None => Vec::new(),

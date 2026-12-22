@@ -20,6 +20,9 @@ use crate::product::{Decimal, Designator, ProductState};
 use crate::sourcing::AttrValue;
 use crate::verification::Outcome;
 
+/// The number of the rules an assembly check is judged by now. Rules 1 judge
+/// a screwed joint from the stack along its axis (see [`crate::joint`]).
+pub const ASSEMBLY_RULES: u32 = 1;
 /// Two placed items clash when they share more than this volume.
 pub const OVERLAP_TOLERANCE_MM3: f64 = 0.001;
 /// Two holes are in line when their axes are this close, in millimetres.
@@ -358,6 +361,20 @@ pub struct AssemblyCheckContent {
     /// had none, as in checks recorded before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interfaces: Option<Digest>,
+    /// The number of the rules it was judged by: `ASSEMBLY_RULES`. Left out
+    /// for the first, which did not judge a joint from its stack.
+    #[serde(default, skip_serializing_if = "crate::gate::is_first_rules")]
+    pub rules: u32,
+}
+
+impl AssemblyCheckContent {
+    pub(crate) fn judged_joints_by_earlier_rules(&self) -> bool {
+        self.rules < ASSEMBLY_RULES
+            && self
+                .checks
+                .iter()
+                .any(|check| check.check.starts_with("fastener:"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,12 +454,32 @@ impl AssemblyState {
         crate::canonical::digest(&interfaces).map(Some)
     }
 
-    /// Whether the latest assembly check of `revision` (a revision of
-    /// `product`) was judged against the product's interfaces as they are
-    /// now. False when no check is recorded, or the interfaces have been
-    /// defined or redefined since. A check recorded before the interface
-    /// digest was kept is current only while the product has no interfaces.
+    /// Why the latest assembly check of `revision` (a revision of `product`)
+    /// no longer counts;
+    /// `None` when it counts, or none is recorded. It was judged against
+    /// interfaces that have been defined or redefined since (one recorded
+    /// before their digest was kept counts only while the product has none),
+    /// or its screwed joints were judged by earlier rules.
+    pub fn out_of_date(&self, revision: &Digest, product: &ProductId) -> Option<&'static str> {
+        let record = self.latest(revision)?;
+        if !self.has_current_interfaces(revision, product) {
+            Some(
+                "the product's interfaces changed after the latest assembly check of this revision",
+            )
+        } else if record.content.judged_joints_by_earlier_rules() {
+            Some("the latest assembly check of this revision judged its screwed joints by earlier rules, which passed some that do not hold")
+        } else {
+            None
+        }
+    }
+
+    /// Whether an assembly check of `revision` is recorded and still counts.
     pub fn is_current(&self, revision: &Digest, product: &ProductId) -> bool {
+        self.latest(revision).is_some() && self.out_of_date(revision, product).is_none()
+    }
+
+    /// `is_current` as the first gate rules had it: by the interfaces only.
+    pub(crate) fn has_current_interfaces(&self, revision: &Digest, product: &ProductId) -> bool {
         match (self.latest(revision), self.interface_digest(product)) {
             (Some(record), Ok(now)) => record.content.interfaces == now,
             _ => false,
@@ -567,7 +604,7 @@ impl AssemblyState {
     }
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(crate) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
@@ -586,41 +623,6 @@ pub fn coaxial(a: &Hole, b: &Hole) -> bool {
     across <= COAXIAL_TOLERANCE_MM
 }
 
-/// Each hole of side A with the first hole of side B on the same axis.
-pub fn hole_pairs<'a>(a: &[&'a Hole], b: &[&'a Hole]) -> Vec<(&'a Hole, &'a Hole)> {
-    let mut used = vec![false; b.len()];
-    let mut pairs = Vec::new();
-    for hole in a {
-        let found = b
-            .iter()
-            .enumerate()
-            .find(|(index, other)| !used[*index] && coaxial(hole, other));
-        if let Some((index, other)) = found {
-            used[index] = true;
-            pairs.push((*hole, *other));
-        }
-    }
-    pairs
-}
-
-/// The clearance hole a metric screw takes: closest, normal and loosest
-/// diameter in millimetres, by thread size. Sizes not listed are not judged.
-pub fn clearance_range_mm(thread_mm: f64) -> Option<(f64, f64, f64)> {
-    const TABLE: [(f64, (f64, f64, f64)); 7] = [
-        (3.0, (3.2, 3.4, 3.6)),
-        (4.0, (4.3, 4.5, 4.8)),
-        (5.0, (5.3, 5.5, 5.8)),
-        (6.0, (6.4, 6.6, 7.0)),
-        (8.0, (8.4, 9.0, 10.0)),
-        (10.0, (10.5, 11.0, 12.0)),
-        (12.0, (13.0, 13.5, 14.5)),
-    ];
-    TABLE
-        .iter()
-        .find(|(size, _)| (size - thread_mm).abs() < 1e-9)
-        .map(|(_, range)| *range)
-}
-
 /// The thread size of a screw from its catalogue attributes: `thread` as
 /// words such as "M5" or "M5x0.8".
 pub fn thread_mm(attributes: &BTreeMap<String, AttrValue>) -> Option<f64> {
@@ -634,6 +636,25 @@ pub fn thread_mm(attributes: &BTreeMap<String, AttrValue>) -> Option<f64> {
         .take_while(|c| c.is_ascii_digit() || *c == '.')
         .collect();
     digits.parse().ok().filter(|size: &f64| *size > 0.0)
+}
+
+/// The pitch a `thread` attribute states, such as 1.25 in "M10x1.25". A
+/// number too large to be a pitch, such as the length in "M5x16", is not one.
+pub fn pitch_mm(attributes: &BTreeMap<String, AttrValue>) -> Option<f64> {
+    let AttrValue::Text { text } = attributes.get("thread")? else {
+        return None;
+    };
+    let (_, after) = text.split_once(['x', 'X', '\u{d7}'])?;
+    let digits: String = after
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let thread = thread_mm(attributes)?;
+    digits
+        .parse()
+        .ok()
+        .filter(|pitch: &f64| *pitch > 0.0 && *pitch < thread / 4.0)
 }
 
 /// Millimetres per unit of a length symbol. Exact SI symbols, and the
@@ -690,56 +711,6 @@ pub fn mass_mg(attributes: &BTreeMap<String, AttrValue>) -> Option<u128> {
     let per_unit = mg_per(unit)?;
     // To the nearest milligram.
     Some((u128::from(value.micro()) * per_unit + 500_000) / 1_000_000)
-}
-
-/// Judges one screwed joint from its pairs of holes. Returns the first
-/// problem found, or `None` when every pair is sound.
-pub fn fastener_problem(
-    pairs: &[(&Hole, &Hole)],
-    thread: f64,
-    screw_length: f64,
-    min_engagement: f64,
-) -> std::result::Result<Option<String>, String> {
-    let (closest, _, loosest) = clearance_range_mm(thread).ok_or_else(|| {
-        format!(
-            "no clearance hole size is listed for an M{thread} thread, so the joint is not judged"
-        )
-    })?;
-    for (index, (through, into)) in pairs.iter().enumerate() {
-        let at = index + 1;
-        if through.diameter_mm < closest - 1e-6 {
-            return Ok(Some(format!(
-                "pair {at}: the clearance hole is {:.3} mm, too tight for M{thread} (at least {closest})",
-                through.diameter_mm
-            )));
-        }
-        if through.diameter_mm > loosest + 1e-6 {
-            return Ok(Some(format!(
-                "pair {at}: the clearance hole is {:.3} mm, too loose for M{thread} (at most {loosest})",
-                through.diameter_mm
-            )));
-        }
-        if into.diameter_mm >= thread - 1e-6 {
-            return Ok(Some(format!(
-                "pair {at}: the hole the screw goes into is {:.3} mm, so it leaves no material for an M{thread} thread",
-                into.diameter_mm
-            )));
-        }
-        let engaged = screw_length - through.length_mm;
-        if engaged < min_engagement - 1e-6 {
-            return Ok(Some(format!(
-                "pair {at}: the screw is {screw_length} mm and passes through {:.3} mm, leaving {engaged:.3} mm of thread engaged; at least {min_engagement} is needed",
-                through.length_mm
-            )));
-        }
-        if engaged > into.length_mm + 1e-6 {
-            return Ok(Some(format!(
-                "pair {at}: the screw would go {engaged:.3} mm into a hole {:.3} mm deep",
-                into.length_mm
-            )));
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -809,61 +780,19 @@ mod tests {
     }
 
     #[test]
-    fn holes_pair_only_when_they_share_an_axis() {
-        let a = [
-            hole(0.0, 0.0, 10.0, 5.5, 10.0),
-            hole(40.0, 0.0, 10.0, 5.5, 10.0),
-        ];
-        let b = [
-            hole(40.0, 0.0, 0.0, 4.2, 10.0),
-            hole(0.0, 0.04, 0.0, 4.2, 10.0),
-        ];
-        fn refs(holes: &[Hole]) -> Vec<&Hole> {
-            holes.iter().collect()
-        }
-        assert_eq!(hole_pairs(&refs(&a), &refs(&b)).len(), 2);
-        // The planted fault: one hole of side B is 1 mm off.
-        let shifted = [
-            hole(40.0, 0.0, 0.0, 4.2, 10.0),
-            hole(1.0, 0.0, 0.0, 4.2, 10.0),
-        ];
-        assert_eq!(hole_pairs(&refs(&a), &refs(&shifted)).len(), 1);
-        // A hole along another direction never pairs.
-        let mut sideways = hole(0.0, 0.0, 0.0, 4.2, 10.0);
+    fn holes_are_in_line_only_when_they_share_an_axis() {
+        let through = hole(40.0, 0.0, 10.0, 5.5, 10.0);
+        assert!(coaxial(&through, &hole(40.0, 0.04, 0.0, 4.2, 10.0)));
+        // The planted fault: a hole 1 mm off.
+        assert!(!coaxial(&through, &hole(41.0, 0.0, 0.0, 4.2, 10.0)));
+        // A hole along another direction is never in line.
+        let mut sideways = hole(40.0, 0.0, 0.0, 4.2, 10.0);
         sideways.axis = [1.0, 0.0, 0.0];
-        assert!(!coaxial(&a[0], &sideways));
+        assert!(!coaxial(&through, &sideways));
         // Opposite directions along the same line are the same axis.
-        let mut flipped = hole(0.0, 0.0, 30.0, 4.2, 10.0);
+        let mut flipped = hole(40.0, 0.0, 30.0, 4.2, 10.0);
         flipped.axis = [0.0, 0.0, -1.0];
-        assert!(coaxial(&a[0], &flipped));
-    }
-
-    #[test]
-    fn a_screwed_joint_fails_on_each_planted_fault() {
-        let through = hole(0.0, 0.0, 10.0, 5.5, 10.0);
-        let into = hole(0.0, 0.0, 0.0, 4.2, 12.0);
-        let judge = |through: &Hole, into: &Hole, length: f64| {
-            fastener_problem(&[(through, into)], 5.0, length, 5.0).unwrap()
-        };
-        // A 16 mm screw through 10 mm engages 6 mm: sound.
-        assert_eq!(judge(&through, &into, 16.0), None);
-        assert!(judge(&through, &into, 12.0)
-            .unwrap()
-            .contains("leaving 2.000 mm"));
-        assert!(judge(&through, &into, 25.0)
-            .unwrap()
-            .contains("would go 15.000 mm into a hole 12.000 mm deep"));
-        assert!(judge(&hole(0.0, 0.0, 10.0, 5.1, 10.0), &into, 16.0)
-            .unwrap()
-            .contains("too tight"));
-        assert!(judge(&hole(0.0, 0.0, 10.0, 6.5, 10.0), &into, 16.0)
-            .unwrap()
-            .contains("too loose"));
-        assert!(judge(&through, &hole(0.0, 0.0, 0.0, 5.5, 12.0), 16.0)
-            .unwrap()
-            .contains("no material"));
-        // A size with no listed clearance hole is not judged at all.
-        assert!(fastener_problem(&[(&through, &into)], 7.0, 16.0, 5.0).is_err());
+        assert!(coaxial(&through, &flipped));
     }
 
     #[test]
@@ -873,6 +802,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(thread_mm(&attributes), Some(5.0));
+        assert_eq!(pitch_mm(&attributes), Some(0.8));
+        for (thread, pitch) in [("M10x1.25", Some(1.25)), ("M5", None), ("M5x16", None)] {
+            let stated = BTreeMap::from([(
+                "thread".to_owned(),
+                AttrValue::Text {
+                    text: thread.to_owned(),
+                },
+            )]);
+            assert_eq!(pitch_mm(&stated), pitch, "{thread}");
+        }
         assert_eq!(length_mm(&attributes, "length"), Some(16.0));
         assert_eq!(mass_mg(&attributes), Some(2500));
         let vague: BTreeMap<String, AttrValue> =
