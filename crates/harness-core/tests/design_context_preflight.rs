@@ -2132,8 +2132,8 @@ fn production_does_not_count_a_requirements_check_older_than_the_requirements() 
         std::slice::from_ref(&not_yet)
     );
 
-    // A question raised since: the check no longer counts, and answering it
-    // and checking again does.
+    // A question raised since: the check no longer counts until it is
+    // answered. The answer voids the quote, which rested on what was known.
     let outdated = format!("part:{plate}:requirements.check:out_of_date");
     let raised = run(Command::RaiseQuestion {
         content: QuestionContent {
@@ -2152,9 +2152,15 @@ fn production_does_not_count_a_requirements_check_older_than_the_requirements() 
     });
     assert_eq!(
         missing(&hub, &revision, Level::Production),
-        [not_yet],
+        [not_yet.clone(), format!("part:{plate}:no_quote")],
         "the open questions are again what the check judged"
     );
+    run(Command::RequestQuote {
+        revision: plate.clone(),
+        quantity: Some(1),
+        service_tier: None,
+    });
+    assert_eq!(missing(&hub, &revision, Level::Production), [not_yet]);
 
     // A requirement confirmed since, which the part does not meet.
     need("7075-T6");

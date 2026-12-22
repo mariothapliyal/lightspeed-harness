@@ -131,8 +131,8 @@ fn inspection_required(state: &TenantState, revision: &Digest) -> Plan {
             "Run inspect_geometry again on the exact model, a STEP file in the role geometry.",
         ),
         Err(why) => refused(
-            format!("No geometry inspection can be relied on: {why}."),
-            "A quote is worked out from the file in the role geometry, inspected and passed.",
+            "The revision has no geometry inspection to work from.",
+            &format!("Nothing was changed: {why}."),
         ),
     }
 }

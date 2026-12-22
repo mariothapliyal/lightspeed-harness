@@ -4924,8 +4924,11 @@ fn a_requirement_the_hub_cannot_check_is_named_to_whoever_approves_and_runs_the_
     );
 }
 
+/// A check reads the requirements and whether a question is open. An answer
+/// changes neither, so checking again would say the same. What an answer can
+/// change, an approval and a quote, is judged by them.
 #[test]
-fn an_answer_after_the_requirements_check_means_checking_again() {
+fn an_open_question_holds_the_requirements_and_its_answer_lets_them_count() {
     let case = Case::sample();
     requires(&case.hub, json!({"kind": "material", "spec": "6061-T6"}));
     check_requirements(&case);
@@ -4946,9 +4949,10 @@ fn an_answer_after_the_requirements_check_means_checking_again() {
             answer: "The top".into(),
         },
     ));
-    let (_, text) = requirements_met(&case);
-    assert!(text.contains("question") && text.contains("was "), "{text}");
-    // The order is the log's, so another hub reading it says the same.
+    assert_eq!(requirements_met(&case).0, "passed");
+    requires(&case.hub, json!({"kind": "quantity", "count": 1}));
+    assert_eq!(requirements_met(&case).0, "failed");
+    // It is worked out from the log, so another hub reading it says the same.
     let hub = hub_with(case._dir.path(), &case.engine);
     assert_eq!(
         check(&gate(&hub, &case.id), "requirements_met")["state"],

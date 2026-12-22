@@ -462,13 +462,10 @@ fn a_quote_rests_on_the_parts_own_file_and_not_the_last_one_inspected() {
     };
     // Only the fixture was inspected: there is nothing to quote from.
     inspect("fixture");
-    let reply = refused(dfm());
+    let hint = refused(dfm()).recovery_hint.unwrap();
     assert!(
-        reply
-            .summary
-            .contains("no geometry inspection of its file in the role geometry"),
-        "{}",
-        reply.summary
+        hint.contains("no geometry inspection of its file in the role geometry"),
+        "{hint}"
     );
     inspect("geometry");
     let plate_size = size();

@@ -40,7 +40,8 @@ use crate::verification::{
 /// Rules 1 judge the evidence of the levels below again, look into
 /// sub-assemblies, count the assumptions a result names, report every
 /// substitution in a unit that was measured, hold a part requirements check
-/// to the requirements of now, and refuse a design proposal nobody adopted.
+/// to the requirements of now, count only an inspection of the part's own
+/// geometry file, and refuse a design proposal nobody adopted.
 pub const GATE_RULES: u32 = 1;
 
 /// Whether a gate rules number is that of the first rules, left out of a record.
@@ -1288,7 +1289,12 @@ impl ProductState {
                             "check_requirements",
                         ),
                     ] {
-                        match tenant.latest_check(part, check) {
+                        let latest = if check == INSPECT_CHECK && !judge.first_rules() {
+                            tenant.counted_inspection(part).map(|(_, found)| found)
+                        } else {
+                            tenant.latest_check(part, check)
+                        };
+                        match latest {
                             Some(evidence) if check == REQUIREMENTS_CHECK => {
                                 let changes = if judge.first_rules() {
                                     Vec::new()

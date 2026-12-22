@@ -830,8 +830,10 @@ fn quote_refuses_new_requirements_questions_and_stale_inspections() {
             cross_check: None,
         },
     ));
+    // An inspection of another file does not take the place of the one of the
+    // part's own file, which was not read again.
     assert_eq!(mesh_inspection.metadata["passed"], true);
-    refused(request_quote(&h, &original, None), "inspect_geometry");
+    ok(request_quote(&h, &original, None));
     assert_eq!(inspect(&h, &original), first);
     ok(request_quote(&h, &original, None));
     material_requirement(&h, &part, STEEL);
