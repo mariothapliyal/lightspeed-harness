@@ -2081,6 +2081,19 @@ impl Hub {
                         None,
                     ));
                 }
+                let made = record
+                    .fulfillment
+                    .iter()
+                    .any(|update| update.status == OrderStatus::InProduction);
+                if status == OrderStatus::QualityCheck && !made {
+                    return Ok((
+                        refused(
+                            format!("Order {order} was never in production, so there is nothing to check."),
+                            "Advance it to in_production when its parts are being made.",
+                        ),
+                        None,
+                    ));
+                }
                 let ordered = state.revisions.get(&record.content.revision);
                 for digest in &evidence_artifacts {
                     if !state.artifacts.contains_key(digest) {

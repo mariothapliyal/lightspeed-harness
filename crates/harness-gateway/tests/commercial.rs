@@ -1382,6 +1382,62 @@ fn look(shop: &Shop, order: &Digest) -> ToolResult {
     ))
 }
 
+/// A report is about the parts that were checked. Parts made again after it
+/// need another, and an order nobody has made has nothing to check.
+#[test]
+fn a_report_from_before_the_parts_were_made_again_does_not_count() {
+    let shop = Shop::new();
+    let quote = digest(
+        &ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+        "quote",
+    );
+    let order = digest(
+        &ok(shop.agent(
+            "acme",
+            Command::Order(OrderCommand::RecordIntent {
+                quote,
+                idempotency_key: "o".to_owned(),
+                delivery: delivery(),
+                evidence_level: EvidenceLevel::InspectionReport,
+                repeat: false,
+            }),
+        )),
+        "order",
+    );
+    ok(shop.staff("acme", confirm(&order)));
+    ok(shop.staff("acme", advance(&order, OrderStatus::OnHold)));
+    let unmade = refused(shop.staff("acme", advance(&order, OrderStatus::QualityCheck)));
+    assert!(
+        unmade.summary.contains("was never in production"),
+        "{unmade:#?}"
+    );
+    let report = |text: &str| {
+        ok(shop.staff(
+            "acme",
+            Command::AddArtifact {
+                bytes: text.as_bytes().to_vec(),
+                media_type: "text/plain".to_owned(),
+                name: None,
+            },
+        ))
+        .artifacts[0]
+            .clone()
+    };
+    ok(shop.staff("acme", advance(&order, OrderStatus::InProduction)));
+    ok(shop.staff(
+        "acme",
+        advance_with(&order, OrderStatus::QualityCheck, report("bore 20.3 mm")),
+    ));
+    ok(shop.staff("acme", advance(&order, OrderStatus::InProduction)));
+    refused(shop.staff("acme", dispatch(&order, &[], None, None)));
+    ok(shop.staff(
+        "acme",
+        advance_with(&order, OrderStatus::QualityCheck, report("bore 20.004 mm")),
+    ));
+    ok(shop.staff("acme", dispatch(&order, &[], None, None)));
+    shop.verify();
+}
+
 /// An order for an inspection report does not leave without one unless staff
 /// say why, and the customer reads the reason.
 #[test]

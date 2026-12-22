@@ -610,10 +610,17 @@ impl OrderRecord {
 
     /// The files that count as evidence of the finished parts, with the
     /// milestone each is on: those recorded at the quality check or at
-    /// dispatch. A picture of the vise taken earlier is not one.
+    /// dispatch. A picture of the vise taken earlier is not one, and nor is
+    /// a report from before the order last went back into production.
     pub fn evidence_files(&self) -> impl Iterator<Item = (&FulfillmentUpdate, &Digest)> {
+        let made = self
+            .fulfillment
+            .iter()
+            .rposition(|update| update.status == OrderStatus::InProduction)
+            .unwrap_or(0);
         self.fulfillment
             .iter()
+            .skip(made)
             .filter(|update| carries_evidence(update.status))
             .flat_map(|update| {
                 update
