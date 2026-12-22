@@ -300,9 +300,64 @@ class Recording(HubCase):
         self.assertEqual(trial["truth"], "simulated")
         self.assertEqual(trial["outcome"]["status"], "completed")
         self.assertEqual(len(report["artifacts"]), 1)
-        again = record_simulation(self.hub, fake.path, "wall-1", "wall_2mm", BlockSpec.parse(WALL),
-                                  sha256=fake.sha256, known_answers=lambda: PASSED)
-        self.assertEqual(again["attempt"], 2)
+
+    def simulate(self, arm, change=None, experiment="wall-1", mode_k=0.01):
+        """Solves WALL with `change` on `arm`, by a stand-in engine that gives the block its own answer."""
+        raw = {**WALL, **(change or {})}
+        fake = Fake(self.folder, reference=0.41 * raw["loads"][0]["force_n"][0] / raw["size_mm"][0], k=mode_k, p=2)
+        return record_simulation(self.hub, fake.path, experiment, arm, BlockSpec.parse(raw), sha256=fake.sha256,
+                                 known_answers=lambda: PASSED)
+
+    def pushed(self, force, thickness=2):
+        return {"loads": [{"face": "zmax", "force_n": [force, 0, 0]}], "size_mm": [thickness, 20, 40]}
+
+    def test_the_same_block_solved_again_is_one_result_not_another_trial(self):
+        self.simulate("wall_2mm")
+        before = self.artifacts()
+        # Another mesh, name or number of modes does not make it another block.
+        for change in ({}, {"divisions": [3, 6, 30]}, {"element": "hex20"}, {"feature": "wall"}, {"modes": 0}):
+            with self.subTest(change=change), self.assertRaisesRegex(RunnerError, "is one result, not another trial"):
+                self.simulate("wall_2mm", change)
+        self.assertEqual((len(self.trials()), self.artifacts()), (1, before))
+        self.assertEqual(self.simulate("wall_2mm", self.pushed(30))["attempt"], 2)
+
+    def test_a_block_whose_mesh_did_not_converge_can_be_solved_again(self):
+        self.assertIn("did not converge", self.simulate("wall_2mm", mode_k=0.5)["failed"])
+        self.assertIsNone(self.simulate("wall_2mm", {"divisions": [4, 8, 40]})["failed"])
+
+    def test_the_block_must_be_the_one_the_arm_names(self):
+        with self.assertRaisesRegex(RunnerError, "arm wall_3mm has thickness 3, but the block has 2"):
+            self.simulate("wall_3mm")
+        self.simulate("wall_3mm", self.pushed(20, thickness=3))
+        spec = experiment()
+        spec["arms"] = {"wall_2mm": {"thickness_mm": "2", "force_n": "20"}, "wall_3mm": {"thickness_mm": "3 mm", "force_n": "20"}}
+        self.hub.open_experiment("units", spec).require()
+        with self.assertRaisesRegex(RunnerError, "'3 mm', which is not a plain number"):
+            self.simulate("wall_3mm", self.pushed(20, thickness=3), "units")
+        with self.assertRaisesRegex(RunnerError, "force_n 20, but the block has 5"):
+            self.simulate("wall_2mm", self.pushed(5), "units")
+        spec["arms"] = {"wall_2mm": {"thickness": "2", "path": "climb"}, "wall_3mm": {"thickness": "2", "path": "up"}}
+        self.hub.open_experiment("paths", spec).require()
+        with self.assertRaisesRegex(RunnerError, "the arms differ in path, which a block cannot show"):
+            self.simulate("wall_2mm", experiment="paths")
+        self.assertEqual(len(self.trials()), 1)
+
+    def test_the_arms_are_compared_on_the_same_cases(self):
+        # A tenth of the force on the thicker wall once read as a 90% improvement.
+        self.simulate("wall_2mm")
+        with self.assertRaisesRegex(RunnerError, "trial 1 on arm wall_2mm was solved for another case.*in loads"):
+            self.simulate("wall_3mm", self.pushed(2, thickness=3))
+        with self.assertRaisesRegex(RunnerError, "differ in size_mm"):
+            self.simulate("wall_3mm", {"size_mm": [3, 20, 20]})
+        with self.assertRaisesRegex(RunnerError, "differ in material"):
+            self.simulate("wall_3mm", {"size_mm": [3, 20, 40], "material": {**WALL["material"], "young_mpa": 200000}})
+        for force in (20, 30, 40):
+            if force != 20:
+                self.simulate("wall_2mm", self.pushed(force))
+            self.simulate("wall_3mm", self.pushed(force, thickness=3))
+        candidate = self.hub.conclude_experiment("wall-1").require().metadata["conclusion"]["candidates"][0]
+        self.assertEqual(candidate["counted"], 3)
+        self.assertAlmostEqual(candidate["improvement_percent"], 100 / 3, places=6)
 
     def test_an_unconverged_mesh_is_a_failed_trial(self):
         fake = Fake(self.folder, reference=0.41, k=0.5, p=1)

@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use harness_core::event::{EventKind, FsEventLog};
 use harness_core::hub::Clock;
 use harness_core::research::{
     Better, Criterion, ExperimentSpec, Limit, Metric, Number, Outcome, ResearchCommand,
@@ -141,17 +142,21 @@ fn next_attempt(hub: &Hub, ctx: &Context, id: &str, arm: &str) -> u32 {
 }
 
 fn trial(hub: &Hub, ctx: &Context, id: &str, input: TrialInput) -> ToolResult {
+    let attempt = next_attempt(hub, ctx, id, input.arm);
     let report = evidence(
         hub,
         ctx,
-        &format!("{id} {} {} {}", input.arm, input.time, input.roughness),
+        &format!(
+            "{id} {} {attempt} {} {}",
+            input.arm, input.time, input.roughness
+        ),
     );
     hub.execute(
         ctx,
         Command::Research(ResearchCommand::RecordTrial {
             experiment: exp(id),
             arm: input.arm.into(),
-            attempt: next_attempt(hub, ctx, id, input.arm),
+            attempt,
             truth: input.truth,
             outcome: Outcome::Completed,
             measurements: BTreeMap::from([
@@ -549,6 +554,147 @@ fn a_peak_stress_experiment_already_in_a_log_still_replays() {
         .unwrap();
 }
 
+/// Records a completed trial backed by exactly these artifacts.
+fn backed(
+    hub: &Hub,
+    ctx: &Context,
+    id: &str,
+    arm: &str,
+    truth: TruthKind,
+    evidence: &[&Digest],
+) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Research(ResearchCommand::RecordTrial {
+            experiment: exp(id),
+            arm: arm.into(),
+            attempt: next_attempt(hub, ctx, id, arm),
+            truth,
+            outcome: Outcome::Completed,
+            measurements: BTreeMap::from([
+                ("cycle_time_s".to_owned(), num(90.0)),
+                ("roughness_ra_um".to_owned(), num(1.0)),
+            ]),
+            evidence: evidence.iter().map(|digest| (*digest).clone()).collect(),
+            note: None,
+        }),
+    )
+}
+
+#[test]
+fn one_result_recorded_again_is_not_another_trial() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    let [first, second, third, shared] =
+        ["cut 1", "cut 2", "cut 3", "shared input"].map(|text| evidence(&hub, &ctx, text));
+
+    // Measured: no file of another trial, on either arm, even beside a new one.
+    assert!(open(&hub, &ctx, "cut", spec()).ok);
+    let measured =
+        |arm: &str, files: &[&Digest]| backed(&hub, &ctx, "cut", arm, TruthKind::Measured, files);
+    assert!(measured("offset", &[&first, &shared]).ok);
+    let before = hub.state(&ctx.tenant).unwrap();
+    for (arm, files) in [
+        ("offset", vec![&first]),
+        ("adaptive", vec![&first]),
+        ("offset", vec![&second, &shared]),
+    ] {
+        refused(&measured(arm, &files), "one measurement is one trial");
+    }
+    refused(
+        &measured("adaptive", &[&first]),
+        "already backs trial 1 on arm offset",
+    );
+    assert_eq!(hub.state(&ctx.tenant).unwrap(), before);
+    assert!(measured("offset", &[&second]).ok);
+
+    // Simulated: a shared input file is fine, a repeated answer is not.
+    let mut simulated = spec();
+    simulated.criterion.evidence = TruthKind::Simulated;
+    assert!(open(&hub, &ctx, "model", simulated).ok);
+    let solved = |arm: &str, files: &[&Digest]| {
+        backed(&hub, &ctx, "model", arm, TruthKind::Simulated, files)
+    };
+    assert!(solved("offset", &[&first, &shared]).ok);
+    refused(
+        &solved("offset", &[&first, &shared]),
+        "is one result, not another trial",
+    );
+    assert!(solved("offset", &[&third, &shared]).ok);
+
+    // Another experiment may use the same files: it asks another question.
+    assert!(open(&hub, &ctx, "later", spec()).ok);
+    assert!(
+        backed(
+            &hub,
+            &ctx,
+            "later",
+            "offset",
+            TruthKind::Measured,
+            &[&first]
+        )
+        .ok
+    );
+
+    // A failed try needs no evidence of its own.
+    let broken = hub.execute(
+        &ctx,
+        Command::Research(ResearchCommand::RecordTrial {
+            experiment: exp("cut"),
+            arm: "offset".into(),
+            attempt: next_attempt(&hub, &ctx, "cut", "offset"),
+            truth: TruthKind::Measured,
+            outcome: Outcome::Failed {
+                reason: "tool broke".into(),
+            },
+            measurements: BTreeMap::new(),
+            evidence: vec![first],
+            note: None,
+        }),
+    );
+    assert!(broken.ok, "{}", broken.summary);
+}
+
+#[test]
+fn a_log_that_repeats_a_trials_evidence_still_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context("acme");
+    {
+        let hub = hub(dir.path());
+        let proof = evidence(&hub, &ctx, "the only cut made");
+        assert!(open(&hub, &ctx, "e1", spec()).ok);
+        assert!(backed(&hub, &ctx, "e1", "offset", TruthKind::Measured, &[&proof]).ok);
+        // As a hub from before the rule wrote it.
+        let again = ResearchEvent::TrialRecorded {
+            experiment: exp("e1"),
+            n: 2,
+            arm: "offset".into(),
+            truth: TruthKind::Measured,
+            outcome: Outcome::Completed,
+            measurements: BTreeMap::from([
+                ("cycle_time_s".to_owned(), num(90.0)),
+                ("roughness_ra_um".to_owned(), num(1.0)),
+            ]),
+            evidence: vec![proof],
+            note: None,
+            stock_model: None,
+            attempt: Some(2),
+        };
+        FsEventLog::new(dir.path())
+            .append(
+                &ctx.tenant,
+                &ctx.actor,
+                1_795_000_000_000,
+                EventKind::Research { record: again },
+            )
+            .unwrap();
+    }
+    let hub = hub(dir.path());
+    let state = hub.verify(&ctx.tenant).unwrap();
+    assert_eq!(state.research.experiments[&exp("e1")].trials.len(), 2);
+}
+
 #[test]
 fn a_trial_record_that_holds_a_credential_is_refused_and_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -701,13 +847,14 @@ fn compare(hub: &Hub, ctx: &Context, id: &str, required: f64, base: &[f64], cand
     assert!(open(hub, ctx, id, spec).ok);
     for (arm, values) in [("offset", base), ("adaptive", cand)] {
         for value in values {
-            let proof = evidence(hub, ctx, &format!("{id} {arm} {value}"));
+            let attempt = next_attempt(hub, ctx, id, arm);
+            let proof = evidence(hub, ctx, &format!("{id} {arm} {attempt} {value}"));
             let result = hub.execute(
                 ctx,
                 Command::Research(ResearchCommand::RecordTrial {
                     experiment: exp(id),
                     arm: arm.into(),
-                    attempt: next_attempt(hub, ctx, id, arm),
+                    attempt,
                     truth: TruthKind::Measured,
                     outcome: Outcome::Completed,
                     measurements: BTreeMap::from([("cycle_time_s".to_owned(), num(*value))]),

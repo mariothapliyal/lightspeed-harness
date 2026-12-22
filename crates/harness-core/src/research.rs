@@ -715,6 +715,42 @@ impl Experiment {
         Err(Error::invalid("attempt", detail))
     }
 
+    /// A completed trial must bring something of its own. The noise test reads
+    /// the spread between trials, and one result recorded three times has none.
+    ///
+    /// A measured trial may share no evidence with another: one measurement is
+    /// one trial. A simulated trial may share an input file, but not all of its
+    /// evidence: a calculation that gives the same files gave the same result.
+    fn check_evidence_is_new(&self, truth: TruthKind, evidence: &[Digest]) -> Result<()> {
+        let used_by = |digest: &Digest| {
+            self.trials
+                .iter()
+                .find(|trial| trial.evidence.contains(digest))
+        };
+        let used: Vec<(&Digest, &Trial)> = evidence
+            .iter()
+            .filter_map(|digest| used_by(digest).map(|trial| (digest, trial)))
+            .collect();
+        let Some((digest, trial)) = used.first() else {
+            return Ok(());
+        };
+        let held = format!(
+            "{digest} already backs trial {} on arm {}",
+            trial.n, trial.arm
+        );
+        match truth {
+            TruthKind::Measured => Err(Error::invalid(
+                "trial evidence",
+                format!("{held}: one measurement is one trial. Measure again and store the new report; if every trial shares a file, such as a calibration certificate, name it in the note instead"),
+            )),
+            TruthKind::Simulated if used.len() == evidence.len() => Err(Error::invalid(
+                "trial evidence",
+                format!("{held}, and this trial has no other: a calculation that gives the same files again is one result, not another trial. Change an input the comparison varies, and change it on every arm"),
+            )),
+            TruthKind::Simulated => Ok(()),
+        }
+    }
+
     fn check_stock_trial(&self, arm: &str, run: &StockRun) -> Result<()> {
         for trial in &self.trials {
             if let Some(previous) = &trial.stock_model {
@@ -1414,6 +1450,10 @@ impl ResearchState {
                     if !artifacts.contains_key(artifact) {
                         return Err(Error::not_found("artifact", artifact));
                     }
+                }
+                // Older logs may hold a trial that repeats another's evidence; they still read.
+                if crate::rules::admitting() && *outcome == Outcome::Completed {
+                    found.check_evidence_is_new(*truth, evidence)?;
                 }
                 Ok(())
             }

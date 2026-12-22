@@ -7,6 +7,7 @@ replay of its log.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -271,6 +272,10 @@ class Hub:
 
     def add_artifact(self, file: str | os.PathLike[str], media_type: str) -> ToolResult:
         return self._command(["add-artifact", f"--media-type={media_type}", "--", str(file)])
+
+    def artifact(self, digest: str) -> bytes:
+        """A stored artifact's bytes, checked by the hub against its digest."""
+        return base64.b64decode(self._query(["get-artifact", "--", digest])["bytes_base64"], validate=True)
 
     def open_experiment(self, experiment: str, spec: Mapping[str, Any]) -> ToolResult:
         with tempfile.TemporaryDirectory(prefix="lsh-spec-", dir=self.scratch()) as folder:

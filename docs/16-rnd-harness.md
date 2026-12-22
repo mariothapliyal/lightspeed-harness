@@ -29,7 +29,7 @@ It is a module of this repository, not a separate product: `crates/harness-core/
 |---|---|---|
 | **Experiment** | A question, the arms to compare, the conditions held fixed, the metrics and the pass rule | The pass rule is fixed when the experiment is opened and cannot be changed |
 | **Arm** | One option under test, as named parameters. One arm is the baseline | Two arms may not have the same parameters |
-| **Trial** | One run of one arm, with its numbers | A completed trial names at least one stored artifact as evidence. It is labelled measured or simulated. It carries its attempt number on its arm, counted from 1 over every trial of that arm, and each number is recorded once |
+| **Trial** | One run of one arm, with its numbers | A completed trial names at least one stored artifact as evidence. It is labelled measured or simulated. It carries its attempt number on its arm, counted from 1 over every trial of that arm, and each number is recorded once. One result is one trial: see [evidence is counted once](#evidence-is-counted-once) |
 | **Conclusion** | Each candidate arm's numbers and verdict | Computed by the hub from the recorded trials. The caller supplies nothing |
 | **Practice** | A supported result, with what to do, the parameters, the conditions and the numbers behind it | Only a supported arm can be promoted. A practice can be retired, never edited |
 
@@ -62,6 +62,19 @@ Limits say what a candidate must achieve to be promoted. The baseline is only th
 
 The threshold and noise checks are computed in exact fractions from the numbers as the log shows them in decimal, so rounding never decides a verdict, whether there are 3 trials or 1,000 and whatever the size of the numbers. A threshold of 0.1 means exactly one tenth of a percent, 0.3 to 0.27 is exactly 10%, and a verdict can be checked by hand from the log. The mean, spread and improvement shown in a conclusion are rounded for reading.
 
+### Evidence is counted once
+
+The noise check reads the spread between trials. One result recorded three times has no spread, so it would pass. The hub therefore refuses a completed trial that brings nothing new:
+
+| Trial | Refused when |
+|---|---|
+| Measured | Any of its evidence files already backs another trial of the experiment, on any arm. One measurement is one trial. A file every trial shares, such as a calibration certificate, goes in the note |
+| Simulated | All of its evidence files already back other trials of the experiment. A calculation that gives the same files again gave one result. It may share an input file beside a new answer |
+
+The rule holds when a trial arrives. A log that already repeats evidence still reads, and its verdict stands. Another experiment may use the same files. The hub compares files, not numbers, so a report retyped into a new file is not caught.
+
+A deterministic solver therefore needs a different case for each trial: another force, height or size, the same on every arm. The spread between cases then counts as noise, which makes the check stricter, not looser.
+
 Only trials of the kind the experiment declared (measured or simulated) are counted. Trials of the other kind are kept and reported as excluded. A simulated result and a measured result are never averaged, following rule 3 of the [data model](03-data-model.md#rules).
 
 ## How results feed the main harness
@@ -84,7 +97,7 @@ Every command goes through the hub and returns the standard result shape. A comm
 | Command | `lsh` form | Refused when |
 |---|---|---|
 | `open_experiment` | `lsh research open <id> <spec.json>` | No baseline, fewer than two arms, undeclared metric, fewer than 3 trials per arm, no conditions, a primary or limit metric that does not converge as a mesh is refined (`peak_von_mises_mpa`) |
-| `record_trial` | `lsh research trial <id> --arm <arm> --attempt <n> --truth measured\|simulated --measure <metric>=<value> --evidence <digest>` | Unknown arm or metric, missing required metric, no evidence, evidence not stored or damaged, attempt not the arm's next, experiment concluded |
+| `record_trial` | `lsh research trial <id> --arm <arm> --attempt <n> --truth measured\|simulated --measure <metric>=<value> --evidence <digest>` | Unknown arm or metric, missing required metric, no evidence, evidence not stored or damaged, evidence another trial already used ([rule](#evidence-is-counted-once)), attempt not the arm's next, experiment concluded |
 | Stock-model trial | `lsh research simulate-stock <id> --arm <arm> <stock.json>` | Unknown arm, incompatible metric or unit, invalid or incompatible stock input, same input already recorded on this arm, experiment concluded |
 | `conclude_experiment` | `lsh research conclude <id>` | Already concluded |
 | `promote_practice` | `lsh research promote <id> --arm <arm> --practice <id> --statement <text>` | Not concluded, arm not supported, result already in force |
@@ -130,6 +143,7 @@ An experiment specification:
 | Numbers and evidence come from a trial source the caller supplies | The runner ships no source, so it cannot invent a result |
 | A trial source must say measured or simulated | There is no default kind |
 | Each evidence file is hashed by the runner and compared with the digest the hub returns | A trial is not recorded against evidence stored under another digest |
+| Evidence another trial used is refused before anything is stored | One result given twice stops the run and is named |
 | Progress is read from the hub | A stopped run is picked up without repeating trials |
 | An arm short of trials leaves the experiment open | The runner does not close an experiment early |
 

@@ -231,6 +231,45 @@ class Runner(HubCase):
             )
         self.assertEqual(self.trials(), [])
 
+    def test_one_measurement_given_again_is_not_another_trial(self):
+        """One report per arm, given three times, once became a promoted "measured" practice."""
+        reports = {arm: self.evidence(f"the only cut made on {arm}\n") for arm in ("offset", "adaptive")}
+
+        def source(request):
+            time = {"offset": 100.0, "adaptive": 85.0}[request.arm]
+            numbers = {"cycle_time_s": time, "roughness_ra_um": 0.8}
+            return TrialOutput(truth="measured", measurements=numbers, evidence=[reports[request.arm]])
+
+        runner = self.runner(evidence="measured")
+        with self.assertRaisesRegex(RunnerError, "already backs trial 1 on arm offset .*one measurement is one trial"):
+            runner.run(source)
+        self.assertEqual([trial["arm"] for trial in self.trials()], ["offset", "adaptive"])
+        # The hub has the rule too, for a caller that does not use the runner.
+        refused = self.hub.record_trial(
+            "e1", arm="offset", attempt=2, truth="measured", measurements={"cycle_time_s": 100, "roughness_ra_um": 0.8},
+            evidence=[file_digest(reports["adaptive"].path)],
+        )
+        self.assertFalse(refused.ok)
+        self.assertIn("one measurement is one trial", refused.summary)
+
+    def test_a_calculation_that_gives_the_same_files_again_is_one_result(self):
+        shared, answer = self.evidence("material card\n"), self.evidence("answer 1\n")
+        runner = self.runner()
+        runner.open()
+
+        def record(attempt, *evidence):
+            numbers = {"cycle_time_s": 100, "roughness_ra_um": 0.8}
+            return runner.record(
+                "offset", TrialOutput(truth="simulated", measurements=numbers, evidence=evidence), attempt=attempt
+            )
+
+        record(1, shared, answer)
+        with self.assertRaisesRegex(RunnerError, "one result, not another trial"):
+            record(2, answer, shared)
+        # A file every solve reads, such as a material card, may be named beside a new answer.
+        record(2, shared, self.evidence("answer 2\n"))
+        self.assertEqual(len(self.trials()), 2)
+
     def test_another_tenant_sees_nothing(self):
         self.runner().run(self.source(WIN))
         other = type(self.hub)(self.root, "globex", "agent-1", lsh=self.hub.lsh)

@@ -180,6 +180,8 @@ class ExperimentRunner:
                 f"{seen.attempts} trials on it. Another runner may be working on experiment "
                 f"{self.experiment}; this trial was not recorded"
             )
+        if output.failed is None:
+            self._refuse_used_evidence(found, output)
         digests = [self.store_evidence(item) for item in output.evidence]
         return self.hub.record_trial(
             self.experiment,
@@ -191,6 +193,26 @@ class ExperimentRunner:
             failed=output.failed,
             note=output.note,
         ).require()
+
+    def _refuse_used_evidence(self, found: Mapping[str, Any], output: TrialOutput) -> None:
+        """Stops a result being counted twice. The hub has the same rule; asked here, it
+        leaves no file behind and says which file it is."""
+        used = {digest: trial for trial in reversed(found["trials"]) for digest in trial["evidence"]}
+        repeated = [(item, used[digest]) for item in output.evidence if (digest := file_digest(item.path)) in used]
+        if not repeated or (output.truth != "measured" and len(repeated) < len(output.evidence)):
+            return
+        item, trial = repeated[0]
+        held = f"{item.path} already backs trial {trial['n']} on arm {trial['arm']} of experiment {self.experiment}"
+        if output.truth == "measured":
+            raise RunnerError(
+                f"{held}: one measurement is one trial. Measure again and give the new report; if every trial shares "
+                "a file, such as a calibration certificate, name it in the note instead. This trial was not recorded"
+            )
+        raise RunnerError(
+            f"{held}, and this trial brings no other file: a calculation that gives the same files again is one "
+            "result, not another trial. Change an input the comparison varies, and change it on every arm. This "
+            "trial was not recorded"
+        )
 
     def conclude(self) -> Mapping[str, Any]:
         """Closes the experiment and returns the verdicts the hub computed."""

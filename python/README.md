@@ -47,6 +47,7 @@ What `run` does in the cases that are not a clean pass:
 | The experiment exists with a different specification | The runner stops. A pass rule cannot be changed |
 | A candidate has more failed trials than the experiment tolerates | It gets no more trials. The hub will not support it |
 | An arm is still short when its attempts run out (default: twice the minimum) | The experiment is left open and the report says why. Running again gives it no new attempts unless `max_attempts_per_arm` is raised. The runner does not close an experiment early, because a concluded experiment takes no more trials |
+| Evidence another trial of the experiment already used | The runner stops before storing anything and names the file. A measurement counts once, and so does a calculation that gives the same files again |
 | The trial source raises | The error passes through and nothing is recorded for that trial. A source that made a try which failed must return it as `failed` instead: raising hides it, and an arm that breaks often then looks as if it never does |
 | The hub refuses a command | `Refused` is raised with the hub's summary and recovery hint |
 
@@ -194,6 +195,14 @@ PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/f
  "supports": [{"face": "zmin", "type": "fixed"}, {"face": "ymin", "type": "symmetry"}, {"face": "ymax", "type": "symmetry"}],
  "loads": [{"face": "zmax", "force_n": [20, 0, 0]}], "modes": 1}
 ```
+
+The block is checked against the experiment before anything is solved, and nothing is recorded when it does not fit:
+
+- **It is the arm's block.** Each parameter of the arm that a block has must match it: `thickness` or `thickness_mm` (the thinnest side), `size_x_mm`, `size_y_mm`, `size_z_mm`, `force_n` (of a single load), `young_mpa`, `poisson`, `density_t_per_mm3`, `revision` or `part_revision`, and `feature`, each as a plain number or the exact text. Arms that differ in anything else, such as a tool path, are refused, because a block cannot show the difference.
+- **It was not solved on this arm before.** FieldCraft gives one block one answer, so solving it again, on another mesh too, is one result and not another trial. A block whose mesh did not converge can be solved again on a finer one.
+- **It is a case the other arms share.** Loads, supports, material and the sizes the arms do not vary must match those of the other arms' trials.
+
+So an experiment that asks for three trials needs three cases, for example three forces, each solved on every arm.
 
 Faces are `xmin`, `xmax`, `ymin`, `ymax`, `zmin` and `zmax` of the box from the origin to `size_mm`. Every field is required: FieldCraft gets no guessed input.
 

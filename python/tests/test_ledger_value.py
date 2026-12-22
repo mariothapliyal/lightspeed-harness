@@ -18,7 +18,8 @@ from pathlib import Path
 
 request = json.load(sys.stdin)
 times = json.loads(sys.argv[1])[request["arm"]]
-Path(os.environ["LSH_TRIAL_DIR"], "test-notes.txt").write_text("Synthetic test timing")
+note = f"Synthetic test timing {request['arm']} {request['attempt']}"
+Path(os.environ["LSH_TRIAL_DIR"], "test-notes.txt").write_text(note)
 print(json.dumps({
     "truth": request["truth"],
     "measurements": {
