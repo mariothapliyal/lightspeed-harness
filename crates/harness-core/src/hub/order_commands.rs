@@ -18,12 +18,15 @@ use crate::job::StockShape;
 use crate::order::{
     nzd, validate_idempotency_key, EvidenceLevel, MandateAsk, OrderCommand, OrderConfirmation,
     OrderEvent, OrderIntentContent, OrderMandateContent, OrderRecord, OrderStatus, OrderedAnswer,
-    OrderedRequirement, ShopJobBrief, ShopQueueEntry,
+    OrderedRequirement, Overrun, ShopJobBrief, ShopQueueEntry,
 };
 use crate::requirement::{RequirementContent, RequirementKind, Source};
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
-use crate::shop::{ends_along, required_reach, MachineProfile, PartShape, PriceBook};
+use crate::shop::{
+    ends_along, required_reach, LeadTimeEstimate, LeadTimeSchedule, MachineProfile, PartShape,
+    PriceBook, ServiceTier,
+};
 use crate::state::{statement, TenantState};
 
 type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
@@ -219,6 +222,37 @@ fn order_detail_result(
         }
     }
     Ok(result)
+}
+
+/// Adds the orders that are past their promised date to an answer, if any are.
+fn name_overruns(
+    result: &mut ToolResult,
+    schedule: Option<&LeadTimeSchedule>,
+    overruns: Vec<Overrun>,
+) {
+    let Some(schedule) = schedule.filter(|_| !overruns.is_empty()) else {
+        return;
+    };
+    let late: Vec<String> = overruns
+        .iter()
+        .map(|late| {
+            format!(
+                "{} of {} (promised {}, now {})",
+                late.order,
+                late.customer,
+                schedule.day(late.promised_ship_at_ms),
+                schedule.day(late.expected_ship_at_ms)
+            )
+        })
+        .collect();
+    result.findings.push(format!(
+        "{} standard order(s) no longer fit the date they were promised, because expedite orders went ahead of them: {}. No promise was changed: tell the customer, or make room.",
+        late.len(),
+        super::bounded_list(&late, "; ", "order(s)")
+    ));
+    result
+        .metadata
+        .insert("overruns".to_owned(), json!(overruns));
 }
 
 type OrderJobDraft = (Option<ShopJobBrief>, Option<(String, Vec<u8>)>);
@@ -709,7 +743,86 @@ impl Hub {
         command: OrderCommand,
         via_gateway: bool,
     ) -> Result<ToolResult> {
-        self.signing(|given| self.try_order_command(context, command.clone(), via_gateway, given))
+        let mut result = self.signing(|given| {
+            self.try_order_command(context, command.clone(), via_gateway, given)
+        })?;
+        if result.ok {
+            match &command {
+                OrderCommand::ShopQueue | OrderCommand::ShopInbox => {
+                    let shop = self.shop.as_ref().unwrap_or(&context.tenant);
+                    if shop == &context.tenant {
+                        let (schedule, overruns) = self.overruns(shop)?;
+                        name_overruns(&mut result, schedule.as_ref(), overruns);
+                    }
+                }
+                OrderCommand::Confirm { order } => {
+                    let everyone = context.role == Role::Staff && !via_gateway;
+                    self.name_overtaken(&context.tenant, order, everyone, &mut result);
+                }
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+
+    /// The shop's standard orders that expedite orders have pushed past their
+    /// promised dates, and the schedule they are counted by.
+    fn overruns(&self, shop: &TenantId) -> Result<(Option<LeadTimeSchedule>, Vec<Overrun>)> {
+        let state = self.state(shop)?;
+        let Some(book) = &state.price_book else {
+            return Ok((None, Vec::new()));
+        };
+        let Some(schedule) = self.price_book(shop, book)?.lead_time else {
+            return Ok((None, Vec::new()));
+        };
+        let overruns = state.orders.overruns(&schedule, |entry| {
+            entry.lead_time.clone().or_else(|| {
+                let customer = self.state(&entry.customer).ok()?;
+                let record = customer.orders.orders.get(&entry.order)?;
+                record.confirmation.as_ref()?.lead_time.clone()
+            })
+        })?;
+        Ok((Some(schedule), overruns))
+    }
+
+    /// Names, on the confirmation of an expedite order, the standard orders it
+    /// leaves past their promised dates: every customer's for staff at the
+    /// hub, and only its own for a customer. The order is confirmed by now, so
+    /// nothing here may turn that into a failure.
+    fn name_overtaken(
+        &self,
+        customer: &TenantId,
+        order: &Digest,
+        everyone: bool,
+        result: &mut ToolResult,
+    ) {
+        if result.metadata.get("idempotent_replay") != Some(&json!(false)) {
+            return;
+        }
+        let shop = self.shop.as_ref().unwrap_or(customer);
+        let found = self.state(shop).and_then(|state| {
+            let Some(confirmed) = state
+                .orders
+                .queue_entry(customer, order)
+                .filter(|entry| entry.service_tier == ServiceTier::Expedite)
+            else {
+                return Ok((None, Vec::new()));
+            };
+            let (schedule, mut overruns) = self.overruns(shop)?;
+            overruns.retain(|late| {
+                late.profile_name == confirmed.profile_name
+                    && late.queued_at_ms < confirmed.queued_at_ms
+                    && (everyone || &late.customer == customer)
+            });
+            Ok((schedule, overruns))
+        });
+        match found {
+            Ok((schedule, overruns)) => name_overruns(result, schedule.as_ref(), overruns),
+            Err(_) => result.findings.push(
+                "The order is confirmed, but whether the standard orders behind it still fit their dates could not be worked out. Read lsh order queue in the shop."
+                    .to_owned(),
+            ),
+        }
     }
 
     fn try_order_command(
@@ -1163,6 +1276,7 @@ impl Hub {
                         record,
                         confirmation.confirmed_at_ms,
                         confirmation.committed_ship_at_ms,
+                        confirmation.lead_time.clone(),
                         brief,
                     )
                 };
@@ -1247,6 +1361,7 @@ impl Hub {
         record: &OrderRecord,
         now_ms: u64,
         committed_ship_at_ms: Option<u64>,
+        lead_time: Option<LeadTimeEstimate>,
         job_brief: Option<ShopJobBrief>,
     ) -> ShopQueueEntry {
         ShopQueueEntry {
@@ -1257,6 +1372,7 @@ impl Hub {
             machining_micro_minutes_total: record.total_machining_micro_minutes(),
             promised_ship_at_ms: committed_ship_at_ms,
             status: OrderStatus::Confirmed,
+            lead_time,
             evidence_level: Some(record.content.evidence_level),
             queued_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -1706,6 +1822,7 @@ impl Hub {
                     record,
                     now_ms,
                     committed_ship_at_ms,
+                    lead_time.clone(),
                     job_brief,
                 );
                 let plan = Plan::new(result).event(EventKind::Order {

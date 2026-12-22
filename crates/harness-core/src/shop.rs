@@ -225,6 +225,32 @@ impl LeadTimeSchedule {
             .checked_add_signed(-offset_ms)
     }
 
+    /// The production days that `work` micro-minutes take on one machine.
+    pub(crate) fn production_days(&self, work: u128) -> Result<u32> {
+        let daily = micro(self.available_hours_per_business_day)
+            .and_then(|hours| hours.checked_mul(60))
+            .filter(|&daily| daily > 0)
+            .ok_or_else(|| Error::invalid("lead time schedule", "invalid daily machine hours"))?;
+        u32::try_from(work.div_ceil(daily))
+            .map_err(|_| Error::invalid("lead time", "production days are out of range"))
+    }
+
+    /// The share of queued standard work that an expedite order goes ahead
+    /// of, in basis points. All of it when the price book no longer offers
+    /// expedite and orders of it are still queued.
+    pub(crate) fn queue_bypass(&self) -> u32 {
+        self.expedite
+            .as_ref()
+            .map_or(10_000, |expedite| expedite.queue_bypass_basis_points)
+    }
+
+    /// The day of `at_ms` on the shop's calendar, "2026-12-28".
+    pub(crate) fn day(&self, at_ms: u64) -> String {
+        let offset_ms = i64::from(self.utc_offset_minutes.unwrap_or(0)) * 60_000;
+        let text = crate::study::rfc3339(at_ms.saturating_add_signed(offset_ms));
+        text.get(..10).unwrap_or_default().to_owned()
+    }
+
     /// Whose weekdays the lead time counts, for a quote's assumptions.
     pub(crate) fn calendar(&self) -> String {
         match self.utc_offset_minutes {
@@ -336,10 +362,6 @@ pub fn estimate_lead_time(
             (exp.handling_business_days, exp.queue_bypass_basis_points)
         }
     };
-    let daily_micro = micro(schedule.available_hours_per_business_day)
-        .and_then(|h| h.checked_mul(60))
-        .filter(|&m| m > 0)
-        .ok_or_else(|| Error::invalid("lead time schedule", "invalid daily machine hours"))?;
     let job_micro_u128 = u128::from(machining_micro_minutes_per_part)
         .checked_mul(u128::from(quantity))
         .ok_or_else(|| Error::invalid("lead time", "machining time is out of range"))?;
@@ -356,16 +378,7 @@ pub fn estimate_lead_time(
     let total_floor_micro = effective_queue_u128
         .checked_add(job_micro_u128)
         .ok_or_else(|| Error::invalid("lead time", "total machine load is out of range"))?;
-    let production_days_u128 = if total_floor_micro == 0 {
-        0
-    } else {
-        total_floor_micro
-            .checked_add(daily_micro - 1)
-            .and_then(|n| n.checked_div(daily_micro))
-            .ok_or_else(|| Error::invalid("lead time", "production days overflowed"))?
-    };
-    let production_business_days = u32::try_from(production_days_u128)
-        .map_err(|_| Error::invalid("lead time", "production days are out of range"))?;
+    let production_business_days = schedule.production_days(total_floor_micro)?;
     let material_lead_days = schedule.material_days(material);
     let queue_buffer_business_days = match tier {
         ServiceTier::Standard => schedule.queue_buffer_business_days,

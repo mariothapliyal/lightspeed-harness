@@ -334,7 +334,10 @@ fn metadata(tool: &str) -> Option<Value> {
             "updated_at_ms": unsigned(), "record": order_record(),
             "confirmation": confirmation(), "via_mandate": nullable(digest()), "committed_ship_at_ms": nullable(unsigned()),
             "lead_time": nullable(lead_time()), "price": price(), "mandate_evaluation": mandate_evaluation(),
-            "quoted_business_days": nullable(unsigned()), "current_lead_time": lead_time()})
+            "quoted_business_days": nullable(unsigned()), "current_lead_time": lead_time(),
+            "overruns": array(object(json!({"order": digest(), "customer": name(), "profile_name": text(),
+                "queued_at_ms": unsigned(), "promised_ship_at_ms": unsigned(), "promised_business_days": unsigned(),
+                "needed_business_days": unsigned(), "expected_ship_at_ms": unsigned()})))})
         }
         "order.get" | "order.cancel" => {
             json!({"order": digest(), "status": order_status(), "updated_at_ms": unsigned(),

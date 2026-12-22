@@ -2052,6 +2052,101 @@ fn each_expedite_order_waits_for_the_expedite_orders_before_it() {
     shop.verify();
 }
 
+/// A standard order of 60 plates (1,201.8 minutes: 3 days on the mill, 6 in all)
+/// is promised for Tuesday 30 December. Rush work confirmed later goes ahead of
+/// it. The shop is told when that costs it its date; the promise stands.
+#[test]
+fn a_rush_order_names_the_standard_orders_it_leaves_past_their_dates() {
+    let shop = Shop::new();
+    let queue = || ok(shop.staff("shop", Command::Order(OrderCommand::ShopQueue)));
+    let inbox = || ok(shop.staff("shop", Command::Order(OrderCommand::ShopInbox)));
+    let standard = shop.confirmed("acme", 60, ServiceTier::Standard);
+    let promised = &standard.metadata["committed_ship_at_ms"];
+    assert_eq!(*promised, MONDAY + 8 * DAY);
+    let late = digest(&standard, "order");
+    shop.wait(HOUR);
+    // One plate more, 20 minutes, still fits in the third day.
+    let small = shop.confirmed("small", 1, ServiceTier::Expedite);
+    assert!(small.findings.is_empty(), "{small:#?}");
+    assert!(queue().findings.is_empty());
+
+    // Sixty more take 2,423.7 minutes in all: 6 days on the mill, 9 in all.
+    shop.wait(HOUR);
+    let rush = shop.confirmed("rush", 60, ServiceTier::Expedite);
+    let seen = [queue(), inbox()];
+    for answer in [&rush, &seen[0], &seen[1]] {
+        assert_eq!(answer.findings.len(), 1, "{answer:#?}");
+        assert!(
+            answer.findings[0].starts_with(&format!(
+                "1 standard order(s) no longer fit the date they were promised, because expedite orders went ahead of them: {late} of acme (promised 2025-12-30, now 2026-01-02)."
+            )),
+            "{answer:#?}"
+        );
+        let row = &answer.metadata["overruns"][0];
+        assert_eq!(row["order"], late.as_str());
+        assert_eq!(row["promised_business_days"], 6);
+        assert_eq!(row["needed_business_days"], 9);
+        assert_eq!(row["expected_ship_at_ms"], MONDAY + 11 * DAY);
+    }
+    let state = shop.hub.state(&TenantId::parse("acme").unwrap()).unwrap();
+    let kept = state.orders.orders[&late].confirmation.as_ref().unwrap();
+    assert_eq!(kept.committed_ship_at_ms, promised.as_u64());
+
+    // A job on the machine is not overtaken by rush work confirmed after that.
+    // With the first rush order cancelled, it fits its date again.
+    ok(shop.staff("rush", cancel(&digest(&rush, "order"))));
+    assert!(queue().findings.is_empty());
+    ok(shop.staff("acme", advance(&late, OrderStatus::InProduction)));
+    shop.wait(HOUR);
+    let after = shop.confirmed("after", 60, ServiceTier::Expedite);
+    assert!(after.findings.is_empty(), "{after:#?}");
+    assert!(queue().findings.is_empty());
+    shop.verify();
+}
+
+/// Where rush work goes ahead of none of the queue, it delays nobody.
+#[test]
+fn a_rush_order_that_passes_nobody_names_nobody() {
+    let mut book = price_book();
+    let schedule = book.lead_time.as_mut().unwrap();
+    schedule
+        .expedite
+        .as_mut()
+        .unwrap()
+        .queue_bypass_basis_points = 0;
+    let shop = Shop::with(mill(), book);
+    shop.confirmed("acme", 60, ServiceTier::Standard);
+    shop.wait(HOUR);
+    let rush = shop.confirmed("rush", 60, ServiceTier::Expedite);
+    assert!(rush.findings.is_empty(), "{rush:#?}");
+}
+
+/// A customer's agent that confirms a rush order learns what it does to that
+/// customer's own orders, and nothing of anyone else's.
+#[test]
+fn a_customer_is_told_only_of_its_own_orders_past_their_dates() {
+    let shop = Shop::new();
+    shop.confirmed("other", 30, ServiceTier::Standard);
+    let own = digest(&shop.confirmed("acme", 30, ServiceTier::Standard), "order");
+    shop.wait(HOUR);
+    ok(shop.staff(
+        "acme",
+        declare(OrderMandateContent {
+            max_order_ex_gst_cents: 10_000_000,
+            ..fifty_dollars_an_order()
+        }),
+    ));
+    let quote = ok(shop.agent("acme", submit("rush", 120, ServiceTier::Expedite)));
+    let order = ok(shop.agent("acme", intent(&digest(&quote, "quote"), "rush")));
+    let rush = ok(shop.agent("acme", confirm(&digest(&order, "order"))));
+    let rows = rush.metadata["overruns"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(rows[0]["order"], own.as_str());
+    assert!(!format!("{rush:?}").contains("other"), "{rush:#?}");
+    let queue = ok(shop.staff("shop", Command::Order(OrderCommand::ShopQueue)));
+    assert_eq!(queue.metadata["overruns"].as_array().unwrap().len(), 2);
+}
+
 /// Two quotes given while the shop is quiet are both good: the first order
 /// taken does not cost the other its days.
 #[test]

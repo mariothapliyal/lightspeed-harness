@@ -13,7 +13,9 @@ use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, JobId, PartId, SetupId, TenantId};
 use crate::requirement::RequirementKind;
-use crate::shop::{Amount, LeadTimeEstimate, PriceBreakdown, QueueAhead, ServiceTier, DAY_MS};
+use crate::shop::{
+    Amount, LeadTimeEstimate, LeadTimeSchedule, PriceBreakdown, QueueAhead, ServiceTier, DAY_MS,
+};
 use crate::state::{check_text, nonblank, statement, MAX_FIELD_LEN};
 
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -739,6 +741,11 @@ pub struct ShopQueueEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promised_ship_at_ms: Option<u64>,
     pub status: OrderStatus,
+    /// The working days it was confirmed with, and the work ahead of it then.
+    /// Entries from before this was recorded have none; the customer's record
+    /// of the confirmation does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_time: Option<LeadTimeEstimate>,
     /// What the customer asked to be sent with the parts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_level: Option<EvidenceLevel>,
@@ -746,6 +753,21 @@ pub struct ShopQueueEntry {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_brief: Option<ShopJobBrief>,
+}
+
+/// A confirmed standard order that no longer fits the date it was promised,
+/// because expedite orders confirmed after it go ahead of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Overrun {
+    pub order: Digest,
+    pub customer: TenantId,
+    pub profile_name: String,
+    pub queued_at_ms: u64,
+    pub promised_ship_at_ms: u64,
+    pub promised_business_days: u32,
+    /// The working days from its confirmation it needs now, and the date.
+    pub needed_business_days: u32,
+    pub expected_ship_at_ms: u64,
 }
 
 /// Recorded human escalation / handoff request.
@@ -1078,6 +1100,96 @@ impl OrderState {
             *slot = slot.saturating_add(entry.machining_micro_minutes_total);
         }
         ahead
+    }
+
+    /// The standard orders still in the queue that expedite orders have pushed
+    /// past their promised date, the earliest promised first. Each is counted
+    /// again as it was when it was confirmed: the work ahead of it then, less
+    /// what was cancelled since, and the expedite work that has gone ahead.
+    /// `lead_time_of` gives what an order was confirmed with.
+    pub(crate) fn overruns(
+        &self,
+        schedule: &LeadTimeSchedule,
+        lead_time_of: impl Fn(&ShopQueueEntry) -> Option<LeadTimeEstimate>,
+    ) -> Result<Vec<Overrun>> {
+        let sum = |keep: &dyn Fn(&ShopQueueEntry) -> bool| {
+            self.queue_entries()
+                .filter(|entry| keep(entry))
+                .map(|entry| u128::from(entry.machining_micro_minutes_total))
+                .sum::<u128>()
+        };
+        let waits = |entry: &ShopQueueEntry, profile: &str| {
+            entry.profile_name == profile
+                && entry.service_tier == ServiceTier::Standard
+                && entry.status.occupies_queue()
+        };
+        let mut overruns = Vec::new();
+        for order in self
+            .queue_entries()
+            .filter(|entry| waits(entry, &entry.profile_name))
+        {
+            let profile = order.profile_name.as_str();
+            let at_ms = order.queued_at_ms;
+            // Nothing goes ahead of a job that is on the machine.
+            let started_at_ms = matches!(
+                order.status,
+                OrderStatus::InProduction | OrderStatus::QualityCheck
+            )
+            .then_some(order.updated_at_ms);
+            let ahead = sum(&|entry| {
+                entry.profile_name == profile
+                    && entry.service_tier == ServiceTier::Expedite
+                    && entry.status != OrderStatus::Cancelled
+                    && entry.queued_at_ms > at_ms
+                    && started_at_ms.is_none_or(|started| entry.queued_at_ms < started)
+            });
+            // An expedite order waits behind the share of the standard work it
+            // does not bypass, so it delays only what is further back.
+            let standard = sum(&|entry| waits(entry, profile));
+            let through = sum(&|entry| waits(entry, profile) && entry.queued_at_ms <= at_ms);
+            let not_bypassed = standard * u128::from(10_000 - schedule.queue_bypass()) / 10_000;
+            if ahead == 0 || through <= not_bypassed {
+                continue;
+            }
+            let (Some(promised_ship_at_ms), Some(confirmed)) =
+                (order.promised_ship_at_ms, lead_time_of(order))
+            else {
+                continue;
+            };
+            let cancelled = sum(&|entry| {
+                entry.profile_name == profile
+                    && entry.status == OrderStatus::Cancelled
+                    && entry.queued_at_ms <= at_ms
+                    && entry.updated_at_ms > at_ms
+            });
+            let work = (u128::from(confirmed.queue_micro_minutes) + ahead)
+                .saturating_sub(cancelled)
+                + u128::from(confirmed.job_machining_micro_minutes);
+            let needed_business_days = [
+                confirmed.handling_business_days,
+                confirmed.material_lead_days,
+                confirmed.queue_buffer_business_days,
+            ]
+            .into_iter()
+            .fold(schedule.production_days(work)?, u32::saturating_add);
+            if needed_business_days <= confirmed.total_business_days {
+                continue;
+            }
+            overruns.push(Overrun {
+                order: order.order.clone(),
+                customer: order.customer.clone(),
+                profile_name: order.profile_name.clone(),
+                queued_at_ms: at_ms,
+                promised_ship_at_ms,
+                promised_business_days: confirmed.total_business_days,
+                needed_business_days,
+                expected_ship_at_ms: schedule
+                    .ship_at_ms(at_ms, needed_business_days)
+                    .ok_or_else(|| Error::invalid("lead time", "the ship date is out of range"))?,
+            });
+        }
+        overruns.sort_by_key(|order| order.promised_ship_at_ms);
+        Ok(overruns)
     }
 
     /// Active queue load summed by machine profile name (in micro-minutes).
