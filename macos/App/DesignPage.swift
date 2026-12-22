@@ -111,7 +111,7 @@ private struct DesignWorkspace: View {
 
     private var toolbar: some View {
         let actionsDisabled = !editor.ready || editor.busy
-        HStack(spacing: 10) {
+        return HStack(spacing: 10) {
             Text("Design").font(Typeface.headline).foregroundStyle(Palette.text)
             Menu("Open in Design") {
                 let revisions = store.state.designRevisions(events: store.events)
@@ -127,7 +127,7 @@ private struct DesignWorkspace: View {
             Spacer()
             Toggle("Live auto-apply", isOn: Binding(
                 get: { store.designAutoApply != nil },
-                set: store.setDesignAutoApply
+                set: { store.setDesignAutoApply($0) }
             ))
             .toggleStyle(.switch).controlSize(.small)
             .tint(Palette.accent)
