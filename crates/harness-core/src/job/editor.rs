@@ -1646,7 +1646,13 @@ fn job_section(
     section.fields = vec![
         Field::text("job_id", "Job id").help("a to z, 0 to 9, - and _, up to 64 characters"),
         Field::choice("part", "Part", part_choices),
-        Field::choice("revision", "Revision", revision_choices),
+        match revision
+            .as_ref()
+            .and_then(|revision| env.state.superseded_text(revision))
+        {
+            Some(text) => Field::choice("revision", "Revision", revision_choices).help(text),
+            None => Field::choice("revision", "Revision", revision_choices),
+        },
     ];
     let ok = reader.ok;
     let result = match (ok, job, revision) {
@@ -3763,6 +3769,12 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
         operations_form,
     ];
     notes.extend(draft_keys(draft, &sections, &mut findings));
+    // The field says it too; a caller that reads only the notes and problems
+    // is told as well.
+    notes.extend(
+        job.as_ref()
+            .and_then(|job| env.state.superseded_text(&job.revision)),
+    );
 
     let mut job_file = None;
     let mut compiled = None;

@@ -272,7 +272,7 @@ These are not in `export_release`. The hub refuses export when any fails, and th
 | Shop set | No shop tenant is configured |
 | Finished | The result stopped before stage 8, so there is no program |
 | Latest version | A newer version of the job was imported. Importing this one's job file again makes it the latest |
-| Latest revision | A newer revision of the part was recorded |
+| Latest revision | A newer revision of the part was recorded. The job editor says so on the revision field, and import and run in their findings, before a person waits for a run |
 | Requirements met | The part has recorded requirements and the latest `requirements.check` of the revision says one is not met, there is no such check, or it does not count: it is older in the log than the newest requirement, confirmation, question or answer about the part, or rests on another geometry inspection than the one condition 2 counts. A part with no recorded requirement passes, and the check says so. A requirement the hub cannot check (a thread, a finish, a note, a dimension tied to no feature) does not fail: the check names it, the reply to `job.approve` and `requirements_not_checked` in the gate's answer list it, and so does the setup sheet, so whoever approves covers it knowingly. Not checked while condition 1 or 2 names what is missing (`crates/harness-core/src/job/requirements.rs`) |
 | Shop machine | The job has no shop machine (a bare manifest), or the machine is no longer declared |
 | Library unchanged | Resolving again gives a different manifest digest |

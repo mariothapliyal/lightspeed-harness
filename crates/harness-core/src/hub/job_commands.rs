@@ -287,6 +287,9 @@ impl Hub {
         .meta("machine", file.machine.clone())
         .meta("library_tools", serde_json::to_value(file.tool_refs())?)
         .next("Run it with job.run.");
+        result
+            .findings
+            .extend(state.superseded_text(&summary.revision));
         if file.machine.is_none() {
             result.findings.push(
                 "This is a bare manifest: it names no shop machine, so it can run but can never be exported."
@@ -504,6 +507,9 @@ impl Hub {
             .meta("tool_check", content.tool_check.word())
             .meta("engine", content.engine)
             .next("Read every stage, finding and number with job.result.");
+        result
+            .findings
+            .extend(state_now.superseded_text(&content.revision));
         if let Some(stopped) = &content.stopped {
             result.findings.push(format!(
                 "Stopped at {}: {}",

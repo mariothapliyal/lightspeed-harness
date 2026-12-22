@@ -6,6 +6,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Machining
 
+- A job for a part revision that is no longer the latest is told so in the job editor, on import and on run, not first by the release gate after the run.
 - When a tool does not pass the tool check, the release gate gives the reason, instead of saying that the Tools tab has it.
 - The setup sheet lists each finding that was accepted, with its operation, who accepted it and the reason, so a reason such as "watch the load meter" reaches the operator.
 - A tool measured again at the same length no longer makes a released setup sheet say to run the job again. The sheet also gives each tool's measured diameter.

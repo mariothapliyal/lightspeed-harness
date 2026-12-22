@@ -1231,3 +1231,64 @@ fn a_mistyped_key_is_a_problem_and_a_value_of_another_strategy_is_noted() {
         "{notes:#?}"
     );
 }
+
+#[test]
+fn a_job_for_an_older_revision_of_the_part_is_told_so_before_it_runs() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let (setup_id, material) = offered(&lsh, &revision);
+    let draft = draft_from_nothing("job-old", &revision, &setup_id, &material);
+    let latest = lsh.draft(&draft);
+    assert_eq!(latest["metadata"]["notes"], json!([]));
+    assert_eq!(
+        field(&section(&latest, "job")["fields"], "revision")["help"],
+        Value::Null
+    );
+
+    let file = fixture("job-plate-geometry.txt");
+    let file = [
+        "add-artifact",
+        file.to_str().unwrap(),
+        "--media-type",
+        "text/plain",
+    ];
+    let geometry = lsh.ok("acme", &file)["artifacts"][0].clone();
+    lsh.ok(
+        "acme",
+        &[
+            "create-revision",
+            "plate",
+            "--artifact",
+            &format!("geometry={}", geometry.as_str().unwrap()),
+            "--parent",
+            &revision,
+            "--material",
+            "6061-T6",
+            "--quantity",
+            "2",
+        ],
+    );
+    let says = "Revision 1 of 2 of part plate is not the latest, so a job for it can run but cannot be released. Make the job for the latest revision.";
+    // On the revision field and in the notes; the draft may still be made.
+    let answer = lsh.draft(&draft);
+    assert_eq!(answer["metadata"]["notes"], json!([says]));
+    assert_eq!(
+        field(&section(&answer, "job")["fields"], "revision")["help"],
+        says
+    );
+    assert_eq!(answer["metadata"]["ready"], true);
+    // And on the import and the run, which may take minutes.
+    let (code, recorded) = lsh.record(&draft);
+    assert_eq!(code, 0, "{recorded:#}");
+    assert_eq!(recorded["findings"], json!([says]));
+    let run = lsh.ok("acme", &["job", "run", "job-old"]);
+    assert_eq!(run["findings"], json!([says]));
+}

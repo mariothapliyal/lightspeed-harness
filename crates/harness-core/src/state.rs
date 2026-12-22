@@ -691,6 +691,20 @@ impl TenantState {
 
     /// Whether a newer revision of `revision`'s part is recorded. The hub
     /// quotes only a part's latest revision.
+    /// What a job for a superseded revision cannot do, in words; nothing for
+    /// the part's latest revision.
+    pub(crate) fn superseded_text(&self, revision: &Digest) -> Option<String> {
+        let part = &self.revisions.get(revision)?.part;
+        let revisions = &self.parts.get(part)?.revisions;
+        let number = revisions.iter().position(|found| found == revision)? + 1;
+        self.is_superseded(revision).then(|| {
+            format!(
+                "Revision {number} of {} of part {part} is not the latest, so a job for it can run but cannot be released. Make the job for the latest revision.",
+                revisions.len()
+            )
+        })
+    }
+
     pub fn is_superseded(&self, revision: &Digest) -> bool {
         self.revisions.get(revision).is_some_and(|content| {
             self.parts
