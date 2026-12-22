@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harness_core::build::BuildCommand;
-use harness_core::product::{ProductCommand, ProductEvent};
+use harness_core::event::EventKind;
+use harness_core::product::{ProductCommand, ProductEvent, ProductRevisionContent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
 use harness_core::study::{Evaluation, Reported, Spend, StudyCommand, StudyContent, StudyEvent};
@@ -1073,6 +1074,7 @@ fn a_forged_conclusion_is_refused_on_replay() {
                 finalists: vec![second],
                 unranked: Vec::new(),
                 packet,
+                lists: None,
             },
         },
     )
@@ -1164,4 +1166,122 @@ fn a_lead_time_measure_is_not_known_while_a_line_uses_a_stale_offer() {
     assert_eq!(added.metadata["ranked"], false, "{:?}", added.metadata);
     let evaluation = added.metadata["evaluation"].to_string();
     assert!(evaluation.contains("stale offer"), "{evaluation}");
+}
+
+#[test]
+fn a_study_with_more_candidates_than_one_entry_lists_is_still_concluded_and_chosen_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let first = revise(&hub, None, design(0).lines);
+    ok(open_study(
+        &hub,
+        "wide",
+        json!({
+            "product": "stand", "question": "How many screws?", "fixed": [],
+            "measures": [{ "measure": "distinct_items", "better": "lower" }],
+            "budget": { "max_candidates": 2000, "wall_minutes": 600 }
+        }),
+    ));
+    ok(add(&hub, "wide", &first, Spend::default()));
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let evaluation = state.products.studies.studies[&id("wide")].candidates[0]
+        .evaluation
+        .clone();
+    // The rest go straight into the log, as the hub would write them: every
+    // one has as many distinct items as the first, so all tie.
+    let mut parent = first;
+    let mut records = Vec::new();
+    for count in 0..1_999u32 {
+        let mut lines = design(0).lines;
+        lines[0]["quantity"]["value"] = json!(count + 100);
+        let content = ProductRevisionContent {
+            product: ProductId::parse("stand").unwrap(),
+            parent: Some(parent),
+            lines: serde_json::from_value(lines).unwrap(),
+        };
+        let revision = content.id().unwrap();
+        parent = revision.clone();
+        records.push(ProductEvent::RevisionCreated {
+            revision: revision.clone(),
+            content,
+        });
+        records.push(ProductEvent::Study {
+            record: StudyEvent::CandidateAdded {
+                study: id("wide"),
+                revision,
+                evaluation: evaluation.clone(),
+                spend: Spend::default(),
+                note: None,
+            },
+        });
+    }
+    append_forged(dir.path(), "agent-1", START, records);
+
+    let hub = open(dir.path(), &clock);
+    let concluded = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Conclude { study: id("wide") },
+    ));
+    assert_eq!(
+        concluded.metadata["finalists"].as_array().unwrap().len(),
+        2_000
+    );
+    // The entry names its lists by digest, and they are read back in full.
+    let last = honest(dir.path()).pop().unwrap();
+    let EventKind::Product {
+        record:
+            ProductEvent::Study {
+                record: StudyEvent::Concluded { ranking, lists, .. },
+            },
+    } = &last.body.kind
+    else {
+        panic!("not a conclusion: {last:?}");
+    };
+    assert!(ranking.is_empty() && lists.is_some());
+    let shown = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Show { study: id("wide") },
+    ));
+    assert_eq!(shown.metadata["ranking"], concluded.metadata["ranking"]);
+    let chosen: Digest =
+        serde_json::from_value(concluded.metadata["finalists"][1_500].clone()).unwrap();
+    ok(study(
+        &hub,
+        "mario",
+        StudyCommand::Choose {
+            study: id("wide"),
+            revision: chosen,
+        },
+    ));
+
+    // A digest of other lists than the evaluations give is refused.
+    let mut forged = honest(dir.path());
+    let packet = concluded.artifacts[0].clone();
+    forged.truncate(forged.len() - 2);
+    let state = TenantState::replay(&forged).unwrap();
+    let error = state
+        .products
+        .studies
+        .check(
+            &StudyEvent::Concluded {
+                study: id("wide"),
+                ranking: Vec::new(),
+                finalists: Vec::new(),
+                unranked: Vec::new(),
+                packet: packet.clone(),
+                lists: Some(packet),
+            },
+            &state.products,
+            &state.artifacts,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("not what the recorded evaluations give"),
+        "{error}"
+    );
 }

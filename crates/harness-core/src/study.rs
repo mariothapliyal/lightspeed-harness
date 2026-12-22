@@ -25,6 +25,15 @@ use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEv
 pub const MAX_MEASURES: usize = 8;
 /// Maximum number of candidates a study's budget may allow.
 pub const MAX_CANDIDATES: u32 = 10_000;
+
+/// The most candidates and finalists one conclusion entry lists, well inside
+/// the size of a log entry. A longer conclusion names its lists by digest.
+const MAX_LISTED: usize = 1_000;
+
+/// The digest of a conclusion's three lists.
+fn lists_digest(lists: &(Vec<Digest>, Vec<Digest>, Vec<Digest>)) -> Result<Digest> {
+    crate::canonical::digest(lists)
+}
 const MINUTE_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +231,11 @@ pub enum StudyEvent {
         finalists: Vec<Digest>,
         unranked: Vec<Digest>,
         packet: Digest,
+        /// The digest of the three lists, which are then left empty here,
+        /// when they are too long for one entry. The recorded evaluations
+        /// give them again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lists: Option<Digest>,
     },
     Chosen {
         study: StudyId,
@@ -534,6 +548,7 @@ impl StudyState {
                 finalists,
                 unranked,
                 packet,
+                lists,
             } => {
                 let found = self.open(study)?;
                 if found.candidates.is_empty() {
@@ -543,7 +558,18 @@ impl StudyState {
                     ));
                 }
                 let computed = rank(&found.content.measures, &found.candidates);
-                if (&computed.0, &computed.1, &computed.2) != (ranking, finalists, unranked) {
+                let same = match lists {
+                    None => {
+                        (&computed.0, &computed.1, &computed.2) == (ranking, finalists, unranked)
+                    }
+                    Some(lists) => {
+                        ranking.is_empty()
+                            && finalists.is_empty()
+                            && unranked.is_empty()
+                            && lists == &lists_digest(&computed)?
+                    }
+                };
+                if !same {
                     return Err(Error::invalid(
                         "study conclusion",
                         "it is not what the recorded evaluations give",
@@ -751,12 +777,18 @@ impl StudyState {
                 finalists,
                 unranked,
                 packet,
+                lists,
             } => {
                 if let Some(found) = self.studies.get_mut(study) {
+                    let (ranking, finalists, unranked) = if lists.is_some() {
+                        rank(&found.content.measures, &found.candidates)
+                    } else {
+                        (ranking.clone(), finalists.clone(), unranked.clone())
+                    };
                     found.conclusion = Some(Conclusion {
-                        ranking: ranking.clone(),
-                        finalists: finalists.clone(),
-                        unranked: unranked.clone(),
+                        ranking,
+                        finalists,
+                        unranked,
                         packet: packet.clone(),
                         concluded: signed(),
                     });
@@ -1025,13 +1057,20 @@ impl ProductState {
                 .meta("packet", digest.as_str())
                 .meta("text", packet.clone())
                 .next("A named person reads the packet and picks a finalist with study.choose.");
+                let mut all = (ranking, finalists, unranked);
+                let long = all.0.len() + all.1.len() + all.2.len() > MAX_LISTED;
+                let lists = long.then(|| lists_digest(&all)).transpose()?;
+                if long {
+                    all = Default::default();
+                }
                 Ok((
                     vec![event(StudyEvent::Concluded {
                         study,
-                        ranking,
-                        finalists,
-                        unranked,
+                        ranking: all.0,
+                        finalists: all.1,
+                        unranked: all.2,
                         packet: digest,
+                        lists,
                     })],
                     result,
                     Some(packet.into_bytes()),
