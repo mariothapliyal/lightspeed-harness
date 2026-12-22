@@ -2062,7 +2062,9 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         let size = sizeNum.uint64Value
         let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
         let modTime = attrs[.modificationDate] as? Date
-        if cache.url == url, cache.segment == lastIndex, cache.inode == inode, cache.offset > 0 {
+        // A head that commits fewer entries than are cached means the log was cut back: read it again.
+        let cutBack = committed.map { $0 < (cache.events.last?.seq ?? 0) } ?? false
+        if cache.url == url, cache.segment == lastIndex, cache.inode == inode, cache.offset > 0, !cutBack {
             if size == cache.offset, modTime == cache.modTime {
                 return cache
             }
