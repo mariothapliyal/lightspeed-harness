@@ -1,7 +1,7 @@
 ---
 title: "Harness: geometry and CAD"
 status: Current
-last_updated_utc: "2026-12-08"
+last_updated_utc: "2026-12-22"
 ---
 
 # Geometry and CAD

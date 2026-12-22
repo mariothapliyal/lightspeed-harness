@@ -22,3 +22,4 @@ To add one, copy [the template](0000-template.md) to the next number and fill it
 | [0006](0006-live-model-proof.md) | Run the harness with a real model, and record what it costs | Proposed |
 | [0007](0007-server-limits-and-sandbox.md) | Server limits, and refusing unsandboxed workers | Proposed |
 | [0008](0008-qualification-export.md) | A program for a qualification step, and taking an approval back | Proposed |
+| [0009](0009-quote-promises-and-mandate-totals.md) | What a quote promises, and what a mandate limits | Proposed |
