@@ -9,8 +9,9 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  # Parses all of the Mac app's Swift and runs its client smoke test, without a
-  # Mac. The Mac app workflow builds the app itself and runs the rest.
+  # Compiles the Mac app's screens against stand-ins for Apple's modules and runs
+  # the client smoke test, without a Mac. The Mac app workflow builds the app
+  # itself and runs the rest.
   client:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

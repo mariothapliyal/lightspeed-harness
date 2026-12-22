@@ -126,13 +126,14 @@ Derive JSON Schema for every command's input and result from the Rust types, add
 
 ### 14. Swift checks on Linux (built)
 
-`bash scripts/check_swift.sh` checks the Mac app without a Mac, in about two minutes: it parses every Swift file, builds the client and the models (`macos/Harness.swift`, `macos/HarnessModels.swift`), and runs their smoke test (`macos/HarnessSmokeTest.swift`) against a Linux `lsh`. `--fast` stops after the types, in a few seconds. The `swift` workflow runs it on every pull request with a pinned toolchain.
+`bash scripts/check_swift.sh` checks the Mac app without a Mac, in about three minutes: it compiles the screens (`macos/App/`) and the app's own test against stand-ins for Apple's modules, builds the client and the models (`macos/Harness.swift`, `macos/HarnessModels.swift`), and runs their smoke test (`macos/HarnessSmokeTest.swift`) against a Linux `lsh`. `--fast` stops after the types, in under a minute. The `swift` workflow runs it on every pull request with a pinned toolchain.
 
 - Apple's modules that the client uses (CryptoKit, Darwin, CoreGraphics, UniformTypeIdentifiers) are stood in for by small files in `scripts/swift_on_linux/`, with real SHA-256 and P-256. They are never part of the app.
+- SwiftUI, AppKit and the other modules only the screens use are declared, with no behaviour, in `scripts/swift_on_linux/apple/`. A pass proves that the app agrees with itself: labels, types, switches, optionals and actors. It does not prove that Apple's side is as declared, that a name exists on macOS 13, or how anything looks. [Its page](../scripts/swift_on_linux/apple/README.md) lists what is left to a Mac and how to add a declaration.
 - What needs the app itself, its store, views and updater, is in `macos/HarnessAppTest.swift` and runs only on a Mac. So do the Design tab's flows, which need the bundled editor and worker, and a few checks marked `#if !os(Linux)`.
-- The types in `macos/App/` are not checked: that needs SwiftUI. Only the Mac app workflow builds them.
+- The Mac app workflow still builds the app with Apple's SDK, and is the only one that does.
 
-On its first run it found two compile errors that until then only a Mac could have shown.
+Each part found compile errors on its first run that until then only a Mac could have shown: two in the client's test, and four in the app, two of them where two branches met.
 
 ### 15. Smaller documents and test files (not started)
 
@@ -161,5 +162,5 @@ A `.mailmap` so each person's commits show under one name. It needs the owner to
 
 ## Limits
 
-- `scripts/check_clients.py` reads the Swift source as text. `scripts/check_swift.sh` builds the client, not the screens.
+- `scripts/check_clients.py` reads the Swift source as text. `scripts/check_swift.sh` builds the client; it only checks the types of the screens, against declarations written by hand.
 - The catalogue lists commands and arguments; it does not yet describe what each command returns, beyond the shared result shape.

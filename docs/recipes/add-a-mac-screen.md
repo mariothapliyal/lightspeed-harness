@@ -6,7 +6,7 @@ last_updated_utc: "2026-12-22"
 
 # Add a Mac screen
 
-The Mac app (`macos/`) is SwiftUI. It holds no rules of its own: every number, check and refusal is the hub's, read by running `lsh` and shown word for word. A new page, tab or sheet calls a hub command or read that already exists ([add a hub command](add-a-hub-command.md)). Building and testing it needs an Apple silicon Mac.
+The Mac app (`macos/`) is SwiftUI. It holds no rules of its own: every number, check and refusal is the hub's, read by running `lsh` and shown word for word. A new page, tab or sheet calls a hub command or read that already exists ([add a hub command](add-a-hub-command.md)). Building it and looking at it need an Apple silicon Mac; whether it compiles can be checked on Linux.
 
 ## Where things are
 
@@ -27,11 +27,19 @@ The Mac app (`macos/`) is SwiftUI. It holds no rules of its own: every number, c
 
 ## Tests to add
 
-The smoke test has two halves. `macos/HarnessSmokeTest.swift` covers the client and the models against `lsh`; it runs on Linux too, with `bash scripts/check_swift.sh`, so put a check there when you can. `macos/HarnessAppTest.swift` covers the app's store, a few views and the updater, and runs only on a Mac, against the packaged app. So:
+The smoke test has two halves. `macos/HarnessSmokeTest.swift` covers the client and the models against `lsh`; it runs on Linux too, with `bash scripts/check_swift.sh`, so put a check there when you can. `macos/HarnessAppTest.swift` covers the app's store, a few views and the updater, and runs only on a Mac, against the packaged app; `check_swift.sh` still checks that it and every screen compile. So:
 
 - Add a rules function for the model, like `toolpathRules()`, and call it from the list at the top of the file.
 - For a new command, add steps to the flow that drives it against the real `lsh`, such as `jobFlow` or `releaseFlow`.
 - New colours: `themeRules()` checks every theme's contrast.
+
+Without a Mac, first check that the screen compiles. A SwiftUI or AppKit name that no other screen uses has no stand-in yet: the check says so, and [scripts/swift_on_linux/apple/README.md](../../scripts/swift_on_linux/apple/README.md) says how to add it.
+
+```bash
+bash scripts/check_swift.sh --fast
+```
+
+On a Mac:
 
 ```bash
 bash scripts/build_mac_app.sh

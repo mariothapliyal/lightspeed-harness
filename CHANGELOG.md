@@ -174,7 +174,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - `scripts/check_clients.py` reads every way the Python side calls `lsh`, and says how many calls it could not read. Before, it passed over 17 of them.
 - No Python command guesses at a shortened or misspelt option any more; it stops and says so. Before, the documented `agent_conversion --mode openai` ran the scripted stand-in and printed a perfect score. The flag is `--provider`.
 - `AGENTS.md` is a map; build status lives in `docs/status.toml`.
-- `bash scripts/check_swift.sh` checks the Mac app's Swift on Linux and runs its client's smoke test against `lsh`, with no Mac.
+- `bash scripts/check_swift.sh` compiles the Mac app's screens and its test on Linux against stand-ins for Apple's modules, and runs its client's smoke test against `lsh`, with no Mac.
 - `bash scripts/check.sh` runs what CI runs, also on the Python 3.9 of Apple's Command Line Tools.
 - `lsh commands` lists every command, flag, hub command and gateway tool; `schema/commands.json` is its checked-in copy.
 - Recipes, a glossary and decision records are in `docs/`.

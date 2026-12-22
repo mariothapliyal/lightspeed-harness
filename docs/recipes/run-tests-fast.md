@@ -67,7 +67,7 @@ bash scripts/check_swift.sh --fast
 bash scripts/check_swift.sh
 ```
 
-It needs Swift 6 for Linux (`SWIFTC` names the compiler when it is not on the `PATH`). It covers the client and the models, not the screens in `macos/App/`.
+It needs Swift 6 for Linux (`SWIFTC` names the compiler when it is not on the `PATH`). `--fast` checks the types of everything under `macos/`, the screens and the app's own test too, in under a minute. The full run also checks them for data races, then builds the client and the models and runs their smoke test against `lsh`, in about three minutes. Apple's modules are stood in for by [scripts/swift_on_linux/apple/](../../scripts/swift_on_linux/apple/README.md): that page says what a pass proves and what to do when a stand-in is missing.
 
 ## Docs
 

@@ -57,7 +57,7 @@ How a change flows: a caller (`lsh`, the gateway, the Mac app through `lsh`, a P
 | `bash scripts/check.sh` | What the `rust` and `docs` workflows run on Linux, in the same order |
 | `bash scripts/check.sh --fast harness-cam` | Format, clippy and tests of one crate, for quick feedback while working |
 | `bash scripts/check.sh --python` | Also builds `lsh` and runs the Python suite (the `python` workflow's first job) |
-| `bash scripts/check_swift.sh` | Without a Mac: parses all the Swift, builds the Mac app's client and models, and runs their smoke test against `lsh`. `--fast` only checks types |
+| `bash scripts/check_swift.sh` | Without a Mac: compiles the Mac app's screens and its test against stand-ins for Apple's modules, builds the client and models, and runs their smoke test against `lsh`. `--fast` only checks types |
 | `cargo test -p harness-core --test golden` | One test file |
 | `cargo test -p harness-cli --test job -- gate` | Tests in one file whose names contain a word |
 
