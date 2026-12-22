@@ -22,6 +22,8 @@ const AL: &str = "6061-T6";
 const PLATE: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/plate_with_hole.step");
 /// Monday 22 December 2025, 00:00 UTC.
 const MONDAY: u64 = 1_766_361_600_000;
+const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
 
 struct FixedClock(Arc<AtomicU64>);
 
@@ -111,6 +113,7 @@ fn price_book() -> PriceBook {
 
 struct Shop {
     dir: tempfile::TempDir,
+    clock: Arc<AtomicU64>,
     hub: Hub,
 }
 
@@ -122,10 +125,10 @@ impl Shop {
     fn with(profile: MachineProfile, book: PriceBook) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(AtomicU64::new(MONDAY));
-        let hub = Hub::with_clock(dir.path(), Box::new(FixedClock(clock)))
+        let hub = Hub::with_clock(dir.path(), Box::new(FixedClock(Arc::clone(&clock))))
             .with_shop(TenantId::parse("shop").unwrap())
             .with_geometry(Box::new(LocalGeometryWorker));
-        let shop = Self { dir, hub };
+        let shop = Self { dir, clock, hub };
         ok(shop.staff("shop", Command::DeclareMachineProfile { content: profile }));
         ok(shop.staff("shop", Command::DeclarePriceBook { content: book }));
         shop
@@ -140,6 +143,10 @@ impl Shop {
     fn agent(&self, tenant: &str, command: Command) -> ToolResult {
         self.hub
             .execute_via_gateway(&context(tenant, "agent", Role::Customer), command)
+    }
+
+    fn wait(&self, ms: u64) {
+        self.clock.fetch_add(ms, Ordering::Relaxed);
     }
 
     /// A plate quoted, ordered and confirmed by staff: the confirmation.
@@ -561,6 +568,58 @@ fn a_quote_is_void_once_the_parts_requirements_or_questions_change() {
             );
         }
         shop.verify();
+    }
+}
+
+/// A quote promises working days from the day it is confirmed. It is quoted at
+/// 23:30 on Monday, UTC, which is past noon on Tuesday in Auckland; an hour
+/// later, or a week later, it can still be ordered.
+#[test]
+fn a_quote_can_be_ordered_for_as_long_as_it_is_valid() {
+    let shop = Shop::new();
+    shop.wait(23 * HOUR + HOUR / 2);
+    let quote = digest(
+        &ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+        "quote",
+    );
+    let order = digest(&ok(shop.agent("acme", intent(&quote, "o"))), "order");
+    shop.wait(HOUR);
+    assert_eq!(
+        ok(shop.agent("acme", get_quote(&quote))).metadata["orderable"],
+        true
+    );
+    // Friday of the next week, eleven days on.
+    shop.wait(10 * DAY + 23 * HOUR);
+    let seen = ok(shop.agent("acme", get_quote(&quote)));
+    assert_eq!(seen.metadata["orderable"], true, "{seen:#?}");
+    let confirmed = ok(shop.staff("acme", confirm(&order)));
+    let now = shop.clock.load(Ordering::Relaxed);
+    assert_eq!(confirmed.metadata["lead_time"]["total_business_days"], 4);
+    // Friday and four working days is Thursday.
+    assert_eq!(confirmed.metadata["committed_ship_at_ms"], now + 6 * DAY);
+    shop.verify();
+}
+
+/// When work confirmed since pushes the job past its quoted days, the quote,
+/// a new intent and the confirm all say so the same way.
+#[test]
+fn a_grown_backlog_stops_the_quote_the_intent_and_the_confirm_alike() {
+    let shop = Shop::new();
+    let quote = digest(
+        &ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+        "quote",
+    );
+    let order = digest(&ok(shop.agent("acme", intent(&quote, "o"))), "order");
+    shop.confirmed("other", 60, ServiceTier::Standard);
+    let why = "this job now needs 6 working days from confirmation, and 4 were quoted";
+    let seen = ok(shop.agent("acme", get_quote(&quote)));
+    assert_eq!(seen.metadata["status"], "valid");
+    assert_eq!(seen.metadata["orderable"], false);
+    assert!(seen.findings[0].contains(why), "{seen:#?}");
+    for command in [intent(&quote, "o2"), confirm(&order)] {
+        let answer = refused(shop.staff("acme", command));
+        assert!(answer.summary.contains(why), "{answer:#?}");
+        assert!(answer.recovery_hint.unwrap().contains("fresh quote"));
     }
 }
 

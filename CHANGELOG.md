@@ -12,6 +12,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - A part that states a thread, a surface finish or a note can be quoted once staff confirm it. The quote names each requirement that was not checked, and does not price it. A requirement that is not met, not confirmed, or a diameter not tied to a hole still stops the quote, and the refusal says which. `quote.submit` now takes such a part too.
 - A wrong requirement can be taken back: `lsh withdraw-requirement`, and the gateway tool `requirement.withdraw` for one nobody has confirmed. Before, one mistaken quantity made a part impossible to quote for good.
 - A quote is void once the part's requirements or questions change, and `quote.get` says why it is void. Before, a tolerance added after the price was ordered at the old price.
+- A quote promises working days from the day it is confirmed, so it can be ordered for as long as it is valid. Before, any quote with a lead time was refused after the next midnight UTC, which is 1 pm in New Zealand. Only a backlog that has grown past the quoted days stops it, and `quote.get` and `order.intent` now say so before you confirm.
 
 ### Machining
 

@@ -277,7 +277,8 @@ fn metadata(tool: &str) -> Option<Value> {
             "passed": flag(), "geometry_valid": flag(), "report": geometry_report(), "profiles": dfm_checks()})
         }
         "quote.request" | "quote.get" => {
-            json!({"quote": digest(), "status": quote_status(), "reason": text(), "record": quote_record()})
+            json!({"quote": digest(), "status": quote_status(), "reason": text(), "record": quote_record(),
+            "orderable": flag(), "current_lead_time": lead_time()})
         }
         "quote.compare" => {
             let quote =
@@ -303,14 +304,14 @@ fn metadata(tool: &str) -> Option<Value> {
         "order.intent" => {
             json!({"order": digest(), "status": order_status(), "idempotent_replay": flag(),
             "updated_at_ms": unsigned(), "mandate_evaluation": mandate_evaluation(),
-            "record": {"anyOf": [intent(), order_record()]}})
+            "record": {"anyOf": [intent(), order_record()]}, "current_lead_time": lead_time()})
         }
         "order.confirm" => {
             json!({"order": digest(), "status": order_status(), "idempotent_replay": flag(),
             "updated_at_ms": unsigned(), "record": order_record(),
             "confirmation": confirmation(), "via_mandate": nullable(digest()), "committed_ship_at_ms": nullable(unsigned()),
             "lead_time": nullable(lead_time()), "price": price(), "mandate_evaluation": mandate_evaluation(),
-            "quoted_ship_at_ms": unsigned(), "current_lead_time": lead_time()})
+            "quoted_business_days": nullable(unsigned()), "current_lead_time": lead_time()})
         }
         "order.get" | "order.cancel" => {
             json!({"order": digest(), "status": order_status(), "updated_at_ms": unsigned(),

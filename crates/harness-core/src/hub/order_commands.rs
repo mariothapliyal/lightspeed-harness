@@ -5,7 +5,7 @@ use std::ops::Bound;
 use serde_json::json;
 
 use super::person_keys::{Given, Try};
-use super::shop_commands::quote_standing;
+use super::shop_commands::{quote_standing, slipped};
 use super::shop_index::{KeptCustomer, ShopQueueCache};
 use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK};
 use crate::error::{Error, Result};
@@ -18,9 +18,7 @@ use crate::order::{
 };
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
-use crate::shop::{
-    estimate_lead_time, required_reach, MachineProfile, PartShape, PriceBook, DAY_MS,
-};
+use crate::shop::{required_reach, MachineProfile, PartShape, PriceBook};
 use crate::state::{statement, TenantState};
 
 type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
@@ -1022,6 +1020,16 @@ impl Hub {
                         None,
                     ));
                 }
+                if let Some(now) = self.lead_time_now(state, shop, quote_content, now_ms)? {
+                    if let Some(slipped) = slipped(quote_content, &now) {
+                        let result = ToolResult::refusal(
+                            format!("Quote {quote} cannot be ordered. {slipped}"),
+                            "Run quote.request for a fresh quote with today's working days, and order that.",
+                        )
+                        .meta("current_lead_time", serde_json::to_value(now)?);
+                        return Ok((Plan::new(result), None));
+                    }
+                }
                 let revision = state
                     .revisions
                     .get(&quote_content.revision)
@@ -1061,7 +1069,12 @@ impl Hub {
                 );
                 let lead_text = content.lead_time.as_ref().map_or_else(
                     || "lead time not declared".to_owned(),
-                    |lt| format!("{} business day(s)", lt.total_business_days),
+                    |lt| {
+                        format!(
+                            "{} working day(s) from confirmation",
+                            lt.total_business_days
+                        )
+                    },
                 );
                 let mut result = ToolResult::success(format!(
                     "Recorded order intent {order} for quote {quote}: {price_text}, {lead_text}."
@@ -1176,44 +1189,22 @@ impl Hub {
                     // Direct named-person confirmation via `lsh order confirm`.
                     None
                 };
-                let Some((shop_tenant, shop_state)) = shop else {
-                    return Err(Error::invalid(
-                        "shop",
-                        "a valid quote must have a current shop",
-                    ));
-                };
-                let book = self.price_book(shop_tenant, &quote_content.price_book)?;
-                let lead_time = book
-                    .lead_time
-                    .as_ref()
-                    .map(|schedule| {
-                        // Lead-time promises are UTC ship dates, not sub-day deadlines.
-                        // Compare days with the quote's original time of day so ordinary
-                        // network latency does not invalidate a same-day confirmation.
-                        let day_start = now_ms.max(quote_content.created_at_ms) / DAY_MS * DAY_MS;
-                        let date_basis = day_start
-                            .checked_add(quote_content.created_at_ms % DAY_MS)
-                            .ok_or_else(|| Error::invalid("lead time", "date is out of range"))?;
-                        estimate_lead_time(
-                            schedule,
-                            &record.content.material,
-                            shop_state.orders.queue_ahead(&record.content.profile_name),
-                            record.content.price.machining_micro_minutes_per_part,
-                            record.content.quantity,
-                            record.service_tier(),
-                            date_basis,
-                        )
-                    })
-                    .transpose()?;
-                if let (Some(original), Some(current)) = (&record.content.lead_time, &lead_time) {
-                    if current.estimated_ship_at_ms > original.estimated_ship_at_ms {
+                let lead_time = self.lead_time_now(state, shop, quote_content, now_ms)?;
+                if let Some(now) = &lead_time {
+                    if let Some(slipped) = slipped(quote_content, now) {
                         let result = ToolResult::refusal(
-                            format!("Cannot confirm order {order}: the estimated ship date is now later than the date accepted in the intent."),
+                            format!("Cannot confirm order {order}. {slipped}"),
                             "Request a fresh quote and record a new order.intent with a new idempotency key before confirming.",
                         )
                         .meta("order", order.as_str())
-                        .meta("quoted_ship_at_ms", original.estimated_ship_at_ms)
-                        .meta("current_lead_time", serde_json::to_value(current)?);
+                        .meta(
+                            "quoted_business_days",
+                            quote_content
+                                .lead_time
+                                .as_ref()
+                                .map(|quoted| quoted.total_business_days),
+                        )
+                        .meta("current_lead_time", serde_json::to_value(now)?);
                         return Ok((Plan::new(result), None));
                     }
                 }

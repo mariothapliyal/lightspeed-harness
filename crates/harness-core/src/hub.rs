@@ -483,7 +483,9 @@ impl Command {
             Self::PreflightPart { .. }
                 | Self::RequestQuote { .. }
                 | Self::SubmitQuote { .. }
+                | Self::GetQuote { .. }
                 | Self::GetCapabilities
+                | Self::Order(OrderCommand::RecordIntent { .. })
         )
     }
 

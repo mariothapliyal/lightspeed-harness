@@ -21,8 +21,9 @@ use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::shop::{
     estimate_lead_time, price, price_with_tier, profile_check, required_reach, DfmFinding,
-    DfmIssue, DfmReport, LeadTimeSchedule, MachineProfile, PartShape, PriceBook, PriceBreakdown,
-    PriceDelta, ProfileCheck, QuoteContent, ServiceTier, DAY_MS, DFM_CHECK, MAX_QUOTE_QUANTITY,
+    DfmIssue, DfmReport, LeadTimeEstimate, LeadTimeSchedule, MachineProfile, PartShape, PriceBook,
+    PriceBreakdown, PriceDelta, ProfileCheck, QuoteContent, ServiceTier, DAY_MS, DFM_CHECK,
+    MAX_QUOTE_QUANTITY,
 };
 use crate::state::TenantState;
 use crate::units::LengthUnit;
@@ -623,7 +624,7 @@ impl Hub {
         }
         if let Some(lt) = &lead_time {
             assumptions.push(format!(
-                "Lead time ({} tier): {} business day(s) including {} handling, {} material, {} production (live queue + job machining), {} buffer; {}.",
+                "Lead time ({} tier): {} working day(s) from confirmation, including {} handling, {} material, {} production (live queue + job machining), {} buffer; {}.",
                 lt.service_tier.as_str(),
                 lt.total_business_days,
                 lt.handling_business_days,
@@ -1307,7 +1308,7 @@ impl Hub {
         }
         if let Some(lt) = &lead_time {
             quote_assumptions.push(format!(
-                "Lead time ({} tier): {} business day(s) including {} handling, {} material, {} production (live queue + job machining), {} buffer; {}.",
+                "Lead time ({} tier): {} working day(s) from confirmation, including {} handling, {} material, {} production (live queue + job machining), {} buffer; {}.",
                 lt.service_tier.as_str(),
                 lt.total_business_days,
                 lt.handling_business_days,
@@ -1368,6 +1369,41 @@ impl Hub {
         }))
     }
 
+    /// What the shop would promise if this quote were confirmed now: its
+    /// working days, from now, behind today's backlog. None when the price
+    /// book declares no lead times.
+    pub(super) fn lead_time_now(
+        &self,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        quote: &QuoteContent,
+        now_ms: u64,
+    ) -> Result<Option<LeadTimeEstimate>> {
+        let Some((tenant, shop)) = shop else {
+            return Ok(None);
+        };
+        let Some(schedule) = self.price_book(tenant, &quote.price_book)?.lead_time else {
+            return Ok(None);
+        };
+        let material = requested_revision(state, &quote.revision)?
+            .material
+            .as_deref()
+            .ok_or_else(|| Error::invalid("revision", "it does not declare a material"))?;
+        estimate_lead_time(
+            &schedule,
+            material,
+            shop.orders.queue_ahead(&quote.profile_name),
+            quote.price.machining_micro_minutes_per_part,
+            quote.price.quantity,
+            quote
+                .lead_time
+                .as_ref()
+                .map_or(ServiceTier::Standard, |quoted| quoted.service_tier),
+            now_ms,
+        )
+        .map(Some)
+    }
+
     pub(super) fn plan_get_quote(
         &self,
         state: &TenantState,
@@ -1377,7 +1413,22 @@ impl Hub {
     ) -> Result<Plan> {
         let content = find_quote(state, quote)?;
         let standing = quote_standing(state, shop, content, now_ms)?;
-        Ok(Plan::new(quote_result(quote, content, &standing)?))
+        let mut result = quote_result(quote, content, &standing)?;
+        let mut orderable = standing.is_valid();
+        if let Some(now) = orderable
+            .then(|| self.lead_time_now(state, shop, content, now_ms))
+            .transpose()?
+            .flatten()
+        {
+            if let Some(slipped) = slipped(content, &now) {
+                orderable = false;
+                result.findings.push(slipped);
+                result.next_actions =
+                    vec!["Request a fresh quote; this one cannot be ordered.".to_owned()];
+            }
+            result = result.meta("current_lead_time", serde_json::to_value(now)?);
+        }
+        Ok(Plan::new(result.meta("orderable", orderable)))
     }
 
     pub(super) fn plan_compare_quotes(
@@ -1566,12 +1617,25 @@ pub(super) fn quote_standing(
     })
 }
 
+/// Why the shop can no longer keep the quoted working days, if it cannot. The
+/// quote promises a number of working days from the day it is confirmed, so
+/// time passing does not change it; work confirmed ahead of it does.
+pub(super) fn slipped(quote: &QuoteContent, now: &LeadTimeEstimate) -> Option<String> {
+    let quoted = quote.lead_time.as_ref()?.total_business_days;
+    (now.total_business_days > quoted).then(|| {
+        format!(
+            "The shop's backlog has grown: this job now needs {} working days from confirmation, and {quoted} were quoted.",
+            now.total_business_days
+        )
+    })
+}
+
 fn quote_result(quote: &Digest, content: &QuoteContent, standing: &Standing) -> Result<ToolResult> {
     let status = standing.status;
     let total = content.price.total;
     let lead_suffix = content.lead_time.as_ref().map_or_else(String::new, |lt| {
         format!(
-            " Lead time ({}): {} business day(s).",
+            " Lead time ({}): {} working day(s) from confirmation.",
             lt.service_tier.as_str(),
             lt.total_business_days
         )

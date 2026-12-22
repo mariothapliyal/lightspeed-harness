@@ -648,7 +648,7 @@ fn fixed_clock_identical_order_digests_get_independent_queue_entries() {
 }
 
 #[test]
-fn confirmation_refuses_backlog_or_elapsed_date_slippage_without_committing() {
+fn confirmation_refuses_a_grown_backlog_without_committing_but_not_elapsed_days() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
     let hub = setup_hub(dir.path(), Arc::clone(&clock));
@@ -675,22 +675,22 @@ fn confirmation_refuses_backlog_or_elapsed_date_slippage_without_committing() {
         3
     );
     let shop_seq = hub.state(&tenant("shop")).unwrap().seq;
-    for (buyer, order) in [(&second, &order_b), (&third, &order_c)] {
-        if buyer.tenant == third.tenant {
-            clock.fetch_add(3 * 86_400_000, Ordering::Relaxed);
-        }
-        let customer_seq = hub.state(&buyer.tenant).unwrap().seq;
-        let refused = confirm(buyer, order);
-        assert!(!refused.ok, "{refused:#?}");
-        assert!(
-            refused.metadata["current_lead_time"]["estimated_ship_at_ms"]
-                .as_u64()
-                .unwrap()
-                > refused.metadata["quoted_ship_at_ms"].as_u64().unwrap()
-        );
-        assert_eq!(hub.state(&buyer.tenant).unwrap().seq, customer_seq);
-    }
+    let customer_seq = hub.state(&second.tenant).unwrap().seq;
+    let refused = confirm(&second, &order_b);
+    assert!(!refused.ok, "{refused:#?}");
+    assert!(
+        refused.metadata["current_lead_time"]["total_business_days"]
+            .as_u64()
+            .unwrap()
+            > refused.metadata["quoted_business_days"].as_u64().unwrap()
+    );
+    assert_eq!(hub.state(&second.tenant).unwrap().seq, customer_seq);
     assert_eq!(hub.state(&tenant("shop")).unwrap().seq, shop_seq);
+    // Three days on, the expedite order still ships within its working days,
+    // counted from now.
+    clock.fetch_add(3 * 86_400_000, Ordering::Relaxed);
+    let later = confirm(&third, &order_c);
+    assert!(later.ok, "{later:#?}");
 }
 
 #[test]
