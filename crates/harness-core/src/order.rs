@@ -574,6 +574,16 @@ impl OrderRecord {
             .saturating_mul(u64::from(self.content.quantity))
     }
 
+    /// Whether the shop has started to cut it, whatever its status is now.
+    pub fn production_started(&self) -> bool {
+        self.fulfillment.iter().any(|update| {
+            matches!(
+                update.status,
+                OrderStatus::InProduction | OrderStatus::QualityCheck
+            )
+        })
+    }
+
     pub fn service_tier(&self) -> ServiceTier {
         self.content
             .lead_time

@@ -323,7 +323,7 @@ fn metadata(tool: &str) -> Option<Value> {
             "record": order_record(), "reason": text(), "idempotent_replay": flag()})
         }
         "order.list" => {
-            json!({"orders": array(order_row()), "cursor": text(), "as_of_ms": unsigned()})
+            json!({"orders": array(order_row()), "changed_elsewhere": array(order_row()), "cursor": text(), "as_of_ms": unsigned()})
         }
         "handoff.request" => {
             json!({"handoff": digest(), "idempotent_replay": flag(), "record": {"anyOf": [handoff_content(), handoff_record()]}})

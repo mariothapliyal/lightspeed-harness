@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harness_core::order::{
-    DeliveryDetails, DeliveryMethod, EvidenceLevel, OrderCommand, OrderMandateContent,
+    DeliveryDetails, DeliveryMethod, EvidenceLevel, OrderCommand, OrderMandateContent, OrderStatus,
 };
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
 use harness_core::shop::{
@@ -891,6 +891,94 @@ fn a_mandate_can_limit_open_orders_and_says_when_it_has_no_total() {
     ] {
         refused(shop.staff("acme", declare(terms)));
     }
+}
+
+fn advance(order: &Digest, status: OrderStatus) -> Command {
+    Command::Order(OrderCommand::Advance {
+        order: order.clone(),
+        status,
+        note: None,
+        job: None,
+        release_result: None,
+        carrier: None,
+        tracking_number: None,
+        evidence_artifacts: Vec::new(),
+        action_required: None,
+    })
+}
+
+fn cancel(order: &Digest) -> Command {
+    Command::Order(OrderCommand::Cancel {
+        order: order.clone(),
+        reason: "Not needed.".to_owned(),
+    })
+}
+
+/// Once metal is cut an order cannot be made to look as if it were not, and
+/// every cancelled order says who cancelled it and why.
+#[test]
+fn an_order_in_production_is_not_cancelled_by_a_side_door() {
+    let shop = Shop::new();
+    let order = digest(&shop.confirmed("acme", 1, ServiceTier::Standard), "order");
+    for status in [OrderStatus::InProduction, OrderStatus::QualityCheck] {
+        ok(shop.staff("acme", advance(&order, status)));
+        refused(shop.agent("acme", cancel(&order)));
+        let answer = refused(shop.staff("acme", cancel(&order)));
+        assert!(answer.recovery_hint.unwrap().contains("on hold"));
+    }
+    ok(shop.staff("acme", advance(&order, OrderStatus::OnHold)));
+    let answer = refused(shop.staff("acme", advance(&order, OrderStatus::Scheduled)));
+    assert!(answer.summary.contains("cannot go back to scheduled"));
+    let answer = refused(shop.staff("acme", advance(&order, OrderStatus::Cancelled)));
+    assert!(answer.recovery_hint.unwrap().contains("--reason"));
+    refused(shop.agent("acme", cancel(&order)));
+    ok(shop.staff("acme", cancel(&order)));
+    let state = shop.hub.state(&TenantId::parse("acme").unwrap()).unwrap();
+    let record = &state.orders.orders[&order];
+    assert_eq!(record.cancellation_reason.as_deref(), Some("Not needed."));
+    assert_eq!(record.cancelled_by.as_ref().unwrap().as_str(), "sam");
+    // Held before production, it does go back to scheduled, and the customer may cancel it.
+    let shop = Shop::new();
+    let order = digest(&shop.confirmed("acme", 1, ServiceTier::Standard), "order");
+    ok(shop.staff("acme", advance(&order, OrderStatus::OnHold)));
+    ok(shop.staff("acme", advance(&order, OrderStatus::Scheduled)));
+    ok(shop.agent("acme", cancel(&order)));
+    shop.verify();
+}
+
+#[test]
+fn a_poll_of_one_status_learns_that_an_order_left_it() {
+    let shop = Shop::new();
+    let order = digest(&shop.confirmed("acme", 1, ServiceTier::Standard), "order");
+    let poll = |cursor: Option<String>| {
+        ok(shop.agent(
+            "acme",
+            Command::Order(OrderCommand::List {
+                part: None,
+                status: Some(OrderStatus::Confirmed),
+                cursor,
+            }),
+        ))
+    };
+    let next = |answer: &ToolResult| Some(answer.metadata["cursor"].as_str().unwrap().to_owned());
+    let first = poll(None);
+    assert_eq!(first.metadata["orders"][0]["order"], order.as_str());
+    assert!(first.metadata["changed_elsewhere"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    ok(shop.staff("acme", advance(&order, OrderStatus::InProduction)));
+    let second = poll(next(&first));
+    assert!(second.metadata["orders"].as_array().unwrap().is_empty());
+    assert_eq!(
+        second.metadata["changed_elsewhere"][0]["status"],
+        "in_production"
+    );
+    let third = poll(next(&second));
+    assert!(third.metadata["changed_elsewhere"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }
 
 /// Sixty plates are 1,201 minutes on the mill: three days. Each expedite order

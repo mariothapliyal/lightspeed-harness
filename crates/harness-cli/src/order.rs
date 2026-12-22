@@ -63,7 +63,7 @@ pub(super) enum Action {
     /// Advance a confirmed order through shop production milestones (staff only).
     Advance {
         order: String,
-        /// scheduled, in_production, quality_check, on_hold, dispatched, delivered or cancelled.
+        /// scheduled, in_production, quality_check, on_hold, dispatched or delivered.
         #[arg(long)]
         status: String,
         #[arg(long)]

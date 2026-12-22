@@ -1376,15 +1376,35 @@ impl Hub {
                     return Ok((Plan::new(result), None));
                 }
                 if (via_gateway || context.role != Role::Staff)
-                    && !record.status.customer_cancellable()
+                    && (!record.status.customer_cancellable() || record.production_started())
                 {
                     return Ok((
                         refused(
                             format!(
-                                "Order {order} is already in status {} and cannot be cancelled by a customer.",
-                                record.status.as_str()
+                                "Order {order} is {}{} and cannot be cancelled by a customer.",
+                                record.status.as_str(),
+                                if record.production_started() {
+                                    ", its production has started,"
+                                } else {
+                                    ""
+                                }
                             ),
                             "Run handoff.request to ask shop staff about stopping or changing an order in production.",
+                        ),
+                        None,
+                    ));
+                }
+                if matches!(
+                    record.status,
+                    OrderStatus::InProduction | OrderStatus::QualityCheck
+                ) {
+                    return Ok((
+                        refused(
+                            format!(
+                                "Order {order} is {} and cannot be cancelled while the shop works on it.",
+                                record.status.as_str()
+                            ),
+                            "Put it on hold with lsh order advance --status on_hold first, then cancel it.",
                         ),
                         None,
                     ));
@@ -1447,7 +1467,7 @@ impl Hub {
                 cursor,
             } => {
                 let prefix = format!("order-v1:{}:", context.tenant);
-                let after_seq = match cursor {
+                let after_seq = match &cursor {
                     Some(cursor) => {
                         let Some(seq) = cursor
                             .strip_prefix(&prefix)
@@ -1464,24 +1484,35 @@ impl Hub {
                     None => 0,
                 };
                 let mut rows = Vec::new();
+                // Orders that changed since the cursor and do not have the status
+                // asked for now: a caller that polls one status learns they left it.
+                let mut elsewhere = Vec::new();
+                let since_cursor = cursor.is_some();
                 for record in state.orders.orders.values() {
                     if let Some(p) = &part {
                         if &record.content.part != p {
                             continue;
                         }
                     }
-                    if let Some(s) = status {
-                        if record.status != s {
-                            continue;
-                        }
-                    }
                     if record.updated_seq <= after_seq {
                         continue;
                     }
-                    rows.push(order_summary_json(record)?);
+                    if status.is_none_or(|wanted| record.status == wanted) {
+                        rows.push(order_summary_json(record)?);
+                    } else if since_cursor {
+                        elsewhere.push(order_summary_json(record)?);
+                    }
                 }
-                let result = ToolResult::success(format!("Found {} order(s).", rows.len()))
+                let mut result = ToolResult::success(format!("Found {} order(s).", rows.len()));
+                if !elsewhere.is_empty() {
+                    result.findings.push(format!(
+                        "{} other order(s) changed since the cursor and do not have this status now; see changed_elsewhere.",
+                        elsewhere.len()
+                    ));
+                }
+                let result = result
                     .meta("orders", rows)
+                    .meta("changed_elsewhere", elsewhere)
                     .meta("cursor", format!("{prefix}{}", state.seq))
                     .meta("as_of_ms", now_ms);
                 Ok((Plan::new(result), None))
@@ -1529,6 +1560,26 @@ impl Hub {
                     )?
                     .meta("idempotent_replay", true);
                     return Ok((Plan::new(result), None));
+                }
+                if status == OrderStatus::Cancelled {
+                    return Ok((
+                        refused(
+                            format!("Order {order} is not cancelled by advancing it."),
+                            "Run lsh order cancel with a --reason, so the customer sees who cancelled it and why.",
+                        ),
+                        None,
+                    ));
+                }
+                if status == OrderStatus::Scheduled && record.production_started() {
+                    return Ok((
+                        refused(
+                            format!(
+                                "Order {order} was held after its production started, so it cannot go back to scheduled."
+                            ),
+                            "Send it on to in_production or quality_check, or cancel it with a reason.",
+                        ),
+                        None,
+                    ));
                 }
                 if !record.status.can_advance_to(status) {
                     return Ok((
