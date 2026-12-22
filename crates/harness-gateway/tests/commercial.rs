@@ -576,12 +576,42 @@ fn a_requirement_not_met_not_confirmed_or_not_tied_still_stops_the_quote() {
     // Tied and met, it is quoted and nothing is left unchecked.
     let shop = Shop::new();
     shop.create_plate();
-    shop.checked_revision(Some(1), None);
+    let revision = shop.checked_revision(Some(1), None);
     shop.require(bore(20.0), Some(&hole), true);
-    let quote = ok(shop.agent("acme", submit("fast", 1, ServiceTier::Standard)));
-    assert!(
-        !assumptions(&quote).contains("Not checked and not priced"),
-        "{quote:#?}"
+    ok(shop.agent(
+        "acme",
+        Command::CheckRequirements {
+            revision: revision.clone(),
+        },
+    ));
+    let quotes = [
+        ok(shop.quote(&revision, None)),
+        ok(shop.agent("acme", submit("fast", 1, ServiceTier::Standard))),
+    ];
+    // The model is a 20 mm hole. Nothing in the price holds it to 0.021 mm.
+    let drawn = format!("Drawn inside its tolerance: diameter 20 mm +0.021 mm/0 mm on {hole}");
+    for quote in &quotes {
+        let said = assumptions(quote);
+        assert!(!said.contains("Not checked and not priced"), "{said}");
+        assert!(said.contains(&drawn), "{said}");
+        assert!(
+            said.contains("Holding the tolerance is not priced."),
+            "{said}"
+        );
+        // $47.08, as for a plate with no requirement.
+        assert_eq!(
+            quote.metadata["record"]["price"]["total"]["ex_gst_cents"],
+            4708
+        );
+    }
+    let order = digest(
+        &ok(shop.agent("acme", intent(&digest(&quotes[1], "quote"), "o"))),
+        "order",
+    );
+    ok(shop.staff("acme", confirm(&order)));
+    assert_eq!(
+        shop.job_draft(&order).findings,
+        [format!("The customer requires diameter 20 mm +0.021 mm/0 mm on {hole}. The model is drawn inside it; holding the tolerance was not priced.")]
     );
 }
 

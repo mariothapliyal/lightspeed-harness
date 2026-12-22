@@ -622,7 +622,8 @@ pub struct OrderedRequirement {
     /// What the customer said, as recorded.
     pub said: String,
     /// Whether the hub checked it against the geometry. One it did not check
-    /// was not priced either.
+    /// was not priced. Neither was holding the tolerance of a dimension it
+    /// did: the check says only that the model is drawn inside it.
     pub checked: bool,
 }
 

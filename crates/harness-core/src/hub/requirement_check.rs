@@ -94,6 +94,18 @@ impl RequirementsCheck {
         })
     }
 
+    /// The dimensions the model is drawn to. That is all the check shows: the
+    /// price has nothing in it for holding a tolerance.
+    pub fn drawn(&self) -> impl Iterator<Item = &Outcome> {
+        self.outcomes.iter().filter(|outcome| {
+            outcome.met == Verdict::Met
+                && matches!(
+                    outcome.record.content.requirement,
+                    RequirementKind::Dimension { .. }
+                )
+        })
+    }
+
     /// Adds the evidence of this check to `plan`.
     pub fn record(&self, state: &TenantState, plan: &mut Plan) -> Result<Digest> {
         plan.add_artifact(

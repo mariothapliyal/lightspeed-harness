@@ -20,7 +20,7 @@ use crate::order::{
     OrderEvent, OrderIntentContent, OrderMandateContent, OrderRecord, OrderStatus, OrderedAnswer,
     OrderedRequirement, ShopJobBrief, ShopQueueEntry,
 };
-use crate::requirement::{RequirementContent, Source};
+use crate::requirement::{RequirementContent, RequirementKind, Source};
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::shop::{ends_along, required_reach, MachineProfile, PartShape, PriceBook};
@@ -2105,10 +2105,12 @@ impl Hub {
                                 .as_deref()
                                 .map(|feature| format!(" on {feature}"))
                                 .unwrap_or_default(),
-                            if ordered.checked {
-                                ""
-                            } else {
-                                ", which was not checked and not priced"
+                            match (ordered.checked, &ordered.kind) {
+                                (false, _) => ", which was not checked and not priced",
+                                (true, RequirementKind::Dimension { .. }) => {
+                                    ". The model is drawn inside it; holding the tolerance was not priced"
+                                }
+                                (true, _) => "",
                             }
                         )
                     }));

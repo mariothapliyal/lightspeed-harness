@@ -95,19 +95,31 @@ fn requirements_refusal(check: &RequirementsCheck) -> Option<Plan> {
     })
 }
 
-/// What a quote says about the requirements the hub could not check.
+/// What a quote says about the requirements that are not in its price: those
+/// the hub could not check, and the tolerance of each dimension it could.
 fn not_priced(check: &RequirementsCheck) -> Vec<String> {
-    check
-        .not_checked()
-        .map(|outcome| {
-            format!(
-                "Not checked and not priced: {} (requirement {}). {}.",
-                outcome.what(),
-                outcome.requirement.short(),
-                outcome.detail
-            )
-        })
-        .collect()
+    let not_checked = check.not_checked().map(|outcome| {
+        format!(
+            "Not checked and not priced: {} (requirement {}). {}.",
+            outcome.what(),
+            outcome.requirement.short(),
+            outcome.detail
+        )
+    });
+    let drawn = check.drawn().map(|outcome| {
+        format!(
+            "Drawn inside its tolerance: {}{} (requirement {}). Holding the tolerance is not priced.",
+            outcome.what(),
+            outcome
+                .record
+                .feature
+                .as_deref()
+                .map(|feature| format!(" on {feature}"))
+                .unwrap_or_default(),
+            outcome.requirement.short()
+        )
+    });
+    not_checked.chain(drawn).collect()
 }
 
 /// What a DFM check takes as given and leaves unchecked. A quote repeats it.
