@@ -20,3 +20,4 @@ To add one, copy [the template](0000-template.md) to the next number and fill it
 | [0004](0004-named-person-identity.md) | Bind a named person's acts to a key that person holds | Proposed |
 | [0005](0005-update-authenticity.md) | Prove an app update came from Lightspeed | Proposed |
 | [0006](0006-live-model-proof.md) | Run the harness with a real model, and record what it costs | Proposed |
+| [0007](0007-server-limits-and-sandbox.md) | Server limits, and refusing unsandboxed workers | Proposed |

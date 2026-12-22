@@ -155,9 +155,9 @@ updated = "2026-12-22"
 name = "Live ordering and agent conversion"
 doc = "docs/24-live-ordering-and-agent-conversion.md"
 state = "built"
-built = "Orders, mandates, lead times, the shop queue and fulfillment over serve-mcp and serve-http"
+built = "Orders, mandates, lead times, the shop queue and fulfillment over serve-mcp and serve-http; per-address connection limits and a header deadline"
 not_built = ""
-decisions = "not stated"
+decisions = "pending"
 prs = [119, 120, 124]
 updated = "2026-12-22"
 
@@ -165,9 +165,9 @@ updated = "2026-12-22"
 name = "Preflight, onboarding and physics quotes"
 doc = "docs/25-preflight-onboarding-and-physics-quotes.md"
 state = "built"
-built = "Stateless preflight, atomic quote submission, trial onboarding, thin-wall physics DFM and pricing"
+built = "Stateless preflight, atomic quote submission, trial onboarding with per-address sign-up and per-token call and storage limits, thin-wall physics DFM and pricing"
 not_built = ""
-decisions = "not stated"
+decisions = "pending"
 prs = [119, 124]
 updated = "2026-12-22"
 

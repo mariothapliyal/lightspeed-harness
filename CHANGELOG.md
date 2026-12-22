@@ -19,7 +19,14 @@ What changed for people and agents that use the harness. Each pull request adds 
 - Digests are taken over the stored JSON, with a format version, so a log written by a newer `lsh` is refused rather than misread.
 - Size and text limits are checked when a command arrives, not when an old log is replayed.
 - The shop queue keeps a cache of each customer's orders, so a shop read does not replay every customer.
-- Commands are planned on a copy of the state and committed under the lock only if nothing changed meanwhile.
+- Commands are planned on a copy of the state and committed under the lock only if nothing changed meanwhile; a plan that ran an outside worker is made again only under the lock.
+
+### Server security
+
+- A request whose body length is ambiguous is refused, and a body left unread closes the connection.
+- One client address may hold at most 8 connections, and must send its headers within 5 seconds.
+- Trial sign-ups are limited per client address, and each trial token's calls and storage are limited.
+- On Linux, workers can run in a sandbox (`"sandbox": "linux"`); `lsh serve-http` refuses a worker with no sandbox unless given `--allow-unsandboxed-workers`.
 
 ### Mac app
 
@@ -29,6 +36,6 @@ What changed for people and agents that use the harness. Each pull request adds 
 ### Agents and contributors
 
 - `AGENTS.md` is a map; build status lives in `docs/status.toml`.
-- `bash scripts/check.sh` runs what CI runs.
+- `bash scripts/check.sh` runs what CI runs, also on the Python 3.9 of Apple's Command Line Tools.
 - `lsh commands` lists every command, flag, hub command and gateway tool; `schema/commands.json` is its checked-in copy.
 - Recipes, a glossary and decision records are in `docs/`.
