@@ -140,7 +140,7 @@ struct PartPage: View {
         var quote: StepState = .pending
         if store.isBusy("quote:\(revision.id)") {
             quote = .running
-        } else if state.quotes.contains(where: { $0.revision == revision.id && store.quoteStatus[$0.id] == "valid" }) {
+        } else if state.quotes.contains(where: { $0.revision == revision.id && store.quoteAnswers[$0.id]?.standing == .valid }) {
             quote = .passed
         }
         return [
@@ -159,8 +159,8 @@ struct PartPage: View {
         }
         var quote = "Not requested"
         if let latest = state.quotes.first(where: { $0.revision == revision.id }) {
-            let status = store.quoteStatus[latest.id] ?? "checking"
-            quote = "\(status.capitalized) · \(Format.short(latest.id))"
+            let status = store.quoteAnswers[latest.id].map(\.standing.label) ?? "Checking"
+            quote = "\(status) · \(Format.short(latest.id))"
         }
         return [
             .inspect: line("geometry.inspect", pass: "Passed", fail: "Did not pass"),
@@ -467,7 +467,7 @@ private struct PartRail: View {
         }
         if !evidence.passed { return "The geometry did not pass inspection" }
         if store.state.latestEvidence("dfm.check", for: revision.id)?.passed == false { return "No declared machine can make it yet" }
-        if store.state.quotes(for: part).contains(where: { $0.revision == revision.id && store.quoteStatus[$0.id] == "valid" }) {
+        if store.state.quotes(for: part).contains(where: { $0.revision == revision.id && store.quoteAnswers[$0.id]?.standing == .valid }) {
             return "Quoted and ready"
         }
         return "Inspected and measured"

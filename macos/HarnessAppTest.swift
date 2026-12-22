@@ -252,19 +252,19 @@ extension HarnessSmokeTest {
         _ = try client.requestQuote(revision, quantity: 4)
         _ = try client.command(["request-quote"], [.value("quantity", "4"), .value("service-tier", "expedite")], positionals: [revision])
         let priced = settles { store.state.quotes.count == 2 }
-        let lead = store.state.quotes.compactMap(\.leadTime).sorted { $0.businessDays < $1.businessDays }
-        precondition(priced && lead.map(\.tier) == ["expedite", "standard"] && lead[0].businessDays + 1 == lead[1].businessDays
-                     && lead[0].text == "Expedite · \(lead[0].businessDays) business days"
-                     && lead.allSatisfy { $0.shipText != nil && ($0.shipsAt ?? .distantPast) > Date() },
-                     "A quote says which service it is for and when it would ship: \(lead)")
+        let lead = store.state.quotes.compactMap(\.leadTime).sorted { $0.workingDays < $1.workingDays }
+        precondition(priced && lead.map(\.tier) == ["expedite", "standard"] && lead[0].workingDays + 1 == lead[1].workingDays
+                     && lead[0].text == "Expedite · \(lead[0].workingDays) working days from confirmation",
+                     "A quote says which service it is for and the days it promises: \(lead)")
         precondition(LeadTime(nil) == nil && LeadTime(.null) == nil, "A book with no lead times gives a quote with none")
 
         // One process answers for every quote, and only when something may have changed one.
         let ids = store.state.quotes.map(\.id)
         let missing = String(repeating: "0", count: 64)
-        let answered = try client.quoteStatuses(ids + [missing])
-        precondition(answered == [ids[0]: "valid", ids[1]: "valid"], "One lsh answers for every quote, and none for one it does not hold: \(answered)")
-        let valid = settles { ids.allSatisfy { store.quoteStatus[$0] == "valid" } }
+        let answered = try client.quoteAnswers(ids + [missing])
+        precondition(answered.mapValues(\.standing) == [ids[0]: .valid, ids[1]: .valid]
+                     && answered.values.allSatisfy { ($0.shipsAt ?? .distantPast) > Date() }, "One lsh answers for every quote, and none for one it does not hold: \(answered)")
+        let valid = settles { ids.allSatisfy { store.quoteAnswers[$0]?.standing == .valid } }
         let reads = try callsWhenQuiet(calls, "serve-mcp")
         let single = try callsWhenQuiet(calls, "get-quote")
         precondition(valid && reads > 0 && single == 0, "The store never runs one lsh for each quote")
@@ -309,8 +309,8 @@ extension HarnessSmokeTest {
         let moved = settles { store.staleManufacturability(record) == "The shop's machines or price book changed after this check." }
         precondition(moved && store.state.latestEvidence("dfm.check", for: revision)?.passed == true,
                      "A machine declared again since the check is not covered by its pass")
-        let void = settles { store.quoteStatus.count == 2 && store.quoteStatus.values.allSatisfy { $0 == "void" } }
-        precondition(void, "A machine somebody else declares again voids the quotes on screen: \(store.quoteStatus)")
+        let void = settles { store.quoteAnswers.count == 2 && store.quoteAnswers.values.allSatisfy { $0.standing == .void } }
+        precondition(void, "A machine somebody else declares again voids the quotes on screen: \(store.quoteAnswers)")
         print("A check that something has overtaken says to check again.")
     }
 

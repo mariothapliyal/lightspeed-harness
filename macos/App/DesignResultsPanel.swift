@@ -364,7 +364,7 @@ private struct DesignBodyResults: View {
     private func quote(_ revision: RevisionRecord) -> some View {
         section("Quote", revision: revision, step: .quote) {
             if let quote = store.state.quotes.first(where: { $0.revision == revision.id }) {
-                QuoteCard(quote: quote, status: store.quoteStatus[quote.id], compact: true)
+                QuoteCard(quote: quote, answer: store.quoteAnswers[quote.id], compact: true)
             } else {
                 note("No quote requested yet.")
             }

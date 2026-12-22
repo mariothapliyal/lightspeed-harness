@@ -188,6 +188,7 @@ struct HarnessSmokeTest {
         try structuralPartNames()
         try gateFlow(app: app, root: root, step: step)
         try requirementsFlow(app: app, root: root, step: step)
+        try quoteFlow(app: app, root: root, step: step)
         #if !os(Linux)
         // These need the SolidCraft editor and worker the app bundles, which are built for a Mac.
         try designFlow(app: app, root: root, stlFixture: stlFixture)
@@ -315,6 +316,58 @@ struct HarnessSmokeTest {
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
         do { _ = try call() } catch HarnessError.refused(let summary, _, _) { return summary }
         preconditionFailure(expected)
+    }
+
+    /// A quote promises working days from the day it is confirmed. The date comes from what the hub answers
+    /// now, and a quote the backlog has overtaken does not read as one that can be ordered.
+    static func quoteFlow(app: URL, root: URL, step: URL) throws {
+        let client = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                   root: root.appendingPathComponent("Quote data"), tenant: "acme", actor: "mario", shop: "shop")
+        let shop = client.with(tenant: "shop", actor: "staff")
+        let profile = MachineProfile(name: "example-mill", travel_mm: [300, 200, 150], materials: ["6061-T6"],
+                                     tools: [.init(diameter_mm: 20, reach_mm: 15)])
+        let profileFile = root.appendingPathComponent("quote-profile.json"), bookFile = root.appendingPathComponent("quote-book.json")
+        try JSONEncoder().encode(profile).write(to: profileFile)
+        try Data(#"""
+        {"materials": {"6061-T6": {"density_kg_m3": 2700, "price_per_kg_cents": 1000, "removal_rate_mm3_min": 5000}},
+         "machine_rate_cents_per_hour": {"example-mill": 6000}, "setup_cents": 250, "per_hole_minutes": 0.25,
+         "stock_allowance_mm_per_side": 1, "gst_basis_points": 1500, "validity_days": 14,
+         "lead_time": {"handling_business_days": 2, "available_hours_per_business_day": 1, "default_material_lead_days": 3}}
+        """#.utf8).write(to: bookFile)
+        _ = try shop.declareMachineProfile(profileFile)
+        _ = try shop.declarePriceBook(bookFile)
+        try client.createPart("plate", name: "Plate")
+        let revision = try client.createRevision(part: "plate", artifacts: ["geometry": client.addArtifact(step, mediaType: "model/step")],
+                                                 material: "6061-T6", quantity: 40)
+        _ = try client.inspect(revision)
+        _ = try client.checkDFM(revision)
+        let quotes = try [40, 41].map { quantity in
+            let reply = try client.requestQuote(revision, quantity: quantity)
+            guard let id = reply.metadata["quote"]?.string else { preconditionFailure("A quote names itself: \(reply.summary)") }
+            return id
+        }
+        guard let lead = WorkspaceState(json: try client.state()).quotes.first(where: { $0.id == quotes[1] })?.leadTime else {
+            preconditionFailure("The book declares lead times, so the quote has one")
+        }
+        precondition(lead.text == "Standard · \(lead.workingDays) working days from confirmation", "The promise is days, not a date: \(lead.text)")
+        let before = try client.quoteAnswers(quotes)
+        precondition(quotes.allSatisfy { before[$0]?.standing == .valid && (before[$0]?.shipsAt ?? .distantPast) > Date()
+                                            && before[$0]?.shipText?.contains(" if confirmed ") == true },
+                     "While it can be ordered the hub gives a date for today: \(before)")
+
+        let intent = try client.command(["order", "intent"], [.value("idempotency-key", "first"), .value("recipient", "Goods in"),
+                                                              .value("destination", "1 Example Street")], positionals: [quotes[0]])
+        guard let order = intent.metadata["order"]?.string else { preconditionFailure("An intent names its order: \(intent.metadata.prettyText)") }
+        _ = try client.command(["order", "confirm"], positionals: [order])
+        let after = try client.quoteAnswers(quotes)
+        guard let overtaken = after[quotes[1]] else { preconditionFailure("The hub answers for each quote") }
+        precondition(overtaken.standing == .requote && overtaken.shipsAt == nil && overtaken.shipText == nil
+                     && overtaken.findings.first?.hasPrefix("The shop's backlog has grown: this job now needs ") == true
+                     && overtaken.nextActions == ["Request a fresh quote; this one cannot be ordered."]
+                     && overtaken.statusText.hasPrefix("valid, but it cannot be ordered. The shop's backlog"),
+                     "A valid quote that confirmation would refuse does not read as valid, and says why: \(overtaken)")
+        precondition(QuoteAnswer(reply: nil, askedAt: Date()) == nil && LeadTime(nil) == nil && LeadTime(.null) == nil,
+                     "No answer and no lead time are neither a status nor a promise")
     }
 
     /// What a requirements check says of a part whose only open requirement is one the hub cannot check: the
@@ -1436,19 +1489,19 @@ struct HarnessSmokeTest {
             QuoteRecord(id: id, json: .object(["revision": .string("r"), "expires_at_ms": .number(expires)]))
         }
         let quotes = [quote("a", expires: 5_000), quote("b", expires: 2_000), quote("c", expires: 1_000)]
-        precondition(QuoteRecord.nextExpiry(quotes, statuses: ["a": "valid", "b": "valid", "c": "expired"])
+        precondition(QuoteRecord.nextExpiry(quotes, answers: ["a": QuoteAnswer(.valid), "b": QuoteAnswer(.valid), "c": QuoteAnswer(.expired)])
                      == Date(timeIntervalSince1970: 2), "The status is asked again when the next valid quote runs out")
-        precondition(QuoteRecord.nextExpiry(quotes, statuses: ["a": QuoteRecord.unknownStatus]) == nil,
+        precondition(QuoteRecord.nextExpiry(quotes, answers: ["a": .unknown]) == nil,
                      "A quote whose status is unknown is not treated as valid")
         let heads = LogHeads(workspace: LogHead(seq: 4, digest: "d4"), shop: LogHead(seq: 2, digest: "s2"))
         let read = QuoteStatusRead(workspace: "w", heads: heads)
-        func old(_ statuses: [String: String], at seconds: Double, workspace: String = "w", heads now: LogHeads? = nil) -> Bool {
-            read.isOld(workspace: workspace, heads: now ?? heads, quotes: quotes, statuses: statuses, now: Date(timeIntervalSince1970: seconds))
+        func old(_ standings: [String: QuoteAnswer.Standing], at seconds: Double, workspace: String = "w", heads now: LogHeads? = nil) -> Bool {
+            read.isOld(workspace: workspace, heads: now ?? heads, quotes: quotes, answers: standings.mapValues { QuoteAnswer($0) }, now: Date(timeIntervalSince1970: seconds))
         }
-        let known = ["a": "valid", "b": "void", "c": "expired"]
+        let known: [String: QuoteAnswer.Standing] = ["a": .valid, "b": .void, "c": .expired]
         precondition(!old(known, at: 4), "Nothing moved and none ran out: the statuses stand")
-        precondition(old(known, at: 5), "A valid quote that ran out is asked about again")
-        precondition(old(["a": "valid", "b": "void"], at: 4) && old(["a": "valid", "b": "void", "c": QuoteRecord.unknownStatus], at: 4),
+        precondition(old(known, at: 5) && old(["a": .requote, "b": .void, "c": .expired], at: 5), "A valid quote that ran out is asked about again")
+        precondition(old(["a": .valid, "b": .void], at: 4) && old(["a": .valid, "b": .void, "c": .unknown], at: 4),
                      "A quote with no status, or an unknown one, is asked about")
         precondition(old(known, at: 4, workspace: "other")
                      && old(known, at: 4, heads: LogHeads(workspace: heads.workspace, shop: LogHead(seq: 3, digest: "s3"))),

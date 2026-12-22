@@ -190,7 +190,7 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var profiles: [MachineProfile] = []
     @Published private(set) var priceBook: PriceBook?
     @Published private(set) var verifyResult: VerifyResult?
-    @Published private(set) var quoteStatus: [String: String] = [:]
+    @Published private(set) var quoteAnswers: [String: QuoteAnswer] = [:]
     @Published private(set) var options: [String: [DesignOption]] = [:]
     @Published private(set) var busy: [String: String] = [:]
     /// The engine runs going now, by workspace and job: each has its own cancel token, so Stop ends
@@ -385,7 +385,7 @@ final class WorkspaceStore: ObservableObject {
         loadingDrawings.removeAll()
         ledgerCache = LedgerLogCache()
         options.removeAll()
-        quoteStatus.removeAll()
+        quoteAnswers.removeAll()
         expiryCheck?.cancel()
         verifyResult = nil
         selectedRevision.removeAll()
@@ -1129,7 +1129,8 @@ final class WorkspaceStore: ObservableObject {
             try client.requestQuote(revision, quantity: quantity)
         }
         guard let reply, let id = reply.metadata["quote"]?.string else { return false }
-        quoteStatus[id] = reply.metadata["status"]?.string
+        // Priced a moment ago. The log has moved, so the hub is asked for the rest behind this.
+        quoteAnswers[id] = QuoteAnswer(.valid)
         banner = Banner(kind: .success, title: "Quote recorded", detail: reply.summary)
         return true
     }
@@ -1138,12 +1139,12 @@ final class WorkspaceStore: ObservableObject {
     /// they were last asked for (`QuoteStatusRead`).
     private func updateQuoteStatuses() {
         let known = statusRead.map {
-            !$0.isOld(workspace: workspaceKey, heads: shownHeads, quotes: state.quotes, statuses: quoteStatus, now: Date())
+            !$0.isOld(workspace: workspaceKey, heads: shownHeads, quotes: state.quotes, answers: quoteAnswers, now: Date())
         } ?? state.quotes.isEmpty
         if !known { Task { await self.refreshQuoteStatuses() } }
     }
 
-    /// Asks the hub whether each quote is valid, expired or void, in one `lsh` process for all of them. A
+    /// Asks the hub whether each quote is valid, expired or void and can still be ordered, in one `lsh` process for all of them. A
     /// quote it could not be asked about is "unknown", never left showing an older answer.
     func refreshQuoteStatuses() async {
         guard statusFlight.request() else { return }
@@ -1152,10 +1153,10 @@ final class WorkspaceStore: ObservableObject {
             let asking = QuoteStatusRead(workspace: workspaceKey, heads: shownHeads)
             let ids = state.quotes.map(\.id)
             if let client {
-                let statuses = await Task.detached { (try? client.quoteStatuses(ids)) ?? [:] }.value
+                let answers = await Task.detached { (try? client.quoteAnswers(ids)) ?? [:] }.value
                 // A read asked for meanwhile runs next and lands instead.
                 if asking.workspace == workspaceKey, !statusFlight.dirty {
-                    quoteStatus = Dictionary(uniqueKeysWithValues: ids.map { ($0, statuses[$0] ?? QuoteRecord.unknownStatus) })
+                    quoteAnswers = Dictionary(uniqueKeysWithValues: ids.map { ($0, answers[$0] ?? .unknown) })
                     statusRead = asking
                     scheduleExpiryCheck()
                 }
@@ -1165,7 +1166,7 @@ final class WorkspaceStore: ObservableObject {
 
     private func scheduleExpiryCheck() {
         expiryCheck?.cancel()
-        guard let next = QuoteRecord.nextExpiry(state.quotes, statuses: quoteStatus) else { return }
+        guard let next = QuoteRecord.nextExpiry(state.quotes, answers: quoteAnswers) else { return }
         // A second past the end, as the hub counts a quote expired from its expiry instant; at most a day ahead.
         let seconds = min(max(next.timeIntervalSinceNow, 0) + 1, 86_400)
         expiryCheck = Task { [weak self] in
@@ -1266,7 +1267,7 @@ final class WorkspaceStore: ObservableObject {
 
     func status(of part: PartRecord) -> PartStatus {
         guard let revision = state.latestRevision(of: part) else { return .draft }
-        if state.quotes(for: part).contains(where: { quoteStatus[$0.id] == "valid" && $0.revision == revision.id }) {
+        if state.quotes(for: part).contains(where: { quoteAnswers[$0.id]?.standing == .valid && $0.revision == revision.id }) {
             return .quoted
         }
         guard let inspection = state.latestEvidence("geometry.inspect", for: revision.id) else { return .draft }

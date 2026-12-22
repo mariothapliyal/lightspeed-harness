@@ -707,12 +707,12 @@ struct QuoteStep: View {
                 request.frame(width: 320)
             }
             if let latest = quotes.first {
-                QuoteCard(quote: latest, status: store.quoteStatus[latest.id])
+                QuoteCard(quote: latest, answer: store.quoteAnswers[latest.id])
             }
             if quotes.count > 1 {
                 Panel("Earlier quotes on this revision") {
                     ForEach(quotes.dropFirst()) { quote in
-                        QuoteLine(quote: quote, status: store.quoteStatus[quote.id])
+                        QuoteLine(quote: quote, answer: store.quoteAnswers[quote.id])
                     }
                 }
             }
@@ -789,7 +789,8 @@ struct QuoteStep: View {
 
 struct QuoteCard: View {
     let quote: QuoteRecord
-    let status: String?
+    /// What the hub said of it when last asked; nil until it has been.
+    let answer: QuoteAnswer?
     var compact = false
     @Environment(\.accent) private var accent
 
@@ -803,7 +804,7 @@ struct QuoteCard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         MonoLabel("Quote · \(Format.short(quote.id))")
-                        QuoteStatusPill(status: status)
+                        QuoteStatusPill(answer: answer)
                     }
                     if let total = quote.price?.total {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -825,7 +826,7 @@ struct QuoteCard: View {
                     }
                     if let lead = quote.leadTime {
                         KeyValueRow(key: "Service", value: lead.text)
-                        if let ships = lead.shipText { KeyValueRow(key: "Estimated ship date", value: ships) }
+                        if let ships = answer?.shipText { KeyValueRow(key: "Ships about", value: ships) }
                     }
                     if let expires = quote.expiresAt {
                         KeyValueRow(key: "Valid until", value: expires.formatted(date: .abbreviated, time: .shortened))
@@ -833,6 +834,9 @@ struct QuoteCard: View {
                 }
                 .frame(width: compact ? nil : 260)
                 .frame(maxWidth: compact ? .infinity : nil, alignment: .leading)
+            }
+            if let answer, answer.standing == .requote {
+                AlertRow(text: answer.findings.first ?? "This quote cannot be ordered.", tone: .warning, detail: answer.nextActions.first)
             }
             if let price = quote.price { breakdown(price) }
             if !quote.assumptions.isEmpty {
@@ -915,9 +919,9 @@ struct QuoteCard: View {
             lines.append("Total \(Amount.dollars(total.exGST)) ex GST, \(Amount.dollars(total.gst)) GST, \(Amount.dollars(total.inclGST)) incl GST")
         }
         if let lead = quote.leadTime {
-            lines.append("Service: \(lead.text)" + (lead.shipText.map { ", estimated to ship \($0) if ordered when priced" } ?? ""))
+            lines.append("Service: \(lead.text)" + (answer?.shipText.map { ", ships about \($0)" } ?? ""))
         }
-        if let status { lines.append("Status: \(status)") }
+        if let answer { lines.append("Status: \(answer.statusText)") }
         if let expires = quote.expiresAt { lines.append("Valid until \(expires.formatted(date: .long, time: .shortened))") }
         lines.append("Revision \(quote.revision)")
         return lines.joined(separator: "\n")
@@ -925,26 +929,28 @@ struct QuoteCard: View {
 }
 
 struct QuoteStatusPill: View {
-    let status: String?
+    let answer: QuoteAnswer?
 
     var body: some View {
-        switch status {
-        case "valid": StatusPill(text: "VALID", tone: .positive)
-        case "expired": StatusPill(text: "EXPIRED", tone: .warning)
-        case "void": StatusPill(text: "VOID", tone: .critical)
+        switch answer?.standing {
+        case .valid: StatusPill(text: "VALID", tone: .positive)
+        case .requote: StatusPill(text: "QUOTE AGAIN", tone: .warning).help(answer?.findings.joined(separator: " ") ?? "")
+        case .expired: StatusPill(text: "EXPIRED", tone: .warning)
+        case .void: StatusPill(text: "VOID", tone: .critical)
+        case .unknown: StatusPill(text: "UNKNOWN", tone: .neutral)
         case nil: StatusPill(text: "CHECKING", tone: .neutral)
-        default: StatusPill(text: "UNKNOWN", tone: .neutral)
         }
     }
 }
 
 struct QuoteLine: View {
     let quote: QuoteRecord
-    let status: String?
+    /// What the hub said of it when last asked; nil until it has been.
+    let answer: QuoteAnswer?
 
     var body: some View {
         HStack(spacing: 12) {
-            QuoteStatusPill(status: status)
+            QuoteStatusPill(answer: answer)
             Text(quote.createdAt?.formatted(date: .abbreviated, time: .shortened) ?? "").font(Typeface.mono(11)).foregroundStyle(Palette.secondary)
             if let lead = quote.leadTime {
                 Text(lead.text).font(Typeface.caption).foregroundStyle(Palette.text).lineLimit(1)

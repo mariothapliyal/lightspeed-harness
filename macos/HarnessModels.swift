@@ -834,27 +834,80 @@ struct QuestionRecord: Identifiable, Sendable, Equatable {
     }
 }
 
-/// The service a quote was priced for and when it would ship, as the hub worked them out. Two quotes for
-/// the same part and quantity can differ only in this and the price.
+/// The service a quote was priced for and the days it promises, as the hub worked them out. Two quotes for
+/// the same part and quantity can differ only in this and the price. The promise is counted from the day the
+/// quote is confirmed, so it has no date of its own (`QuoteAnswer.shipsAt`).
 struct LeadTime: Sendable, Equatable {
     /// "standard" or "expedite".
     let tier: String
-    let businessDays: Int
-    /// Counted from when the quote was priced.
-    let shipsAt: Date?
+    let workingDays: Int
 
     /// Nil when the price book the quote was priced from declares no lead times.
     init?(_ json: JSON?) {
         guard let json, let tier = json["service_tier"]?.string, let days = json["total_business_days"]?.int else { return nil }
         self.tier = tier
-        businessDays = days
-        shipsAt = json["estimated_ship_at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
+        workingDays = days
     }
 
-    /// Such as "Expedite · 6 business days".
-    var text: String { "\(tier.capitalized) · \(Format.counted(businessDays, "business day"))" }
-    /// Such as "30 Dec 2026".
-    var shipText: String? { shipsAt?.formatted(date: .abbreviated, time: .omitted) }
+    /// Such as "Expedite · 6 working days from confirmation".
+    var text: String { "\(tier.capitalized) · \(Format.counted(workingDays, "working day")) from confirmation" }
+}
+
+/// What the hub says of a quote when it is asked (`quote.get`): a quote never changes, and what became of it does.
+struct QuoteAnswer: Sendable, Equatable {
+    enum Standing: String, Sendable {
+        case valid, expired, void
+        /// Still valid, but the shop's backlog has grown past the days it promised, so the hub refuses its order.
+        case requote
+        /// The hub could not be asked. It never reads as valid.
+        case unknown
+
+        /// It runs out at the time the quote carries.
+        var canExpire: Bool { self == .valid || self == .requote }
+        var label: String { self == .requote ? "Quote again" : rawValue.capitalized }
+    }
+
+    let standing: Standing
+    /// When it would ship if it were confirmed when the hub was asked.
+    let shipsAt: Date?
+    let askedAt: Date
+    /// Why it cannot be ordered and what to do, in the hub's words.
+    let findings: [String]
+    let nextActions: [String]
+
+    static let unknown = QuoteAnswer(.unknown)
+
+    init(_ standing: Standing) {
+        self.standing = standing
+        shipsAt = nil
+        askedAt = .distantPast
+        findings = []
+        nextActions = []
+    }
+
+    /// Nil when the answer gives no status. `reply` is the hub's whole result.
+    init?(reply: JSON?, askedAt: Date) {
+        guard let reply, let metadata = reply["metadata"], let status = metadata["status"]?.string else { return nil }
+        let standing = Standing(rawValue: status) ?? .unknown
+        self.standing = standing == .valid && metadata["orderable"]?.bool == false ? .requote : standing
+        shipsAt = self.standing == .valid
+            ? metadata["current_lead_time"]?["estimated_ship_at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) } : nil
+        self.askedAt = askedAt
+        findings = reply["findings"]?.strings ?? []
+        nextActions = reply["next_actions"]?.strings ?? []
+    }
+
+    /// The date with the day it holds for, such as "30 Dec 2026 if confirmed 22 Dec 2026".
+    var shipText: String? {
+        shipsAt.map { "\(Self.day($0)) if confirmed \(Self.day(askedAt))" }
+    }
+
+    /// Such as "valid", or why a valid quote cannot be ordered.
+    var statusText: String {
+        standing == .requote ? "valid, but it cannot be ordered. " + findings.joined(separator: " ") : standing.rawValue
+    }
+
+    private static func day(_ date: Date) -> String { date.formatted(date: .abbreviated, time: .omitted) }
 }
 
 struct QuoteRecord: Identifiable, Sendable, Equatable {
@@ -882,12 +935,9 @@ struct QuoteRecord: Identifiable, Sendable, Equatable {
 }
 
 extension QuoteRecord {
-    /// What the app records when the hub could not be asked about a quote. It never reads as valid.
-    static let unknownStatus = "unknown"
-
-    /// When the next quote the hub last called valid runs out, so its status is asked again then.
-    static func nextExpiry(_ quotes: [QuoteRecord], statuses: [String: String]) -> Date? {
-        quotes.filter { statuses[$0.id] == "valid" }.compactMap(\.expiresAt).min()
+    /// When the next quote the hub last called valid runs out, so it is asked again then.
+    static func nextExpiry(_ quotes: [QuoteRecord], answers: [String: QuoteAnswer]) -> Date? {
+        quotes.filter { answers[$0.id]?.standing.canExpire == true }.compactMap(\.expiresAt).min()
     }
 }
 
@@ -2701,11 +2751,11 @@ struct QuoteStatusRead: Sendable, Equatable {
     let workspace: String
     let heads: LogHeads
 
-    func isOld(workspace: String, heads: LogHeads, quotes: [QuoteRecord], statuses: [String: String], now: Date) -> Bool {
+    func isOld(workspace: String, heads: LogHeads, quotes: [QuoteRecord], answers: [String: QuoteAnswer], now: Date) -> Bool {
         guard self == QuoteStatusRead(workspace: workspace, heads: heads) else { return true }
         return quotes.contains { quote in
-            guard let status = statuses[quote.id], status != QuoteRecord.unknownStatus else { return true }
-            return status == "valid" && quote.expiresAt.map { $0 <= now } ?? false
+            guard let standing = answers[quote.id]?.standing, standing != .unknown else { return true }
+            return standing.canExpire && quote.expiresAt.map { $0 <= now } ?? false
         }
     }
 }

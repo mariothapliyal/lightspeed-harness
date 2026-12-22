@@ -1149,16 +1149,17 @@ struct HarnessClient: Sendable {
         try command(["get-quote"], positionals: [quote])
     }
 
-    /// The status the hub gives each of these quotes now, all read by one `lsh` process. A quote the hub
+    /// What the hub says of each of these quotes now, all read by one `lsh` process. A quote the hub
     /// refused to answer for is left out.
-    func quoteStatuses(_ quotes: [String]) throws -> [String: String] {
+    func quoteAnswers(_ quotes: [String]) throws -> [String: QuoteAnswer] {
         guard !quotes.isEmpty else { return [:] }
         let responses = try mcp(quotes.map { (name: "quote.get", arguments: ["quote": JSON.string($0)]) }, staff: false, timeoutSeconds: 120)
-        var statuses: [String: String] = [:]
+        let now = Date()
+        var answers: [String: QuoteAnswer] = [:]
         for (quote, response) in zip(quotes, responses) {
-            statuses[quote] = response["result"]?["structuredContent"]?["metadata"]?["status"]?.string
+            answers[quote] = QuoteAnswer(reply: response["result"]?["structuredContent"], askedAt: now)
         }
-        return statuses
+        return answers
     }
 
     // MARK: Requirements and questions

@@ -449,7 +449,7 @@ struct Sidebar: View {
     }
 
     private var quoteBadge: String? {
-        let valid = store.quoteStatus.values.filter { $0 == "valid" }.count
+        let valid = store.quoteAnswers.values.filter { $0.standing == .valid }.count
         return valid > 0 ? "\(valid)" : nil
     }
 

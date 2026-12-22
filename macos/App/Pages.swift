@@ -47,7 +47,7 @@ struct OverviewPage: View {
         let state = store.state
         let evidence = Array(state.evidence.values)
         let passed = evidence.filter(\.passed).count
-        let valid = state.quotes.filter { store.quoteStatus[$0.id] == "valid" }
+        let valid = state.quotes.filter { store.quoteAnswers[$0.id]?.standing == .valid }
         let validEx = valid.compactMap { $0.price?.total?.exGST }.reduce(0, +)
         let validIncl = valid.compactMap { $0.price?.total?.inclGST }.reduce(0, +)
         return HStack(spacing: Metric.gutter) {
@@ -482,7 +482,7 @@ struct QuotesPage: View {
     @State private var filter = "all"
 
     private var quotes: [QuoteRecord] {
-        store.state.quotes.filter { filter == "all" || store.quoteStatus[$0.id] == filter }
+        store.state.quotes.filter { filter == "all" || store.quoteAnswers[$0.id]?.standing.rawValue == filter }
     }
 
     var body: some View {
@@ -491,7 +491,7 @@ struct QuotesPage: View {
                 .buttonStyle(GhostButtonStyle())
         } content: {
             summary
-            Segmented(options: [("all", "ALL"), ("valid", "VALID"), ("expired", "EXPIRED"), ("void", "VOID")], selection: $filter)
+            Segmented(options: [("all", "ALL"), ("valid", "VALID"), ("requote", "QUOTE AGAIN"), ("expired", "EXPIRED"), ("void", "VOID")], selection: $filter)
             if store.state.quotes.isEmpty {
                 Panel("No quotes yet") {
                     EmptyState(icon: "doc.text", title: "Price a part",
@@ -501,7 +501,7 @@ struct QuotesPage: View {
                 HStack(alignment: .top, spacing: Metric.gutter) {
                     table.frame(maxWidth: .infinity)
                     if let selected = quotes.first(where: { $0.id == selection }) ?? quotes.first {
-                        QuoteCard(quote: selected, status: store.quoteStatus[selected.id]).frame(width: 520)
+                        QuoteCard(quote: selected, answer: store.quoteAnswers[selected.id]).frame(width: 520)
                     }
                 }
             }
@@ -509,14 +509,14 @@ struct QuotesPage: View {
     }
 
     private var summary: some View {
-        let valid = store.state.quotes.filter { store.quoteStatus[$0.id] == "valid" }
+        func count(_ standing: QuoteAnswer.Standing) -> Int { store.state.quotes.filter { store.quoteAnswers[$0.id]?.standing == standing }.count }
+        let valid = store.state.quotes.filter { store.quoteAnswers[$0.id]?.standing == .valid }
         let ex = valid.compactMap { $0.price?.total?.exGST }.reduce(0, +)
         let incl = valid.compactMap { $0.price?.total?.inclGST }.reduce(0, +)
-        let expired = store.state.quotes.filter { store.quoteStatus[$0.id] == "expired" }.count
-        let void = store.state.quotes.filter { store.quoteStatus[$0.id] == "void" }.count
+        let expired = count(.expired), void = count(.void), requote = count(.requote)
         return HStack(spacing: Metric.gutter) {
             StatTile(label: "Open value", value: Amount.dollars(ex), unit: "ex GST", caption: "\(Amount.dollars(incl)) incl GST", tone: .positive, icon: "dollarsign.circle")
-            StatTile(label: "Valid", value: "\(valid.count)", caption: "Can be accepted now", icon: "checkmark.circle")
+            StatTile(label: "Valid", value: "\(valid.count)", caption: requote == 0 ? "Can be ordered now" : "Can be ordered now · \(requote) to quote again", icon: "checkmark.circle")
             StatTile(label: "Expired", value: "\(expired)", caption: "Past their validity", tone: expired > 0 ? .warning : .neutral, icon: "clock")
             StatTile(label: "Void", value: "\(void)", caption: "Revision or shop changed", tone: void > 0 ? .critical : .neutral, icon: "xmark.circle")
         }
@@ -561,7 +561,7 @@ struct QuotesPage: View {
                 Text(quote.price.map { "\($0.quantity)" } ?? "—").frame(width: 50, alignment: .trailing)
                 Text(quote.price?.total.map { Amount.dollars($0.exGST) } ?? "—").frame(width: 110, alignment: .trailing)
                 Text(quote.price?.total.map { Amount.dollars($0.inclGST) } ?? "—").foregroundStyle(Palette.secondary).frame(width: 110, alignment: .trailing)
-                HStack { Spacer(); QuoteStatusPill(status: store.quoteStatus[quote.id]) }.frame(width: 100)
+                HStack { Spacer(); QuoteStatusPill(answer: store.quoteAnswers[quote.id]) }.frame(width: 100)
             }
             .font(Typeface.mono(11.5))
             .foregroundStyle(Palette.text)
