@@ -283,6 +283,7 @@ struct DesignProposalVerification: Sendable, Equatable {
     let geometryValid: Bool?
     let predictionsVerified: Bool?
     let dfmPassed: Bool?
+    let allOutputsPassed: Bool?
     let sandboxed: Bool?
     let currentWarnings: [String]
 
@@ -309,6 +310,7 @@ struct DesignProposalVerification: Sendable, Equatable {
         geometryValid = body["geometry_valid"]?.bool
         predictionsVerified = verification["predictions_verified"]?.bool
         dfmPassed = body["passed"]?.bool
+        allOutputsPassed = verification["passed"]?.bool
         sandboxed = verification["worker"]?["sandboxed"]?.bool
     }
 
@@ -425,8 +427,7 @@ struct DesignAutoApply {
     static func check(base: String, current: String?, dirty: Bool, report: DesignProposalVerification?) -> Check {
         guard base == current else { return .stale }
         guard !dirty else { return .unsaved }
-        guard report?.geometryValid == true, report?.predictionsVerified == true,
-              report?.dfmPassed == true else { return .unverified }
+        guard report?.allOutputsPassed == true, report?.predictionsVerified == true else { return .unverified }
         return .apply
     }
 }

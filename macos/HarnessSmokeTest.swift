@@ -538,6 +538,11 @@ struct HarnessSmokeTest {
         precondition(DesignAutoApply.check(base: base, current: id, dirty: false, report: verified) == .stale)
         precondition(DesignAutoApply.check(base: base, current: base, dirty: true, report: verified) == .unsaved)
         precondition(DesignAutoApply.check(base: base, current: base, dirty: false, report: blocked) == .unverified)
+        let siblingFailure = try JSON.parse(Data(#"{"verification":{"passed":false,"predictions_verified":true,"outputs":{"Plate":{"geometry_valid":true,"passed":true},"Mate":{"geometry_valid":true,"passed":false}}}}"#.utf8))
+        let targetPassed = DesignProposalVerification(siblingFailure, output: "Plate")
+        precondition(targetPassed?.dfmPassed == true)
+        precondition(DesignAutoApply.check(base: base, current: base, dirty: false, report: targetPassed) == .unverified,
+                     "A passing target body must not hide a sibling's failed DFM")
         precondition(DesignAutoApply.check(base: base, current: base, dirty: false, report: nil) == .unverified)
         precondition(decided.adoptedDesignVerification(for: declined) { _ in report } == nil
                      && decided.adoptedDesignVerification(for: revision.id) { _ in nil } == nil)
