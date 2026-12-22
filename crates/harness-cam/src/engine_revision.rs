@@ -141,8 +141,8 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // Compile and the reader refuse axes that are not named X, Y and Z or
     // that move the tool another way than their words say. The reader
     // refuses a position or feed with no decimal point.
-    // A plunge or drill feed above the cutting feed is no longer a finding. Compile refuses a control point
-    // above the tip. It caps the stepover of a contour with more than one
+    // A plunge or drill feed above the cutting feed is no longer a finding.
+    // Compile refuses a control point above the tip. It caps the stepover of a contour with more than one
     // pass as a pocket's, and a face's at the flat of the cutter.
     // Power and torque take in the edge force a material declares, and the
     // peak force prices every tooth at its own chip.
@@ -160,7 +160,7 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // planned.
     (
         16,
-        "94ecd4ae516febb7d8213971e4501887bdf3f8ab467b0f73425e6264dce5efc6",
+        "dd242990c36a569744c872eb1605cd5b8ec3fe1865e118ab7b679683db9b3357",
     ),
 ];
 

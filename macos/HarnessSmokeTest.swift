@@ -1865,7 +1865,8 @@ struct HarnessSmokeTest {
             ("drill", false, true, false), ("spot_drill", false, true, false), ("chamfer", false, true, true),
             ("engraving", false, true, true)
         ].map { kind, corner, point, tip in
-            .object(["kind": .string(kind), "corner_radius": .bool(corner), "point_angle": .bool(point), "tip_diameter": .bool(tip)])
+            .object(["kind": .string(kind), "corner_radius": .bool(corner), "point_angle": .bool(point), "tip_diameter": .bool(tip),
+                     "centre_cutting": .bool(!kind.hasSuffix("drill"))])
         }),
         "holder_body_points": .object(["fewest": .number(2), "most": .number(64)])
     ])
@@ -1896,7 +1897,12 @@ struct HarnessSmokeTest {
                              pointAngle: "118", substrate: " carbide ", coating: "  ")
         precondition(text(cutter.spec) == #"{"cutting_length_mm":15,"diameter_mm":6,"flutes":3,"kind":"flat","overall_length_mm":50,"shank_diameter_mm":6,"substrate":"carbide"}"#,
                      "A flat cutter sends its fields trimmed, leaves out blank optionals and the point angle it does not take: \(text(cutter.spec))")
+        cutter.centreCutting = "true"
+        precondition(cutter.spec?["centre_cutting"] == .bool(true), "A flat cutter can be said to cut at its centre")
+        cutter.centreCutting = "false"
+        precondition(cutter.spec?["centre_cutting"] == .bool(false), "Or not to")
         cutter.kind = "drill"
+        precondition(cutter.takesCentreCutting == false && cutter.spec?["centre_cutting"] == nil, "A drill cuts at its centre by what it is")
         precondition(cutter.spec?["point_angle_deg"] == .number(118) && cutter.spec?["kind"] == .string("drill"),
                      "A drill sends the point angle typed earlier")
         cutter.kind = "chamfer"
@@ -2014,7 +2020,7 @@ struct HarnessSmokeTest {
         let definedBullNose = try shop.defineCutter(bullNose.id, spec: specFile("bn6", bullNose.spec))
         precondition(definedBullNose.metadata["cutter"]?.string == "bn6", "A bull-nose with its corner radius is defined")
         let em6 = CutterDraft(facts: facts, id: "em6", kind: "flat", diameter: "6", shank: "6", flutes: "3", cuttingLength: "15",
-                              overallLength: "50", substrate: "carbide")
+                              overallLength: "50", substrate: "carbide", centreCutting: "true")
         let defined = try shop.defineCutter(em6.id, spec: specFile("em6", em6.spec))
         precondition(defined.summary == "Defined cutter em6: flat 6 mm, 3 flute(s).", "The hub's summary: \(defined.summary)")
         let redefined = try refusal("A cutter id cannot be defined twice") { try shop.defineCutter(em6.id, spec: specFile("em6", em6.spec)) }

@@ -1479,7 +1479,7 @@ fn setup_facts(value: &Value) -> Vec<Fact> {
                 .get("safe_retract_machine_z_mm")
                 .and_then(Value::as_f64)
             {
-                Some(z) => format!("machine Z {} mm (G53 G00 Z)", word(z)),
+                Some(z) => format!("machine Z {} mm (G53 G49 G00 Z)", word(z)),
                 None => "Not declared, so compile refuses the job: declare a new setup with it"
                     .to_owned(),
             },

@@ -157,6 +157,8 @@ fn filled(drafted: &Value, setup: &str) -> Value {
         draft["values"][key] = json!(value);
     }
     draft["tools"] = typed["tools"].clone();
+    // The end mill goes straight down, so its maker must say that it can.
+    draft["tools"][0]["values"]["centre_cutting"] = json!("true");
     let operation = &mut draft["operations"][0]["values"];
     for (key, value) in [
         ("tool", "em10-a"),

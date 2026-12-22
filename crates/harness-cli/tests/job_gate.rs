@@ -60,7 +60,7 @@ fn steps_recorded_with_other_controller_settings_do_not_qualify_a_job() {
         refused_for(
             &lsh,
             &result,
-            &format!("0 of 4 qualification steps are recorded for shop machine mill-1 with profile mill-3x-v1 version 1.0.0 and post iso-rs274-g54 0.1.0; step 1 is next. Steps recorded for the same profile and post do not count, because what the machine was qualified with differs: {words}."),
+            &format!("0 of 4 qualification steps are recorded for shop machine mill-1 with profile mill-3x-v1 version 1.0.0 and post iso-rs274-g54 0.2.0; step 1 is next. Steps recorded for the same profile and post do not count, because what the machine was qualified with differs: {words}."),
         );
     }
     let mut file = release_job("nose", &revision);
@@ -338,7 +338,11 @@ fn the_released_sheet_says_how_the_program_takes_tool_length_and_where_it_moves_
         .lines()
         .filter(|line| line.starts_with("G43"))
         .collect();
-    assert_eq!(offsets, ["G43 H1"]);
+    assert!(!offsets.is_empty());
+    assert!(
+        offsets.iter().all(|line| line.starts_with("G43 H1 ")),
+        "{offsets:?}"
+    );
     assert_eq!(sheet["tools"][0]["length_comp"]["text"], "G43 H1");
     assert!(header(&sheet, "Tool length").starts_with("Compensated: G43"));
     assert_eq!(
@@ -354,8 +358,8 @@ fn the_released_sheet_says_how_the_program_takes_tool_length_and_where_it_moves_
         .lines()
         .find(|line| line.starts_with("G53"))
         .unwrap();
-    assert_eq!(first, "G53 G00 Z118.0000");
-    assert!(header(&sheet, "Safe retract height").contains("G53 G00 Z118,"));
+    assert_eq!(first, "G53 G49 G00 Z118.0000");
+    assert!(header(&sheet, "Safe retract height").contains("G53 G49 G00 Z118,"));
     assert!(header(&sheet, "Home position").starts_with("X 0 Y 0 Z 35 mm in part coordinates"));
     assert!(header(&sheet, "Rapid moves").contains("each axis at its own rate"));
 

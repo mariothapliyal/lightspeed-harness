@@ -146,7 +146,11 @@ fn resolve(file: &Value) -> (Vec<u8>, JobFile) {
         .map(|spec| LibraryTool {
             record_id: spec.assembly.to_string(),
             station: spec.station,
-            tool: state.engine_tool(&spec.assembly, &nose).unwrap(),
+            tool: {
+                let mut tool = state.engine_tool(&spec.assembly, &nose).unwrap();
+                tool.centre_cutting = tool.centre_cutting.or(spec.centre_cutting);
+                tool
+            },
             structural_sections: spec.structural_sections.clone(),
             structural_sections_from: spec.structural_sections_from,
         })
@@ -806,10 +810,14 @@ fn the_register_on_the_sheet_puts_every_axis_where_the_plan_has_it() {
             mv.index
         );
     }
-    // An axis that runs the other way has no one register value.
-    let mut manifest = library_manifest(fixture_revision());
-    manifest.machine_profile.linear[0].direction = Vec3(1.0, 0.0, 0.0);
-    let (resolved, plan_bytes, _) = planned(&job_file(&manifest));
+    // An axis that runs the other way has no one register value. Compile
+    // refuses such a machine now; a job stored before it did can still be read.
+    let mut stored: Value = serde_json::from_slice(&resolved).unwrap();
+    stored["machine_profile"]["linear"][0]["direction"] = json!([1.0, 0.0, 0.0]);
+    let resolved = serde_json::to_vec(&stored).unwrap();
+    let mut plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+    plan["manifest_digest"] = json!(Digest::of(&resolved));
+    let plan_bytes = serde_json::to_vec(&plan).unwrap();
     let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
     assert_eq!(
         sheet["work_zero"]["register"]["text"],
@@ -850,7 +858,9 @@ fn the_sheet_gives_the_floor_and_the_feed_the_program_cuts_with() {
         manifest.operations[0].strategy = strategy;
         manifest.operations[0].cutting.plunge_feed_mm_min = 250.0;
         manifest.operations[0].cutting.max_deflection_mm = None;
-        let (resolved, plan_bytes, _) = planned(&job_file(&manifest));
+        let mut file = job_file(&manifest);
+        file["library_tools"][0]["centre_cutting"] = json!(true);
+        let (resolved, plan_bytes, _) = planned(&file);
         let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
         let program = LocalCamEngine.post(&resolved, &plan_bytes).unwrap();
         (sheet["operations"][0].clone(), program.text().to_owned())

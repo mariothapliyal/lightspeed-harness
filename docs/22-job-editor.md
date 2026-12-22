@@ -427,7 +427,7 @@ A setup's view in `job.shop_records`:
            {"label": "Decimals", "value": "linear 4, rotary 4, feed 1, spindle 0"},
            {"label": "Tool length compensation", "value": "Used"},
            {"label": "Rapid moves", "value": "Each axis at its own rate: each rapid is checked over the whole box between its ends"},
-           {"label": "Safe retract height", "value": "machine Z 118 mm (G53 G00 Z)"}],
+           {"label": "Safe retract height", "value": "machine Z 118 mm (G53 G49 G00 Z)"}],
  "current": true,
  "current_text": "Declared against mill-1 as it is declared now.",
  "note": null, "by": "mario", "at_ms": 0}

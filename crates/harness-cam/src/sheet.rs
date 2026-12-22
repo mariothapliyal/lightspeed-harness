@@ -241,7 +241,7 @@ fn controller(manifest: &JobManifest) -> Value {
         rows.push(row(
             "Safe retract height",
             format!(
-                "Machine Z {0} mm. The program's first move is G53 G00 Z{0}, from wherever the spindle stands, and it goes there before every spindle stop, tool change and the end",
+                "Machine Z {0} mm. The program's first move is G53 G49 G00 Z{0}, from wherever the spindle stands, and it goes there before every spindle stop, tool change and the end",
                 number(z)
             ),
         ));

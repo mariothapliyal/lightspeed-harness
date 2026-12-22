@@ -129,7 +129,8 @@ fn random_job(rng: &mut Rng) -> JobManifest {
         let ring_step = odd(rng, 0.4, 0.85 * floor_diameter);
         let (radial, axial) = (
             [0.0, rng.range(0.0, 0.5)][rng.pick(2)],
-            [0.0, rng.range(0.0, 0.2)][rng.pick(2)],
+            // A height the program can say: compile refuses more decimals.
+            [0.0, rounded(rng.range(0.0, 0.2), 4)][rng.pick(2)],
         );
         let direction = [MillingDirection::Climb, MillingDirection::Conventional][rng.pick(2)];
         op.strategy = match rng.pick(4) {

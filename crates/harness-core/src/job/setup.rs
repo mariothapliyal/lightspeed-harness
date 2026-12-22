@@ -174,7 +174,7 @@ pub struct SetupDialect {
     pub spindle_decimals: u8,
     pub use_tool_length_comp: bool,
     /// The machine Z position, in the frame of the travel, that the post
-    /// retracts the spindle to with `G53 G00 Z` before a spindle stop, a tool
+    /// retracts the spindle to with `G53 G49 G00 Z` before a spindle stop, a tool
     /// length cancel, a tool change and the program end. Every setup declared
     /// now has it; one declared before it was asked for has none, still
     /// replays, and its jobs are refused at compile.
@@ -1916,7 +1916,7 @@ pub(super) fn facts(spec: &SetupSpec) -> Vec<Fact> {
         fact(
             "Safe retract height",
             match d.safe_retract_machine_z_mm {
-                Some(z) => format!("machine Z {} mm (G53 G00 Z)", word(z.get())),
+                Some(z) => format!("machine Z {} mm (G53 G49 G00 Z)", word(z.get())),
                 None => "Not declared: this setup was declared before it was asked for, so its jobs are refused at compile. Declare a new setup with it.".to_owned(),
             },
         ),

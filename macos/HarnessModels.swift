@@ -3802,6 +3802,8 @@ struct ToolFormFacts: Sendable, Equatable {
         let cornerRadius: Bool
         let pointAngle: Bool
         let tipDiameter: Bool
+        /// Whether a cutter of this kind must be said to cut at its centre before it may plunge. False from an older hub.
+        let centreCutting: Bool
     }
 
     let cutterKinds: [String: CutterKind]
@@ -3822,7 +3824,8 @@ struct ToolFormFacts: Sendable, Equatable {
         for kind in kinds {
             guard let name = kind["kind"]?.string, let corner = kind["corner_radius"]?.bool,
                   let point = kind["point_angle"]?.bool, let tip = kind["tip_diameter"]?.bool else { return nil }
-            read[name] = CutterKind(cornerRadius: corner, pointAngle: point, tipDiameter: tip)
+            read[name] = CutterKind(cornerRadius: corner, pointAngle: point, tipDiameter: tip,
+                                    centreCutting: kind["centre_cutting"]?.bool ?? false)
         }
         cutterKinds = read
         fewestBodyRows = fewest
@@ -3844,12 +3847,15 @@ struct CutterDraft: Sendable, Equatable {
         ("flat", "FLAT"), ("ball", "BALL"), ("bull_nose", "BULL-NOSE"), ("drill", "DRILL"),
         ("spot_drill", "SPOT DRILL"), ("chamfer", "CHAMFER"), ("engraving", "ENGRAVING")
     ]
+    /// What the maker says about plunging. The empty choice leaves it unsaid.
+    static let centreChoices: [(String, String)] = [("", "Not said"), ("true", "Yes"), ("false", "No")]
 
     /// The hub's facts for the kind chosen; nil until a kind is chosen and the facts are read.
     private var kindFacts: ToolFormFacts.CutterKind? { facts?.cutter(kind) }
     var takesCornerRadius: Bool { kindFacts?.cornerRadius ?? false }
     var takesPointAngle: Bool { kindFacts?.pointAngle ?? false }
     var takesTipDiameter: Bool { kindFacts?.tipDiameter ?? false }
+    var takesCentreCutting: Bool { kindFacts?.centreCutting ?? false }
 
     /// From the hub's overview; without it the form sends nothing.
     var facts: ToolFormFacts?
@@ -3871,6 +3877,8 @@ struct CutterDraft: Sendable, Equatable {
     var partNumber = ""
     var mass = ""
     var note = ""
+    /// One of `centreChoices`.
+    var centreCutting = ""
 
     private var built: SpecFields {
         var out = SpecFields()
@@ -3897,6 +3905,7 @@ struct CutterDraft: Sendable, Equatable {
         if takesTipDiameter {
             out.optionalNumber("tip_diameter_mm", tipDiameter, "Type the tip diameter in millimetres, digits only, or leave it empty.")
         }
+        if takesCentreCutting && !centreCutting.isEmpty { out.set("centre_cutting", .bool(centreCutting == "true")) }
         out.text("substrate", substrate, "Name the cutter's material, such as carbide or HSS.")
         out.optionalText("coating", coating)
         out.optionalText("maker", maker)
