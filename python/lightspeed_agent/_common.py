@@ -20,7 +20,7 @@ WITHHELD = "withheld: the text looked as if it held a credential"
 # crates/harness-core/src/ledger.rs), and `sk-` where a word starts.
 CREDENTIAL_MARKERS = (
     "-----BEGIN", "AKIA", "ASIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xox", "AIza", "glpat-",
-    "hf_", "Bearer ", "eyJ",
+    "hf_", "Bearer ", "eyJ", "lsh_live_", "lsh_trial_",
 )
 _PREFIXES = "|".join(re.escape(mark) for mark in CREDENTIAL_MARKERS if mark not in ("-----BEGIN", "Bearer "))
 _SECRET_NAME = r"[\w-]*(?:api[_-]?key|access[_-]?key|private[_-]?key|token|secret|passw(?:or)?d|credential)[\w-]*"

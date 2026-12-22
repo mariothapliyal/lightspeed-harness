@@ -34,6 +34,8 @@ const CREDENTIAL_MARKERS: &[&str] = &[
     "hf_",
     "Bearer ",
     "eyJ",
+    "lsh_live_",
+    "lsh_trial_",
 ];
 
 /// Whether `text` holds something shaped like a key, token or private key.
