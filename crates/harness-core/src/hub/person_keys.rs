@@ -1,144 +1,316 @@
-//! Signed acts (decision 0004): a declared approver registers a key, and
-//! from then on every entry written in their name carries their signature
-//! over the command and the newest entry they saw.
+//! Signed acts (decision 0004): the key commands, and asking a person for
+//! their signature.
 //!
-//! The caller gives the signature with [`Hub::execute_signed`]. It is held
-//! for the one command on this thread, and `commit_plan` checks it against
-//! the tenant's keys before it writes anything.
-
-use std::cell::RefCell;
+//! The hub works out everything an act would write before it asks, so the
+//! person signs exactly that and is told what it is. It never asks while it
+//! holds a lock: a person takes seconds, and agents go on writing meanwhile.
+//! What others write in between does not spoil the signature as long as the
+//! act would still write the same; if it would not, the person is asked
+//! again.
 
 use serde_json::json;
 
-use super::{Command, Context, Hub, Plan, Role};
+use super::{CachedTenant, Context, Hub, Plan, Role};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::ids::{ActorId, Digest, TenantId};
-use crate::person_key::{self, ActSignature, PersonKeyEvent};
+use crate::person_key::{
+    self, signing_message, BatchSignature, LogPoint, PersonKeyEvent, MAX_ENTRIES_WHILE_SIGNING,
+};
 use crate::result::ToolResult;
 use crate::state::TenantState;
 
-/// A person's signature over a command, as the caller gives it.
+/// How often a person is asked again because what they would sign changed.
+pub(super) const ASKS: usize = 4;
+
+/// How long after it was planned a signed act may still be written. A
+/// signature that was made and not used cannot be kept for later.
+const MAX_SIGNING_MS: u64 = 15 * 60 * 1000;
+
+/// What a person is asked to sign.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Signed {
-    /// The newest entry of the tenant's log when the person signed.
-    pub seq: u64,
-    /// ECDSA over P-256 with SHA-256, DER encoded, in hex.
+pub struct SigningRequest {
+    pub tenant: TenantId,
+    pub actor: ActorId,
+    /// What the act does, in the words of its result.
+    pub summary: String,
+    /// The kinds of the entries it writes.
+    pub writes: Vec<String>,
+    /// The bytes to sign with ECDSA over P-256 and SHA-256.
+    pub message: Vec<u8>,
+}
+
+/// A signature, and the key it was made with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeySignature {
+    /// The SEC1 P-256 public key, in hex.
+    pub public_key: String,
+    /// The DER signature, in hex.
     pub signature: String,
 }
 
-/// What a person signs for one command: the bytes, and the entry they name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SigningRequest {
-    pub message: Vec<u8>,
-    pub seq: u64,
-    pub command: Digest,
+/// Signs acts for the person who runs the hub's commands: a key file, or a
+/// Mac's Secure Enclave. Asked only when the hub needs a signature, never
+/// while it holds a lock.
+pub trait PersonSigner: Send + Sync {
+    fn sign(&self, request: &SigningRequest) -> Result<KeySignature>;
 }
 
-struct Pending {
-    tenant: TenantId,
-    actor: ActorId,
-    command: Digest,
-    signed: Signed,
+/// A signature the person gave, and the time their act was planned at.
+#[derive(Clone, Debug)]
+pub(super) struct Given {
+    pub(super) at_ms: u64,
+    batch: BatchSignature,
 }
 
-thread_local! {
-    static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
+/// An act that waits for its person's signature.
+pub(super) struct Unsigned {
+    at_ms: u64,
+    after: LogPoint,
+    entries: Vec<Digest>,
+    /// The keys that may sign it, with their public keys.
+    signers: Vec<(Digest, String)>,
+    request: SigningRequest,
 }
 
-/// Clears the held signature when the command ends, however it ends.
-struct Held;
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        PENDING.with(|pending| pending.borrow_mut().take());
-    }
+/// One try at an act.
+pub(super) enum Try {
+    Done(ToolResult),
+    /// Nothing was written: ask, then try again with the signature.
+    Ask(Box<Unsigned>),
 }
 
 impl Hub {
-    /// Runs one command with a person's signature (decision 0004). Without
-    /// one it is [`Hub::execute`]; a person with a registered key needs one
-    /// for anything the command writes in their name.
-    pub fn execute_signed(
+    /// Signs acts with `signer` when the hub needs a signature. For the
+    /// commands of one person on their own machine; a server has none.
+    pub fn with_person_signer(mut self, signer: Box<dyn PersonSigner>) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// Runs `attempt` until it is done, asking the person for a signature
+    /// each time it says one is needed. The attempt holds no lock when it
+    /// returns.
+    pub(super) fn signing(
+        &self,
+        mut attempt: impl FnMut(Option<&Given>) -> Result<Try>,
+    ) -> Result<ToolResult> {
+        let mut given = None;
+        for _ in 0..=ASKS {
+            match attempt(given.as_ref())? {
+                Try::Done(result) => return Ok(result),
+                Try::Ask(unsigned) => given = Some(self.ask(*unsigned)?),
+            }
+        }
+        Ok(ToolResult::refusal(
+            "What you were signing kept changing while you signed, because others were writing in this tenant. Nothing was written.",
+            "Run it again. If agents are working on the same records, let them finish first.",
+        ))
+    }
+
+    /// `None` when `plan` may be written as it stands: its actor does not
+    /// sign, or `given` covers exactly what it writes. Otherwise what the
+    /// person is to sign.
+    pub(super) fn unsigned(
         &self,
         context: &Context,
-        command: Command,
-        signed: Option<Signed>,
-    ) -> ToolResult {
-        let Some(signed) = signed else {
-            return self.execute(context, command);
-        };
-        let digest = match canonical::digest(&command) {
-            Ok(digest) => digest,
-            Err(error) => return super::refusal(&error),
-        };
-        PENDING.with(|pending| {
-            *pending.borrow_mut() = Some(Pending {
-                tenant: context.tenant.clone(),
-                actor: context.actor.clone(),
-                command: digest,
-                signed,
-            });
-        });
-        let _held = Held;
-        self.execute(context, command)
-    }
-
-    /// What `context.actor` signs to run `command` now: the command's
-    /// digest and the tenant's newest entry. Changes nothing.
-    pub fn signing_request(&self, context: &Context, command: &Command) -> Result<SigningRequest> {
-        let command = canonical::digest(command)?;
-        let seq = self.state(&context.tenant)?.seq;
-        let message = person_key::signing_message(&context.tenant, &context.actor, &command, seq)?;
-        Ok(SigningRequest {
-            message,
-            seq,
-            command,
-        })
-    }
-}
-
-/// The signature `commit_plan` stores with entries written by `actor` in
-/// `tenant`, from the one the caller gave, checked to name `state`'s
-/// newest entry. `None` when the caller gave none for this tenant and
-/// actor; the entries' own check then refuses a person with a key.
-pub(super) fn held_signature(
-    tenant: &TenantId,
-    actor: &ActorId,
-    state: &TenantState,
-    first: Option<&EventKind>,
-) -> Result<Option<ActSignature>> {
-    PENDING.with(|pending| {
-        let pending = pending.borrow();
-        let Some(held) = pending
-            .as_ref()
-            .filter(|held| &held.tenant == tenant && &held.actor == actor)
+        entry: (&TenantState, &Digest),
+        at_ms: u64,
+        plan: &Plan,
+        given: Option<&Given>,
+    ) -> Result<Option<Box<Unsigned>>> {
+        let (state, head) = entry;
+        let keys = &state.person_keys;
+        let Some(signers) = plan
+            .kinds
+            .first()
+            .and_then(|kind| keys.signers(&context.actor, Some(kind), &state.products.sourcing))
         else {
             return Ok(None);
         };
-        if held.signed.seq != state.seq {
+        if signers.is_empty() || self.signer.is_none() {
+            return Err(person_key::unsigned(
+                &context.actor,
+                &context.tenant,
+                !signers.is_empty(),
+            ));
+        }
+        let entries = plan
+            .kinds
+            .iter()
+            .map(canonical::digest)
+            .collect::<Result<Vec<_>>>()?;
+        if given.is_some_and(|given| {
+            given.at_ms == at_ms
+                && given.batch.entries == entries
+                && keys.usable(&context.actor, &given.batch.after, &state.heads)
+        }) {
+            return Ok(None);
+        }
+        let after = LogPoint {
+            seq: state.seq,
+            digest: head.clone(),
+        };
+        let message = signing_message(
+            &context.tenant,
+            &context.actor,
+            context.run.as_ref(),
+            at_ms,
+            &after,
+            &entries,
+        )?;
+        let writes = plan
+            .kinds
+            .iter()
+            .map(EventKind::name)
+            .collect::<Result<_>>()?;
+        Ok(Some(Box::new(Unsigned {
+            at_ms,
+            after,
+            entries,
+            signers,
+            request: SigningRequest {
+                tenant: context.tenant.clone(),
+                actor: context.actor.clone(),
+                summary: plan.result.summary.clone(),
+                writes,
+                message,
+            },
+        })))
+    }
+
+    /// Asks the person, and checks what they give before anything uses it.
+    fn ask(&self, unsigned: Unsigned) -> Result<Given> {
+        let Unsigned {
+            at_ms,
+            after,
+            entries,
+            signers,
+            request,
+        } = unsigned;
+        let signer = self.signer.as_deref().ok_or_else(|| {
+            person_key::unsigned(&request.actor, &request.tenant, !signers.is_empty())
+        })?;
+        let KeySignature {
+            public_key,
+            signature,
+        } = signer.sign(&request)?;
+        let (public_key, key) = person_key::read_public_key(&public_key)?;
+        if !signers.iter().any(|(known, _)| *known == key) {
             return Err(Error::invalid(
                 "signature",
                 format!(
-                    "was made when the log was at entry {}, and it is now at entry {}; sign the command again",
-                    held.signed.seq, state.seq
+                    "is made with key {}, which is not a key of {}'s in tenant {}",
+                    key.short(),
+                    request.actor,
+                    request.tenant
                 ),
             ));
         }
-        let key = person_key::signing_key(&state.person_keys, actor, first).ok_or_else(|| {
-            Error::invalid(
+        person_key::verify(&public_key, &request.message, &signature)?;
+        Ok(Given {
+            at_ms,
+            batch: BatchSignature {
+                key,
+                after,
+                entries,
+                signature,
+            },
+        })
+    }
+
+    /// Refuses an act in the name of a person who signs when it could not be
+    /// signed here, before a worker or an engine does the work in vain.
+    pub(super) fn can_sign(&self, context: &Context, state: &TenantState) -> Result<()> {
+        let keys = &state.person_keys;
+        if !keys.must_sign(&context.actor, &state.products.sourcing) {
+            return Ok(());
+        }
+        let has_key = !keys.of(&context.actor).is_empty();
+        if has_key && self.signer.is_some() {
+            return Ok(());
+        }
+        Err(person_key::unsigned(
+            &context.actor,
+            &context.tenant,
+            has_key,
+        ))
+    }
+
+    /// Asks a person who signs to sign `what`, for an act that writes no
+    /// entry. Anyone else passes.
+    pub(super) fn prove<T: serde::Serialize>(
+        &self,
+        context: &Context,
+        what: &T,
+        summary: String,
+    ) -> Result<()> {
+        let (state, head) = self.snapshot(&context.tenant)?;
+        self.can_sign(context, &state)?;
+        let Some(signers) =
+            state
+                .person_keys
+                .signers(&context.actor, None, &state.products.sourcing)
+        else {
+            return Ok(());
+        };
+        let at_ms = self.clock.now_ms();
+        let after = LogPoint {
+            seq: state.seq,
+            digest: head,
+        };
+        let entries = vec![canonical::digest(what)?];
+        let message = signing_message(
+            &context.tenant,
+            &context.actor,
+            context.run.as_ref(),
+            at_ms,
+            &after,
+            &entries,
+        )?;
+        self.ask(Unsigned {
+            at_ms,
+            after,
+            entries,
+            signers,
+            request: SigningRequest {
+                tenant: context.tenant.clone(),
+                actor: context.actor.clone(),
+                summary,
+                writes: Vec::new(),
+                message,
+            },
+        })
+        .map(|_| ())
+    }
+
+    /// The signature to store with what `plan` writes, now that the locks
+    /// are held. `given` was checked against the plan in [`Hub::unsigned`];
+    /// every entry is checked again as it is applied.
+    pub(super) fn signature<'a>(
+        &self,
+        entry: &CachedTenant,
+        context: &Context,
+        plan: &Plan,
+        given: Option<&'a Given>,
+    ) -> Result<Option<&'a BatchSignature>> {
+        let state = &entry.state;
+        let signs = state
+            .person_keys
+            .signers(&context.actor, plan.kinds.first(), &state.products.sourcing)
+            .is_some();
+        let Some(given) = given.filter(|_| signs) else {
+            return Ok(None);
+        };
+        if self.clock.now_ms().saturating_sub(given.at_ms) > MAX_SIGNING_MS {
+            return Err(Error::invalid(
                 "signature",
-                format!("{actor} has no key registered in tenant {tenant}, so their acts are not signed"),
-            )
-        })?;
-        Ok(Some(ActSignature {
-            key,
-            command: held.command.clone(),
-            seq: held.signed.seq,
-            signature: held.signed.signature.clone(),
-        }))
-    })
+                "was given more than 15 minutes after the act was worked out; run it again",
+            ));
+        }
+        Ok(Some(&given.batch))
+    }
 }
 
 fn staff_only() -> Plan {
@@ -148,44 +320,101 @@ fn staff_only() -> Plan {
     ))
 }
 
+/// What `person.register_key` is given.
+pub(super) struct Register {
+    pub(super) person: Option<ActorId>,
+    pub(super) public_key: String,
+    pub(super) recovery_key: Option<String>,
+    pub(super) alone: bool,
+}
+
 pub(super) fn plan_register(
     context: &Context,
     state: &TenantState,
-    public_key: &str,
+    register: Register,
 ) -> Result<Plan> {
     if context.role != Role::Staff {
         return Ok(staff_only());
     }
-    let (public_key, key) = person_key::read_public_key(public_key)?;
-    let person = &context.actor;
-    let replaces = state
-        .person_keys
-        .of(person)
-        .map(|current| current.key.clone());
-    let summary = match &replaces {
-        Some(old) => format!(
-            "Registered key {} for {person}, in place of key {}.",
-            key.short(),
-            old.short()
-        ),
-        None => format!("Registered key {} for {person}.", key.short()),
-    };
-    let mut result = ToolResult::success(summary)
-        .meta("person", person.as_str())
-        .meta("key", key.as_str())
-        .meta("replaces", json!(replaces))
-        .next("Sign each command with lsh --sign-key, or with Touch ID in the Mac app.");
-    result.findings.push(format!(
-        "From now on every act in {person}'s name in tenant {} must be signed with this key.",
-        context.tenant
-    ));
-    Ok(Plan::new(result).event(EventKind::PersonKey {
-        record: PersonKeyEvent::Registered {
+    let person = register.person.unwrap_or_else(|| context.actor.clone());
+    let keys = &state.person_keys;
+    let mut records = Vec::new();
+    for public_key in std::iter::once(&register.public_key).chain(&register.recovery_key) {
+        let (public_key, key) = person_key::read_public_key(public_key)?;
+        records.push(PersonKeyEvent::Registered {
             person: person.clone(),
             key,
             public_key,
-        },
-    }))
+        });
+    }
+    let sourcing = &state.products.sourcing;
+    let held: usize = keys
+        .current
+        .iter()
+        .filter(|(owner, _)| sourcing.is_declared(owner))
+        .map(|(_, keys)| keys.len())
+        .sum();
+    if held + records.len() < 2 && !register.alone {
+        return Ok(Plan::new(ToolResult::refusal(
+            format!(
+                "Not registered: this would be the only key that can sign in tenant {}. If it is lost, or the Mac that holds it is, nobody could approve, release or change the policy here again.",
+                context.tenant
+            ),
+            "Give a second key kept somewhere else with --recovery-key (lsh person new-key makes one), or --no-recovery to go ahead with one key.",
+        )));
+    }
+    let first = !keys.signing();
+    let named: Vec<&str> = records
+        .iter()
+        .filter_map(|record| match record {
+            PersonKeyEvent::Registered { key, .. } => Some(key.short()),
+            PersonKeyEvent::Revoked { .. } => None,
+        })
+        .collect();
+    let summary = match named.as_slice() {
+        [key, recovery] => {
+            format!("Registered key {key} and recovery key {recovery} for {person}.")
+        }
+        _ => format!("Registered key {} for {person}.", named.join(", ")),
+    };
+    let mut result = ToolResult::success(summary)
+        .meta("person", person.as_str())
+        .next("Sign with lsh --sign-key, or with Touch ID in the Mac app.");
+    if let Some(PersonKeyEvent::Registered { key, .. }) = records.first() {
+        result = result.meta("key", key.as_str());
+    }
+    if let Some(PersonKeyEvent::Registered { key, .. }) = records.get(1) {
+        result = result.meta("recovery_key", key.as_str());
+    }
+    if first {
+        result.findings.push(format!(
+            "From now on nothing is written in tenant {} in the name of an approver without their signature.",
+            context.tenant
+        ));
+        let others: Vec<&str> = sourcing
+            .policy
+            .iter()
+            .flat_map(|policy| &policy.approvers)
+            .filter(|approver| **approver != person)
+            .map(ActorId::as_str)
+            .collect();
+        if !others.is_empty() {
+            result.findings.push(format!(
+                "{} cannot act here until {person} admits their key: lsh person register-key --person NAME --public-key HEX.",
+                others.join(", ")
+            ));
+        }
+    }
+    if held + records.len() < 2 {
+        result.findings.push(
+            "This is the only key that can sign here. If it is lost, nobody can approve, release or change the policy in this tenant again.".to_owned(),
+        );
+    }
+    let mut plan = Plan::new(result);
+    for record in records {
+        plan.kinds.push(EventKind::PersonKey { record });
+    }
+    Ok(plan)
 }
 
 pub(super) fn plan_revoke(
@@ -197,17 +426,21 @@ pub(super) fn plan_revoke(
     if context.role != Role::Staff {
         return Ok(staff_only());
     }
+    let left = state.person_keys.of(&person).len().saturating_sub(1);
     let record = PersonKeyEvent::Revoked {
         person: person.clone(),
         key: key.clone(),
     };
     state.person_keys.check(&record)?;
-    let result = ToolResult::success(format!("Revoked {person}'s key {}.", key.short()))
+    let mut result = ToolResult::success(format!("Revoked {person}'s key {}.", key.short()))
         .meta("person", person.as_str())
         .meta("key", key.as_str())
-        .next(format!(
-            "{person} registers a new key with person.register_key before acting as a named person again."
+        .meta("keys_left", left);
+    if left == 0 {
+        result = result.next(format!(
+            "Nothing can be written in {person}'s name until an approver who has a key admits a new one: lsh person register-key --person {person} --public-key HEX."
         ));
+    }
     Ok(Plan::new(result).event(EventKind::PersonKey { record }))
 }
 
@@ -216,6 +449,7 @@ pub(super) fn plan_list(state: &TenantState) -> Plan {
     let listed: Vec<_> = keys
         .current
         .iter()
+        .flat_map(|(person, held)| held.iter().map(move |key| (person, key)))
         .map(|(person, key)| {
             json!({
                 "person": person,
@@ -225,34 +459,43 @@ pub(super) fn plan_list(state: &TenantState) -> Plan {
             })
         })
         .collect();
-    let mut result = ToolResult::success(format!(
-        "{} {} with a signing key.",
-        listed.len(),
-        if listed.len() == 1 {
-            "person"
-        } else {
-            "people"
-        }
-    ))
+    let people = keys.current.len();
+    let mut result = ToolResult::success(if keys.signing() {
+        format!(
+            "{} {} with a signing key.",
+            people,
+            if people == 1 { "person" } else { "people" }
+        )
+    } else {
+        "No signing key was ever registered here, so acts are not signed.".to_owned()
+    })
+    .meta("signing", keys.signing())
     .meta("keys", json!(listed))
+    .meta("entries_while_signing", MAX_ENTRIES_WHILE_SIGNING)
     .meta("seq", state.seq);
-    let sourcing = &state.products.sourcing;
-    if let Some(policy) = &sourcing.policy {
-        let unkeyed: Vec<_> = policy
-            .approvers
-            .iter()
-            .filter(|approver| keys.of(approver).is_none())
-            .collect();
-        if !keys.current.is_empty() && !unkeyed.is_empty() {
-            result.findings.push(format!(
-                "Approvers with no key cannot act as named people while others sign: {}.",
-                unkeyed
-                    .iter()
-                    .map(|actor| actor.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
+    let without: Vec<&str> = state
+        .products
+        .sourcing
+        .policy
+        .iter()
+        .flat_map(|policy| &policy.approvers)
+        .filter(|approver| keys.of(approver).is_empty())
+        .map(ActorId::as_str)
+        .collect();
+    if keys.signing() && !without.is_empty() {
+        result.findings.push(format!(
+            "Approvers with no key, in whose name nothing can be written: {}.",
+            without.join(", ")
+        ));
+    }
+    if listed_count(keys) == 1 {
+        result.findings.push(
+            "One key signs here. If it is lost, nobody can approve anything again: register a second.".to_owned(),
+        );
     }
     Plan::new(result)
+}
+
+fn listed_count(keys: &person_key::PersonKeys) -> usize {
+    keys.current.values().map(Vec::len).sum()
 }

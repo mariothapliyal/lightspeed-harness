@@ -1,6 +1,6 @@
 //! The current view of one tenant, built only by applying events in order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +14,8 @@ use crate::ids::{ActorId, Digest, PartId};
 use crate::job::{JobEnv, JobState};
 use crate::ledger::{LedgerEvent, LedgerState};
 use crate::order::OrderState;
-use crate::product::ProductState;
+use crate::person_key::{LogPoint, SignedEntry, MAX_ENTRIES_WHILE_SIGNING};
+use crate::product::{ProductEvent, ProductState};
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchState;
 use crate::revision::RevisionContent;
@@ -150,6 +151,10 @@ pub struct TenantState {
         skip_serializing_if = "crate::person_key::PersonKeys::is_empty"
     )]
     pub person_keys: crate::person_key::PersonKeys,
+    /// The newest entries' numbers and digests, for checking what a person
+    /// had seen when they signed.
+    #[serde(skip)]
+    pub(crate) heads: VecDeque<LogPoint>,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -216,6 +221,7 @@ impl TenantState {
         for event in events {
             state.apply(event)?;
         }
+        state.person_keys.check_whole()?;
         Ok(state)
     }
 
@@ -828,13 +834,19 @@ impl TenantState {
                 ));
             }
         }
-        crate::person_key::check_signed(
-            &self.person_keys,
-            &body.tenant,
-            &body.actor,
-            &body.kind,
-            body.signed.as_ref(),
-            body.seq,
+        self.person_keys.admit(
+            SignedEntry {
+                tenant: &body.tenant,
+                actor: &body.actor,
+                run: body.run.as_ref(),
+                at_ms: body.at_ms,
+                seq: body.seq,
+                kind: &body.kind,
+                content: event.content.as_ref(),
+                signed: body.signed.as_ref(),
+            },
+            &self.products.sourcing,
+            &self.heads,
         )?;
         crate::rules::under(crate::rules::Rules::Replay, || {
             self.apply_entry(
@@ -845,11 +857,23 @@ impl TenantState {
                 body.seq,
             )
         })?;
-        self.record_submission_event(event);
+        self.record_event(event);
         Ok(())
     }
 
-    pub(crate) fn record_submission_event(&mut self, event: &Event) {
+    /// Keeps what only the written entry says: its number and digest.
+    pub(crate) fn record_event(&mut self, event: &Event) {
+        self.record_submission_event(event);
+        if self.heads.len() >= MAX_ENTRIES_WHILE_SIGNING {
+            self.heads.pop_front();
+        }
+        self.heads.push_back(LogPoint {
+            seq: event.body.seq,
+            digest: event.digest.clone(),
+        });
+    }
+
+    fn record_submission_event(&mut self, event: &Event) {
         if let EventKind::QuoteSubmissionRecorded { key, .. } = &event.body.kind {
             if let Some((_, result)) = self.quote_submissions.get_mut(key) {
                 result
@@ -877,6 +901,23 @@ impl TenantState {
         if let EventKind::PersonKey { record } = kind {
             self.person_keys
                 .check_actor(record, actor, &self.products.sourcing)?;
+        }
+        if let EventKind::Product {
+            record:
+                ProductEvent::Sourcing {
+                    record: crate::sourcing::SourcingEvent::PolicyDeclared { content },
+                },
+        } = kind
+        {
+            // A policy whose approvers have no key among them could never be
+            // changed again, nor anything approved under it.
+            let signs = |approver: &ActorId| !self.person_keys.of(approver).is_empty();
+            if self.person_keys.signing() && !content.approvers.iter().any(signs) {
+                return Err(Error::invalid(
+                    "approvers",
+                    "name nobody who has a signing key, so nobody could approve anything or register one; keep an approver who has a key",
+                ));
+            }
         }
         if matches!(kind, EventKind::DesignAdopted { .. }) {
             self.products
@@ -1114,6 +1155,7 @@ impl TenantState {
             EventKind::Auth { record } => self.auth.apply(record, actor, at_ms)?,
             EventKind::PersonKey { record } => {
                 self.person_keys.apply(record, seq);
+                self.products.sourcing.signing = self.person_keys.signing();
                 self.products.sourcing.keyed = self.person_keys.current.keys().cloned().collect();
             }
         }

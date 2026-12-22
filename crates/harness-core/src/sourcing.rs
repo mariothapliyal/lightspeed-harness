@@ -420,6 +420,9 @@ pub struct SourcingState {
     /// keys whenever they change (decision 0004). Rebuilt by replay.
     #[serde(skip)]
     pub(crate) keyed: BTreeSet<ActorId>,
+    /// Whether the tenant's people sign: from the first key registered on.
+    #[serde(skip)]
+    pub(crate) signing: bool,
 }
 
 /// Cents as a plain decimal number of dollars, such as `1500.00`, for files.
@@ -845,12 +848,10 @@ impl SourcingState {
     /// Whether `actor` is a named person in the sourcing policy; false when
     /// no policy is declared.
     /// Whether `actor` acts as a named person: declared an approver and,
-    /// once any approver has a signing key, holding one too. Otherwise an
-    /// unsigned caller could act in the name of an approver who has no key.
+    /// once the tenant's people sign, holding a key. Otherwise an unsigned
+    /// caller could act in the name of an approver who has none.
     pub(crate) fn is_approver(&self, actor: &ActorId) -> bool {
-        self.policy.as_ref().is_some_and(|policy| {
-            policy.approvers.contains(actor) && !self.needs_key(policy, actor)
-        })
+        self.is_declared(actor) && !self.needs_key(actor)
     }
 
     /// Whether `actor` is declared an approver, with or without a key.
@@ -860,27 +861,22 @@ impl SourcingState {
             .is_some_and(|policy| policy.approvers.contains(actor))
     }
 
-    /// Whether `actor` lacks the key the other approvers sign with.
-    fn needs_key(&self, policy: &SourcingPolicy, actor: &ActorId) -> bool {
-        !self.keyed.contains(actor)
-            && policy
-                .approvers
-                .iter()
-                .any(|named| self.keyed.contains(named))
+    /// Whether `actor` lacks the key the tenant's approvers sign with.
+    fn needs_key(&self, actor: &ActorId) -> bool {
+        self.signing && !self.keyed.contains(actor)
     }
 
     pub(crate) fn require_approver(&self, actor: &ActorId, action: &str) -> Result<()> {
-        let policy = self.policy()?;
-        if !policy.approvers.contains(actor) {
+        if !self.policy()?.approvers.contains(actor) {
             return Err(Error::invalid(
                 "approver",
                 format!("{actor} is not a declared approver, so cannot {action}; ask a person named in the sourcing policy"),
             ));
         }
-        if self.needs_key(policy, actor) {
+        if self.needs_key(actor) {
             return Err(Error::invalid(
                 "approver",
-                format!("{actor} is a declared approver with no signing key, and other approvers sign their acts, so {actor} cannot {action} until they register a key (lsh person register-key)"),
+                format!("{actor} is a declared approver with no signing key, and the approvers here sign their acts, so {actor} cannot {action} until an approver who has a key admits theirs (lsh person register-key --person {actor})"),
             ));
         }
         Ok(())

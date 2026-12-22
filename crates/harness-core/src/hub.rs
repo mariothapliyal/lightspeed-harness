@@ -30,6 +30,7 @@ use crate::job::{CamEngine, JobCommand};
 use crate::ledger::{LedgerCommand, LedgerEvent, RunMeasureEvents};
 use crate::lots::UnitCommand;
 use crate::order::OrderCommand;
+use crate::person_key::{ActSignature, SignedEntry};
 use crate::product::{ProductCommand, ProductEvent};
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::research::ResearchCommand;
@@ -43,7 +44,8 @@ use crate::tooling::ToolingCommand;
 use crate::units::LengthUnit;
 use crate::verification::VerificationCommand;
 
-pub use person_keys::{Signed, SigningRequest};
+use person_keys::{Given, Try};
+pub use person_keys::{KeySignature, PersonSigner, SigningRequest};
 
 mod assembly_commands;
 mod auth_commands;
@@ -237,11 +239,21 @@ pub enum Command {
         b: Digest,
     },
     GetCapabilities,
-    /// A declared approver registers the key that signs their acts from
-    /// now on (decision 0004). Signed with that key.
+    /// Registers a key that signs an approver's acts from now on (decision
+    /// 0004). The tenant's first is signed with itself.
     RegisterPersonKey {
         /// The SEC1 P-256 public key in hex, compressed or not.
         public_key: String,
+        /// Whose key it is, when it is not the caller's own: an approver who
+        /// has a key admits another's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        person: Option<ActorId>,
+        /// A second key for the same person, kept somewhere safe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_key: Option<String>,
+        /// Go ahead though this would be the only key that can sign here.
+        #[serde(default)]
+        no_recovery: bool,
     },
     /// A person's key stops signing their acts.
     RevokePersonKey {
@@ -855,6 +867,8 @@ pub struct Hub {
     /// One lock for each tenant whose writes are taking turns now (see
     /// [`Hub::in_turn`]).
     turns: Mutex<HashMap<TenantId, Arc<Mutex<()>>>>,
+    /// Signs for the person who runs the hub's commands (decision 0004).
+    signer: Option<Box<dyn PersonSigner>>,
 }
 
 impl Hub {
@@ -878,6 +892,7 @@ impl Hub {
             states: Mutex::new(HashMap::new()),
             job_versions: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
+            signer: None,
         }
     }
 
@@ -1188,6 +1203,10 @@ impl Hub {
                             return Err(error);
                         }
                     }
+                    if let Err(error) = state.person_keys.check_whole() {
+                        *cached = None;
+                        return Err(error);
+                    }
                     entry.end = end;
                     entry.head_digest = head_digest;
                 }
@@ -1261,27 +1280,64 @@ impl Hub {
         command: Command,
         via_gateway: bool,
     ) -> Result<ToolResult> {
+        // The plan a person was asked to sign, and the entry it was made on:
+        // it is written as it is when nothing was written meanwhile, so a
+        // worker that ran for it does not run again.
+        let mut kept = None;
+        self.signing(|given| self.try_planned(context, &command, via_gateway, given, &mut kept))
+    }
+
+    fn try_planned(
+        &self,
+        context: &Context,
+        command: &Command,
+        via_gateway: bool,
+        given: Option<&Given>,
+        kept: &mut Option<(Digest, Plan)>,
+    ) -> Result<Try> {
+        if let (Some((head, plan)), Some(given)) = (kept.take(), given) {
+            let writer = self.log.lock_tenant(&context.tenant)?;
+            let slot = self.slot(&context.tenant)?;
+            let mut cached = Self::lock(&slot)?;
+            self.loaded(&mut cached, &context.tenant)?;
+            if cached
+                .as_ref()
+                .is_some_and(|entry| entry.head_digest == head)
+            {
+                return self.commit_plan(
+                    &mut cached,
+                    context,
+                    &writer,
+                    given.at_ms,
+                    plan,
+                    Some(given),
+                );
+            }
+        }
         if let Command::SubmitQuote {
             idempotency_key, ..
-        } = &command
+        } = command
         {
             let (state, _) = self.snapshot(&context.tenant)?;
             if state.quote_submissions.contains_key(idempotency_key) {
-                return Ok(self
-                    .plan(
+                return Ok(Try::Done(
+                    self.plan(
                         context,
                         &state,
                         None,
-                        command,
+                        command.clone(),
                         self.clock.now_ms(),
                         via_gateway,
                     )?
-                    .result);
+                    .result,
+                ));
             }
         }
         if let Some(shop) = &self.shop {
             if command.records_shop_bindings() && shop != &context.tenant {
-                return self.run_shop_bound(context, shop, command, via_gateway);
+                return self
+                    .run_shop_bound(context, shop, command.clone(), via_gateway)
+                    .map(Try::Done);
             }
         }
         let shop = self.shop.as_ref().filter(|_| command.reads_shop());
@@ -1303,7 +1359,7 @@ impl Hub {
             let at_ms = self.clock.now_ms();
             let plan = self.plan(context, &state, shop, command.clone(), at_ms, via_gateway)?;
             if plan.kinds.is_empty() && plan.store.is_empty() {
-                return Ok(plan.result);
+                return Ok(Try::Done(plan.result));
             }
         }
         // A command is planned on a copy of the state with no lock held, since
@@ -1321,7 +1377,8 @@ impl Hub {
             } else {
                 None
             };
-            let at_ms = self.clock.now_ms();
+            // What a person signed was planned at one time: it stays that time.
+            let at_ms = given.map_or_else(|| self.clock.now_ms(), |given| given.at_ms);
             // The queue is the tenant's own, so it is read under its file lock.
             let queue = if own_queue {
                 let _lock = match writer {
@@ -1353,7 +1410,11 @@ impl Hub {
             )?;
             worker_ran |= worker_calls() != calls;
             if plan.kinds.is_empty() {
-                return Ok(plan.result);
+                return Ok(Try::Done(plan.result));
+            }
+            if let Some(unsigned) = self.unsigned(context, (&state, &head), at_ms, &plan, given)? {
+                *kept = Some((head, plan));
+                return Ok(Try::Ask(unsigned));
             }
             let writer = match writer.take() {
                 Some(writer) => writer,
@@ -1380,12 +1441,12 @@ impl Hub {
                 }
                 continue;
             }
-            return self.commit_plan(&mut cached, context, &writer, at_ms, plan);
+            return self.commit_plan(&mut cached, context, &writer, at_ms, plan, given);
         }
-        Ok(ToolResult::refusal(
+        Ok(Try::Done(ToolResult::refusal(
             "The tenant changed while this command was being planned.",
             "Retry the command against the latest records.",
-        ))
+        )))
     }
 
     fn run_shop_bound(
@@ -1395,6 +1456,17 @@ impl Hub {
         command: Command,
         via_gateway: bool,
     ) -> Result<ToolResult> {
+        self.signing(|given| self.try_shop_bound(context, shop, &command, via_gateway, given))
+    }
+
+    fn try_shop_bound(
+        &self,
+        context: &Context,
+        shop: &TenantId,
+        command: &Command,
+        via_gateway: bool,
+        given: Option<&Given>,
+    ) -> Result<Try> {
         let customer_slot = self.slot(&context.tenant)?;
         let shop_slot = self.slot(shop)?;
         for _ in 0..2 {
@@ -1406,7 +1478,7 @@ impl Hub {
                 self.loaded(&mut cached, shop)?.clone()
             };
             // One clock read: planning decides at the time the commit records.
-            let at_ms = self.clock.now_ms();
+            let at_ms = given.map_or_else(|| self.clock.now_ms(), |given| given.at_ms);
             // Planned on a copy with no lock held: see run_planned.
             let (base_head, plan) = {
                 let (state, head) = self.snapshot(&context.tenant)?;
@@ -1418,13 +1490,18 @@ impl Hub {
                     at_ms,
                     via_gateway,
                 )?;
+                if !plan.result.ok {
+                    return Ok(Try::Done(plan.result));
+                }
+                if let Some(unsigned) =
+                    self.unsigned(context, (&state, &head), at_ms, &plan, given)?
+                {
+                    return Ok(Try::Ask(unsigned));
+                }
                 (head, plan)
             };
-            if !plan.result.ok {
-                return Ok(plan.result);
-            }
             if matches!(command, Command::SubmitQuote { .. }) && plan.kinds.is_empty() {
-                return Ok(plan.result);
+                return Ok(Try::Done(plan.result));
             }
 
             // Keep the shop locked through the append.
@@ -1451,20 +1528,20 @@ impl Hub {
                 if matches!(command, Command::SubmitQuote { .. }) {
                     continue;
                 }
-                return Ok(ToolResult::refusal(
+                return Ok(Try::Done(ToolResult::refusal(
                     "The tenant changed while this command was being planned.",
                     "Retry the command against the latest revision and evidence.",
-                ));
+                )));
             }
             if plan.kinds.is_empty() {
-                return Ok(plan.result);
+                return Ok(Try::Done(plan.result));
             }
-            return self.commit_plan(&mut cached, context, &writer, at_ms, plan);
+            return self.commit_plan(&mut cached, context, &writer, at_ms, plan, given);
         }
-        Ok(ToolResult::refusal(
+        Ok(Try::Done(ToolResult::refusal(
             "The shop declarations changed again while this command was being planned.",
             "Retry the command against the current shop declarations.",
-        ))
+        )))
     }
 
     /// Takes the file locks of `tenant` and `other` in tenant order, since
@@ -1538,6 +1615,9 @@ impl Hub {
         })
     }
 
+    /// Writes `plan` under the tenant's lock, or, when the person in whose
+    /// name it is written has not signed exactly it, writes nothing and says
+    /// what they are to sign.
     fn commit_plan(
         &self,
         cached: &mut Option<CachedTenant>,
@@ -1545,30 +1625,44 @@ impl Hub {
         writer: &TenantLock,
         at_ms: u64,
         plan: Plan,
-    ) -> Result<ToolResult> {
+        given: Option<&Given>,
+    ) -> Result<Try> {
         let entry = cached
             .as_mut()
             .ok_or_else(|| Error::not_found("tenant", &context.tenant))?;
-        // A person with a key signs what is written in their name: the
-        // signature the caller gave, for this tenant's newest entry.
-        let signed = person_keys::held_signature(
-            &context.tenant,
-            &context.actor,
-            &entry.state,
-            plan.kinds.first(),
-        )?;
+        if let Some(unsigned) = self.unsigned(
+            context,
+            (&entry.state, &entry.head_digest),
+            at_ms,
+            &plan,
+            given,
+        )? {
+            return Ok(Try::Ask(unsigned));
+        }
+        let signed = self.signature(entry, context, &plan, given)?;
         // Every event must pass against the state the earlier ones leave
         // behind, before anything is written.
         let mut trial = TenantState::clone(&entry.state);
-        for kind in &plan.kinds {
+        let first = trial.seq + 1;
+        for (index, kind) in plan.kinds.iter().enumerate() {
             TenantState::check_limits(kind)?;
-            crate::person_key::check_signed(
-                &trial.person_keys,
-                &context.tenant,
-                &context.actor,
-                kind,
-                signed.as_ref(),
-                trial.seq + 1,
+            let signature = signed.map(|batch| match index {
+                0 => ActSignature::Batch(Box::new(batch.clone())),
+                _ => ActSignature::With { with: first },
+            });
+            trial.person_keys.admit(
+                SignedEntry {
+                    tenant: &context.tenant,
+                    actor: &context.actor,
+                    run: context.run.as_ref(),
+                    at_ms,
+                    seq: trial.seq + 1,
+                    kind,
+                    content: signed.and_then(|batch| batch.entries.get(index)),
+                    signed: signature.as_ref(),
+                },
+                &trial.products.sourcing,
+                &trial.heads,
             )?;
             trial.apply_entry(
                 kind,
@@ -1649,7 +1743,7 @@ impl Hub {
             Some(entry.state.seq),
             crate::event::Attached {
                 run: context.run.as_ref(),
-                signed: signed.as_ref(),
+                signed,
             },
             plan.kinds,
         );
@@ -1667,13 +1761,13 @@ impl Hub {
             entry.end = end;
         }
         for event in events {
-            trial.record_submission_event(&event);
+            trial.record_event(&event);
             result = result
                 .meta("event_seq", event.body.seq)
                 .meta("event_digest", event.digest.as_str());
         }
         entry.state = Arc::new(trial);
-        Ok(result)
+        Ok(Try::Done(result))
     }
 
     fn plan(
@@ -2137,9 +2231,21 @@ impl Hub {
                 self.plan_compare_quotes(state, shop, &a, &b, now_ms)?
             }
             Command::GetCapabilities => self.plan_capabilities(shop)?,
-            Command::RegisterPersonKey { public_key } => {
-                person_keys::plan_register(context, state, &public_key)?
-            }
+            Command::RegisterPersonKey {
+                public_key,
+                person,
+                recovery_key,
+                no_recovery,
+            } => person_keys::plan_register(
+                context,
+                state,
+                person_keys::Register {
+                    person,
+                    public_key,
+                    recovery_key,
+                    alone: no_recovery,
+                },
+            )?,
             Command::RevokePersonKey { person, key } => {
                 person_keys::plan_revoke(context, state, person, key)?
             }

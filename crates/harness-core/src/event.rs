@@ -28,6 +28,7 @@ use crate::ids::{ActorId, Digest, PartId, RunId, StepId, TenantId};
 use crate::job::JobEvent;
 use crate::ledger::LedgerEvent;
 use crate::order::OrderEvent;
+use crate::person_key::ActSignature;
 use crate::product::ProductEvent;
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchEvent;
@@ -206,6 +207,27 @@ pub struct RunLink {
     pub attempt: u32,
 }
 
+impl EventKind {
+    /// What the entry records, for a person to read, such as `part_created`
+    /// or `job: job_approved`.
+    pub(crate) fn name(&self) -> Result<String> {
+        let value = serde_json::to_value(self)?;
+        let text = |value: &serde_json::Value, key: &str| {
+            value
+                .get(key)
+                .and_then(|found| found.as_str())
+                .map(str::to_owned)
+        };
+        let name = text(&value, "type").unwrap_or_default();
+        Ok(
+            match value.get("record").and_then(|record| text(record, "kind")) {
+                Some(kind) => format!("{name}: {kind}"),
+                None => name,
+            },
+        )
+    }
+}
+
 /// The hashed part of an event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventBody {
@@ -220,8 +242,8 @@ pub struct EventBody {
     pub prev: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunLink>,
-    /// The signature of a person with a registered key over the command
-    /// that wrote this entry (see [`crate::person_key`]).
+    /// The signature of the person in whose name this was written, over
+    /// everything their act wrote (see [`crate::person_key`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed: Option<crate::person_key::ActSignature>,
 }
@@ -233,6 +255,10 @@ pub struct Event {
     /// Digest of the canonical JSON of the stored entry without its digest.
     /// For an entry written in the current format, that is the digest of `body`.
     pub digest: Digest,
+    /// Digest of the canonical JSON of the stored entry's `kind`, for an
+    /// entry that carries a signature: what the signature is over.
+    #[serde(skip)]
+    pub content: Option<Digest>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -246,7 +272,8 @@ struct Head {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Attached<'a> {
     pub(crate) run: Option<&'a RunLink>,
-    pub(crate) signed: Option<&'a crate::person_key::ActSignature>,
+    /// One signature over all the entries written together.
+    pub(crate) signed: Option<&'a crate::person_key::BatchSignature>,
 }
 
 /// Reads one line of the log, with its line break, as entry `seq` of
@@ -917,6 +944,7 @@ impl FsEventLog {
             ));
         }
         let head_seq_before = head.seq;
+        let first = head.seq + 1;
         let mut events = Vec::with_capacity(kinds.len());
         let mut lines = Vec::new();
         for kind in kinds {
@@ -926,12 +954,17 @@ impl FsEventLog {
                 tenant: tenant.clone(),
                 actor: actor.clone(),
                 kind,
-                prev: head.digest,
+                prev: head.digest.clone(),
                 run: run.cloned(),
-                signed: signed.cloned(),
+                signed: signed.map(|batch| {
+                    if head.seq + 1 == first {
+                        ActSignature::Batch(Box::new(batch.clone()))
+                    } else {
+                        ActSignature::With { with: first }
+                    }
+                }),
             };
-            let (digest, mut line) = line::encode(&body)?;
-            let event = Event { digest, body };
+            let (event, mut line) = line::encode(body)?;
             line.push(b'\n');
             if line.len() > limits.max_line_bytes {
                 return Err(Error::invalid(

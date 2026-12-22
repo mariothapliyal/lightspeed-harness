@@ -182,6 +182,7 @@ fn old_unassociated_links_replay_without_creating_attempt_evidence() {
     let event = Event {
         digest: canonical::digest(&body).unwrap(),
         body,
+        content: None,
     };
     let replayed = TenantState::replay(&[event]).unwrap();
     assert!(replayed.parts.contains_key(&part));

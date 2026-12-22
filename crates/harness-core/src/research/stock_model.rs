@@ -304,19 +304,6 @@ pub fn record_stock_trial(
     arm: String,
     input: &StockTrialSpec,
 ) -> Result<ToolResult> {
-    let command = stock_trial_command(hub, context, experiment, arm, input)?;
-    Ok(hub.execute(context, command))
-}
-
-/// The hub command [`record_stock_trial`] runs: the calculated trial with its
-/// report, for a caller that runs it another way, such as signed.
-pub fn stock_trial_command(
-    hub: &Hub,
-    context: &Context,
-    experiment: ExperimentId,
-    arm: String,
-    input: &StockTrialSpec,
-) -> Result<Command> {
     let state = hub.state(&context.tenant)?;
     let found = state.research.open_experiment(&experiment)?;
     if !found.spec.arms.contains_key(&arm) {
@@ -387,5 +374,5 @@ pub fn stock_trial_command(
         evidence_bytes: bytes,
         run,
     });
-    Ok(Command::Research(command))
+    Ok(hub.execute(context, Command::Research(command)))
 }

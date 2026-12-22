@@ -311,6 +311,13 @@ impl TrialTokens {
         Self::finish_change(&directory, &mut audit)
     }
 
+    /// Whether `id` is a trial token of this shop, revoked or not.
+    pub(super) fn holds(&self, shop: &TenantId, id: &Digest) -> Result<bool> {
+        Ok(Self::records(&self.directory(shop))?
+            .iter()
+            .any(|record| &record.token_id == id))
+    }
+
     pub(super) fn revoke(
         &self,
         shop: &TenantId,

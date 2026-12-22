@@ -1,5 +1,7 @@
 //! Hub execution for append-only gateway credentials and ephemeral trial tokens.
 
+use serde_json::json;
+
 use super::{Context, Hub, Plan, Role};
 use crate::auth::{
     compute_token_id, random_hex, validate_client_name, AuthCommand, AuthEvent, AuthRole,
@@ -167,6 +169,15 @@ impl Hub {
                 .tokens
                 .contains_key(&token_id)
         };
+        // Trials are kept outside the log, so there is no entry to sign: the
+        // person signs what they revoke, to show it is them.
+        if !is_shop_credential && self.trial_tokens.holds(&context.tenant, &token_id)? {
+            self.prove(
+                context,
+                &json!({ "revoke_trial_token": token_id, "reason": reason }),
+                format!("Revoke trial token {}.", token_id.short()),
+            )?;
+        }
         if !is_shop_credential
             && self.trial_tokens.revoke(
                 &context.tenant,

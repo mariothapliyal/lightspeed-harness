@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 
+use super::person_keys::Try;
 use super::{Command, Context, Hub, Plan, Role};
 use crate::error::{Error, Result};
 use crate::event::EventKind;
@@ -336,6 +337,7 @@ impl Hub {
                 &context.actor,
             ));
         }
+        self.can_sign(context, &state)?;
         run(cam, state)
     }
 
@@ -426,18 +428,21 @@ impl Hub {
             Err(refusal) => return Ok(refusal),
         };
 
-        // Commit: under the locks, against the state as it is now.
+        // Commit: under the locks, against the state as it is now. When the
+        // person must sign what the run found, they are asked with no lock
+        // held and this part is done again; the engine is not.
+        self.signing(|given| {
         let (writer, _shop_lock) = self.lock_pair(&context.tenant, &shop)?;
-        let at_ms = self.clock.now_ms();
+        let at_ms = given.map_or_else(|| self.clock.now_ms(), |given| given.at_ms);
         let shop_now = self.shop_snapshot(&context.tenant, &shop)?;
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state_now = self.loaded(&mut cached, &context.tenant)?;
         if via_gateway && state_now.products.sourcing.is_declared(&context.actor) {
-            return Ok(Self::gateway_approver_refusal(
+            return Ok(Try::Done(Self::gateway_approver_refusal(
                 &context.tenant,
                 &context.actor,
-            ));
+            )));
         }
         self.checked_link(context, state_now, &command)?;
         let shop_view_now = shop_now.as_ref().unwrap_or(state_now);
@@ -449,13 +454,13 @@ impl Hub {
         };
         let now = match file.resolve_library(shop_view_now) {
             Ok(now) => now,
-            Err(error) => return Ok(changed(error.to_string())),
+            Err(error) => return Ok(Try::Done(changed(error.to_string()))),
         };
         if Digest::of(&cam.resolve(&file.manifest, &now.tools)?) != manifest {
-            return Ok(changed(library_change_text(
+            return Ok(Try::Done(changed(library_change_text(
                 &resolution.entries,
                 &now.entries,
-            )));
+            ))));
         }
         let check = tool_check(shop_view_now, file.machine.as_deref(), &found.library_tools);
         let counts = FindingCounts::of(&checked.derived.findings);
@@ -468,18 +473,19 @@ impl Hub {
             library: now.entries,
             tool_check: check,
             engine: cam.revision(),
-            stages: checked.stages,
-            stopped: checked.stopped,
-            digests: checked.derived.digests,
-            facts: checked.derived.facts,
+            stages: checked.stages.clone(),
+            stopped: checked.stopped.clone(),
+            digests: checked.derived.digests.clone(),
+            facts: checked.derived.facts.clone(),
             findings: checked
                 .derived
                 .findings
-                .into_iter()
+                .iter()
                 .take(MAX_RECORDED_FINDINGS)
+                .cloned()
                 .collect(),
             finding_counts: counts,
-            work,
+            work: work.clone(),
             summary: Digest::of(&checked.summary),
         };
         let id = content.id()?;
@@ -515,13 +521,13 @@ impl Hub {
             ));
         }
         let mut plan = Plan::new(result);
-        plan.add_artifact(state_now, resolved, "application/json", "job-manifest.json");
-        for (bytes, name) in checked.outputs {
-            plan.add_artifact(state_now, bytes, "application/json", name);
+        plan.add_artifact(state_now, resolved.clone(), "application/json", "job-manifest.json");
+        for (bytes, name) in &checked.outputs {
+            plan.add_artifact(state_now, bytes.clone(), "application/json", name);
         }
         plan.add_artifact(
             state_now,
-            checked.summary,
+            checked.summary.clone(),
             "application/json",
             "job-result-summary.json",
         );
@@ -531,7 +537,8 @@ impl Hub {
                 content: Box::new(content),
             },
         });
-        self.commit_plan(&mut cached, context, &writer, at_ms, plan)
+        self.commit_plan(&mut cached, context, &writer, at_ms, plan, given)
+        })
     }
 
     pub(super) fn job_recheck(
@@ -592,16 +599,17 @@ impl Hub {
         let agreed = differed.is_empty();
         let engine = cam.revision();
         let engine_changed = engine != content.engine;
+        self.signing(|given| {
         let writer = self.log.lock_tenant(&context.tenant)?;
-        let at_ms = self.clock.now_ms();
+        let at_ms = given.map_or_else(|| self.clock.now_ms(), |given| given.at_ms);
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state_now = self.loaded(&mut cached, &context.tenant)?;
         if via_gateway && state_now.products.sourcing.is_declared(&context.actor) {
-            return Ok(Self::gateway_approver_refusal(
+            return Ok(Try::Done(Self::gateway_approver_refusal(
                 &context.tenant,
                 &context.actor,
-            ));
+            )));
         }
         self.checked_link(context, state_now, &command)?;
         let summary = match (agreed, engine_changed) {
@@ -629,14 +637,15 @@ impl Hub {
         )
         .event(EventKind::Job {
             record: JobEvent::JobPipelineRechecked {
-                result,
+                result: result.clone(),
                 engine,
                 agreed,
-                differed,
+                differed: differed.clone(),
                 engine_changed,
             },
         });
-        self.commit_plan(&mut cached, context, &writer, at_ms, plan)
+        self.commit_plan(&mut cached, context, &writer, at_ms, plan, given)
+        })
     }
 
     /// Derives a recorded result's findings and facts from its stored

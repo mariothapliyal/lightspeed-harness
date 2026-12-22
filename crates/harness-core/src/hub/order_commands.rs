@@ -4,6 +4,7 @@ use std::ops::Bound;
 
 use serde_json::json;
 
+use super::person_keys::{Given, Try};
 use super::shop_commands::quote_status;
 use super::shop_index::{KeptCustomer, ShopQueueCache};
 use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK};
@@ -391,6 +392,16 @@ impl Hub {
         command: OrderCommand,
         via_gateway: bool,
     ) -> Result<ToolResult> {
+        self.signing(|given| self.try_order_command(context, command.clone(), via_gateway, given))
+    }
+
+    fn try_order_command(
+        &self,
+        context: &Context,
+        command: OrderCommand,
+        via_gateway: bool,
+        given: Option<&Given>,
+    ) -> Result<Try> {
         let sync_order = match &command {
             OrderCommand::Confirm { order }
             | OrderCommand::Cancel { order, .. }
@@ -408,15 +419,19 @@ impl Hub {
             .as_ref()
             .or(local_shop_read.then_some(&context.tenant))
         else {
-            return self.run_planned(context, super::Command::Order(command), via_gateway);
+            return self
+                .run_planned(context, super::Command::Order(command), via_gateway)
+                .map(Try::Done);
         };
         if !(sync_order.is_some() || local_shop_read && shop == &context.tenant) {
-            return self.run_planned(context, super::Command::Order(command), via_gateway);
+            return self
+                .run_planned(context, super::Command::Order(command), via_gateway)
+                .map(Try::Done);
         }
 
         let (customer_lock, shop_lock) = self.lock_pair(&context.tenant, shop)?;
         let shop_writer = shop_lock.as_ref().unwrap_or(&customer_lock);
-        let at_ms = self.clock.now_ms();
+        let at_ms = given.map_or_else(|| self.clock.now_ms(), |given| given.at_ms);
         let cam_import = if matches!(command, OrderCommand::JobDraft { .. }) {
             QueueCamImport::Skip
         } else {
@@ -457,10 +472,10 @@ impl Hub {
                     if state.orders.orders.get(order).is_some_and(|record|
                         record.status == OrderStatus::IntentRecorded))
             {
-                return Ok(ToolResult::refusal(
+                return Ok(Try::Done(ToolResult::refusal(
                     "Order cannot be confirmed because the shop backlog could not be verified.",
                     "Have shop staff restore access to the order records, then retry order.confirm.",
-                ));
+                )));
             }
             if shop == &context.tenant {
                 let plan = self.plan(
@@ -472,19 +487,19 @@ impl Hub {
                     via_gateway,
                 )?;
                 return if plan.kinds.is_empty() {
-                    Ok(plan.result)
+                    Ok(Try::Done(plan.result))
                 } else {
-                    self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan)
+                    self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan, given)
                 };
             }
             if via_gateway
                 && context.role == Role::Staff
                 && state.products.sourcing.is_declared(&context.actor)
             {
-                return Ok(Self::gateway_approver_refusal(
+                return Ok(Try::Done(Self::gateway_approver_refusal(
                     &context.tenant,
                     &context.actor,
-                ));
+                )));
             }
             let (plan, queue_sync) = self.plan_order_with_sync(
                 context,
@@ -506,7 +521,10 @@ impl Hub {
                     // Only the later shop projection makes it a recorded artifact.
                     self.artifacts.put(shop, &bytes)?;
                 }
-                self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan)?
+                match self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan, given)? {
+                    Try::Done(result) => result,
+                    ask @ Try::Ask(_) => return Ok(ask),
+                }
             }
         };
         if let Some(order) = sync_order.as_ref().filter(|_| result.ok) {
@@ -517,7 +535,7 @@ impl Hub {
             )
             .map_err(|error| Error::ShopQueueProjection(Box::new(error)))?;
         }
-        Ok(result)
+        Ok(Try::Done(result))
     }
 
     /// Project the latest customer order states while holding the shop lock,
@@ -768,7 +786,16 @@ impl Hub {
             role: Role::Staff,
             run: None,
         };
-        self.commit_plan(&mut cached, &context, writer, at_ms, plan)?;
+        if let Try::Ask(_) = self.commit_plan(&mut cached, &context, writer, at_ms, plan, None)? {
+            // The queue is kept under the hub's own name, which signs nothing.
+            return Err(Error::invalid(
+                "shop queue",
+                format!(
+                    "cannot be written as {}, which is a person who signs",
+                    context.actor
+                ),
+            ));
+        }
         Ok(ReconciledShopQueue {
             state: self.loaded(&mut cached, shop)?.clone(),
             complete,

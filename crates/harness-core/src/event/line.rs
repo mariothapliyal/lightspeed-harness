@@ -44,22 +44,22 @@ fn format_field(format: u32) -> Option<u32> {
     (format != 1).then_some(format)
 }
 
-/// The digest and the bytes of the line for `body`, without its line break.
+/// The event for `body` and the bytes of its line, without its line break.
 /// Refuses a body whose line would not read back as it was written.
-pub(crate) fn encode(body: &EventBody) -> Result<(Digest, Vec<u8>)> {
+pub(crate) fn encode(body: EventBody) -> Result<(Event, Vec<u8>)> {
     let format = format_field(EVENT_FORMAT);
     let digest = canonical::digest(&Stored {
-        body,
+        body: &body,
         format,
         digest: None,
     })?;
     let line = serde_json::to_vec(&Stored {
-        body,
+        body: &body,
         format,
         digest: Some(&digest),
     })?;
     match decode(&line) {
-        Ok(event) if event.digest == digest && &event.body == body => Ok((digest, line)),
+        Ok(event) if event.digest == digest && event.body == body => Ok((event, line)),
         Ok(_) => Err(Error::invalid(
             "event",
             "the entry would not read back as it was written",
@@ -100,10 +100,20 @@ pub(crate) fn decode(line: &[u8]) -> std::result::Result<Event, String> {
             .filter(|format| *format >= 1)
             .ok_or_else(|| "the entry's format is not a format number".to_owned())?,
     };
+    // A signature is over the entry's content as it was stored, not as a
+    // later format reads it.
+    let content = match (object.get("signed"), object.get("kind")) {
+        (Some(_), Some(kind)) => Some(canonical::digest(kind).map_err(|error| error.to_string())?),
+        _ => None,
+    };
     let object = upgrade(UPGRADES, format, object)?;
     let body: EventBody =
         serde_json::from_value(Value::Object(object)).map_err(|error| error.to_string())?;
-    Ok(Event { body, digest })
+    Ok(Event {
+        body,
+        digest,
+        content,
+    })
 }
 
 /// Brings a body of `format` up to the format the upgrades end at.
@@ -169,10 +179,12 @@ mod tests {
     #[test]
     fn a_format_1_line_is_written_as_before_formats_were_numbered() {
         let body = body("Plate");
-        let (digest, line) = encode(&body).unwrap();
+        let (event, line) = encode(body.clone()).unwrap();
+        let digest = event.digest;
         let event = Event {
             body: body.clone(),
             digest: digest.clone(),
+            content: None,
         };
         assert_eq!(line, serde_json::to_vec(&event).unwrap());
         assert_eq!(digest, canonical::digest(&body).unwrap());
@@ -197,7 +209,7 @@ mod tests {
 
     #[test]
     fn a_changed_value_whitespace_or_key_order_is_judged_on_the_json_it_makes() {
-        let (_, line) = encode(&body("Plate")).unwrap();
+        let (_, line) = encode(body("Plate")).unwrap();
         let text = String::from_utf8(line).unwrap();
         let edited = text.replace("\"Plate\"", "\"Plates\"");
         assert_eq!(
@@ -339,7 +351,7 @@ mod tests {
         let originals: Vec<(Vec<u8>, Event)> = ["Plate", "a \"quoted\"\n name", "é→𝄞"]
             .iter()
             .map(|name| {
-                let (_, line) = encode(&body(name)).unwrap();
+                let (_, line) = encode(body(name)).unwrap();
                 let event = decode(&line).unwrap();
                 (line, event)
             })

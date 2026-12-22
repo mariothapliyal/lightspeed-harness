@@ -10,6 +10,7 @@
 //! `job_released`, in one commit, and return the program text for the file
 //! the person chose. A refusal stores nothing and never holds the text.
 
+use super::person_keys::Try;
 use super::{Command, Context, Hub, Plan};
 use crate::error::{Error, Result};
 use crate::event::EventKind;
@@ -56,52 +57,57 @@ impl Hub {
             result: result.clone(),
         });
         let shop = self.shop.clone();
-        // Held through the commit, so neither tenant changes under the gate.
-        let (writer, _shop_lock) = match &shop {
-            Some(shop) => self.lock_pair(&context.tenant, shop)?,
-            None => (self.log.lock_tenant(&context.tenant)?, None),
-        };
-        // One clock read: the release time on the sheet is the commit's.
-        let at_ms = self.clock.now_ms();
-        let shop_now = match &shop {
-            Some(shop) => self.shop_snapshot(&context.tenant, shop)?,
-            None => None,
-        };
-        // The gate runs the engine, so it reads a copy: the file locks keep
-        // the log still, and readers of the tenant do not wait on the engine.
-        let (state, head) = self.snapshot(&context.tenant)?;
-        if via_gateway && state.products.sourcing.is_declared(&context.actor) {
-            return Ok(Self::gateway_approver_refusal(
-                &context.tenant,
-                &context.actor,
-            ));
-        }
-        self.checked_link(context, &state, &command)?;
-        let plan = {
-            let state: &TenantState = &state;
-            let shop_view = match (&shop, &shop_now) {
-                (Some(tenant), Some(found)) => Some((tenant, found)),
-                (Some(tenant), None) => Some((tenant, state)),
-                (None, _) => None,
+        self.can_sign(context, &self.state(&context.tenant)?)?;
+        // A person who must sign the release is asked with no lock held, and
+        // then the gate runs again on the state as it is by then.
+        self.signing(|given| {
+            // Held through the commit, so neither tenant changes under the gate.
+            let (writer, _shop_lock) = match &shop {
+                Some(shop) => self.lock_pair(&context.tenant, shop)?,
+                None => (self.log.lock_tenant(&context.tenant)?, None),
             };
-            match self.plan_export(context, cam, state, shop_view, &result, at_ms)? {
-                Ok(plan) => plan,
-                Err(refusal) => return Ok(refusal),
+            // One clock read: the release time on the sheet is the commit's.
+            let at_ms = given.map_or_else(|| self.clock.now_ms(), |given| given.at_ms);
+            let shop_now = match &shop {
+                Some(shop) => self.shop_snapshot(&context.tenant, shop)?,
+                None => None,
+            };
+            // The gate runs the engine, so it reads a copy: the file locks keep
+            // the log still, and readers of the tenant do not wait on the engine.
+            let (state, head) = self.snapshot(&context.tenant)?;
+            if via_gateway && state.products.sourcing.is_declared(&context.actor) {
+                return Ok(Try::Done(Self::gateway_approver_refusal(
+                    &context.tenant,
+                    &context.actor,
+                )));
             }
-        };
-        let slot = self.slot(&context.tenant)?;
-        let mut cached = Self::lock(&slot)?;
-        self.loaded(&mut cached, &context.tenant)?;
-        if cached
-            .as_ref()
-            .is_none_or(|entry| entry.head_digest != head)
-        {
-            return Err(Error::invalid(
-                "event log",
-                "it changed while its lock was held; read it again and retry",
-            ));
-        }
-        self.commit_plan(&mut cached, context, &writer, at_ms, plan)
+            self.checked_link(context, &state, &command)?;
+            let plan = {
+                let state: &TenantState = &state;
+                let shop_view = match (&shop, &shop_now) {
+                    (Some(tenant), Some(found)) => Some((tenant, found)),
+                    (Some(tenant), None) => Some((tenant, state)),
+                    (None, _) => None,
+                };
+                match self.plan_export(context, cam, state, shop_view, &result, at_ms)? {
+                    Ok(plan) => plan,
+                    Err(refusal) => return Ok(Try::Done(refusal)),
+                }
+            };
+            let slot = self.slot(&context.tenant)?;
+            let mut cached = Self::lock(&slot)?;
+            self.loaded(&mut cached, &context.tenant)?;
+            if cached
+                .as_ref()
+                .is_none_or(|entry| entry.head_digest != head)
+            {
+                return Err(Error::invalid(
+                    "event log",
+                    "it changed while its lock was held; read it again and retry",
+                ));
+            }
+            self.commit_plan(&mut cached, context, &writer, at_ms, plan, given)
+        })
     }
 
     /// The gate on the state under the locks, then the export's records.
