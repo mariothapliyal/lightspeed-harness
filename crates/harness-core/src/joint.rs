@@ -340,36 +340,25 @@ impl<'a> Joint<'a> {
             return verdict;
         }
 
-        // Where the head sits: on the face, or on the floor of a recess it fits in.
+        // Where the head sits: it goes in as far as the first step it does
+        // not fit in, so on the face, or on the floor of the deepest recess
+        // it reaches.
         if screw.countersunk {
             return Verdict::Unknown(
                 "the screw's head is countersunk, and the cone it sits in is not reported, so how deep it sits is not known".to_owned(),
             );
         }
-        let clear = |step: &&Step| step.diameter <= loosest + ROUNDING;
-        let throat = through
-            .iter()
-            .filter(clear)
-            .map(|step| step.from)
-            .fold(f64::INFINITY, f64::min);
-        let recess = through
-            .iter()
-            .filter(|step| step.to <= throat + LENGTH_TOLERANCE_MM)
-            .max_by(|a, b| a.to.total_cmp(&b.to));
-        let seat = match recess {
-            None => throat,
-            Some(recess) if recess.diameter >= size.head * RECESS_OF_HEAD - ROUNDING => throat,
-            Some(recess) if recess.diameter < size.head => through
-                .iter()
-                .map(|step| step.from)
-                .fold(throat, f64::min),
-            Some(recess) => {
-                return Verdict::Unknown(format!(
-                    "a recess of {:.3} mm may or may not take the head of an M{thread} screw ({} mm for a cap screw), so where it sits is not known",
-                    recess.diameter, size.head
-                ))
-            }
+        let wide_enough = size.head * RECESS_OF_HEAD - ROUNDING;
+        let Some(stop) = through.iter().find(|step| step.diameter < wide_enough) else {
+            return Verdict::Unknown("nothing on side A holds the screw's head".to_owned());
         };
+        if stop.diameter >= size.head {
+            return Verdict::Unknown(format!(
+                "a recess of {:.3} mm may or may not take the head of an M{thread} screw ({} mm for a cap screw), so where it sits is not known",
+                stop.diameter, size.head
+            ));
+        }
+        let seat = stop.from;
 
         // How far the screw goes into the thread, and how far it may.
         let grip = core.from - seat;
@@ -399,7 +388,7 @@ impl<'a> Joint<'a> {
         // every other stretch must be a hole the screw passes.
         let exit = through
             .iter()
-            .filter(clear)
+            .filter(|step| step.diameter <= loosest + ROUNDING)
             .map(|step| step.to)
             .fold(f64::NEG_INFINITY, f64::max);
         if exit > core.from + LENGTH_TOLERANCE_MM {
@@ -662,6 +651,31 @@ mod tests {
         says(
             judge(&[[6.0, 5.5, 4.5], [10.5, 9.0, 5.5]], &BASE, &m5(12.0), &[]),
             "may or may not take the head",
+        );
+        // Two steps: the head passes the wide one and stops on the narrow
+        // one, 5 mm above the base, whatever lies below that. 16 - 5 = 11
+        // is past the bottom of the hole; 12 - 5 = 7 is not.
+        let stepped = [[6.0, 5.5, 3.0], [9.0, 6.5, 2.0], [11.0, 10.0, 5.0]];
+        says(
+            judge(&stepped, &BASE, &m5(16.0), &[]),
+            "11.000 mm into a hole 10.000 mm deep",
+        );
+        assert_eq!(
+            judge(&stepped, &BASE, &m5(12.0), &[]),
+            Verdict::Sound {
+                engaged_mm: 7.0,
+                note: None
+            }
+        );
+        // A recess the head cannot reach does not lower it.
+        says(
+            judge(
+                &[[6.0, 5.5, 3.0], [9.0, 10.0, 2.0], [11.0, 6.5, 5.0]],
+                &BASE,
+                &m5(12.0),
+                &[],
+            ),
+            "leaving 2.000 mm",
         );
         // Turned over, the recess faces the base and the head sits on the face.
         says(
