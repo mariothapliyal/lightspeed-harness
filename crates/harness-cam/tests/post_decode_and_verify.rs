@@ -267,6 +267,25 @@ fn independent_decoder_rejects_unsafe_modal_states_and_catches_coordinate_tamper
         Err(DecodeError::UnsupportedCode { code, .. }) if code == "G20"
     ));
 
+    // A position or feed with no decimal point is in the smallest unit on
+    // many controls.
+    for (from, to) in [
+        ("X46.0000", "X46"),
+        ("Y30.0000", "Y30"),
+        ("Z35.0000", "Z35"),
+        ("F1200.0", "F1200"),
+    ] {
+        let pointless = posted.text.replacen(from, to, 1);
+        assert_ne!(pointless, posted.text);
+        match decode_program(&compiled, &pointless) {
+            Err(DecodeError::Syntax { reason, .. }) => assert!(
+                reason.starts_with(&format!("{to} has no decimal point")),
+                "{reason}"
+            ),
+            other => panic!("{to}: {:?}", other.map(|d| d.total_moves)),
+        }
+    }
+
     // 5. Nested comment and missing M30
     let nested_comment = format!("(outer (inner))\n{}", posted.text);
     assert!(matches!(

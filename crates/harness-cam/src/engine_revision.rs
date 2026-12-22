@@ -138,9 +138,12 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // on again on the next block that moves Z in work coordinates. The modal
     // state is written again after every tool change. The reader runs the
     // offset both ways and refuses a program whose height depends on it.
+    // Compile and the reader refuse axes that are not named X, Y and Z or
+    // that move the tool another way than their words say. The reader
+    // refuses a position or feed with no decimal point.
     (
         16,
-        "8c5aeb176564c4477f728365bf2651327cc7987be244c312cb9a248bbd1288d3",
+        "70aa0a66493f6bc512c252bb50c036fc041f210087f88036e4273dc72227d533",
     ),
 ];
 

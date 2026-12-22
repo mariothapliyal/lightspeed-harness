@@ -429,6 +429,26 @@ pub enum CompileError {
         x_axis: Vec3,
         z_axis: Vec3,
     },
+    #[error(
+        "linear axis {axis:?} moves the tool along {direction:?} relative to the work, not \
+         {wanted:?}. The program's {axis} word tells the control to move the axis named {axis}, so \
+         the part would be cut mirrored or turned while every check passed. Give the direction in \
+         which positive {axis} moves the tool over the work: on an axis that moves the table that \
+         is the opposite of the table's own motion"
+    )]
+    AxisDirection {
+        axis: &'static str,
+        direction: Vec3,
+        wanted: Vec3,
+    },
+    #[error(
+        "the machine profile has no linear axis named {missing}; it names {named}. The program \
+         moves the linear axes with X, Y and Z words only, so they must have those names"
+    )]
+    AxisNames {
+        missing: &'static str,
+        named: String,
+    },
     #[error("invalid spindle limits: {0}")]
     SpindleLimits(&'static str),
     #[error("invalid controller dialect: {0}")]
@@ -567,12 +587,50 @@ pub(crate) fn effective_travel(travel: Travel) -> (f64, f64) {
     (travel.min + travel.margin, travel.max - travel.margin)
 }
 
+/// How far an axis may lean from the direction its word means and still be
+/// that direction: 1e-6 of a radian, a micrometre across a metre of travel.
+const AXIS_WORD_TOLERANCE: f64 = 1e-6;
+
+/// Refuses linear axes the post cannot write. A control moves the axis
+/// *named* X by the X word, and the post writes part coordinates, so the axes
+/// must be named X, Y and Z and each must move the tool toward its own
+/// positive part direction.
+fn check_axis_words(profile: &MachineProfile) -> Result<(), CompileError> {
+    for (name, wanted) in [
+        ("X", Vec3(1.0, 0.0, 0.0)),
+        ("Y", Vec3(0.0, 1.0, 0.0)),
+        ("Z", Vec3(0.0, 0.0, 1.0)),
+    ] {
+        let Some(axis) = profile.linear.iter().find(|axis| axis.name == name) else {
+            let named: Vec<&str> = profile.linear.iter().map(|a| a.name.as_str()).collect();
+            return Err(CompileError::AxisNames {
+                missing: name,
+                named: named.join(", "),
+            });
+        };
+        let direction = tool_relative_direction(axis);
+        let lean = direction - wanted;
+        if ![lean.0, lean.1, lean.2]
+            .iter()
+            .all(|d| d.abs() <= AXIS_WORD_TOLERANCE)
+        {
+            return Err(CompileError::AxisDirection {
+                axis: name,
+                direction,
+                wanted,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The place of the linear axis named `Z` in the profile and the dialect's
 /// safe retract height, after checking that
 /// the dialect's safe retract height is one the post can write and the
 /// reader can read: declared, finite, exact at the linear decimals, and a
-/// position the Z axis may reach, where Z moves the tool along +Z, away from
-/// the work, so `G53 G00 Z` raises the tool and moves nothing else.
+/// position the Z axis may reach. [`check_axis_words`] has checked that Z
+/// moves the tool along +Z, away from the work, so `G53 G00 Z` raises the
+/// tool and moves nothing else.
 pub(crate) fn check_safe_retract(
     profile: &MachineProfile,
     dialect: &ControllerDialect,
@@ -590,13 +648,6 @@ pub(crate) fn check_safe_retract(
         return refuse("the machine profile has no linear axis named Z for G53 Z to move".into());
     };
     let axis = &profile.linear[index];
-    let up = tool_relative_direction(axis);
-    if (up.0.abs() > 1e-9) || (up.1.abs() > 1e-9) || (up.2 - 1.0).abs() > 1e-9 {
-        return refuse(format!(
-            "linear axis Z moves the tool along {up:?} relative to the work, not +Z (0, 0, 1), so \
-             G53 G00 Z would not lift the tool straight up"
-        ));
-    }
     if !z_mm.is_finite() {
         return refuse("safe_retract_machine_z_mm must be finite".into());
     }
@@ -691,6 +742,7 @@ impl JobManifest {
                         z_axis: self.work_offset.z_axis,
                     });
                 }
+                check_axis_words(&self.machine_profile)?;
             }
         }
 

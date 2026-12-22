@@ -80,6 +80,8 @@ fn place(error: &CompileError) -> ProblemPlace {
         },
         CompileError::MachineProfile(_)
         | CompileError::MissingAxisRate { .. }
+        | CompileError::AxisDirection { .. }
+        | CompileError::AxisNames { .. }
         | CompileError::SpindleLimits(_)
         | CompileError::AllowedContact(..)
         | CompileError::RotaryWorkpieceCount { .. }

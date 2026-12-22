@@ -635,15 +635,6 @@ fn compile_and_plan_refuse_a_safe_retract_height_that_cannot_lift_the_tool() {
     fine.dialect.safe_retract_machine_z_mm = Some(117.00001);
     assert!(refusal(&fine).contains("more than the 4 linear decimals"));
 
-    // A Z axis that moves the tool down, or no Z axis at all, cannot be
-    // lifted with G53 Z.
-    let mut down = sample_facing_manifest();
-    down.machine_profile.linear[2].direction = Vec3(0.0, 0.0, -1.0);
-    assert!(refusal(&down).contains("not +Z (0, 0, 1)"));
-    let mut unnamed = sample_facing_manifest();
-    unnamed.machine_profile.linear[2].name = "W".into();
-    assert!(refusal(&unnamed).contains("no linear axis named Z"));
-
     // At home the 50 mm tool puts machine Z at 35 + 50 - 90 = -5. A safe
     // height at or below it would not lift the tool, so planning refuses.
     for safe in [-5.0, -10.0] {
@@ -662,4 +653,50 @@ fn compile_and_plan_refuse_a_safe_retract_height_that_cannot_lift_the_tool() {
     let mut lifted = sample_facing_manifest();
     lifted.dialect.safe_retract_machine_z_mm = Some(-4.0);
     assert!(plan_job(&lifted.compile().unwrap()).is_ok());
+}
+
+/// The post writes X, Y and Z words, and a control moves the axis of that
+/// name by them. A profile whose axes would take the tool elsewhere is
+/// refused, and the refusal names the axis.
+#[test]
+fn compile_refuses_axes_whose_directions_the_post_cannot_write_and_names_them() {
+    let refusal = |change: &dyn Fn(&mut JobManifest)| {
+        let mut manifest = sample_facing_manifest();
+        change(&mut manifest);
+        manifest.compile().unwrap_err().to_string()
+    };
+    let turned = |index: usize, direction: Vec3| {
+        move |m: &mut JobManifest| m.machine_profile.linear[index].direction = direction
+    };
+    // The table moves toward +X, so positive X takes the tool toward -X: the
+    // part would be cut mirrored.
+    let text = refusal(&turned(0, Vec3(1.0, 0.0, 0.0)));
+    assert!(
+        text.starts_with("linear axis \"X\" moves the tool along Vec3(-1.0"),
+        "{text}"
+    );
+    assert!(refusal(&turned(1, Vec3(0.0, 1.0, 0.0))).starts_with("linear axis \"Y\""));
+    assert!(refusal(&turned(2, Vec3(0.0, 0.0, -1.0))).starts_with("linear axis \"Z\""));
+    // Leaning by more than a micrometre in a metre.
+    let lean = 2e-6_f64;
+    assert!(refusal(&turned(0, Vec3(-lean.cos(), lean.sin(), 0.0))).starts_with("linear axis"));
+    let mut square = sample_facing_manifest();
+    turned(0, Vec3(-1.0, 1e-7, 0.0))(&mut square);
+    assert!(square.compile().is_ok());
+    // X and Y changed over: a turned part.
+    let text = refusal(&|m| {
+        m.machine_profile.linear[0].direction = Vec3(0.0, -1.0, 0.0);
+        m.machine_profile.linear[1].direction = Vec3(-1.0, 0.0, 0.0);
+    });
+    assert!(text.starts_with("linear axis \"X\""), "{text}");
+    // Names no word moves.
+    let text = refusal(&|m| m.machine_profile.linear[0].name = "U".into());
+    assert!(
+        text.contains("no linear axis named X; it names U, Y, Z"),
+        "{text}"
+    );
+    // The same axes listed in another order are the same machine.
+    let mut listed = sample_facing_manifest();
+    listed.machine_profile.linear.swap(0, 2);
+    listed.compile().unwrap();
 }

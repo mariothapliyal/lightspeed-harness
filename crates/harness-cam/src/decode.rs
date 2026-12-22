@@ -307,6 +307,29 @@ impl AxisModel {
                 ));
             }
         }
+        // A control moves the axis named X by the X word. The words are part
+        // coordinates only when each axis moves the tool its own way.
+        for (word, way) in [
+            ("X", Vec3(1.0, 0.0, 0.0)),
+            ("Y", Vec3(0.0, 1.0, 0.0)),
+            ("Z", Vec3(0.0, 0.0, 1.0)),
+        ] {
+            let Some(axis) = [x, y, z].into_iter().find(|axis| axis.name == word) else {
+                return Err(format!("no linear axis is named {word}"));
+            };
+            let along = unit(axis.direction, &format!("axis {word}"))?.dot(way)
+                * match axis.side {
+                    Side::Head => 1.0,
+                    Side::Table => -1.0,
+                };
+            // The cosine of the angle between them: 1 less half its square.
+            if along < 1.0 - 1e-11 {
+                return Err(format!(
+                    "positive {word} moves the tool another way than part +{word}, so the \
+                     control would read its words as other positions"
+                ));
+            }
+        }
         let mut columns = [Vec3(0.0, 0.0, 0.0); 3];
         let mut travel: [(String, f64, f64); 3] = Default::default();
         for ((column, limits), axis) in columns.iter_mut().zip(&mut travel).zip([x, y, z]) {
@@ -454,6 +477,8 @@ struct Word {
     letter: char,
     raw_num: f64,
     int_exact: Option<i64>,
+    /// Whether the number was written with a decimal point.
+    has_point: bool,
 }
 
 /// Strips parenthesized comments and tokenizes a single G-code line.
@@ -573,6 +598,7 @@ fn lex_line(line_no: usize, raw_line: &str) -> Result<Option<Vec<Word>>, DecodeE
             letter,
             raw_num,
             int_exact,
+            has_point: saw_dot,
         });
     }
 
@@ -738,6 +764,21 @@ fn decode_iso_rs274(
         let mut rot_vals: Vec<Option<f64>> = vec![None; rotary_letters.len()];
 
         for word in words {
+            // Many controls read a position or feed with no decimal point in
+            // their smallest unit: X46 is then 0.046 mm.
+            if !word.has_point
+                && (matches!(word.letter, 'X' | 'Y' | 'Z' | 'F')
+                    || rotary_letters.contains(&word.letter))
+            {
+                return Err(DecodeError::Syntax {
+                    line: line_no,
+                    reason: format!(
+                        "{}{} has no decimal point, and many controls then read it in their \
+                         smallest unit",
+                        word.letter, word.raw_num
+                    ),
+                });
+            }
             match word.letter {
                 'N' => {
                     if word.int_exact.is_none_or(|n| n < 0) {
@@ -1947,4 +1988,46 @@ pub(crate) fn reverify_decoded_with_grids(
         findings: result.findings,
         disagreements,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use super::*;
+
+    /// Compile refuses these profiles first, so the reader's own refusal is
+    /// tested on its axis model.
+    #[test]
+    fn the_axis_model_refuses_axes_whose_words_mean_other_positions() {
+        let sample =
+            include_str!("../../harness-cli/tests/fixtures/job-face-plate-typed-tool.json");
+        let sample: serde_json::Value = serde_json::from_str(sample).unwrap();
+        let manifest = |change: &dyn Fn(&mut JobManifest)| {
+            let mut manifest: JobManifest =
+                serde_json::from_value(sample["manifest"].clone()).unwrap();
+            change(&mut manifest);
+            AxisModel::new(&manifest).map(|_| ())
+        };
+        assert_eq!(manifest(&|_| {}), Ok(()));
+        let refused = |change: &dyn Fn(&mut JobManifest), says: &str| {
+            let reason = manifest(change).unwrap_err();
+            assert!(reason.contains(says), "{reason}");
+        };
+        refused(
+            &|m| m.machine_profile.linear[0].direction = Vec3(1.0, 0.0, 0.0),
+            "positive X moves the tool another way",
+        );
+        refused(
+            &|m| {
+                let [x, y, _] = &mut m.machine_profile.linear;
+                std::mem::swap(&mut x.name, &mut y.name);
+            },
+            "positive X moves the tool another way",
+        );
+        refused(
+            &|m| m.machine_profile.linear[1].name = "V".into(),
+            "no linear axis is named Y",
+        );
+    }
 }

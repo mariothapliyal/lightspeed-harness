@@ -59,6 +59,8 @@ What changed for people and agents that use the harness. Each pull request adds 
 - A recheck that does not reproduce a result closes the release gate for it, and an acceptance made on an earlier run no longer keeps a rerun from being released after an engine update.
 - The tool length offset is cancelled on every machine-coordinate retract and turned on again, with its H number, on the next block that moves Z. Before, a control that cancels the offset at `G53` would have run every move after a tool change a whole tool length too deep. The reader refuses a program whose height depends on the control.
 - The whole modal state is written again after every tool change.
+- A job whose linear axes are not named X, Y and Z, or whose axis moves the tool another way than its word means, is refused with the axis named. Before, an imported job with X the wrong way round passed every check and would have cut a mirrored part.
+- The reader refuses a position or feed written with no decimal point.
 
 ### Storage and speed
 
