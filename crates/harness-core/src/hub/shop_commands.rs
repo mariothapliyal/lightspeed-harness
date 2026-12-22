@@ -1182,6 +1182,16 @@ impl Hub {
                     && declared_unit.is_none_or(|unit| content.units.get("geometry") == Some(&unit))
                     && (!quantity_required || content.quantity == Some(quantity))
             });
+        // Two files of the revision that disagree are not settled by reading
+        // one of them again, here no more than in quote.request.
+        if let Some((id, _)) = &same {
+            if state
+                .counted_inspection(id)
+                .is_some_and(|(_, found)| !found.passed && found.inputs.len() > 1)
+            {
+                return Ok(inspection_required(state, id));
+            }
+        }
         let inspected = same.as_ref().and_then(|(id, _)| {
             self.inspection(state, id)
                 .filter(|evidence| evidence.inputs.first() == Some(&geom_digest))

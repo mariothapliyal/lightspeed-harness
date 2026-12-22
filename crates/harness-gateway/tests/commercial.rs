@@ -774,6 +774,82 @@ fn a_grown_backlog_stops_the_quote_the_intent_and_the_confirm_alike() {
     }
 }
 
+impl Shop {
+    /// The plate with a second file that shows another part: the revision,
+    /// not yet inspected.
+    fn plate_with_another_mesh(&self) -> Digest {
+        self.create_plate();
+        let files = [("geometry", PLATE), ("mesh", BLOCK)].map(|(role, bytes)| {
+            let file = ok(self.agent(
+                "acme",
+                Command::AddArtifact {
+                    bytes: bytes.to_vec(),
+                    media_type: "model/step".to_owned(),
+                    name: None,
+                },
+            ));
+            (role.to_owned(), file.artifacts[0].clone())
+        });
+        digest(
+            &ok(self.agent(
+                "acme",
+                Command::CreateRevision {
+                    part: plate(),
+                    parent: None,
+                    artifacts: BTreeMap::from(files),
+                    material: Some(AL.to_owned()),
+                    quantity: Some(1),
+                    units: BTreeMap::new(),
+                },
+            )),
+            "revision",
+        )
+    }
+
+    fn inspect(&self, revision: &Digest, cross_check: Option<&str>) -> ToolResult {
+        ok(self.agent(
+            "acme",
+            Command::InspectGeometry {
+                revision: revision.clone(),
+                role: "geometry".to_owned(),
+                cross_check: cross_check.map(str::to_owned),
+            },
+        ))
+    }
+}
+
+/// Two files of a revision disagree. Sending one of them again does not settle
+/// it: `quote.submit` refuses the revision as `quote.request` does.
+#[test]
+fn a_part_whose_files_disagree_is_quoted_by_neither_way() {
+    let shop = Shop::new();
+    let revision = shop.plate_with_another_mesh();
+    let compared = shop.inspect(&revision, Some("mesh"));
+    assert_eq!(compared.metadata["passed"], false);
+    for answer in [
+        shop.quote(&revision, Some(1)),
+        shop.agent("acme", submit("q", 1, ServiceTier::Standard)),
+    ] {
+        let answer = refused(answer);
+        assert!(
+            answer
+                .recovery_hint
+                .as_ref()
+                .unwrap()
+                .contains("disagree about the part"),
+            "{answer:#?}"
+        );
+    }
+    let state = shop.hub.state(&TenantId::parse("acme").unwrap()).unwrap();
+    assert!(state.quotes.is_empty());
+    // A changed part is a new revision, with nothing to disagree with.
+    ok(shop.agent(
+        "acme",
+        submit_file("new", "plate", BLOCK, 1, ServiceTier::Standard),
+    ));
+    shop.verify();
+}
+
 /// Comparing tiers and quantities is what a buyer does: one file gives one
 /// revision, and every quote of it stands.
 #[test]
