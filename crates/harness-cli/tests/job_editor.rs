@@ -724,6 +724,29 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
             "Enter the retract feed.",
         ),
         (
+            // More decimals than the program has: the run would verify one
+            // feed and the machine use another.
+            |d| d["operations"][0]["values"]["feed"] = json!("1234.44"),
+            "operations",
+            Some(0),
+            Some("feed"),
+            "so the program would say 1234.4. Give 1234.4 instead",
+        ),
+        (
+            |d| {
+                let op = &mut d["operations"][0];
+                op["values"]["kind"] = json!("drill");
+                op["values"]["bottom_z"] = json!("11");
+                op["values"]["retract"] = json!("feed");
+                op["values"]["retract_feed"] = json!("250.25");
+                op["rows"] = json!([["20", "15"]]);
+            },
+            "operations",
+            Some(0),
+            Some("retract_feed"),
+            "so the program would say 250.2. Give 250.2 instead",
+        ),
+        (
             |d| d["operations"][0]["values"]["kind"] = json!("drill"),
             "operations",
             Some(0),

@@ -817,6 +817,30 @@ fn the_register_on_the_sheet_puts_every_axis_where_the_plan_has_it() {
 }
 
 #[test]
+fn the_sheet_prints_every_decimal_the_program_has() {
+    let mut manifest = library_manifest(fixture_revision());
+    manifest.dialect.feed_decimals = 4;
+    manifest.operations[0].cutting.feed_mm_min = 1199.8125;
+    let harness_cam::Strategy3Axis::Face { bottom_z_mm, .. } = &mut manifest.operations[0].strategy
+    else {
+        panic!("the sample faces");
+    };
+    *bottom_z_mm = 10.0004;
+    let (resolved, plan_bytes, _) = planned(&job_file(&manifest));
+    let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+    let op = &sheet["operations"][0];
+    assert_eq!(setting(op, "Feed"), "1199.8125 mm/min");
+    assert_eq!(setting(op, "Bottom"), "Z 10.0004 mm");
+    let program = LocalCamEngine.post(&resolved, &plan_bytes).unwrap();
+    for word in ["F1199.8125", "Z10.0004"] {
+        assert!(
+            program.text().contains(word),
+            "{word} is not in the program"
+        );
+    }
+}
+
+#[test]
 fn a_setup_sheet_is_refused_for_a_plan_of_another_manifest() {
     let (resolved, _, _) = planned(&passing_fixture());
     let (_, other_plan, _) = planned(&failing_fixture());

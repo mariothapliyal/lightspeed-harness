@@ -6,6 +6,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Machining
 
+- A spindle speed, feed or floor height with more decimals than the program writes is refused with the rounded number to use, instead of failing the run later or being rounded in the program without a word. The setup sheet prints these with every decimal the program has.
 - The release gate refuses a job whose finished part envelope is more than 0.1 mm larger than the inspected part on any size, because stock left inside it would pass as finished, and says that nothing compares the finished shape with the part's model.
 - An approval counts only while what it rests on is unchanged (the part's requirements, answers, geometry inspection, requirements check and accepted findings) and while the person who gave it is still an approver. The gate says why one does not count, and the same person can approve again. Releases already made are not affected.
 - The setup sheet says how the program takes tool length: `G43 H` for each tool, or, for a controller without it, that there is no compensation and the work offset Z is set with this tool's tip. It also gives the safe retract height, how rapids were taken to move and the home position.

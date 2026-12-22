@@ -126,10 +126,12 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // controller setting but the work coordinate. The setup sheet prints what
     // the controller's work offset register must hold, how the program takes
     // tool length, the safe retract height, the rapid setting and the home
-    // position. No output of a run changes.
+    // position. Compile refuses a speed, feed or floor height with more
+    // decimals than the program has. No output of a run that compiles
+    // changes.
     (
         15,
-        "342fd0222c9f464208e239b466e0aeb6cafffdd8533102e4fcefa7c5822dc50b",
+        "259cf3949b6a586493126103690a92f31dc3cdaee124117da33dd4886aeac6cc",
     ),
 ];
 

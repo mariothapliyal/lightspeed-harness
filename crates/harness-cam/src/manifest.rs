@@ -986,6 +986,7 @@ impl JobManifest {
                 &self.spindle_limits,
                 self.material_cutting.as_ref(),
             )?;
+            check_written_exactly(op, &self.dialect)?;
             if self.home_position_part_mm.2 < op.heights.clearance_z_mm {
                 return Err(CompileError::Operation {
                     op_id: op.id.clone(),
@@ -1026,6 +1027,56 @@ impl JobManifest {
             tools_by_number,
         })
     }
+}
+
+/// Refuses a speed, feed or floor height the program cannot say: the post
+/// rounds each to the dialect's decimals, so the program would run a number
+/// the run did not verify and the setup sheet does not print. Positions in X
+/// and Y are not held to it: a hole on a circle has no short decimal, and
+/// the program is verified again as it is read back.
+fn check_written_exactly(
+    op: &OperationDeclaration,
+    dialect: &ControllerDialect,
+) -> Result<(), CompileError> {
+    let (rpm, feed, linear) = (
+        (dialect.spindle_decimals, "spindle speed"),
+        (dialect.feed_decimals, "feed"),
+        (dialect.linear_decimals, "height"),
+    );
+    let mut numbers = vec![
+        ("spindle_rpm", op.cutting.spindle_rpm, rpm),
+        ("feed_mm_min", op.cutting.feed_mm_min, feed),
+        ("plunge_feed_mm_min", op.cutting.plunge_feed_mm_min, feed),
+    ];
+    numbers.push(match &op.strategy {
+        Strategy3Axis::Face { bottom_z_mm, .. }
+        | Strategy3Axis::PocketRect { bottom_z_mm, .. }
+        | Strategy3Axis::ContourRect { bottom_z_mm, .. }
+        | Strategy3Axis::Drill { bottom_z_mm, .. } => ("bottom_z_mm", *bottom_z_mm, linear),
+    });
+    if let Strategy3Axis::Drill {
+        retract: DrillRetract::Feed { feed_mm_min },
+        ..
+    } = &op.strategy
+    {
+        numbers.push(("retract feed_mm_min", *feed_mm_min, feed));
+    }
+    for (field, value, (decimals, kind)) in numbers {
+        let written = format!("{value:.*}", usize::from(decimals));
+        let same = written
+            .parse::<f64>()
+            .is_ok_and(|parsed| (parsed - value).abs() <= 1e-9 * value.abs().max(1.0));
+        if !same {
+            let plural = if decimals == 1 { "" } else { "s" };
+            return Err(CompileError::Operation {
+                op_id: op.id.clone(),
+                reason: format!(
+                    "{field} ({value}) has more than the {decimals} decimal{plural} the post writes for a {kind}, so the program would say {written}. Give {written} instead"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_operation(

@@ -11,9 +11,9 @@ use harness_kinematics::{Side, Vec3};
 use serde_json::{json, Value};
 
 use crate::manifest::{
-    tool_relative_direction, DataSourceKind, DeclaredBodyFrame, DrillRetract, FixtureDeclaration,
-    JobManifest, MillingDirection, OperationDeclaration, StockBlankShape, Strategy3Axis,
-    ToolDeclaration,
+    tool_relative_direction, ControllerDialect, DataSourceKind, DeclaredBodyFrame, DrillRetract,
+    FixtureDeclaration, JobManifest, MillingDirection, OperationDeclaration, StockBlankShape,
+    Strategy3Axis, ToolDeclaration,
 };
 use crate::plan::{PlannedJob, PlannedOperation};
 
@@ -540,7 +540,14 @@ fn operation_time(op: &PlannedOperation) -> f64 {
     op.moves.iter().map(|m| m.duration_s).sum()
 }
 
-fn settings(declared: &OperationDeclaration, planned: &PlannedOperation) -> Vec<Value> {
+/// An operation's settings as rows. A speed, a feed and the floor are
+/// printed with the decimals the program has.
+fn settings(
+    declared: &OperationDeclaration,
+    planned: &PlannedOperation,
+    dialect: &ControllerDialect,
+) -> Vec<Value> {
+    let feed_text = |value: f64| format!("{} mm/min", posted(value, dialect.feed_decimals));
     let heights = &declared.heights;
     let summary = &planned.cutting_summary;
     let top = heights.top_z_mm;
@@ -559,7 +566,10 @@ fn settings(declared: &OperationDeclaration, planned: &PlannedOperation) -> Vec<
     let depth = |bottom: f64| {
         [
             row("Top", heights_text(top)),
-            row("Bottom", heights_text(bottom)),
+            row(
+                "Bottom",
+                format!("Z {} mm", posted(bottom, dialect.linear_decimals)),
+            ),
             row("Depth", format!("{} mm", num(top - bottom))),
         ]
     };
@@ -657,7 +667,7 @@ fn settings(declared: &OperationDeclaration, planned: &PlannedOperation) -> Vec<
                 match retract {
                     DrillRetract::Rapid => "Rapid".to_owned(),
                     DrillRetract::Feed { feed_mm_min } => {
-                        format!("At feed, {} mm/min", num(*feed_mm_min))
+                        format!("At feed, {}", feed_text(*feed_mm_min))
                     }
                 },
             ));
@@ -666,13 +676,13 @@ fn settings(declared: &OperationDeclaration, planned: &PlannedOperation) -> Vec<
     let cutting = &declared.cutting;
     rows.push(row(
         "Spindle speed",
-        format!("{} rpm", num(cutting.spindle_rpm)),
+        format!(
+            "{} rpm",
+            posted(cutting.spindle_rpm, dialect.spindle_decimals)
+        ),
     ));
-    rows.push(row("Feed", format!("{} mm/min", num(cutting.feed_mm_min))));
-    rows.push(row(
-        "Plunge feed",
-        format!("{} mm/min", num(cutting.plunge_feed_mm_min)),
-    ));
+    rows.push(row("Feed", feed_text(cutting.feed_mm_min)));
+    rows.push(row("Plunge feed", feed_text(cutting.plunge_feed_mm_min)));
     rows.push(row(
         "Clearance height",
         heights_text(heights.clearance_z_mm),
@@ -783,7 +793,7 @@ pub(crate) fn sheet(resolved: &[u8], manifest: &JobManifest, plan: &PlannedJob) 
                 "strategy": word,
                 "strategy_text": text,
                 "moves": planned.moves.len(),
-                "settings": settings(declared, planned),
+                "settings": settings(declared, planned, &manifest.dialect),
                 "time": duration(time),
             })
         })

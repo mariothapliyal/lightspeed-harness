@@ -3447,6 +3447,7 @@ fn operation_key(field: &str) -> &'static str {
     match field {
         "spindle_rpm" => "spindle_rpm",
         "plunge_feed_mm_min" => "plunge_feed",
+        "retract_feed_mm_min" => "retract_feed",
         "feed_mm_min" => "feed",
         "max_deflection_mm" => "max_deflection",
         "heights" | "top_z_mm" | "retract_z_mm" | "clearance_z_mm" => "top_z",

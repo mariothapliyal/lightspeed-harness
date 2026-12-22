@@ -553,6 +553,49 @@ fn pocket_rings_above_the_stepover_cap_would_leave_pins_and_are_refused() {
 }
 
 #[test]
+fn compile_refuses_a_speed_feed_or_floor_the_program_cannot_say() {
+    // The sample's program has no decimals on S, one on F and four on Z.
+    let refusal = |change: &dyn Fn(&mut JobManifest)| {
+        let mut manifest = sample_facing_manifest();
+        change(&mut manifest);
+        match manifest.compile() {
+            Err(CompileError::Operation { reason, .. }) => reason,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    };
+    let bottom = |manifest: &mut JobManifest, z: f64| {
+        let Strategy3Axis::Face { bottom_z_mm, .. } = &mut manifest.operations[0].strategy else {
+            panic!("the sample faces");
+        };
+        *bottom_z_mm = z;
+    };
+    assert_eq!(
+        refusal(&|m| m.operations[0].cutting.spindle_rpm = 9876.5),
+        "spindle_rpm (9876.5) has more than the 0 decimals the post writes for a spindle speed, so the program would say 9876. Give 9876 instead"
+    );
+    // 48.6 in/min, converted.
+    assert_eq!(
+        refusal(&|m| m.operations[0].cutting.feed_mm_min = 1234.44),
+        "feed_mm_min (1234.44) has more than the 1 decimal the post writes for a feed, so the program would say 1234.4. Give 1234.4 instead"
+    );
+    assert!(
+        refusal(&|m| m.operations[0].cutting.plunge_feed_mm_min = 300.25)
+            .starts_with("plunge_feed_mm_min (300.25)")
+    );
+    assert!(refusal(&|m| bottom(m, 10.00005)).starts_with(
+        "bottom_z_mm (10.00005) has more than the 4 decimals the post writes for a height"
+    ));
+    // The numbers it says to give compile, and so does one that uses every
+    // decimal the program has.
+    let mut manifest = sample_facing_manifest();
+    manifest.operations[0].cutting.spindle_rpm = 9876.0;
+    manifest.operations[0].cutting.feed_mm_min = 1234.4;
+    manifest.operations[0].cutting.plunge_feed_mm_min = 300.2;
+    bottom(&mut manifest, 10.0005);
+    manifest.compile().unwrap();
+}
+
+#[test]
 fn compile_and_plan_refuse_a_safe_retract_height_that_cannot_lift_the_tool() {
     let refusal = |manifest: &JobManifest| match manifest.compile() {
         Err(CompileError::SafeRetract(reason)) => reason,

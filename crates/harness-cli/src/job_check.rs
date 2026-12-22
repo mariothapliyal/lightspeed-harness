@@ -42,8 +42,12 @@ const OPERATION_FIELDS: [&str; 20] = [
 ];
 
 /// Phrases that name a field in words where a field name would otherwise
-/// be found first: "rapid hole retract" is about the retract, not the holes.
-const OPERATION_PHRASES: [(&str, &str); 1] = [("hole retract", "retract")];
+/// be found first: "rapid hole retract" is about the retract, not the holes,
+/// and a drill's retract has a feed of its own.
+const OPERATION_PHRASES: [(&str, &str); 2] = [
+    ("hole retract", "retract"),
+    ("retract feed_mm_min (", "retract_feed_mm_min"),
+];
 
 fn operation_field(reason: &str) -> Option<String> {
     if let Some((_, field)) = OPERATION_PHRASES
