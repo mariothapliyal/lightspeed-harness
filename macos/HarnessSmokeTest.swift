@@ -3071,7 +3071,7 @@ struct HarnessSmokeTest {
         precondition(ready.ready && ready.findings.isEmpty && ready.recordTitle == "Declare setup mill-1-setup-1",
                      "The sample's values are ready, under the id the hub fills: \(ready.findings)")
         let declared = try shop.jobDeclareSetup(write("declare", draft.json))
-        precondition(declared.summary == "Declared machine setup mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.1.0.",
+        precondition(declared.summary == "Declared machine setup mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.2.0.",
                      "The setup is declared: \(declared.summary)")
         draft.values["setup_id"] = "mill-1-setup-1"
         let again = try refusalInFull("The same id is refused") {

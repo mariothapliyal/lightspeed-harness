@@ -155,9 +155,11 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // in the worse of the two orders.
     // Planning refuses to send a tool straight down into metal unless it is
     // declared to cut at its centre or its edges run to a point.
+    // Programs are post version 0.2.0, and compile refuses a dialect that
+    // names another.
     (
         16,
-        "37aa41498758e68bebcbf11554524b0fbc78f75eeb8610e91cafb4aacdca0a8d",
+        "d02dcdf83644051ef3fc541fc323918ceef300a9adc92dc5fbb5c8d9bb025f10",
     ),
 ];
 

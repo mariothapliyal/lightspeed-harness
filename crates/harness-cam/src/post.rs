@@ -74,6 +74,16 @@ fn require_rotaries_at_zero(
     Ok(())
 }
 
+/// The version of the program this post writes. It is raised whenever the
+/// text for a plan changes, so that a machine qualified with the older text is
+/// qualified again: compile refuses a dialect that names another version.
+///
+/// - 0.1.0: tool length compensation on at the tool change.
+/// - 0.2.0: tool length compensation cancelled on every machine-coordinate
+///   retract and turned on again after it, and the modal state written again
+///   after every tool change.
+pub const POST_VERSION: &str = "0.2.0";
+
 /// Absolute, millimetres, XY plane, feed per minute, cutter compensation off,
 /// canned cycles off. Tool length compensation is not here: see the retract.
 const MODAL_BLOCK: &str = "G90 G21 G17 G94 G40 G80";

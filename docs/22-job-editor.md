@@ -115,7 +115,7 @@ On branch `feat/job-editor`, merged into `main` by PR 99 (merge commit `7551c7f`
 
 **Step S, machine setups**, on branch `feat/job-machine-setups`, as designed in [part 1](#part-1-machine-setups):
 
-- `crates/harness-core/src/job/setup.rs`: the template `vmc-3-axis-iso` version 1, `SetupSpec`, `SetupDialect`, `SetupSpindleLimits`, `SetupRecord` and its view, the setup draft and form (`job.setup_form`), and the rules: `structural` (template, fixed values, compile's identifiers, spindle limits and decimals, the profile's structure, the nose outline), `ranges` and `kinematics` (on write only, in `JobState::check_limits`), `travel` (on write and in the form), and `check_record` (id, digest, machine record in force, structure, one meaning per profile id and version; on write and on replay). `SetupId` is in `crates/harness-core/src/ids.rs`; `JobEvent::MachineSetupDeclared`, `JobState::setups` and `JobEnv::machine_profiles` are in `crates/harness-core/src/job/records.rs` and `crates/harness-core/src/state.rs`.
+- `crates/harness-core/src/job/setup.rs`: the template `vmc-3-axis-iso` (versions 1 and 2), `SetupSpec`, `SetupDialect`, `SetupSpindleLimits`, `SetupRecord` and its view, the setup draft and form (`job.setup_form`), and the rules: `structural` (template, fixed values, compile's identifiers, spindle limits and decimals, the profile's structure, the nose outline), `ranges` and `kinematics` (on write only, in `JobState::check_limits`), `travel` (on write and in the form), and `check_record` (id, digest, machine record in force, structure, one meaning per profile id and version; on write and on replay). `SetupId` is in `crates/harness-core/src/ids.rs`; `JobEvent::MachineSetupDeclared`, `JobState::setups` and `JobEnv::machine_profiles` are in `crates/harness-core/src/job/records.rs` and `crates/harness-core/src/state.rs`.
 - `crates/harness-core/src/hub/job_setup.rs`: `job.setup_form` and `job.declare_setup`, which checks everything again and does not trust the form. `job.shop_records` gains `setups` and `no_setup_text`.
 - `crates/harness-core/src/job/editor.rs`: the field's `fill`, `facts` and `action`, a section's own `rows`, declared setups offered first as `shop:<id>`, an imported setup that means the same not listed again, `draft_from` choosing the declared setup that means the same, with its note, the travel problem for a declared setup, the note on a profile id and version an imported version uses with other values, the setup, stock and fixture actions, and the new words when there is nothing to offer. The work offset origin's help names the frame.
 - `crates/harness-cli/src/job.rs` and `main.rs`: `lsh job setup-form [<draft file>] [--from <setup>] [--declare]`. `--declare` sends the ready answer's `declare` object as `job.declare_setup`, and refuses a draft that is not ready with every problem.
@@ -275,7 +275,7 @@ A machine setup is a `JobEvent` in the shop tenant's `JobState`, beside stock an
  "digest": "<canonical digest of spec>",
  "spec": {
    "template": "vmc-3-axis-iso",
-   "template_version": 1,
+   "template_version": 2,
    "machine_profile_id": "mill-3x-v1",
    "machine_profile_version": "1.0.0",
    "machine_profile": {"linear": [
@@ -284,7 +284,7 @@ A machine setup is a `JobEvent` in the shop tenant's `JobState`, beside stock an
        {"name": "Z", "direction": [0.0, 0.0, 1.0], "travel_mm": {"min": -120.0, "max": 120.0, "margin": 2.0}, "max_rate": 4000.0, "max_accel": 400.0}],
      "rotary": [], "spindle_nose_mm": [0.0, 0.0, 90.0], "tool_axis": [0.0, 0.0, 1.0], "pole_cone_deg": null},
    "spindle_limits": {"min_rpm": 1000.0, "max_rpm": 18000.0, "max_power_kw": 3.5, "max_torque_nm": 4.5},
-   "dialect": {"dialect_id": "iso-rs274-g54", "family": "iso_rs274", "post_version": "0.1.0",
+   "dialect": {"dialect_id": "iso-rs274-g54", "family": "iso_rs274", "post_version": "0.2.0",
                "linear_decimals": 4, "rotary_decimals": 4, "feed_decimals": 1, "spindle_decimals": 0,
                "use_tool_length_comp": true, "safe_retract_machine_z_mm": 118.0},
    "spindle_nose_mm": [{"z_mm": 0.0, "radius_mm": 24.0}, {"z_mm": 20.0, "radius_mm": 24.0}],
@@ -303,7 +303,7 @@ A machine setup is a `JobEvent` in the shop tenant's `JobState`, beside stock an
 
 #### The template the hub ships
 
-One template, `vmc-3-axis-iso` version 1, titled "3-axis vertical mill, ISO RS-274 (G-code) controller". It is a constant in `setup.rs`. Templates are only added, never changed or removed: a changed template is a new version, so a stored setup's template and version always name one the hub still knows. Other templates are [decision 9](#decisions-for-mario-1).
+One template, `vmc-3-axis-iso` version 2, titled "3-axis vertical mill, ISO RS-274 (G-code) controller". It is a constant in `setup.rs`. Version 1 differs only in its post version, 0.1.0: the form no longer offers it, setups made from it still replay, and compile refuses their jobs, because the engine now writes programs with post 0.2.0 ([CAM and verification](06-cam-and-verification.md#qualifying-a-machine-and-post)). Templates are only added, never changed or removed: a changed template is a new version, so a stored setup's template and version always name one the hub still knows. Other templates are [decision 9](#decisions-for-mario-1).
 
 **Fixed by the template** (shown as facts on the form, never typed):
 
@@ -316,7 +316,7 @@ One template, `vmc-3-axis-iso` version 1, titled "3-axis vertical mill, ISO RS-2
 | Fits | Table-moving mills and gantry routers alike: the hub uses only each linear axis's motion of the tool relative to the work |
 | Tool axis | +Z, (0, 0, 1) |
 | Controller family | ISO RS-274 (`iso_rs274`) |
-| Dialect id and post version | `iso-rs274-g54`, post `0.1.0`. The dialect id names the controller dialect, not the work coordinate: the post writes it into every program header, so a G57 job's program also reads `iso-rs274-g54` |
+| Dialect id and post version | `iso-rs274-g54`, post `0.2.0`. The dialect id names the controller dialect, not the work coordinate: the post writes it into every program header, so a G57 job's program also reads `iso-rs274-g54` |
 | Reading the numbers | Travel and the gauge line point are machine positions, in the frame where every axis reads 0. Jog to each end of an axis and read its machine position from the controller |
 | Rotary decimals | 4 (compile needs 3 to 6 even with no rotary axis) |
 | Tool length compensation | Used (G43 Hn) |
@@ -389,7 +389,7 @@ The answer uses the editor's keys, so the app reads both with one model (`JobEdi
        "choices": [{"value": "mill-1", "title": "mill-1", "detail": "Travel 400 by 300 by 300 mm"}]},
       {"key": "template", "label": "Template", "kind": "choice", "required": true,
        "choices": [{"value": "vmc-3-axis-iso", "title": "3-axis vertical mill, ISO RS-274 (G-code) controller",
-                    "detail": "X, Y and Z move the tool relative to the work; fits table-moving mills and gantry routers; the work coordinate is chosen per job; post 0.1.0"}]}]},
+                    "detail": "X, Y and Z move the tool relative to the work; fits table-moving mills and gantry routers; the work coordinate is chosen per job; post 0.2.0"}]}]},
    {"key": "axes", "title": "Axes",
     "note": "Travel and the gauge line are machine positions, in the frame where every axis reads 0. …",
     "facts": [{"label": "X", "value": "+X moves the tool to the right relative to the work"}, "…"],
@@ -418,7 +418,7 @@ A setup's view in `job.shop_records`:
 
 ```json
 {"setup": "mill-1-setup-1", "machine": "mill-1", "digest": "…",
- "title": "mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.1.0",
+ "title": "mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.2.0",
  "template": "3-axis vertical mill, ISO RS-274 (G-code) controller, version 1",
  "facts": [{"label": "Linear axes", "value": "X -150 to 150 mm (margin 2 mm), 6000 mm/min, 500 mm/s²; …"},
            {"label": "Spindle", "value": "1000 to 18000 rpm, 3.5 kW, 4.5 N·m"},

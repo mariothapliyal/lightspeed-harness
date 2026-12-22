@@ -502,6 +502,16 @@ pub enum CompileError {
     SpindleLimits(&'static str),
     #[error("invalid controller dialect: {0}")]
     Dialect(&'static str),
+    #[error(
+        "the controller dialect names post version {declared}, and this engine writes programs with \
+         post version {written}. A machine qualified with the older programs has not run these, so \
+         they do not count for it. Declare the machine setup again with a new profile version, \
+         then make a new version of the job with it"
+    )]
+    PostVersion {
+        declared: String,
+        written: &'static str,
+    },
     #[error("invalid safe retract height: {0}")]
     SafeRetract(String),
     #[error("invalid tool {record_id:?}: {reason}")]
@@ -805,6 +815,12 @@ impl JobManifest {
                         dialect: "ISO RS-274",
                         x_axis: self.work_offset.x_axis,
                         z_axis: self.work_offset.z_axis,
+                    });
+                }
+                if self.dialect.post_version != crate::post::POST_VERSION {
+                    return Err(CompileError::PostVersion {
+                        declared: self.dialect.post_version.clone(),
+                        written: crate::post::POST_VERSION,
                     });
                 }
                 check_axis_words(&self.machine_profile)?;

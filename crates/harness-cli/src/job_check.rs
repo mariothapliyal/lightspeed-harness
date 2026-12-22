@@ -82,6 +82,7 @@ fn place(error: &CompileError) -> ProblemPlace {
         | CompileError::MissingAxisRate { .. }
         | CompileError::AxisDirection { .. }
         | CompileError::AxisNames { .. }
+        | CompileError::PostVersion { .. }
         | CompileError::SpindleLimits(_)
         | CompileError::AllowedContact(..)
         | CompileError::RotaryWorkpieceCount { .. }

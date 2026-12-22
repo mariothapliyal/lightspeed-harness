@@ -187,7 +187,7 @@ pub fn sample_facing_manifest() -> JobManifest {
         dialect: ControllerDialect {
             dialect_id: "iso-rs274-g54".into(),
             family: DialectFamily::IsoRs274,
-            post_version: "0.1.0".into(),
+            post_version: harness_cam::POST_VERSION.into(),
             work_coordinate_code: "G54".into(),
             linear_decimals: 4,
             rotary_decimals: 4,

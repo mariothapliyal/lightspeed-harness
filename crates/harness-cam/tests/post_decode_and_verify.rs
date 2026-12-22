@@ -1149,7 +1149,51 @@ fn the_program_header_names_the_manifest_plan_and_revision_it_was_made_from() {
             format!("(PLAN_SHA256: {})", artifacts.plan.plan_digest),
             format!("(REVISION_SHA256: {})", manifest.revision),
             "(PROFILE_ID: mill-3x-v1 VERSION: 1.0.0)".to_owned(),
-            "(DIALECT: iso-rs274-g54 POST_VERSION: 0.1.0)".to_owned(),
+            "(DIALECT: iso-rs274-g54 POST_VERSION: 0.2.0)".to_owned(),
         ]
+    );
+}
+
+/// A machine is qualified for a post version, so the text of a plan may not
+/// change under one. The file holds the program of the two-tool job without
+/// its digests.
+#[test]
+fn the_program_text_of_a_post_version_does_not_change() {
+    let artifacts = execute_cam_stages(&two_tool_manifest()).unwrap();
+    let text: String = artifacts
+        .posted
+        .text
+        .lines()
+        .filter(|line| !line.contains("_SHA256: "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let version = harness_cam::POST_VERSION;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/fixtures/two-tools-post-{version}.nc"));
+    if !path.exists() && std::env::var_os("LSH_WRITE_FIXTURES").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &text).unwrap();
+    }
+    let kept = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    assert!(
+        text == kept,
+        "the program for the same plan changed. If the post changed, raise POST_VERSION in \
+         crates/harness-cam/src/post.rs, add a setup template with it in \
+         crates/harness-core/src/job/setup.rs, and run this test once with LSH_WRITE_FIXTURES=1. \
+         If the plan changed on purpose and the post did not, delete the file first:\n{text}"
+    );
+    // The setups the hub offers are for this post, and a job made for an older
+    // one is refused before it is planned.
+    for template in harness_core::job::setup::offered_templates() {
+        assert_eq!(template.post_version, version, "{}", template.id);
+    }
+    let mut old = sample_facing_manifest();
+    old.dialect.post_version = "0.1.0".into();
+    let refused = old.compile().unwrap_err().to_string();
+    assert!(
+        refused.contains("names post version 0.1.0")
+            && refused.contains("Declare the machine setup"),
+        "{refused}"
     );
 }

@@ -58,7 +58,7 @@ pub use plan::{
     move_bound, plan_job, OperationCuttingSummary, PlanError, PlannedJob, PlannedMove,
     PlannedMoveKind, PlannedOperation, WorstCut,
 };
-pub use post::{post_program, PostError, PostedProgram};
+pub use post::{post_program, PostError, PostedProgram, POST_VERSION};
 pub use verify::{
     compute_tolerance_floor, verify_plan, CamFinding, FindingCode, FindingSeverity, RecordedScope,
     RecordedVolumeBounds, ToleranceFloor, VerificationBundle, VerificationStage, VerifyError,

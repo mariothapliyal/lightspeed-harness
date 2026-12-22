@@ -59,6 +59,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - A recheck that does not reproduce a result closes the release gate for it, and an acceptance made on an earlier run no longer keeps a rerun from being released after an engine update.
 - The tool length offset is cancelled on every machine-coordinate retract and turned on again, with its H number, on the next block that moves Z. Before, a control that cancels the offset at `G53` would have run every move after a tool change a whole tool length too deep. The reader refuses a program whose height depends on the control.
 - The whole modal state is written again after every tool change.
+- Programs are now post version 0.2.0. A machine setup declared for post 0.1.0 has to be declared again with a new profile version, and the machine qualified again, because the older programs are not the ones it would run now. The refusal says so.
 - A job whose linear axes are not named X, Y and Z, or whose axis moves the tool another way than its word means, is refused with the axis named. Before, an imported job with X the wrong way round passed every check and would have cut a mirrored part.
 - The reader refuses a position or feed written with no decimal point.
 - A drill or plunge feed above the cutting feed no longer fails the job.

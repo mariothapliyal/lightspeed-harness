@@ -82,39 +82,65 @@ pub struct Template {
 }
 
 /// Every template the hub ships, in the order it offers them.
-pub const TEMPLATES: &[Template] = &[Template {
-    id: "vmc-3-axis-iso",
-    version: 1,
-    title: "3-axis vertical mill, ISO RS-274 (G-code) controller",
-    detail: "X, Y and Z move the tool relative to the work; fits table-moving mills and gantry routers; the work coordinate is chosen per job; post 0.1.0",
-    axes: [
-        TemplateAxis {
-            name: "X",
-            side: Some("table"),
-            direction: [-1.0, 0.0, 0.0],
-            words: "+X moves the tool to the right relative to the work (stored as the table moving, direction (-1, 0, 0))",
-        },
-        TemplateAxis {
-            name: "Y",
-            side: Some("table"),
-            direction: [0.0, -1.0, 0.0],
-            words: "+Y moves the tool away from the operator relative to the work (stored as the table moving, direction (0, -1, 0))",
-        },
-        TemplateAxis {
-            name: "Z",
-            side: None,
-            direction: [0.0, 0.0, 1.0],
-            words: "+Z moves the tool up, away from the work (stored as the head moving, direction (0, 0, 1))",
-        },
-    ],
-    tool_axis: [0.0, 0.0, 1.0],
-    dialect_id: "iso-rs274-g54",
-    family: "iso_rs274",
-    family_title: "ISO RS-274 (iso_rs274)",
-    post_version: "0.1.0",
-    rotary_decimals: 4,
-    use_tool_length_comp: true,
-}];
+pub const TEMPLATES: &[Template] = &[
+    vmc_3_axis(1, "0.1.0", VMC_DETAIL_1),
+    // The program cancels the tool length offset on every G53 retract and
+    // turns it on again after it.
+    vmc_3_axis(2, "0.2.0", VMC_DETAIL_2),
+];
+
+const VMC_DETAIL_1: &str = "X, Y and Z move the tool relative to the work; fits table-moving mills and gantry routers; the work coordinate is chosen per job; post 0.1.0";
+const VMC_DETAIL_2: &str = "X, Y and Z move the tool relative to the work; fits table-moving mills and gantry routers; the work coordinate is chosen per job; post 0.2.0";
+
+/// The 3-axis vertical mill, as each version of its template has it.
+const fn vmc_3_axis(version: u32, post_version: &'static str, detail: &'static str) -> Template {
+    Template {
+        id: "vmc-3-axis-iso",
+        version,
+        title: "3-axis vertical mill, ISO RS-274 (G-code) controller",
+        detail,
+        axes: [
+            TemplateAxis {
+                name: "X",
+                side: Some("table"),
+                direction: [-1.0, 0.0, 0.0],
+                words: "+X moves the tool to the right relative to the work (stored as the table moving, direction (-1, 0, 0))",
+            },
+            TemplateAxis {
+                name: "Y",
+                side: Some("table"),
+                direction: [0.0, -1.0, 0.0],
+                words: "+Y moves the tool away from the operator relative to the work (stored as the table moving, direction (0, -1, 0))",
+            },
+            TemplateAxis {
+                name: "Z",
+                side: None,
+                direction: [0.0, 0.0, 1.0],
+                words: "+Z moves the tool up, away from the work (stored as the head moving, direction (0, 0, 1))",
+            },
+        ],
+        tool_axis: [0.0, 0.0, 1.0],
+        dialect_id: "iso-rs274-g54",
+        family: "iso_rs274",
+        family_title: "ISO RS-274 (iso_rs274)",
+        post_version,
+        rotary_decimals: 4,
+        use_tool_length_comp: true,
+    }
+}
+
+/// The templates a new setup may use: the newest version of each. An older
+/// version stays in [`TEMPLATES`] so that the setups made from it replay.
+pub fn offered_templates() -> Vec<&'static Template> {
+    TEMPLATES
+        .iter()
+        .filter(|t| {
+            !TEMPLATES
+                .iter()
+                .any(|other| other.id == t.id && other.version > t.version)
+        })
+        .collect()
+}
 
 /// The template of a stored setup, when the hub ships it.
 pub fn template(id: &str, version: u32) -> Option<&'static Template> {
@@ -1164,7 +1190,8 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
     // Fills the hub can work out before reading: the template while there
     // is one, the margins and the decimals.
     let mut fills: BTreeMap<String, (String, String)> = BTreeMap::new();
-    if let [only] = TEMPLATES {
+    let offered = offered_templates();
+    if let [only] = offered.as_slice() {
         fills.insert(
             "template".to_owned(),
             (
@@ -1307,13 +1334,13 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
     let machine = reader
         .choice("machine", "Shop machine", &machine_choices)
         .and_then(|name| env.machines.iter().find(|m| m.name == name));
-    let template_choices: Vec<Choice> = TEMPLATES
+    let template_choices: Vec<Choice> = offered
         .iter()
         .map(|t| choice(t.id, t.title, Some(t.detail.to_owned())))
         .collect();
     let chosen_template = reader
         .choice("template", "Template", &template_choices)
-        .and_then(|id| TEMPLATES.iter().find(|t| t.id == id));
+        .and_then(|id| offered.iter().copied().find(|t| t.id == id));
     let note = reader.raw("note").map(str::to_owned);
     if note.as_ref().is_some_and(|n| n.len() > MAX_STATEMENT_LEN) {
         reader.problem(
@@ -1335,7 +1362,9 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
             .optional()
             .help(format!("Optional, in words; at most {MAX_STATEMENT_LEN} bytes.")),
     ];
-    let template = chosen_template.unwrap_or(&TEMPLATES[0]);
+    let template = chosen_template
+        .or(offered.first().copied())
+        .unwrap_or(&TEMPLATES[0]);
 
     // Machine profile
     let mut profile_section = Section::new("profile", "Machine profile");

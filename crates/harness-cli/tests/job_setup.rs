@@ -313,13 +313,13 @@ fn the_sample_setup_typed_in_declares_the_sample_jobs_machine_fields() {
         assert_eq!(floats(&spec[key]), floats(&expected[key]), "{key}");
     }
     assert_eq!(spec["template"], "vmc-3-axis-iso");
-    assert_eq!(spec["template_version"], 1);
+    assert_eq!(spec["template_version"], 2);
 
     let (code, declared) = lsh.declare_setup(&draft);
     assert_eq!(code, 0, "{declared:#}");
     assert_eq!(
         declared["summary"],
-        "Declared machine setup mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.1.0."
+        "Declared machine setup mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.2.0."
     );
     // The same id again is refused word for word, and writes nothing.
     let before = lsh.shop_seq();
@@ -882,7 +882,7 @@ fn the_editor_offers_declared_setups_and_the_shop_lists_them_current_or_not() {
     assert_eq!(setups[0]["current"], true);
     assert_eq!(
         setups[0]["title"],
-        "mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.1.0"
+        "mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.2.0"
     );
     assert_eq!(
         setups[0]["facts"][1]["value"],
