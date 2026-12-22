@@ -361,7 +361,14 @@ class Hub:
         return self._query(["verify"])
 
     def experiment(self, experiment: str) -> dict[str, Any] | None:
-        return self.state().get("research", {}).get("experiments", {}).get(experiment)
+        """One experiment, or None if the tenant has none by that name. Asks for that one only: a
+        runner reads it at every trial, and the whole state grows with everything else in the tenant."""
+        try:
+            return self._query(["research", "show", "--", experiment])
+        except Refused as refusal:
+            if f"experiment {experiment} was not found" in refusal.result.summary:
+                return None
+            raise
 
 
 def _temporary_candidates() -> list[str]:

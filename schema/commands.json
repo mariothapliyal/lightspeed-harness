@@ -3495,6 +3495,18 @@
             "name": "retire"
           },
           {
+            "about": "Print one experiment: its specification, trials and conclusion",
+            "arguments": [
+              {
+                "id": "experiment",
+                "positional": true,
+                "required": true,
+                "takes_value": true
+              }
+            ],
+            "name": "show"
+          },
+          {
             "about": "List practices in force, narrowed by subject and conditions",
             "arguments": [
               {

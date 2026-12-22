@@ -116,6 +116,7 @@ class ExperimentRunner:
         self.hub = hub
         self.experiment = experiment
         self.spec = _with_defaults(spec)
+        self._held: dict[str, ArmProgress] = {}
 
     # Steps. Each is one or more hub commands and raises `Refused` on a refusal.
 
@@ -183,7 +184,7 @@ class ExperimentRunner:
         if output.failed is None:
             self._refuse_used_evidence(found, output)
         digests = [self.store_evidence(item) for item in output.evidence]
-        return self.hub.record_trial(
+        recorded = self.hub.record_trial(
             self.experiment,
             arm=arm,
             attempt=attempt,
@@ -193,6 +194,16 @@ class ExperimentRunner:
             failed=output.failed,
             note=output.note,
         ).require()
+        # What the hub now holds, worked out from what it held and took, so that the loop need not ask again.
+        held = self._progress_from(found)
+        before, counts = held[arm], output.truth == self.spec["criterion"]["evidence"]
+        held[arm] = ArmProgress(
+            counted=before.counted + (counts and output.failed is None),
+            failed=before.failed + (counts and output.failed is not None),
+            attempts=before.attempts + 1,
+        )
+        self._held = held
+        return recorded
 
     def _refuse_used_evidence(self, found: Mapping[str, Any], output: TrialOutput) -> None:
         """Stops a result being counted twice. The hub has the same rule; asked here, it
@@ -313,7 +324,7 @@ class ExperimentRunner:
                     attempt=progress[arm].attempts + 1,
                 )
                 recorded.append(self._run_trial(source, request))
-            progress = self.progress()
+            progress = self._held
 
         short = [
             arm

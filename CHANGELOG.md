@@ -73,6 +73,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Agents and contributors
 
+- `lsh research show <experiment>` prints one experiment. The experiment runner uses it instead of reading the whole tenant at every trial.
 - The agent conversion suite compares what was really ordered with the brief: size, holes, material, quantity, tier and evidence, as the hub measures and holds them. Before, an agent that ordered the same cube for every brief scored 100%, reported under a model that had not run.
 - A live conversion run survives a bad reply from the model, keeps each result as it comes, and does not score a fault of the server or the provider. The fast and trial paths really test that a repeated call is recognised.
 - The product task suite measures each part's size and holes against the brief and each recorded price against the listing, and takes only an assumption about the gap itself. Before, an agent that invented a price qualified for a higher design level than the honest one.

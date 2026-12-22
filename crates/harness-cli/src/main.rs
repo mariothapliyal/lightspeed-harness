@@ -439,6 +439,8 @@ enum Research {
         #[arg(long)]
         reason: String,
     },
+    /// Print one experiment: its specification, trials and conclusion.
+    Show { experiment: String },
     /// List practices in force, narrowed by subject and conditions.
     Practices {
         /// strategy, tool, material, setting or design.
@@ -1454,6 +1456,7 @@ enum Query {
         out: Option<PathBuf>,
     },
     Run(run_ledger::Query),
+    Experiment(ExperimentId),
     Practices {
         subject: Option<Subject>,
         conditions: BTreeMap<String, String>,
@@ -1570,6 +1573,11 @@ fn research(action: Research) -> Result<Request, Error> {
             practice: PracticeId::parse(&practice)?,
             reason,
         },
+        Research::Show { experiment } => {
+            return Ok(Request::Query(Query::Experiment(ExperimentId::parse(
+                &experiment,
+            )?)));
+        }
         Research::Practices {
             subject,
             conditions,
@@ -3064,6 +3072,15 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             Ok((value, 0))
         }
         Request::Query(Query::Run(query)) => Ok((query.execute(&hub, &context)?, 0)),
+        Request::Query(Query::Experiment(experiment)) => {
+            let state = hub.state(&context.tenant)?;
+            let found = state
+                .research
+                .experiments
+                .get(&experiment)
+                .ok_or_else(|| Error::not_found("experiment", &experiment))?;
+            Ok((serde_json::to_value(found)?, 0))
+        }
         Request::Query(Query::Practices {
             subject,
             conditions,

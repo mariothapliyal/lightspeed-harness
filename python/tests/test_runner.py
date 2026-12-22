@@ -270,6 +270,24 @@ class Runner(HubCase):
         record(2, shared, self.evidence("answer 2\n"))
         self.assertEqual(len(self.trials()), 2)
 
+    def test_a_trial_costs_three_calls_and_reads_no_other_record_of_the_tenant(self):
+        calls = []
+        ask = self.hub._ask
+
+        def counted(args, **more):
+            calls.append(tuple(word for word in args[:2] if not word.startswith("-")))
+            return ask(args, **more)
+
+        self.hub._ask = counted
+        report = self.runner(min_trials=4).run(self.source({arm: times + [times[0]] for arm, times in WIN.items()}))
+        self.assertEqual(report.verdict("adaptive"), "supported")
+        self.assertEqual(len(report.recorded), 8)
+        self.assertNotIn(("state",), calls)
+        self.assertEqual(calls.count(("add-artifact",)), 8)
+        self.assertEqual(calls.count(("research", "trial")), 8)
+        # One read before each trial, and those that open the experiment and close it.
+        self.assertEqual(calls.count(("research", "show")), 8 + 3)
+
     def test_another_tenant_sees_nothing(self):
         self.runner().run(self.source(WIN))
         other = type(self.hub)(self.root, "globex", "agent-1", lsh=self.hub.lsh)
