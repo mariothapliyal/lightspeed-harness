@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Dispatch
 import Foundation
@@ -508,7 +509,76 @@ struct HarnessClient: Sendable {
 
     // MARK: Design agent (local MCP stdio)
 
-    func prepareDesignAgent(_ request: DesignAgentPrompt, worker: URL) throws -> DesignAgentSetup {
+    private var claudeServerName: String {
+        let workspace = Data([root.standardizedFileURL.path, tenant, shop ?? ""].joined(separator: "\0").utf8)
+        let suffix = Format.hexString(SHA256.hash(data: workspace).prefix(10))
+        return "lsh-design-\(suffix)"
+    }
+
+    private var designAgentDirectory: URL {
+        root.appendingPathComponent("Design Agent").appendingPathComponent(claudeServerName)
+    }
+
+    private var designActiveURL: URL { designAgentDirectory.appendingPathComponent("active.json") }
+
+    static var claudeConfigURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Claude/claude_desktop_config.json")
+    }
+
+    func publishDesignTargets(_ targets: [DesignAgentTarget]) throws {
+        // A workspace without a Claude connection does not need a target file.
+        guard FileManager.default.fileExists(atPath: designAgentDirectory.path) else { return }
+        try JSONEncoder().encode(targets).write(to: designActiveURL, options: .atomic)
+    }
+
+    func configureClaudeDesktop(worker: URL, config: URL = HarnessClient.claudeConfigURL) throws {
+        let files = FileManager.default
+        guard files.fileExists(atPath: config.deletingLastPathComponent().path) else {
+            throw HarnessError.message("Open Claude Desktop once, then try connecting again.")
+        }
+        var settings: [String: Any] = [:]
+        do {
+            let data = try Data(contentsOf: config)
+            guard let existing = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw HarnessError.message("Claude Desktop settings must be a JSON object. The file was not changed.")
+            }
+            settings = existing
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+        }
+        var servers: [String: Any] = [:]
+        if let existing = settings["mcpServers"] {
+            guard let dictionary = existing as? [String: Any] else {
+                throw HarnessError.message("Claude Desktop's mcpServers setting must be a JSON object. The file was not changed.")
+            }
+            servers = dictionary
+        }
+        let declaration = try writeDesignAgentWorker(worker, to: designAgentDirectory)
+        let agent = with(tenant: tenant, actor: "design-agent")
+        let args = Lsh.arguments(identity: agent.identity, ["serve-mcp"], options: [
+            .flag("staff"), .value("design-worker", declaration.path), .value("design-active", designActiveURL.path)
+        ])
+        servers[claudeServerName] = ["command": executable.path, "args": args]
+        settings["mcpServers"] = servers
+        try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            .write(to: config, options: .atomic)
+    }
+
+    private func writeDesignAgentWorker(_ worker: URL, to directory: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let declaration = directory.appendingPathComponent("worker.json")
+        let lookup = try Lsh.run(URL(fileURLWithPath: "/usr/bin/xcrun"), ["--find", "python3"], timeoutSeconds: 10)
+        let python = String(decoding: lookup.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard lookup.exited, lookup.status == 0, python.hasPrefix("/"),
+              FileManager.default.isExecutableFile(atPath: python) else {
+            throw HarnessError.message("Could not find Python 3 for the sandboxed Design worker. Install Apple's command line tools.")
+        }
+        try designWorkerDeclaration(worker, python: python, sandbox: "macos").write(to: declaration, options: .atomic)
+        return declaration
+    }
+
+    func prepareDesignAgent(_ request: DesignAgentPrompt, worker: URL, claude: Bool = false) throws -> DesignAgentSetup {
         let pin: [String: JSON] = ["part": .string(request.part), "revision": .string(request.revision)]
         let context = try designMCP("design.context", pin).metadata
         guard context["is_current"]?.bool == true else {
@@ -526,17 +596,17 @@ struct HarnessClient: Sendable {
                                        hint: "Open it and save the editable SolidCraft design before asking an agent.",
                                        findings: [])
         }
-        let directory = root.appendingPathComponent("Design Agent")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let declaration = directory.appendingPathComponent("worker.json")
-        let lookup = try Lsh.run(URL(fileURLWithPath: "/usr/bin/xcrun"), ["--find", "python3"], timeoutSeconds: 10)
-        let python = String(decoding: lookup.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard lookup.exited, lookup.status == 0, python.hasPrefix("/"),
-              FileManager.default.isExecutableFile(atPath: python) else {
-            throw HarnessError.message("Could not find Python 3 for the sandboxed Design worker. Install Apple's command line tools.")
+        let declaration: URL
+        if claude {
+            let data = try? Data(contentsOf: Self.claudeConfigURL)
+            let config = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            guard (config?["mcpServers"] as? [String: Any])?[claudeServerName] != nil else {
+                throw HarnessError.message("Connect this workspace to Claude Desktop before copying a Claude prompt.")
+            }
+            declaration = designAgentDirectory.appendingPathComponent("worker.json")
+        } else {
+            declaration = try writeDesignAgentWorker(worker, to: designAgentDirectory)
         }
-        try designWorkerDeclaration(worker, python: python, sandbox: "macos").write(to: declaration, options: .atomic)
         var args = pin
         args["goal"] = .string(request.goal)
         var targetText = "No geometry target was recorded."
@@ -545,6 +615,8 @@ struct HarnessClient: Sendable {
             args["target"] = try JSON.parse(data)
             targetText = "Saved geometry hint: \(String(decoding: data, as: UTF8.self))"
         }
+        let guidance = try designMCPRequest("prompts/get", ["name": .string("design.autonomous")])
+        guard let instructions = guidance["messages"]?.array?.first?["content"]?["text"]?.string else { throw incomplete }
         let reply = try designMCP("design.request", args)
         guard let id = reply.metadata["request_id"]?.string else { throw incomplete }
         let agent = with(tenant: tenant, actor: "design-agent")
@@ -557,10 +629,10 @@ struct HarnessClient: Sendable {
         ], options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         let prompt = """
         Work on the existing Design request \(id) for part \(request.part), saved revision \(request.revision).
-        Use only the lsh-design MCP server. Call design.context with this part and revision. Stop if the revision is no longer current.
-        Preserve SolidCraft feature history; edit a copy of its design JSON, not the open editor or a STEP export.
-        Check the edited JSON with design.preflight (base: \(request.revision)), then call design.propose with the same source and base, part \(request.part), request_id \(id), and a rationale. Do not file a second request, save, adopt or decline. Report any check that prevents submitting a proposal.
+        Use only the \(claude ? claudeServerName : "lsh-design") MCP server. This request is pinned; do not file a second request or change the pinned base.
         \(targetText)
+
+        \(instructions)
 
         User's design goal:
         \(request.goal)
@@ -598,7 +670,7 @@ struct HarnessClient: Sendable {
     func designAgentProposal(part: String, requestID: String, afterSeq: Int) throws -> String? {
         var cursor = afterSeq
         while true {
-            let reply = try designMCP("design.changes", ["part": .string(part), "after_seq": .number(Double(cursor))])
+            let reply = try command(["design", "changes"], [.value("part", part), .value("after-seq", String(cursor))])
             guard let page = DesignChangePage(metadata: reply.metadata, afterSeq: cursor),
                   let changes = reply.metadata["changes"]?.array else { throw incomplete }
             if let proposal = changes.compactMap({ change -> String? in
@@ -612,13 +684,22 @@ struct HarnessClient: Sendable {
     }
 
     private func designMCP(_ name: String, _ args: [String: JSON]) throws -> Reply {
+        let result = try designMCPRequest("tools/call", ["name": .string(name), "arguments": .object(args)])
+        guard let structured = result["structuredContent"] else { throw incomplete }
+        let reply = try Reply(json: structured, exitCode: 0)
+        guard reply.ok else {
+            throw HarnessError.refused(summary: reply.summary, hint: reply.recoveryHint, findings: reply.findings)
+        }
+        return reply
+    }
+
+    private func designMCPRequest(_ method: String, _ params: [String: JSON]) throws -> JSON {
         let calls: [JSON] = [
             .object(["jsonrpc": .string("2.0"), "id": .number(1), "method": .string("initialize"),
                      "params": .object(["protocolVersion": .string("2025-06-18"), "capabilities": .object([:]),
                                         "clientInfo": .object(["name": .string("Lightspeed Harness"), "version": .string("1")])])]),
             .object(["jsonrpc": .string("2.0"), "method": .string("notifications/initialized")]),
-            .object(["jsonrpc": .string("2.0"), "id": .number(2), "method": .string("tools/call"),
-                     "params": .object(["name": .string(name), "arguments": .object(args)])])
+            .object(["jsonrpc": .string("2.0"), "id": .number(2), "method": .string(method), "params": .object(params)])
         ]
         var input = Data()
         for call in calls {
@@ -636,12 +717,8 @@ struct HarnessClient: Sendable {
         guard responses.first(where: { $0["id"]?.int == 1 })?["result"]?["protocolVersion"]?.string == "2025-06-18",
               let response = responses.first(where: { $0["id"]?.int == 2 }) else { throw incomplete }
         if let error = response["error"]?["message"]?.string { throw HarnessError.message(error) }
-        guard let structured = response["result"]?["structuredContent"] else { throw incomplete }
-        let reply = try Reply(json: structured, exitCode: 0)
-        guard reply.ok else {
-            throw HarnessError.refused(summary: reply.summary, hint: reply.recoveryHint, findings: reply.findings)
-        }
-        return reply
+        guard let result = response["result"] else { throw incomplete }
+        return result
     }
 
     // MARK: Parts, files and revisions
@@ -704,6 +781,11 @@ struct HarnessClient: Sendable {
         return page
     }
 
+    func designAutoApplyStart() throws -> DesignAutoApply {
+        guard let seq = try state()["seq"]?.int, seq >= 0 else { throw incomplete }
+        return DesignAutoApply(afterSeq: seq)
+    }
+
     func drainDesignChanges(afterSeq: Int) throws -> (nextSeq: Int, hasChanges: Bool) {
         var cursor = afterSeq
         var changed = false
@@ -717,6 +799,10 @@ struct HarnessClient: Sendable {
 
     func adoptDesignProposal(_ id: String) throws -> Reply {
         try command(["design", "adopt"], positionals: [id])
+    }
+
+    func designProposalVerification(_ proposal: DesignProposal) throws -> DesignProposalVerification? {
+        try DesignProposalVerification(JSON.parse(artifactBytes(proposal.verification)), output: proposal.output)
     }
 
     func declineDesignProposal(_ id: String, reason: String?) throws -> Reply {

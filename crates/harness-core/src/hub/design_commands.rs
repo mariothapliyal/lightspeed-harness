@@ -125,6 +125,9 @@ impl Hub {
             DesignCommand::Changes { part, after_seq } => {
                 self.plan_design_changes(context, state, part.as_ref(), after_seq)
             }
+            DesignCommand::ChangesCursor { part, cursor } => {
+                self.plan_design_changes_cursor(context, state, part.as_ref(), cursor.as_deref())
+            }
             DesignCommand::Request(content) => self.plan_design_request(context, state, content),
             DesignCommand::Requests { part, status } => {
                 self.plan_design_requests(state, part.as_ref(), status)

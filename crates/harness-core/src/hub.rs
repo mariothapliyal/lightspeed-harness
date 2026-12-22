@@ -335,7 +335,7 @@ impl Command {
         Self::Product(ProductCommand::Design(DesignCommand::Propose(_))) => "design.propose",
         Self::Product(ProductCommand::Design(DesignCommand::Adopt { .. })) => "design.adopt",
         Self::Product(ProductCommand::Design(DesignCommand::Decline { .. })) => "design.decline",
-        Self::Product(ProductCommand::Design(DesignCommand::Changes { .. })) => "design.changes",
+        Self::Product(ProductCommand::Design(DesignCommand::Changes { .. } | DesignCommand::ChangesCursor { .. })) => "design.changes",
         Self::Product(ProductCommand::Design(DesignCommand::Request(_))) => "design.request",
         Self::Product(ProductCommand::Design(DesignCommand::Requests { .. })) => "design.requests",
         Self::Product(ProductCommand::Design(DesignCommand::ResolveRequest { .. })) => "design.resolve_request",
@@ -461,6 +461,7 @@ impl Command {
                                 | DesignCommand::Context { .. }
                                 | DesignCommand::Preflight(_)
                                 | DesignCommand::Changes { .. }
+                                | DesignCommand::ChangesCursor { .. }
                                 | DesignCommand::Requests { .. }
                         )
                         | ProductCommand::Assembly(AssemblyCommand::Show { .. })
@@ -1729,6 +1730,7 @@ impl Hub {
                                 | DesignCommand::Preflight(_)
                                 | DesignCommand::Propose(_)
                                 | DesignCommand::Changes { .. }
+                                | DesignCommand::ChangesCursor { .. }
                         )
                     )
                 {

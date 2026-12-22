@@ -291,6 +291,10 @@ pub enum DesignCommand {
         part: Option<PartId>,
         after_seq: u64,
     },
+    ChangesCursor {
+        part: Option<PartId>,
+        cursor: Option<String>,
+    },
     Request(Box<DesignRequestInput>),
     Requests {
         part: Option<PartId>,

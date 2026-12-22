@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -239,6 +239,253 @@ fn scoped_design_mcp_lists_only_design_tools_and_rejects_out_of_scope_calls() {
         );
     }
     assert_eq!(responses[13]["result"]["structuredContent"]["ok"], true);
+}
+
+#[test]
+fn workspace_design_mcp_follows_open_revisions_without_restarting() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("active.json");
+    let mut child = lsh(dir.path(), "review")
+        .args(["serve-mcp", "--staff", "--design-active"])
+        .arg(&active)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |method, params| {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        )
+        .unwrap();
+        let mut reply = String::new();
+        output.read_line(&mut reply).unwrap();
+        serde_json::from_str::<Value>(&reply).unwrap()
+    };
+    let call = |name, arguments| json!({"name": name, "arguments": arguments});
+    let init = request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}
+        }),
+    );
+    let prompts = request("prompts/list", json!({}));
+    assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 1);
+    assert_eq!(prompts["result"]["prompts"][0]["name"], "design.autonomous");
+    let guidance = request("prompts/get", json!({"name": "design.autonomous"}));
+    let instructions = guidance["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(init["result"]["instructions"], instructions);
+    assert!(instructions.contains("Never ask the user clarifying questions."));
+    assert!(instructions.contains("the assumptions you made and the choices left open"));
+    assert_eq!(
+        request("prompts/get", json!({"name": "fix_dfm_blockers"}))["error"]["code"],
+        -32602
+    );
+    let tools = request("tools/list", json!({}));
+    let names: Vec<_> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    for name in [
+        "design.active",
+        "design.context",
+        "design.preflight",
+        "design.propose",
+        "design.changes",
+    ] {
+        assert!(names.contains(&name));
+    }
+    assert_eq!(names.len(), 5);
+    assert_eq!(
+        request("tools/call", call("design.active", json!({})))["result"]["structuredContent"]
+            ["targets"],
+        json!([])
+    );
+    let old = "a".repeat(64);
+    let new = "b".repeat(64);
+    let implicit_context = || call("design.context", json!({"part": "plate"}));
+    let implicit_changes = || call("design.changes", json!({"after_seq": 0}));
+    let context = |revision: &str| {
+        call(
+            "design.context",
+            json!({"part": "plate", "revision": revision}),
+        )
+    };
+    for revision in [&old, &new] {
+        let targets = json!([{"part": "plate", "revision": revision}]);
+        std::fs::write(&active, targets.to_string()).unwrap();
+        let discovered = request("tools/call", call("design.active", json!({})));
+        assert_eq!(
+            discovered["result"]["structuredContent"]["targets"],
+            targets
+        );
+        let read = request("tools/call", context(revision));
+        // The scope lets the call reach the hub; the empty workspace has no such part.
+        assert_eq!(read["result"]["isError"], true, "{read}");
+        assert_eq!(request("tools/call", implicit_context()), read);
+        assert_eq!(
+            request("tools/call", implicit_changes()),
+            request(
+                "tools/call",
+                call("design.changes", json!({"part": "plate", "after_seq": 0}))
+            )
+        );
+    }
+    assert_eq!(
+        request("tools/call", call("design.changes", json!({"after_seq": 1})))["error"]["message"],
+        "Continuing design.changes requires the same explicit part as the initial read. Start at after_seq 0 for another part."
+    );
+    let continued = request(
+        "tools/call",
+        call("design.changes", json!({"part": "plate", "after_seq": 1})),
+    );
+    assert_eq!(continued["error"]["code"], -32602);
+    for restricted in [
+        context(&old),
+        call("design.submit", json!({})),
+        call("design.adopt", json!({"proposal": new})),
+        call("design.decline", json!({"proposal": new})),
+    ] {
+        assert_eq!(request("tools/call", restricted)["error"]["code"], -32602);
+    }
+    std::fs::write(
+        &active,
+        json!([
+            {"part": "plate", "revision": new},
+            {"part": "other", "revision": old}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        request("tools/call", implicit_context()),
+        request("tools/call", context(&new))
+    );
+    assert_eq!(
+        request("tools/call", implicit_changes())["error"]["code"],
+        -32602
+    );
+    std::fs::write(
+        &active,
+        json!([
+            {"part": "plate", "revision": new},
+            {"part": "plate", "revision": old}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        request("tools/call", implicit_context())["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        request("tools/call", implicit_changes())["result"]["isError"],
+        false
+    );
+    std::fs::write(&active, "not JSON").unwrap();
+    assert_eq!(
+        request("tools/call", context(&new))["error"]["code"],
+        -32602
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn workspace_design_changes_refuses_a_cursor_from_another_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str]| {
+        let result = lsh(root, "review").args(args).output().unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let active = root.join("active.json");
+    let artifact = root.join("notes.txt");
+    std::fs::write(&artifact, "Design revision notes").unwrap();
+    let added = run(&[
+        "add-artifact",
+        artifact.to_str().unwrap(),
+        "--media-type",
+        "text/plain",
+    ]);
+    let artifact = format!("notes={}", added["artifacts"][0].as_str().unwrap());
+    for n in 0..7 {
+        run(&["create-part", &format!("unrelated-{n}"), "Unrelated"]);
+    }
+    let mut targets = Vec::new();
+    for part in ["plate", "lid"] {
+        run(&["create-part", part, part]);
+        let revision = run(&["create-revision", part, "--artifact", &artifact]);
+        targets.push(json!({"part": part, "revision": revision["metadata"]["revision"]}));
+    }
+    std::fs::write(&active, json!(targets).to_string()).unwrap();
+    let mut child = lsh(root, "review")
+        .args(["serve-mcp", "--staff", "--design-active"])
+        .arg(&active)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut read = |arguments| {
+        writeln!(
+            input,
+            "{}",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "design.changes", "arguments": arguments}
+            })
+        )
+        .unwrap();
+        let mut reply = String::new();
+        output.read_line(&mut reply).unwrap();
+        serde_json::from_str::<Value>(&reply).unwrap()
+    };
+    let plate = read(json!({"part": "plate", "after_seq": 0}));
+    let metadata = &plate["result"]["structuredContent"]["metadata"];
+    assert_eq!(metadata["next_seq"], 12);
+    let lid = read(json!({"part": "lid", "after_seq": 0}));
+    assert_eq!(
+        lid["result"]["structuredContent"]["metadata"]["changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let legacy = read(json!({"part": "lid", "after_seq": metadata["next_seq"]}));
+    assert_eq!(legacy["error"]["code"], -32602, "{legacy:#}");
+    assert!(legacy["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("next_cursor"));
+
+    let cursor = &metadata["next_cursor"];
+    assert!(cursor.is_string());
+    let no_part = read(json!({"cursor": cursor}));
+    assert_eq!(no_part["error"]["code"], -32602, "{no_part:#}");
+    let other_part = read(json!({"part": "lid", "cursor": cursor}));
+    assert_eq!(other_part["result"]["isError"], true, "{other_part:#}");
+    assert!(other_part["result"]["structuredContent"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("part filter"));
+    let resumed = read(json!({"part": "plate", "cursor": cursor}));
+    assert_eq!(resumed["result"]["isError"], false, "{resumed:#}");
+    assert_eq!(
+        resumed["result"]["structuredContent"]["metadata"]["changes"],
+        json!([])
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]

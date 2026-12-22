@@ -779,6 +779,12 @@ fn every_staff_tool_refuses_missing_and_unknown_arguments_before_the_hub() {
             if *name == "autonomy.show" && arguments == json!({}) {
                 continue;
             }
+            if *name == "design.changes" && arguments == json!({}) {
+                let page = call(&hub, &identity, name, &arguments).unwrap();
+                assert!(page.ok);
+                assert_eq!(page.metadata["changes"], json!([]));
+                continue;
+            }
             if *name == "design.requests" && arguments == json!({}) {
                 let listed = call(&hub, &identity, name, &arguments).unwrap();
                 assert!(listed.ok);
@@ -1368,6 +1374,10 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
             json!({"part": "plate", "revision": proposal}),
         );
         let feed = call_design("design.changes", json!({"part": "plate", "after_seq": 0}));
+        assert_eq!(
+            call_design("design.changes", json!({"part": "plate"})),
+            feed
+        );
         let kinds = feed["metadata"]["changes"]
             .as_array()
             .unwrap()
@@ -1375,6 +1385,17 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
             .map(|change| change["kind"].as_str().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(kinds, ["revision", "proposal", "decline"]);
+        let cursor = &feed["metadata"]["next_cursor"];
+        assert!(cursor.is_string());
+        let resumed = call_design("design.changes", json!({"part": "plate", "cursor": cursor}));
+        assert_eq!(resumed["ok"], true, "{resumed:#}");
+        assert_eq!(resumed["metadata"]["changes"], json!([]));
+        let unfiltered = call_design("design.changes", json!({"cursor": cursor}));
+        assert_eq!(unfiltered["ok"], false, "{unfiltered:#}");
+        assert!(unfiltered["summary"]
+            .as_str()
+            .unwrap()
+            .contains("part filter"));
 
         let (status, filed) = request(
             address,
@@ -1749,6 +1770,37 @@ fn a_staff_gateway_caller_cannot_rebuild_without_a_sandbox() {
         "{refused:#?}"
     );
     assert_eq!(hub.state(&tenant("buyer")).unwrap().seq, 0);
+}
+
+#[test]
+fn gateway_tool_input_schemas_do_not_use_top_level_combinators() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    let staff = Identity::staff(tenant("buyer"), ActorId::parse("agent").unwrap());
+    let responses = mcp_session(&hub, &staff, &[rpc(1, "tools/list", json!({}))]);
+    for tool in responses[0]["result"]["tools"].as_array().unwrap() {
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "{}", tool["name"]);
+        for keyword in ["oneOf", "anyOf", "allOf"] {
+            assert!(schema.get(keyword).is_none(), "{}: {keyword}", tool["name"]);
+        }
+    }
+}
+
+#[test]
+fn design_changes_rejects_conflicting_pagination_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    let buyer = Identity::new(tenant("buyer"), ActorId::parse("agent").unwrap());
+    let first = call(&hub, &buyer, "design.changes", &json!({})).unwrap();
+    assert!(first.ok);
+    assert!(matches!(
+        call(&hub, &buyer, "design.changes", &json!({
+            "after_seq": 0,
+            "cursor": first.metadata["next_cursor"]
+        })),
+        Err(CallError::InvalidArguments(message)) if message == "Do not send both after_seq and cursor."
+    ));
 }
 
 #[test]

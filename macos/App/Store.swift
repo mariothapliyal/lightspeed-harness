@@ -149,9 +149,13 @@ final class WorkspaceStore: ObservableObject {
     @Published private var designAgentRunStatus: DesignAgentStatus?
     @Published private var designAgentRun: UUID?
     private var designAgentCancel: ProcessCancelToken?
+    @Published private var designAutoApplyByWorkspace: [String: DesignAutoApply] = [:]
+    @Published private var designAutoApplyNotes: [String: String] = [:]
+    @Published private var designAutoApplyStarting: Set<String> = []
     @Published var route: Route = .overview {
         didSet {
             if route != .design, designFullScreen { designFullScreen = false }
+            if oldValue == .design, route != .design { try? client?.publishDesignTargets([]) }
         }
     }
     @Published private(set) var designFullScreen = false
@@ -384,11 +388,56 @@ final class WorkspaceStore: ObservableObject {
 
     var designProposals: [DesignProposal] { stateWorkspace == workspaceKey ? state.openDesignProposals : [] }
 
+    private var designAutoApplyKey: String { workspaceKey + "\n" + actor }
+    var designAutoApply: DesignAutoApply? { designAutoApplyByWorkspace[designAutoApplyKey] }
+    var designAutoApplyNote: String? { designAutoApplyNotes[designAutoApplyKey] }
+    var isStartingDesignAutoApply: Bool { designAutoApplyStarting.contains(designAutoApplyKey) }
+    var canEnableDesignAutoApply: Bool { stateWorkspace == workspaceKey && readError == nil }
+
+    func setDesignAutoApply(_ enabled: Bool) {
+        let key = designAutoApplyKey
+        guard enabled else {
+            designAutoApplyByWorkspace[key] = nil
+            designAutoApplyNotes[key] = nil
+            return
+        }
+        guard canEnableDesignAutoApply, designAutoApply == nil, !isStartingDesignAutoApply, let client else { return }
+        designAutoApplyStarting.insert(key)
+        designAutoApplyNotes[key] = nil
+        Task {
+            defer { designAutoApplyStarting.remove(key) }
+            let result = await Task.detached { Result { try client.designAutoApplyStart() } }.value
+            guard key == designAutoApplyKey else { return }
+            switch result {
+            case .success(let mode):
+                designAutoApplyByWorkspace[key] = mode
+            case .failure:
+                designAutoApplyNotes[key] = "Could not read the latest proposal sequence from the hub. Try enabling it again."
+            }
+        }
+    }
+
+    func markDesignAutoApplyReviewed(_ id: String) {
+        designAutoApplyByWorkspace[designAutoApplyKey]?.markReviewed(id)
+    }
+
+    func noteDesignAutoApplyPause(_ note: String?) {
+        designAutoApplyNotes[designAutoApplyKey] = note
+    }
+
     var designAgentStatus: DesignAgentStatus? { designAgentRunStatus?.visible(in: designProposals) }
     var designAgentRunning: Bool { designAgentRun != nil }
     var designAgentCanCancel: Bool { designAgentCancel?.isCancelled == false }
 
-    func submitDesignAgent(_ prompt: DesignAgentPrompt, worker: URL, runner: DesignAgentRunner?) {
+    func connectClaudeDesktop(worker: URL) async -> Bool {
+        await perform("design-connect-claude", "Connecting Claude Desktop…",
+                      success: "Claude Desktop configured. Restart Claude once to load this connection.",
+                      changesState: false) {
+            try $0.configureClaudeDesktop(worker: worker)
+        } != nil
+    }
+
+    func submitDesignAgent(_ prompt: DesignAgentPrompt, worker: URL, runner: DesignAgentRunner?, claude: Bool) {
         guard designAgentRun == nil, let client else { return }
         let token = ProcessCancelToken()
         let run = UUID()
@@ -405,7 +454,7 @@ final class WorkspaceStore: ObservableObject {
             }
             do {
                 let setup = try await Task.detached {
-                    try client.prepareDesignAgent(prompt, worker: worker)
+                    try client.prepareDesignAgent(prompt, worker: worker, claude: claude)
                 }.value
                 guard designAgentRun == run else { return }
                 if let runner {
@@ -431,10 +480,11 @@ final class WorkspaceStore: ObservableObject {
                 } else {
                     let clipboard = NSPasteboard.general
                     clipboard.clearContents()
-                    guard clipboard.setString(setup.copyText, forType: .string) else {
+                    guard clipboard.setString(claude ? setup.prompt : setup.copyText, forType: .string) else {
                         throw HarnessError.message("The request was filed, but the MCP prompt could not be copied.")
                     }
-                    designAgentRunStatus = .finished("Request filed. MCP prompt and setup copied.")
+                    designAgentRunStatus = .finished(claude ? "Request filed. Paste the prompt in Claude Desktop."
+                                                     : "Request filed. MCP prompt and setup copied.")
                 }
             } catch {
                 guard designAgentRun == run else { return }

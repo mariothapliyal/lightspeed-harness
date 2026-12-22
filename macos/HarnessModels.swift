@@ -283,6 +283,7 @@ struct DesignProposalVerification: Sendable, Equatable {
     let geometryValid: Bool?
     let predictionsVerified: Bool?
     let dfmPassed: Bool?
+    let allOutputsPassed: Bool?
     let sandboxed: Bool?
     let currentWarnings: [String]
 
@@ -309,6 +310,7 @@ struct DesignProposalVerification: Sendable, Equatable {
         geometryValid = body["geometry_valid"]?.bool
         predictionsVerified = verification["predictions_verified"]?.bool
         dfmPassed = body["passed"]?.bool
+        allOutputsPassed = verification["passed"]?.bool
         sandboxed = verification["worker"]?["sandboxed"]?.bool
     }
 
@@ -385,6 +387,49 @@ struct DesignAgentDraft: Equatable {
     var includeTarget = true
 
     var goalText: String { goal.trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
+struct DesignAgentTarget: Codable, Equatable, Sendable {
+    let part: String
+    let revision: String
+}
+
+struct DesignAutoApply {
+    enum Check: Equatable {
+        case apply, stale, unsaved, unverified
+
+        var reason: String? {
+            switch self {
+            case .apply: nil
+            case .stale: "The proposal’s base is no longer current."
+            case .unsaved: "There are unsaved edits in Design."
+            case .unverified: "The proposal did not pass all hub checks, or its report is unavailable."
+            }
+        }
+    }
+
+    let afterSeq: Int
+    let id = UUID()
+    private(set) var reviewed: Set<String> = []
+
+    mutating func markReviewed(_ id: String) { reviewed.insert(id) }
+
+    func next(in proposals: [DesignProposal], events: [LedgerEvent], openRevisions: [String]) -> DesignProposal? {
+        let pending = Dictionary(uniqueKeysWithValues: proposals.map { ($0.id, $0) })
+        let open = Set(openRevisions)
+        return events.lazy.filter { $0.seq > afterSeq && $0.type == "design_proposed" }
+            .compactMap { $0.kind["proposal"]?.string }
+            .filter { !reviewed.contains($0) }
+            .compactMap { pending[$0] }
+            .first { open.contains($0.base) }
+    }
+
+    static func check(base: String, current: String?, dirty: Bool, report: DesignProposalVerification?) -> Check {
+        guard base == current else { return .stale }
+        guard !dirty else { return .unsaved }
+        guard report?.allOutputsPassed == true, report?.predictionsVerified == true else { return .unverified }
+        return .apply
+    }
 }
 
 struct DesignAgentPrompt: Sendable {
@@ -533,6 +578,8 @@ struct SolidCraftRecords<Record> {
     private var duplicatedIDs: Set<String> = []
     private var openIDs: Set<String> = []
     private var records: [String: Record] = [:]
+
+    var openRecords: Dictionary<String, Record>.Values { records.values }
 
     mutating func update(_ documents: SolidCraftDocuments) {
         openIDs.removeAll()
@@ -954,6 +1001,30 @@ struct WorkspaceState: Sendable, Equatable {
     }
 
     func part(_ id: String) -> PartRecord? { partsByID[id] }
+
+    func designAgentTargets(savedRevisions: [String]) -> [DesignAgentTarget] {
+        Set(savedRevisions).sorted().compactMap { id in
+            guard let revision = revisions[id],
+                  part(revision.part)?.revisions.last == id else { return nil }
+            return DesignAgentTarget(part: revision.part, revision: id)
+        }
+    }
+
+    func liveDesignProposal(in targets: [DesignAgentTarget], excluding previewed: Set<String>) -> DesignProposal? {
+        openDesignProposals.first { proposal in
+            !previewed.contains(proposal.id)
+                && targets.contains(.init(part: proposal.part, revision: proposal.base))
+                && part(proposal.part)?.revisions.last == proposal.base
+        }
+    }
+
+    func adoptedDesignRevision(_ id: String) -> DesignRevision? {
+        guard let proposal = designProposals[id], proposal.decision == "adopted",
+              let revision = revisions[id], let part = part(proposal.part),
+              let index = part.revisions.firstIndex(of: id), let source = designSource(for: revision) else { return nil }
+        return DesignRevision(id: id, name: part.name, number: index + 1,
+                              input: .proposal(source, geometry: proposal.geometry))
+    }
 
     func adoptedDesignVerification(for revision: String, report: (String) -> JSON?) -> DesignProposalVerification? {
         guard let proposal = designProposals[revision], proposal.decision == "adopted",
