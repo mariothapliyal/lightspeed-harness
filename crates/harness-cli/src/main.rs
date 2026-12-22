@@ -317,6 +317,9 @@ enum Action {
         design_revision: Option<String>,
         #[arg(long, requires = "design_part")]
         design_request: Option<String>,
+        /// Restrict staff MCP to the saved parts and revisions in this Mac Design target file.
+        #[arg(long, requires = "staff", conflicts_with = "design_part")]
+        design_active: Option<PathBuf>,
     },
     /// Serve tools and MCP Streamable HTTP over HTTP; keep it on loopback or behind a TLS proxy.
     ServeHttp {
@@ -3012,6 +3015,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         ref design_part,
         ref design_revision,
         ref design_request,
+        ref design_active,
     } = cli.action
     {
         if hub.shop() == Some(&tenant) {
@@ -3028,7 +3032,15 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         } else {
             Identity::new(tenant, actor)
         };
-        if let (Some(part), Some(revision), Some(request)) =
+        if let Some(active) = design_active {
+            mcp::serve_design_workspace(
+                &hub,
+                &identity,
+                active,
+                io::stdin().lock(),
+                io::stdout().lock(),
+            )?;
+        } else if let (Some(part), Some(revision), Some(request)) =
             (design_part, design_revision, design_request)
         {
             let scope = mcp::DesignScope {

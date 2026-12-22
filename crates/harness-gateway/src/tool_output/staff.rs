@@ -482,7 +482,7 @@ pub(super) fn public_design_metadata(tool: &str) -> Option<Value> {
         "design.preflight" => design_preflight(),
         "design.propose" => design_propose(),
         "design.changes" => {
-            json!({"next_seq": unsigned(), "has_more": flag(), "changes": rows(json!({
+            json!({"next_seq": unsigned(), "next_cursor": text(), "has_more": flag(), "changes": rows(json!({
                 "seq": unsigned(), "at_ms": unsigned(), "tenant": name(), "actor": name(),
                 "kind": enumeration(&["revision", "proposal", "adoption", "decline", "design_request", "design_request_resolved"]),
                 "event": design_change_event()

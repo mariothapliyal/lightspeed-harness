@@ -338,6 +338,35 @@ impl Hub {
         ))
     }
 
+    pub(super) fn plan_design_changes_cursor(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        part: Option<&PartId>,
+        cursor: Option<&str>,
+    ) -> Result<Plan> {
+        let prefix = format!(
+            "design-v1:{}:{}:",
+            context.tenant,
+            part.map_or("", PartId::as_str)
+        );
+        let after_seq = match cursor {
+            None => 0,
+            Some(cursor) => cursor
+                .strip_prefix(&prefix)
+                .and_then(|seq| seq.parse().ok())
+                .ok_or_else(|| Error::invalid(
+                    "design change cursor",
+                    "it does not match this tenant and part filter; use the returned next_cursor with the same filter, or start at after_seq 0",
+                ))?,
+        };
+        let mut page = self.plan_design_changes(context, state, part, after_seq)?;
+        if let Some(seq) = page.result.metadata.get("next_seq").and_then(Value::as_u64) {
+            page.result = page.result.meta("next_cursor", format!("{prefix}{seq}"));
+        }
+        Ok(page)
+    }
+
     pub(super) fn plan_design_changes(
         &self,
         context: &Context,

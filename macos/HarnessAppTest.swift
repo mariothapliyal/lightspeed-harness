@@ -56,6 +56,7 @@ extension HarnessSmokeTest {
     @MainActor static func designAgentDraftRules() {
         let store = WorkspaceStore()
         store.route = .design
+        precondition(store.designAutoApply == nil, "Automatic adoption must be off unless a person opts in")
         let draft = DesignAgentDraft(goal: "Thicken this wall to 2 mm", revision: "chosen-revision", includeTarget: false)
         store.designAgentDraft = draft
         store.toggleDesignFullScreen()

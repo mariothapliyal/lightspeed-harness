@@ -1211,17 +1211,20 @@
           "additionalProperties": false,
           "properties": {
             "after_seq": {
-              "minimum": 0,
+              "const": 0,
+              "description": "Optional explicit start at the beginning. Do not send with cursor.",
               "type": "integer"
+            },
+            "cursor": {
+              "description": "Resume with the returned next_cursor and the same part filter. Do not send with after_seq.",
+              "type": "string"
             },
             "part": {
               "pattern": "^[a-z0-9_-]{1,64}$",
               "type": "string"
             }
           },
-          "required": [
-            "after_seq"
-          ],
+          "required": [],
           "type": "object"
         },
         "name": "design.changes"
@@ -7007,6 +7010,12 @@
           {
             "flag": "--design-request",
             "id": "design_request",
+            "takes_value": true
+          },
+          {
+            "flag": "--design-active",
+            "help": "Restrict staff MCP to the saved parts and revisions in this Mac Design target file",
+            "id": "design_active",
             "takes_value": true
           }
         ],
