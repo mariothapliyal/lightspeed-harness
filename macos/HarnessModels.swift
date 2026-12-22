@@ -1241,6 +1241,35 @@ struct DFMReport: Sendable, Equatable {
     var capableProfiles: [String] { profiles.filter(\.capable).map(\.id) }
 }
 
+/// What to tell the person once an inspection they asked for has run. An inspection that does not pass is
+/// recorded and its command works, so the hub's verdict is read from the reply, never taken from success.
+struct InspectionNotice: Sendable, Equatable {
+    let passed: Bool
+    let title: String
+    let detail: String?
+
+    private init(_ reply: Reply, passed done: String, failed: String, next: String? = nil) {
+        passed = reply.checkPassed
+        title = passed ? done : failed
+        detail = passed ? next : (reply.findings.isEmpty ? reply.nextActions.first : reply.findings.joined(separator: " "))
+    }
+
+    static func inspected(_ reply: Reply) -> InspectionNotice {
+        InspectionNotice(reply, passed: "Inspection passed and recorded", failed: "The inspection did not pass")
+    }
+
+    static func crossChecked(_ reply: Reply) -> InspectionNotice {
+        InspectionNotice(reply, passed: "Created a revision with the mesh, and the two methods agree",
+                         failed: "Created a revision with the mesh, but the cross-check did not pass")
+    }
+
+    static func revised(_ revision: String, _ reply: Reply) -> InspectionNotice {
+        InspectionNotice(reply, passed: "Created revision \(Format.short(revision))",
+                         failed: "Created revision \(Format.short(revision)), but its inspection did not pass",
+                         next: "Run the requirement and manufacturability checks on it before quoting.")
+    }
+}
+
 /// Why a stored check no longer says how things stand, or nil while nothing it rested on has moved.
 /// Evidence is never changed, so a check that passed still says so after a requirement, the shop or the
 /// inspection has. The hub looks at the same things before it prices a part (`plan_quote` and

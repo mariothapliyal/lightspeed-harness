@@ -42,6 +42,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Mac app
 
+- A cross-check whose two methods disagree says so in its message, with the difference. Before, it closed on a green "cross-checked it". Inspecting and making a new revision say it too when the inspection does not pass.
 - A requirements or manufacturability check says "check again" once a requirement, a question, the inspection or the shop's machines and prices have changed after it. Before, a requirement confirmed after the check showed as met.
 - The app asks before you lose work, and lists what would go: designs not saved to the harness, an open form, a running command or design agent. It asks when you quit, close the window, install an update, change workspace, or change page or theme from the menu.
 - A machine, price book or sourcing policy that somebody else declared while your form was open is not overwritten: nothing is sent, and what you typed stays. A new machine under a name already declared is refused too.

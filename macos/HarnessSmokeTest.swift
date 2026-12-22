@@ -58,6 +58,7 @@ struct HarnessSmokeTest {
         formRules()
         toolFormRules()
         characteristicRules()
+        try inspectionNoticeRules()
         dimensionRules()
         shopDraftRules()
         themeRules()
@@ -1128,6 +1129,26 @@ struct HarnessSmokeTest {
     static func length(_ value: Double, _ unit: String) -> JSON { .object(["value": .number(value), "unit": .string(unit)]) }
 
     /// The Inspect table: bands in mm whatever the stated unit, the hub's verdict, every requirement shown.
+    /// An inspection that ran and did not pass (exit code 3) is never announced as a success.
+    static func inspectionNoticeRules() throws {
+        func reply(_ exitCode: Int32, _ findings: [String]) throws -> Reply {
+            try Reply(json: .object(["ok": .bool(true), "summary": .string("s"), "findings": .array(findings.map(JSON.string)),
+                                     "artifacts": .array([]), "next_actions": .array([]), "recovery_hint": .null,
+                                     "metadata": .object([:])]), exitCode: exitCode)
+        }
+        let differs = "The two methods disagree: volume (mm3) differs: 56858.407346 against 24000.000000."
+        let bad = try reply(3, [differs]), good = try reply(0, [])
+        precondition(InspectionNotice.crossChecked(bad) != InspectionNotice.crossChecked(good)
+                     && !InspectionNotice.crossChecked(bad).passed && InspectionNotice.crossChecked(bad).detail == differs,
+                     "Two methods that disagree say so")
+        precondition(Banner(.crossChecked(bad)).kind == .info && Banner(.crossChecked(good)).kind == .success,
+                     "Only a cross-check that passed is a success")
+        precondition(!InspectionNotice.inspected(bad).passed && InspectionNotice.inspected(good).passed
+                     && InspectionNotice.revised("0123456789", bad).title == "Created revision 01234567, but its inspection did not pass"
+                     && InspectionNotice.revised("0123456789", good).title == "Created revision 01234567",
+                     "An inspection and a new revision say what the inspection found")
+    }
+
     static func characteristicRules() {
         func requirement(_ id: String, nominal: JSON, upper: JSON, lower: JSON, confirmedBy: String?) -> RequirementRecord {
             var record: [String: JSON] = ["content": .object([

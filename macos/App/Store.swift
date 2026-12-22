@@ -45,6 +45,10 @@ extension Banner {
                   detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))
     }
 
+    init(_ notice: InspectionNotice) {
+        self.init(kind: notice.passed ? .success : .info, title: notice.title, detail: notice.detail)
+    }
+
     /// A call that failed or was refused: the error's words, the hub's hint as the detail, and each
     /// finding of a refusal.
     init(error: Error) {
@@ -945,9 +949,8 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func inspect(_ revision: String) async {
-        await perform("inspect:\(revision)", "Inspecting…", success: "Inspection recorded") { client in
-            try client.inspect(revision)
-        }
+        let reply: Reply? = await perform("inspect:\(revision)", "Inspecting…") { try $0.inspect(revision) }
+        if let reply { banner = Banner(.inspected(reply)) }
     }
 
     /// Adds a mesh export to a new revision and measures the part by both methods.
@@ -962,18 +965,18 @@ final class WorkspaceStore: ObservableObject {
         let part = revision.part
         let material = revision.material
         let quantity = revision.quantity
-        let created: String? = await perform("inspect:\(revision.id)", "Cross-checking with \(mesh.lastPathComponent)…") { client in
+        let created: (revision: String, reply: Reply)? = await perform("inspect:\(revision.id)", "Cross-checking with \(mesh.lastPathComponent)…") { client in
             var artifacts = existing
             artifacts["mesh"] = try client.addArtifact(mesh, mediaType: "model/stl")
             let next = try client.createRevision(
                 part: part, artifacts: artifacts, parent: parent, material: material, quantity: quantity, units: units
             )
-            _ = try client.inspect(next, crossCheck: "mesh")
-            return next
+            let reply = try client.inspect(next, crossCheck: "mesh")
+            return (next, reply)
         }
         guard let created else { return false }
-        selectedRevision[part] = created
-        banner = Banner(kind: .success, title: "Created a revision with the mesh and cross-checked it")
+        selectedRevision[part] = created.revision
+        banner = Banner(.crossChecked(created.reply))
         return true
     }
 
@@ -983,17 +986,16 @@ final class WorkspaceStore: ObservableObject {
         let units = revision.units
         let parent = revision.id
         let part = revision.part
-        let created: String? = await perform("revise:\(revision.id)", "Creating a revision…") { client in
+        let created: (revision: String, reply: Reply)? = await perform("revise:\(revision.id)", "Creating a revision…") { client in
             let next = try client.createRevision(
                 part: part, artifacts: artifacts, parent: parent, material: material, quantity: quantity, units: units
             )
-            _ = try client.inspect(next)
-            return next
+            let reply = try client.inspect(next)
+            return (next, reply)
         }
         if let created {
-            selectedRevision[part] = created
-            banner = Banner(kind: .success, title: "Created revision \(Format.short(created))",
-                            detail: "Run the requirement and manufacturability checks on it before quoting.")
+            selectedRevision[part] = created.revision
+            banner = Banner(.revised(created.revision, created.reply))
         }
     }
 
