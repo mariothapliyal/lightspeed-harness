@@ -148,10 +148,13 @@ def anchors(text):
 
 def markdown_files(root=ROOT):
     skip = {".git", "node_modules", "target"}
+    # A Python environment, such as the .cad-venv the README sets up, holds other projects' pages.
+    environments = {marker.parent for marker in root.rglob("pyvenv.cfg")}
     return sorted(
         path
         for path in root.rglob("*.md")
         if not skip.intersection(path.relative_to(root).parts)
+        and not environments.intersection(path.parents)
         and not path.relative_to(root).as_posix().startswith(LOCAL_ONLY)
     )
 

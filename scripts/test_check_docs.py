@@ -157,6 +157,13 @@ class MapChecksTest(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("at most", problems[0])
 
+    def test_pages_of_packages_in_a_python_environment_are_not_checked(self):
+        # The README has the reader make .cad-venv in the repository's own folder.
+        page = ".cad-venv/lib/python3.12/site-packages/pkg/README.md"
+        files = {page: "[Guide](docs/guide.md) and `scripts/release.sh`.\n", ".cad-venv/pyvenv.cfg": "home = /usr\n"}
+        self.assertEqual(self.problems(files), [])
+        self.assertEqual(len(self.problems({page: files[page]})), 2)
+
     def test_local_worktrees_are_not_checked(self):
         files = {".claude/worktrees/agent-x/docs/a.md": "no frontmatter, [gone](gone.md)\n"}
         self.assertEqual(self.problems(files), [])

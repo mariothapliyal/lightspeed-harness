@@ -70,6 +70,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Agents and contributors
 
+- The Python environment the README sets up in the repository no longer fails `check.sh`, and Git ignores it.
 - `scripts/check_clients.py` reads every way the Python side calls `lsh`, and says how many calls it could not read. Before, it passed over 17 of them.
 - No Python command guesses at a shortened or misspelt option any more; it stops and says so. Before, the documented `agent_conversion --mode openai` ran the scripted stand-in and printed a perfect score. The flag is `--provider`.
 - `AGENTS.md` is a map; build status lives in `docs/status.toml`.
