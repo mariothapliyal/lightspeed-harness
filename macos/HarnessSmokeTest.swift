@@ -163,7 +163,7 @@ struct HarnessSmokeTest {
         try designFlow(app: app, root: root, stlFixture: stlFixture)
         try designProposalFlow(app: app, root: root, fixtures: jobFixtures)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design and proposal inbox smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox and design request smoke tests.")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
@@ -367,22 +367,51 @@ struct HarnessSmokeTest {
         let empty = try client.designChanges(afterSeq: baseline.nextSeq)
         precondition(baseline.hasChanges && !empty.hasChanges && !empty.hasMore && empty.nextSeq == baseline.nextSeq)
 
+        let selection = try JSON.parse(Data(#"{"kind":"face","body":"Plate","index":2,"name":"Extrude.Top","point":[10,5,10],"surface":{"normal":[0,0,1]}}"#.utf8))
+        guard let picked = SolidCraftTarget(selection) else { throw HarnessError.message("The SolidCraft face did not decode.") }
+        let target = picked.target
+        precondition(picked.body == "Plate" && target.kind == .face && target.entityID == "Plate/Extrude.Top"
+                     && target.pointMM == [10, 5, 10] && target.normal == [0, 0, 1])
+        precondition(SolidCraftTarget(.object([:])) == nil && WorkspaceState.empty.designRequests.isEmpty)
+        let badTarget = try JSON.parse(Data(#"{"kind":"vertex","point":[10,"not a coordinate",10]}"#.utf8))
+        precondition(SolidCraftTarget(badTarget) == nil)
+        let ignoredRequest = try client.createDesignRequest(part: "plate", revision: base,
+                                                             goal: "Check stock clearance", target: nil)
+        let faceRequest = try client.createDesignRequest(part: "plate", revision: base,
+                                                         goal: "Add clearance to this face", target: target)
+        guard let ignoredID = ignoredRequest.metadata["request_id"]?.string,
+              let faceID = faceRequest.metadata["request_id"]?.string else {
+            throw HarnessError.message("The design request was not filed.")
+        }
+        let listed = try agent.command(["design", "requests"], [.value("part", "plate"), .value("status", "open")])
+        precondition(Set(listed.metadata["requests"]?.array?.compactMap { $0["id"]?.string } ?? []) == Set([ignoredID, faceID]))
+        let requests = try WorkspaceState(json: client.state()).designRequests
+        precondition(requests[faceID]?.target == target && requests[faceID]?.status == .open
+                     && requests[faceID]?.revision == base && requests[faceID]?.part == "plate"
+                     && requests[faceID]?.author == client.actor && requests[faceID]?.tenant == client.tenant
+                     && requests[faceID]?.goal == "Add clearance to this face")
+        _ = try client.resolveDesignRequest(ignoredID, status: "dismissed", note: "Already checked")
+        let requestChanges = try client.drainDesignChanges(afterSeq: baseline.nextSeq)
+        precondition(requestChanges.hasChanges)
+
         let changed = DispatchSemaphore(value: 0)
         let watch = DesignLogWatch.start(at: client.designLogURL) { changed.signal() }
         defer { watch.forEach { $0.cancel() } }
-        func propose(_ name: String, length: Int) throws -> (String, String) {
+        func propose(_ name: String, length: Int, requestID: String? = nil) throws -> (String, String) {
             let source = try seed(name, length: length)
-            let reply = try agent.command(["design", "propose"], [
+            var options: [LshOption] = [
                 .value("source", source.path), .value("base", base),
                 .value("rationale", "Review \(name)"), .value("design-worker", declaration.path)
-            ], positionals: ["plate"])
+            ]
+            if let requestID { options.append(.value("request-id", requestID)) }
+            let reply = try agent.command(["design", "propose"], options, positionals: ["plate"])
             guard let id = reply.metadata["proposal"]?.string else { throw HarnessError.message(reply.summary) }
             return (id, try String(contentsOf: source, encoding: .utf8))
         }
-        let (id, previewText) = try propose("longer", length: 25)
+        let (id, previewText) = try propose("longer", length: 25, requestID: faceID)
         precondition(changed.wait(timeout: .now() + 5) == .success, "A proposal from another client must wake the log watcher")
-        let proposedCursor = try client.drainDesignChanges(afterSeq: baseline.nextSeq)
-        precondition(proposedCursor.hasChanges && proposedCursor.nextSeq > baseline.nextSeq)
+        let proposedCursor = try client.drainDesignChanges(afterSeq: requestChanges.nextSeq)
+        precondition(proposedCursor.hasChanges && proposedCursor.nextSeq > requestChanges.nextSeq)
         let (declined, _) = try propose("shorter", length: 15)
         let pending = try WorkspaceState(json: client.state())
         precondition(Set(pending.openDesignProposals.map(\.id)) == Set([id, declined]))
@@ -435,11 +464,30 @@ struct HarnessSmokeTest {
         let decisions = try client.drainDesignChanges(afterSeq: proposedCursor.nextSeq)
         let decided = try WorkspaceState(json: client.state())
         precondition(decisions.hasChanges && decisions.nextSeq == decided.seq && decided.openDesignProposals.isEmpty)
+        precondition(decided.designRequests[ignoredID]?.status == .dismissed
+                     && decided.designRequests[ignoredID]?.resolutionNote == "Already checked"
+                     && decided.designRequests[faceID]?.status == .resolved
+                     && decided.designRequests[faceID]?.resolvedByProposal == id
+                     && decided.designRequests[faceID]?.closedBy == client.actor
+                     && decided.designRequests[faceID]?.closedAt != nil)
         let events = LedgerEvent.read(from: client.designLogURL)
         precondition(events.contains { $0.type == "design_declined" && $0.kind["reason"]?.string == "Keep the longer plate" })
         guard let revision = decided.designRevisions(events: events).first, revision.id == id, revision.number == 2 else {
             throw HarnessError.message("The adopted revision did not appear in the Design revision picker.")
         }
+        precondition(decided.latestEvidence("geometry.inspect", for: id) == nil
+                     && decided.latestEvidence("dfm.check", for: id) == nil)
+        let fallbackReport = decided.adoptedDesignVerification(for: revision.id) {
+            $0 == proposal.verification ? report : nil
+        }
+        precondition(fallbackReport?.proposed == verified.proposed && fallbackReport?.proposed?.area != nil
+                     && fallbackReport?.proposed?.envelope?.count == 3 && fallbackReport?.dfmPassed == true
+                     && fallbackReport?.currentWarnings == verified.currentWarnings)
+        let blockedReport = try JSON.parse(Data(#"{"verification":{"outputs":{"Plate":{"passed":false,"findings":["No capable profile"]}}}}"#.utf8))
+        let blocked = decided.adoptedDesignVerification(for: revision.id) { _ in blockedReport }
+        precondition(blocked?.dfmPassed == false && blocked?.currentWarnings == ["No capable profile"])
+        precondition(decided.adoptedDesignVerification(for: declined) { _ in report } == nil
+                     && decided.adoptedDesignVerification(for: revision.id) { _ in nil } == nil)
         let opened = try client.openDesign(revision.input, worker: worker)
         guard let recipe = opened.source else { throw HarnessError.message("The editable recipe is missing.") }
         let reopened = opened.text

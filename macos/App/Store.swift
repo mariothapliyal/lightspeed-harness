@@ -374,6 +374,13 @@ final class WorkspaceStore: ObservableObject {
 
     var designProposals: [DesignProposal] { stateWorkspace == workspaceKey ? state.openDesignProposals : [] }
 
+    var designRequests: [DesignRequestRecord] {
+        guard stateWorkspace == workspaceKey else { return [] }
+        return state.designRequests.values.filter { $0.status == .open }.sorted {
+            $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt
+        }
+    }
+
     private func startDesignWatch() {
         guard designWatchWorkspace != workspaceKey, let client else { return }
         stopDesignWatch()

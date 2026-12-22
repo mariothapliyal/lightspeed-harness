@@ -389,7 +389,7 @@ pub struct ResearchState {
 
 fn check_name(what: &'static str, text: &str) -> Result<()> {
     let valid = !text.is_empty()
-        && text.len() <= MAX_NAME_LEN
+        && !crate::rules::over(text.len(), MAX_NAME_LEN)
         && text
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
@@ -404,7 +404,7 @@ fn check_name(what: &'static str, text: &str) -> Result<()> {
 }
 
 fn check_entries(what: &'static str, entries: &BTreeMap<String, String>) -> Result<()> {
-    if entries.len() > MAX_ENTRIES {
+    if crate::rules::over(entries.len(), MAX_ENTRIES) {
         return Err(Error::invalid(
             what,
             format!("has more than {MAX_ENTRIES} entries"),
@@ -447,7 +447,7 @@ impl ExperimentSpec {
             ));
         }
         check_entries("condition", &self.conditions)?;
-        if self.metrics.is_empty() || self.metrics.len() > MAX_METRICS {
+        if self.metrics.is_empty() || crate::rules::over(self.metrics.len(), MAX_METRICS) {
             return Err(Error::invalid(
                 "metrics",
                 format!("declare 1 to {MAX_METRICS} metrics"),
@@ -457,7 +457,7 @@ impl ExperimentSpec {
             check_name("metric name", name)?;
             check_text("metric unit", &metric.unit, MAX_NAME_LEN)?;
         }
-        if self.arms.len() < 2 || self.arms.len() > MAX_ARMS {
+        if self.arms.len() < 2 || crate::rules::over(self.arms.len(), MAX_ARMS) {
             return Err(Error::invalid(
                 "arms",
                 format!("declare a baseline and 1 to {} other arms", MAX_ARMS - 1),
@@ -498,13 +498,16 @@ impl ExperimentSpec {
                 format!("at least {MIN_TRIALS_FLOOR} trials per arm are needed to see noise"),
             ));
         }
-        if criterion.min_trials as usize * self.arms.len() > MAX_TRIALS {
+        if crate::rules::over(
+            (criterion.min_trials as usize).saturating_mul(self.arms.len()),
+            MAX_TRIALS,
+        ) {
             return Err(Error::invalid(
                 "minimum trials",
                 format!("an experiment holds at most {MAX_TRIALS} trials"),
             ));
         }
-        if criterion.limits.len() > MAX_METRICS {
+        if crate::rules::over(criterion.limits.len(), MAX_METRICS) {
             return Err(Error::invalid("limits", "there are too many"));
         }
         for limit in &criterion.limits {
@@ -1262,7 +1265,7 @@ impl ResearchState {
                 note,
                 ..
             } => {
-                if evidence.len() > MAX_TRIAL_EVIDENCE {
+                if crate::rules::over(evidence.len(), MAX_TRIAL_EVIDENCE) {
                     return Err(Error::invalid(
                         "trial evidence",
                         format!("names more than {MAX_TRIAL_EVIDENCE} artifacts"),
@@ -1315,7 +1318,7 @@ impl ResearchState {
                 ..
             } => {
                 let found = self.open_experiment(experiment)?;
-                if found.trials.len() >= MAX_TRIALS {
+                if crate::rules::over(found.trials.len() + 1, MAX_TRIALS) {
                     return Err(Error::invalid(
                         "trial",
                         format!("the experiment already holds {MAX_TRIALS} trials"),

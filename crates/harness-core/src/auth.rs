@@ -1,9 +1,7 @@
 //! Append-only, hub-backed gateway credentials with expiry and revocation.
 //!
-//! Only SHA-256 token hashes are stored in the shop tenant's event log; raw
-//! bearer secrets are never persisted to disk. Supports zero-downtime live
-//! token issuance/revocation and ephemeral `$0`-mandate trial tenants for
-//! OAuth 2.1 Dynamic Client Registration (`POST /oauth/register`).
+//! Raw bearer secrets are never persisted. The shop event log records staff-
+//! issued credentials; new proprietary trial credentials use a separate store.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -16,7 +14,7 @@ use crate::ids::{ActorId, Digest, TenantId};
 use crate::state::MAX_STATEMENT_LEN;
 
 pub const COMMAND_KINDS: &[&str] = &["auth.issue_token", "auth.revoke_token", "auth.list_tokens"];
-/// Default TTL for self-registered OAuth 2.1 trial tokens (24 hours).
+/// Default TTL for proprietary trial tokens (24 hours).
 pub const DEFAULT_TRIAL_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Minimum permitted TTL for self-registered trial tokens (60 seconds).
 pub const MIN_TRIAL_TTL_MS: u64 = 60_000;
@@ -186,7 +184,7 @@ impl AuthCommand {
     }
 }
 
-/// Validates an optional OAuth/client display name.
+/// Validates an optional client display name.
 pub fn validate_client_name(name: Option<&str>) -> Result<Option<String>> {
     let Some(raw) = name else {
         return Ok(None);
@@ -195,7 +193,9 @@ pub fn validate_client_name(name: Option<&str>) -> Result<Option<String>> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.len() > MAX_CLIENT_NAME_LEN || trimmed.chars().any(|c| c.is_control() && c != ' ') {
+    if crate::rules::over(trimmed.len(), MAX_CLIENT_NAME_LEN)
+        || trimmed.chars().any(|c| c.is_control() && c != ' ')
+    {
         return Err(Error::invalid(
             "client_name",
             format!("must be at most {MAX_CLIENT_NAME_LEN} printable characters"),
@@ -254,17 +254,13 @@ impl AuthState {
             let record = self.tokens.get(token_id)?;
             return record.is_active(now_ms).then_some(record);
         }
+        if !self.by_hash.is_empty() {
+            return None;
+        }
         // Fallback when deserialized directly without replay.
         self.tokens
             .values()
             .find(|r| &r.token_hash == token_hash && r.is_active(now_ms))
-    }
-
-    pub fn active_trial_count(&self, now_ms: u64) -> usize {
-        self.tokens
-            .values()
-            .filter(|r| r.trial && r.is_active(now_ms))
-            .count()
     }
 
     pub fn check(&self, record: &AuthEvent) -> Result<()> {
@@ -285,7 +281,7 @@ impl AuthState {
                 }
                 if !*trial {
                     let non_trial_count = self.tokens.values().filter(|r| !r.trial).count();
-                    if non_trial_count >= MAX_TOKENS {
+                    if crate::rules::over(non_trial_count + 1, MAX_TOKENS) {
                         return Err(Error::invalid(
                             "auth event",
                             "operator token store reached its maximum size",
@@ -311,7 +307,7 @@ impl AuthState {
                         format!("token {token_id} is already revoked"),
                     ));
                 }
-                if reason.trim().is_empty() || reason.len() > MAX_STATEMENT_LEN {
+                if crate::rules::bad_text(reason, MAX_STATEMENT_LEN) {
                     return Err(Error::invalid(
                         "revocation reason",
                         "provide a non-empty revocation reason",

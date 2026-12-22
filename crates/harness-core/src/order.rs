@@ -448,7 +448,7 @@ impl OrderIntentContent {
 
 pub fn validate_idempotency_key(key: &str) -> Result<()> {
     if key.is_empty()
-        || key.len() > MAX_IDEMPOTENCY_KEY_LEN
+        || crate::rules::over(key.len(), MAX_IDEMPOTENCY_KEY_LEN)
         || !key.bytes().all(|b| b.is_ascii_graphic())
     {
         return Err(Error::invalid(

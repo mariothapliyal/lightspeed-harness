@@ -11,7 +11,7 @@ last_updated_utc: "2026-12-22"
 This specification covers three high-impact upgrades built on top of [live ordering and agent conversion](24-live-ordering-and-agent-conversion.md):
 
 1. **3-turn autonomous conversion** via stateless, zero-commit `part.preflight` (`POST /v1/preflight`) and single-commit atomic `quote.submit`.
-2. **Zero-friction agent self-onboarding and live credential management** via append-only hub-backed credentials (`lsh auth`), zero-restart hot reload, and opt-in MCP OAuth 2.1 Dynamic Client Registration (`POST /oauth/register`, `POST /v1/tokens/trial`).
+2. **Zero-friction agent self-onboarding and live credential management** via append-only hub-backed credentials (`lsh auth`), zero-restart hot reload, and opt-in proprietary trial onboarding (`POST /v1/tokens/trial`).
 3. **Quote-to-spindle physics and auto-drafted shop CAM jobs** via 3D thin-wall/thin-floor DFM checks, optional physics-based cycle-time pricing (`PhysicsPricingConfig`), and deterministic `lightspeed-job-draft-1` CAM job briefs stored in the shop tenant on `order.confirm` (`lsh order job-draft`).
 
 All three preserve the harness's core invariants: one contract for every caller from hobbyist to industry professional, append-only hash-chained event logs verifiable by `lsh verify`, tenant isolation, NZD pricing shown ex GST first with incl GST alongside, and zero G-code or shop-internal leakage on customer routes.
@@ -57,13 +57,12 @@ Static JSON credential files (`--credentials`) require a server restart to add, 
   - `lsh auth revoke <token_id> --reason <reason>` (appends `AuthEvent::TokenRevoked`).
 - All `auth.*` commands are strictly kept off the customer and staff gateway registries (`crates/harness-gateway/tests/product.rs`).
 
-### Opt-in MCP OAuth 2.1 Dynamic Client Registration
+### Opt-in proprietary trial onboarding
 
 To let fresh open-internet agents discover and try Lightspeed with zero manual key provisioning, `lsh serve-http` supports:
 
-- `GET /.well-known/oauth-protected-resource` (RFC 9728 Protected Resource Metadata)
-- `GET /.well-known/oauth-authorization-server` (RFC 8414 Authorization Server Metadata)
-- `POST /oauth/register` and `POST /v1/tokens/trial`
+- `GET /.well-known/mcp.json` advertises `authentication.proprietary_trial_token_endpoint` when enabled.
+- `POST /v1/tokens/trial` issues a bearer credential directly. The gateway does not provide an OAuth authorization server or OAuth metadata.
 
 Security boundaries:
 
@@ -72,7 +71,8 @@ Security boundaries:
 - **Dedicated registration rate limit and tight body cap**: `--trial-registrations-per-minute` (default 30) enforces a token bucket returning `429 Too Many Requests` + `Retry-After`, and unauthenticated registration payloads are capped at 4 KiB.
 - **Sign-ups limited per client address**: one client address may sign up `--trial-registrations-per-address-per-hour` times an hour (default 5). An IPv6 client is counted by its /64. The address is checked first, so one caller cannot use up the shared per-minute limit. That limit stays as a ceiling on all sign-ups together. Behind a reverse proxy, name it with `--trusted-proxy`: the client address is then the last entry of the proxy's `X-Forwarded-For`. Without it, every client has the proxy's address and shares one limit.
 - **Limits on each trial token**: a trial token may make `--trial-rate-limit-per-minute` calls a minute (default 60), whatever `--rate-limit-per-minute` says. A trial tenant may store `--trial-storage-quota-mib` (default 16 MiB), counting its log and its artifacts. Once it has stored that much, a tool that writes is refused and nothing is changed; tools that only read still work. The check runs before a call, so one call can take a tenant past the limit by at most one request body. A trial request body may be no larger than the quota.
-- **Idle trial state let go of**: a trial tenant's state is dropped from memory 10 minutes after its last call. It is read again from its log on the next call. The token records stay in the shop log, as every event does, and an expired trial's records are not removed.
+- **Idle trial state let go of**: a trial tenant's state is dropped from memory 10 minutes after its last call. It is read again from its log on the next call.
+- **Separate trial credential retention**: new trial credentials live in a bounded store outside the shop event log. Expired credentials stop authenticating immediately and are pruned on the next issuance; revocation removes the trial credential immediately. The separate [trial audit file](12-security-tenancy-observability.md) retains up to 1,000 issuance and revocation entries, independently of credential pruning. Neither operation deletes the trial tenant's work or rewrites historical shop events. Previously recorded credentials still obey their original expiry and revocation rules.
 - **Optional `--credentials`**: `lsh serve-http` can now run purely on hub-backed credentials (and/or `--allow-trial-registration`) without a static credentials file, and enforces multi-tenant sandboxing guards whenever `--shop`, trial registration, or multi-tenant credentials are active. It also refuses any worker declared `"sandbox": "none"` unless given `--allow-unsandboxed-workers`, which is for local development only.
 
 ## 3. Quote-to-spindle physics and auto-drafted shop CAM jobs
@@ -106,22 +106,24 @@ When `order.confirm` commits an order into the shop tenant's production queue (`
 - A `ShopJobBrief` attached to `ShopQueueEntry` (suggested `JobId`, linked `setup_id`, exact stock envelope in micrometres `stock_um`, hole count, material, quantity, and digest of the stored draft JSON artifact).
 - A canonical `lightspeed-job-draft-1` JSON artifact (`crates/harness-core/src/job/editor.rs::Draft`) using the native job editor schema (`job_id`, `part`, `revision`, linked `setup` as `shop:<setup_id>`, matched `material` force record or `none`, and Z-aligned holes grouped by diameter and bottom Z into 2-column `[X, Y]` drill operations bounded by `MAX_DRAFT_ROWS`).
 
+The shop queue projection also materializes the ordered revision's exact artifacts, units, quantity and material as a shop-local snapshot. Its part ID is namespaced by the source tenant and revision, so unrelated customers can order parts with the same name. The brief retains the original part and revision for traceability; the draft selects the snapshot in the shop editor. This does not release a job or replace independent shop checks.
+
 Shop staff inspect the draft via `lsh order job-draft <order> --customer <tenant>` (`OrderCommand::JobDraft`). The queue identifies orders by customer tenant and order digest; staff may omit the customer only if the digest is unambiguous. This command is strictly staff-only on the hub and never exposed on the customer or staff gateway.
 
 ## Verification
 
 - Rust unit and integration tests:
   - `crates/harness-core/src/shop.rs`: thin-wall/floor 3D DFM checks, aspect-ratio limits, and `PhysicsPricingConfig` cycle-time scaling.
-  - `crates/harness-gateway/tests/live_ordering.rs`: end-to-end tests for `POST /v1/preflight` (real `thin_wall.step` and `blind_hole.step` with zero event writes), atomic `quote.submit`, `order.confirm` → `OrderCommand::JobDraft`, RFC 9728/8414 OAuth discovery, `POST /oauth/register` (`403` when disabled, `201` when enabled, `429` when rate-limited), `$0` trial mandate enforcement, and zero-restart token issuance and revocation.
+  - `crates/harness-gateway/tests/live_ordering.rs`: end-to-end tests for `POST /v1/preflight` (real `thin_wall.step` and `blind_hole.step` with zero event writes), atomic `quote.submit`, `order.confirm` → `OrderCommand::JobDraft`, MCP header validation, proprietary `POST /v1/tokens/trial` (`403` when disabled, `201` when enabled, `429` when rate-limited), `$0` trial mandate enforcement, and zero-restart token issuance and revocation.
   - `crates/harness-gateway/tests/trial_limits.rs`: sign-ups limited per address with the shared limit behind them, a trial token's call limit, storage quota and expiry by default, and an idle trial tenant's state let go of.
   - `crates/harness-gateway/tests/product.rs`: verifies `order.job_draft`, `auth.issue_token`, `auth.revoke_token`, and `auth.list_tokens` are never registered on the gateway.
   - `crates/harness-cli/tests/order.rs`: verifies `lsh auth issue|list|revoke`, `lsh order job-draft`, and `lsh serve-http --allow-trial-registration` without `--credentials`.
 - Python conversion benchmark (`python/lightspeed_agent/agent_conversion.py`, `python/tests/test_agent_conversion.py`):
   - `test_fast_path_3_turn_conversion_cuts_tool_calls_and_auto_drafts_shop_job`: proves a blocked CAD task completes end-to-end (discover → `part.preflight` blocked → fix → `part.preflight` pass → `quote.submit` → `order.intent` → `order.confirm` → verified `lightspeed-job-draft-1`) in 5 tool calls (down from 15–16).
-  - `test_zero_onboarding_open_internet_trial_agent_converts_without_pre_shared_token`: proves a cold-start agent with zero pre-shared token discovers OAuth metadata, self-registers a `trial-*` tenant, fixes DFM blockers via `POST /v1/preflight`, submits a binding quote, records `order.intent`, hits the `$0` mandate guard on `order.confirm`, escalates via `handoff.request`, and passes `lsh verify` on both `shop` and the trial tenant.
+  - `test_zero_onboarding_open_internet_trial_agent_converts_without_pre_shared_token`: proves a cold-start agent with zero pre-shared token discovers the proprietary trial endpoint, self-registers a `trial-*` tenant, fixes DFM blockers via `POST /v1/preflight`, submits a binding quote, records `order.intent`, hits the `$0` mandate guard on `order.confirm`, escalates via `handoff.request`, and passes `lsh verify` on both `shop` and the trial tenant.
 
 ## Limits of proof
 
 - Automated conversion runs used deterministic zero-knowledge reference agents locally against loopback `lsh serve-http` and `lsh serve-mcp`; no live external LLM API (`openai`, `anthropic`, `gemini`) was invoked, and `lsh serve-http` has not been run behind a public internet-facing TLS reverse proxy.
-- `POST /oauth/register` issues an immediate isolated `$0`-mandate trial bearer token rather than implementing interactive human browser OAuth authorization-code consent screens or payment-processor settlement.
+- Trial tokens do not implement OAuth or payment settlement. For MCP HTTP, send the negotiated `MCP-Protocol-Version: 2025-06-18` after initialization (an omitted header is accepted for legacy clients). If present, `Origin` must match `--public-url` or the loopback listener origin; unknown origins are rejected with HTTP 403.
 - Auto-drafted `lightspeed-job-draft-1` drafts pre-populate machine, setup, stock envelope, material, and hole drill geometry for shop staff review; they do not bypass cutter selection, workholding checks, or the CAM release gate (`lsh job gate` / `lsh job export`), which still require explicit staff sign-off before any G-code is released.

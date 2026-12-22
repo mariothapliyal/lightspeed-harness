@@ -3,9 +3,9 @@
 use harness_kinematics::{
     stock::{Stock, TargetRefinement},
     verify::{
-        Body, BodyFrame, CuttingLimits, Evidence, JointMove, LimitFinding, MotionMode, MoveKind,
-        MoveReport, Obstacle, TargetDifference, ToolMember, VerificationError, VerificationScope,
-        VerificationSetup,
+        Body, BodyFrame, CuttingLimits, Evidence, InPlaceMoveReport, JointMove, LimitFinding,
+        MotionMode, MoveKind, MoveReport, Obstacle, TargetDifference, ToolMember,
+        VerificationError, VerificationScope, VerificationSetup,
     },
     Cutter, InverseOptions, JointPose, Machine, MachineProfile, ProfilePoint, RotaryEnvelope,
     RotaryKind, RotaryLoad, Side, ToolAssembly, ToolSegment, Vec3, WorkOffset, Workpiece,
@@ -1431,4 +1431,113 @@ fn verification_session_does_not_reuse_stock_clearance_for_a_stock_with_more_mat
         .verify_move_in_place(traverse, &mut original)
         .unwrap();
     assert!(jaw_hits_stock(&report.contacts), "{report:?}");
+}
+
+/// A rapid whose axes each move at their own rate may pass anywhere in the
+/// box between its ends. A post off the straight line, in that box, is
+/// missed by the straight-line check and caught by the box check; one at an
+/// end is witnessed.
+#[test]
+fn an_uncoordinated_rapid_is_checked_over_the_whole_box_its_joints_span() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    let stock = remote_grid();
+    let start = joint(0.0, 0.0);
+    let mut end = joint(0.0, 0.0);
+    end.linear_mm = [30.0, 30.0, 0.0];
+    let rapid = JointMove {
+        start: &start,
+        end: &end,
+        duration_s: 10.0,
+        kind: MoveKind::Traverse,
+        mode: MotionMode::Rapid,
+    };
+    // The tip runs from (10, 0, 0) to (40, 30, 0) in the part frame. The
+    // straight line passes (38, 28, 0); the post stands at (38, 2, 1).
+    let corner = [body("post", BodyFrame::Part, Vec3(38.0, 2.0, 1.0), 1.0)];
+    let mut on_corner = setup(&machine, &tool, &stock);
+    on_corner.bodies = &corner;
+    let mut live = stock.clone();
+    let line = on_corner
+        .prepare()
+        .unwrap()
+        .verify_move_in_place(rapid, &mut live)
+        .unwrap();
+    assert!(line.applied && line.contacts.is_empty(), "{line:?}");
+    let boxed = on_corner
+        .prepare()
+        .unwrap()
+        .verify_box_move_in_place(rapid, &mut live)
+        .unwrap();
+    assert!(!boxed.applied);
+    assert!(boxed.limits.is_empty(), "{boxed:?}");
+    let post = Obstacle::Body("post".into());
+    assert!(
+        boxed
+            .contacts
+            .iter()
+            .all(|c| c.obstacle == post && c.evidence == Evidence::Possible),
+        "{boxed:?}"
+    );
+    assert!(!boxed.contacts.is_empty());
+
+    // A post at the end of the move is hit whatever the path: witnessed.
+    let at_end = [body("post", BodyFrame::Part, Vec3(40.0, 30.0, 1.0), 1.0)];
+    let mut ending = setup(&machine, &tool, &stock);
+    ending.bodies = &at_end;
+    let report = ending
+        .prepare()
+        .unwrap()
+        .verify_box_move_in_place(rapid, &mut live)
+        .unwrap();
+    assert!(report
+        .contacts
+        .iter()
+        .any(|c| c.obstacle == post && c.evidence == Evidence::Witnessed));
+
+    // Along one axis the box is the line, and both checks agree.
+    let mut along_x = joint(0.0, 0.0);
+    along_x.linear_mm = [30.0, 0.0, 0.0];
+    let single = JointMove {
+        end: &along_x,
+        ..rapid
+    };
+    let clear = on_corner
+        .prepare()
+        .unwrap()
+        .verify_box_move_in_place(single, &mut live)
+        .unwrap();
+    let straight = on_corner
+        .prepare()
+        .unwrap()
+        .verify_move_in_place(single, &mut live)
+        .unwrap();
+    let found = |report: &InPlaceMoveReport| -> Vec<(Option<ToolMember>, Evidence)> {
+        report
+            .contacts
+            .iter()
+            .map(|c| (c.tool_member, c.evidence))
+            .collect()
+    };
+    assert_eq!(found(&clear), found(&straight));
+    assert!(!clear.contacts.is_empty(), "the post is beside the X line");
+
+    // A feed move or a cut is not a rapid.
+    let mut session = on_corner.prepare().unwrap();
+    for (kind, mode) in [
+        (MoveKind::Traverse, MotionMode::Feed),
+        (MoveKind::Cut, MotionMode::Rapid),
+    ] {
+        let movement = JointMove {
+            kind,
+            mode,
+            ..rapid
+        };
+        assert_eq!(
+            session
+                .verify_box_move_in_place(movement, &mut live)
+                .unwrap_err(),
+            VerificationError::BoxMove
+        );
+    }
 }

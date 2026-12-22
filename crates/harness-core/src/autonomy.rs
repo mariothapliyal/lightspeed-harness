@@ -157,7 +157,7 @@ pub struct SuiteReport {
 impl SuiteReport {
     /// Reads and checks a stored report.
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_REPORT_BYTES {
+        if crate::rules::over(bytes.len(), MAX_REPORT_BYTES) {
             return Err(Error::invalid(
                 "suite report",
                 format!("it is larger than {MAX_REPORT_BYTES} bytes"),
@@ -182,7 +182,9 @@ impl SuiteReport {
         }
         check_text("suite report agent", &self.agent, MAX_FIELD_LEN)?;
         self.versions.validate()?;
-        if self.tools.len() > MAX_ENTRIES || self.budgets.len() > MAX_ENTRIES {
+        if crate::rules::over(self.tools.len(), MAX_ENTRIES)
+            || crate::rules::over(self.budgets.len(), MAX_ENTRIES)
+        {
             return Err(Error::invalid(
                 "suite report",
                 format!("give at most {MAX_ENTRIES} tools and {MAX_ENTRIES} budgets"),
@@ -201,7 +203,7 @@ impl SuiteReport {
         for name in self.budgets.keys() {
             check_text("budget name", name, MAX_FIELD_LEN)?;
         }
-        if self.tasks.is_empty() || self.tasks.len() > MAX_TASKS {
+        if self.tasks.is_empty() || crate::rules::over(self.tasks.len(), MAX_TASKS) {
             return Err(Error::invalid(
                 "suite report",
                 format!("give 1 to {MAX_TASKS} tasks"),
@@ -223,7 +225,7 @@ impl SuiteReport {
                     format!("task {} has a score above 1", task.task),
                 ));
             }
-            if task.failed_gates.len() > MAX_FAILED_GATES {
+            if crate::rules::over(task.failed_gates.len(), MAX_FAILED_GATES) {
                 return Err(Error::invalid(
                     "suite report",
                     format!(

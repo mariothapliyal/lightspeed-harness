@@ -21,7 +21,7 @@ struct DesignResultsPanel: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Proposals").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
                         if let error = store.designSyncError {
-                            AlertRow(text: "Live proposals could not sync: \(error)", tone: .warning)
+                            AlertRow(text: "Live design updates could not sync: \(error)", tone: .warning)
                         }
                         if store.designProposals.isEmpty {
                             Text("No open proposals.").font(Typeface.caption).foregroundStyle(Palette.secondary)
@@ -32,6 +32,8 @@ struct DesignResultsPanel: View {
                                                decline: { decline(proposal) })
                         }
                     }
+                    Divided()
+                    openRequests
                     Divided()
                     if let results, !results.bodies.isEmpty {
                         if !results.findings.isEmpty {
@@ -52,6 +54,40 @@ struct DesignResultsPanel: View {
             }
         }
         .background(Palette.well)
+    }
+
+    private var openRequests: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Open requests").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
+            if store.designRequests.isEmpty {
+                Text("No open requests.").font(Typeface.caption).foregroundStyle(Palette.secondary)
+            }
+            ForEach(store.designRequests) { request in
+                let part = store.state.part(request.part)
+                let number = part?.revisions.firstIndex(of: request.revision).map { $0 + 1 }
+                let pin = number.map { "Rev \($0) · " } ?? ""
+                let key = "design-request-dismiss-\(request.id)"
+                Panel(part?.name ?? request.part,
+                      subtitle: "\(pin)\(Format.short(request.revision)) · By \(request.author)") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(request.goal).font(Typeface.caption).foregroundStyle(Palette.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let target = request.target {
+                            Text(target.summary).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Button("Dismiss") {
+                            Task {
+                                _ = await store.perform(key, "Dismissing design request…", success: "Design request dismissed") {
+                                    try $0.resolveDesignRequest(request.id, status: "dismissed")
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered).controlSize(.small).disabled(store.busy[key] != nil)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -159,11 +195,12 @@ private struct DesignBodyResults: View {
     var body: some View {
         if let revision = store.state.revisions[bodyResult.revision],
            let part = store.state.part(revision.part) {
+            let verification = store.state.adoptedDesignVerification(for: revision.id) { store.report($0) }
             Panel(bodyResult.name, subtitle: "Revision \((part.revisions.firstIndex(of: revision.id) ?? 0) + 1) · \(Format.short(revision.id))") {
                 VStack(alignment: .leading, spacing: 12) {
-                    inspection(revision)
+                    inspection(revision, verification: verification)
                     Divided()
-                    manufacturability(revision)
+                    manufacturability(revision, verification: verification)
                     Divided()
                     requirements(revision)
                     Divided()
@@ -177,13 +214,18 @@ private struct DesignBodyResults: View {
         }
     }
 
-    private func inspection(_ revision: RevisionRecord) -> some View {
+    private func inspection(_ revision: RevisionRecord, verification: DesignProposalVerification?) -> some View {
         let evidence = store.state.latestEvidence("geometry.inspect", for: revision.id)
         let report = store.inspection(for: revision.id)
         return section("Measurements & findings", revision: revision, step: .inspect) {
             if let report {
                 ReaderMeasurements(volume: report.volume.map { Format.mm($0) },
                                    area: report.area.map { Format.mm($0) }, envelope: report.size.map { Format.mm($0) })
+            } else if evidence == nil, let measured = verification?.proposed {
+                ReaderMeasurements(volume: measured.volume.map(Inspection.formatMeasurement),
+                                   area: measured.area.map(Inspection.formatMeasurement),
+                                   envelope: measured.envelope?.map(Inspection.formatMeasurement) ?? [])
+                note("Measurements recorded during proposal verification.")
             } else {
                 ReaderMeasurements(volume: bodyResult.volume, area: nil, envelope: bodyResult.envelope)
                 note(evidence == nil ? "Inspection not run yet." : "Inspection report not available.")
@@ -194,7 +236,7 @@ private struct DesignBodyResults: View {
         }
     }
 
-    private func manufacturability(_ revision: RevisionRecord) -> some View {
+    private func manufacturability(_ revision: RevisionRecord, verification: DesignProposalVerification?) -> some View {
         section("DFM", revision: revision, step: .manufacture) {
             if let evidence = store.state.latestEvidence("dfm.check", for: revision.id) {
                 StatusPill(text: evidence.passed ? "MAKEABLE" : "BLOCKED", tone: evidence.passed ? .positive : .warning)
@@ -207,6 +249,10 @@ private struct DesignBodyResults: View {
                 } else {
                     RecordedFindings(findings: evidence.findings, tone: evidence.passed ? .neutral : .warning)
                 }
+            } else if let verification, let passed = verification.dfmPassed {
+                StatusPill(text: passed ? "MAKEABLE" : "BLOCKED", tone: passed ? .positive : .warning)
+                note("DFM recorded during proposal verification.")
+                RecordedFindings(findings: verification.currentWarnings, tone: passed ? .neutral : .warning)
             } else {
                 note("DFM not run yet.")
             }

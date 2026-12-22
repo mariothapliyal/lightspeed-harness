@@ -64,6 +64,11 @@ intent_recorded -> confirmed -> scheduled -> in_production -> quality_check -> d
 
 A quote estimates a ship date without reserving capacity. Confirmation recomputes the estimate using the current UTC day and live backlog under the shop lock. If the ship date would be later than on the intent, request a fresh quote and create a new intent before confirming.
 
+The live backlog is the shop queue brought up to date with every customer's order records. To save replaying every customer on each quote, capability or order read, the hub keeps each customer's confirmed orders with the shop in `<root>/<shop>/shop-queue.cache.json`, under the digest of that customer's newest event (`crates/harness-core/src/hub/shop_index.rs`). A customer whose newest event is unchanged, and whose orders the queue already shows as kept, is not read again. Otherwise its log is read as before, and every queue event comes from the log, not from the file. The file is derived: deleting it costs one full read.
+
+- **Measured.** With four customers of 10,000 events each, `lsh get-capabilities` from a small tenant took a median 0.106 s before and 0.003 s after, in a release build; the first read after the change, which writes the file, took 0.107 s. `lsh order queue` in the shop took 0.106 s before and 0.003 s after.
+- **What it no longer sees.** A shop read no longer finds damage in a customer log whose newest event has not changed. That customer's own commands and `lsh verify` still find it. Before, such damage made the shop refuse every confirmation as "the shop backlog could not be verified".
+
 When `quote.request` runs (with `service_tier: "standard"` or `"expedite"`), the hub reads the shop tenant's live `active_queue_micro_minutes` for the chosen machine profile, computes total production days from `(effective_queue + job_spindle_time) / available_hours_per_business_day`, adds material and handling days, and advances over UTC weekdays in O(1) calendar math (`add_business_days_utc_ms`). The resulting `LeadTimeEstimate` (breakdown in business days, `queue_micro_minutes`, `job_micro_minutes`, `estimated_ship_at_ms`, and `service_tier`) is cryptographically bound into `QuoteContent`. All quote totals and breakdowns report NZD ex GST first with incl GST alongside.
 
 ## Structured 3D DFM self-healing
@@ -111,7 +116,7 @@ Both `lsh serve-mcp` (newline-delimited JSON-RPC over stdio) and `POST /mcp` on 
   - `--max-workers` is also the most connections open at once. One client address may hold at most `--max-connections-per-address <N>` of them (default 8; an IPv6 client is counted by its /64). A connection past either limit is answered `503` with `Retry-After: 1` and closed at once, so the accept loop never waits on it.
   - A request's head must arrive within 5 seconds of the server starting to wait for it, and the whole request within 10 seconds. A kept-alive connection idle for 5 seconds is closed. A connection that sends no complete head in time is answered `408` and closed, and its place goes to the next one.
   - `--trusted-proxy <IP>` (repeatable) names a reverse proxy in front of the server. Its connections carry many clients, so they count only towards `--max-workers`, not the per-address limit. The proxy should limit connections per client itself. For its requests, the client address used by the trial sign-up limit is the last entry of `X-Forwarded-For`. From any other peer that header is ignored.
-  - With `--allow-trial-registration`, sign-ups are limited per client address and each trial token has a call limit and a storage quota ([trial limits](25-preflight-onboarding-and-physics-quotes.md#opt-in-mcp-oauth-21-dynamic-client-registration)).
+  - With `--allow-trial-registration`, sign-ups are limited per client address and each trial token has a call limit and a storage quota ([trial limits](25-preflight-onboarding-and-physics-quotes.md#opt-in-proprietary-trial-onboarding)).
   - `--public-url <URL>` to advertise external HTTPS URLs behind a reverse proxy
   - `X-Request-Id` (echoed or generated), `X-Response-Time-Ms`, and optional `--access-log` (JSON lines on stderr, never logging bearer tokens)
 

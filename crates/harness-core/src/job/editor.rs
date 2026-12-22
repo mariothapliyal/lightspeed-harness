@@ -1170,7 +1170,30 @@ fn setup_facts(value: &Value) -> Vec<Fact> {
             .unwrap_or(false);
         facts.push(fact(
             "Tool length compensation",
-            if comp { "Used" } else { "Not used" },
+            if comp {
+                "Used"
+            } else {
+                "Not used: the job may use one tool only"
+            },
+        ));
+        facts.push(fact(
+            "Rapid moves",
+            if dialect.get("rapid_motion").and_then(Value::as_str) == Some("interpolated") {
+                "Straight line: the axes start and stop together"
+            } else {
+                super::setup::RAPID_MOVES
+            },
+        ));
+        facts.push(fact(
+            "Safe retract height",
+            match dialect
+                .get("safe_retract_machine_z_mm")
+                .and_then(Value::as_f64)
+            {
+                Some(z) => format!("machine Z {} mm (G53 G00 Z)", word(z)),
+                None => "Not declared, so compile refuses the job: declare a new setup with it"
+                    .to_owned(),
+            },
         ));
     }
     facts

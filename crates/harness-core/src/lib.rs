@@ -53,6 +53,7 @@ pub mod requirement;
 pub mod research;
 pub mod result;
 pub mod revision;
+mod rules;
 pub mod shop;
 pub mod sourcing;
 pub mod state;

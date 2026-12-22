@@ -1,0 +1,75 @@
+{
+  "primary": {
+    "method": "exact b-rep integration (divergence theorem)",
+    "source_unit": "mm",
+    "valid": true,
+    "findings": [],
+    "measurements": {
+      "volume_mm3": 12000.0,
+      "area_mm2": 3800.0,
+      "bbox_min_mm": [
+        -20.0,
+        -15.0,
+        -5.0
+      ],
+      "bbox_max_mm": [
+        20.0,
+        15.0,
+        5.0
+      ]
+    },
+    "features": [],
+    "thin_sections": [
+      {
+        "id": "floor-3891a38b",
+        "kind": "floor",
+        "thickness_mm": 10.0,
+        "span_mm": [
+          40.0,
+          30.0
+        ],
+        "centre_mm": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "normal": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "span_directions": [
+          [
+            1.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            -1.0,
+            0.0
+          ]
+        ],
+        "attached": [
+          [
+            false,
+            false
+          ],
+          [
+            false,
+            false
+          ]
+        ],
+        "middle_mm": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    ]
+  },
+  "second": null,
+  "differences": [],
+  "relative_tolerance": 0.005,
+  "absolute_tolerance_mm": 0.05
+}

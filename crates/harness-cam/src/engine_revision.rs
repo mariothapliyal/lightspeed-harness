@@ -67,6 +67,48 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         8,
         "3cd599e74baee47d3f699d3b6e9947b817edd1fdd10410c0f8ac03efb7e30319",
     ),
+    // Compile refuses operations that use more than one tool when the
+    // dialect does not use tool length compensation: without G43 every tool
+    // after the first would cut off by the difference in gauge length.
+    (
+        9,
+        "ce7302e0d455a6085ee766e154a8f0ab8410890109ef8c6400198936f7d05426",
+    ),
+    // Compile caps a rectangular pocket's stepover at 0.85 of the cutter's
+    // certain floor diameter: the rings have square corners, and above about
+    // 0.8536 two rings leave an uncut pin at each corner no link crosses.
+    // Plans of jobs that compiled before are unchanged.
+    (
+        10,
+        "73f61bf7e8eb8670bafa773fbc7cc7faeb2f536b6e9cca2231232b148ea2c7f8",
+    ),
+    // The dialect declares a safe retract machine Z, with no default. The
+    // plan ends each operation before a tool change or the program end with
+    // a retract to it, the post writes it as G53 G00 Z, the reader refuses a
+    // spindle stop, a tool length cancel, a tool change or the end without
+    // it, and the stock and collision checks follow it. Jobs whose dialect
+    // has no safe retract height are refused at compile.
+    (
+        11,
+        "8753ab9a06e9a2205971ddb12f52e22a0e2da6fc3f9db87de431467c6ca8f3f1",
+    ),
+    // Rapids are checked over the whole box between their ends unless the
+    // dialect declares interpolated rapids. After each tool change the post
+    // writes G53 G00 Z to the safe machine Z, G00 X Y over home and G00 Z
+    // down; the reader requires that approach, and verification checks the
+    // new tool anywhere in the travel at or above the safe machine Z, then
+    // the descent to home.
+    (
+        12,
+        "777058f82df82839619609fa13050cba6b207baa3eec04db1943e68ef2a74305",
+    ),
+    // The reader turns words into axis positions with its own linear model
+    // of the declared axes and times moves itself, sharing neither the
+    // planner's pose solver nor its move timing.
+    (
+        13,
+        "a3b8316cbaa072c53ab959e9fe9452e42b9288eecb20efd632d6c0a9b2c50f90",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].

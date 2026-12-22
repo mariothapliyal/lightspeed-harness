@@ -718,8 +718,10 @@ fn a_tenant_without_products_keeps_the_state_shape_it_had_before() {
     assert!(state.get("products").is_none());
 }
 
+/// A size or text limit is checked when a command arrives, not when the log is
+/// read back: an entry written before a limit was tightened still replays.
 #[test]
-fn a_forged_revision_or_product_over_the_limits_fails_replay() {
+fn a_revision_or_product_over_the_limits_is_refused_by_the_hub_but_still_replays() {
     use harness_core::product::{ProductEvent, ProductRevisionContent};
     let revision = |lines: Vec<Line>| {
         let content = ProductRevisionContent {
@@ -751,35 +753,69 @@ fn a_forged_revision_or_product_over_the_limits_fails_replay() {
             "more than 1024 lines",
         ),
     ];
-    // Each forged log in its own folder: a forged entry stays on disk.
+    // Each log in its own folder: an appended entry stays on disk.
     let setup = || {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(dir.path());
         let ctx = context("lightspeed");
         let plate = part_revision(&hub, &ctx, "plate", None, b"plate");
         ok(create(&hub, &ctx, "box"));
-        (dir, plate)
+        (dir, hub, ctx, plate)
     };
     for (lines, needle) in cases {
-        let (dir, plate) = setup();
-        let error = forge(dir.path(), "mario", revision(lines(&plate)))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains(needle),
-            "{error} does not mention {needle:?}"
-        );
+        let (dir, hub, ctx, plate) = setup();
+        refused(&revise(&hub, &ctx, "box", None, lines(&plate)), needle);
+        let event = revision(lines(&plate));
+        let ProductEvent::RevisionCreated { revision: id, .. } = &event else {
+            unreachable!()
+        };
+        let id = id.clone();
+        let state = forge(dir.path(), "mario", event).unwrap();
+        assert!(state.products.revisions.contains_key(&id), "{needle}");
     }
-    let (dir, _) = setup();
-    let error = forge(
+    let (dir, hub, ctx, _) = setup();
+    let long = "x".repeat(300);
+    refused(
+        &hub.execute(
+            &ctx,
+            Command::Product(ProductCommand::Create {
+                product: product("long"),
+                name: long.clone(),
+            }),
+        ),
+        "product name",
+    );
+    let state = forge(
         dir.path(),
         "mario",
         ProductEvent::Created {
             product: product("long"),
-            name: "x".repeat(300),
+            name: long.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(state.products.products[&product("long")].name, long);
+    // The hub reads the entry back, verifies the log and takes new commands.
+    let verified = hub.verify(&ctx.tenant).unwrap();
+    assert_eq!(verified.products.products[&product("long")].name, long);
+    ok(create(&hub, &ctx, "after"));
+    // What keeps the state whole still holds on replay: a revision of a
+    // product that does not exist fails.
+    let (dir, _hub, _ctx, plate) = setup();
+    let content = ProductRevisionContent {
+        product: product("missing"),
+        parent: None,
+        lines: vec![made("P1", &plate, "1")],
+    };
+    let error = forge(
+        dir.path(),
+        "mario",
+        ProductEvent::RevisionCreated {
+            revision: content.id().unwrap(),
+            content,
         },
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("product name"), "{error}");
+    assert!(error.contains("missing"), "{error}");
 }

@@ -1,7 +1,7 @@
 ---
 title: "Harness: tool management"
 status: Steps 1 to 9, a Mac app Tools section and its tool forms built; decisions pending
-last_updated_utc: "2026-12-12"
+last_updated_utc: "2026-12-21"
 ---
 
 # Tool management: spec and plan
@@ -90,7 +90,7 @@ So today nothing says that tool 3 on a machine is a particular 6 mm carbide flat
 
 ## Rules the hub enforces
 
-Every rule is checked when the command is planned and again when the event is replayed, so the live state and the replayed state follow the same rules.
+Every rule is checked when the command is planned. Replay checks each rule again, except size and text limits: the most flutes, stations and holder body points, and how long or blank a note or reason may be. Those are checked when planned only, so a tighter limit never stops an older log from reading.
 
 | Command | Refused when |
 |---|---|

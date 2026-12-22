@@ -180,11 +180,20 @@ fn all_four_three_axis_strategies_separate_rapids_and_compute_cutting_physics() 
 
     // Every rapid traverse in every strategy must either stay purely in an XY safe plane
     // (Z >= clearance_z_mm, delta_z == 0) or move purely along Z (delta_x == 0, delta_y == 0).
-    for (op_plan, op_decl) in planned.operations.iter().zip(&manifest.operations) {
+    // Every operation returns home; only the last, before the program end,
+    // then retracts to the safe machine Z, since all four share one tool.
+    for (at, (op_plan, op_decl)) in planned
+        .operations
+        .iter()
+        .zip(&manifest.operations)
+        .enumerate()
+    {
         let first = op_plan.moves.first().unwrap();
-        let last = op_plan.moves.last().unwrap();
+        let last = op_plan.moves.iter().rfind(|m| !m.machine_retract).unwrap();
         assert_eq!(first.start_part_tip_mm, manifest.home_position_part_mm);
         assert_eq!(last.end_part_tip_mm, manifest.home_position_part_mm);
+        let retracts = op_plan.moves.iter().filter(|m| m.machine_retract).count();
+        assert_eq!(retracts, usize::from(at == 3), "{}", op_plan.operation_id);
 
         for mv in &op_plan.moves {
             if mv.kind == PlannedMoveKind::RapidTraverse {
@@ -383,4 +392,217 @@ fn compiler_refuses_a_work_offset_that_turns_the_part_and_keeps_one_that_shifts_
     let mut nearly = sample_facing_manifest();
     nearly.work_offset.x_axis = Vec3(1.0, 5e-7, 0.0);
     assert!(nearly.compile().is_ok());
+}
+
+#[test]
+fn compiler_refuses_two_tools_without_tool_length_compensation() {
+    // Two tools: the plan places each tip from that tool's own gauge
+    // length, which the controller only does with G43 H<n>.
+    let mut two_tools = sample_facing_manifest();
+    two_tools.tools.push(flat_endmill("tool-em6-3f", 2, 6.0));
+    let mut finish = two_tools.operations[0].clone();
+    finish.id = "op2-face-finish".into();
+    finish.tool_record_id = "tool-em6-3f".into();
+    two_tools.operations.push(finish);
+    assert!(two_tools.compile().is_ok());
+
+    let mut no_compensation = two_tools.clone();
+    no_compensation.dialect.use_tool_length_comp = false;
+    match no_compensation.compile() {
+        Err(error @ CompileError::ToolsWithoutLengthCompensation { .. }) => {
+            let text = error.to_string();
+            assert!(text.contains("[1, 2]"), "{text}");
+            assert!(text.contains("tool length compensation"), "{text}");
+        }
+        other => panic!("expected a refusal of two tools without G43, got {other:?}"),
+    }
+
+    // One tool used twice needs no compensation: its length is the one
+    // the controller was set with.
+    let mut one_tool = no_compensation.clone();
+    one_tool.operations[1].tool_record_id = "tool-em10-3f".into();
+    assert!(one_tool.compile().is_ok());
+
+    // A tool declared but never used is never loaded, so it does not count.
+    let mut unused = no_compensation;
+    unused.operations.truncate(1);
+    assert!(unused.compile().is_ok());
+}
+
+/// The XY distance from `p` to the segment from `a` to `b`.
+fn distance_to_segment(p: (f64, f64), a: Vec3, b: Vec3) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length_sq = dx * dx + dy * dy;
+    let t = if length_sq > 0.0 {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p.0 - (a.0 + t * dx)).hypot(p.1 - (a.1 + t * dy))
+}
+
+/// The points of a 0.05 mm grid over `[min, max]` that are farther than
+/// `radius` from every feed move ending at `floor_z`: what a cutter of that
+/// floor radius would leave standing on that floor.
+fn uncut_points(
+    moves: &[(Vec3, Vec3)],
+    floor_z: f64,
+    radius: f64,
+    min: (f64, f64),
+    max: (f64, f64),
+) -> Vec<(f64, f64)> {
+    let floor: Vec<_> = moves
+        .iter()
+        .filter(|(_, end)| (end.2 - floor_z).abs() < 1e-9)
+        .collect();
+    let step = 0.05;
+    let nx = ((max.0 - min.0) / step).round() as usize;
+    let ny = ((max.1 - min.1) / step).round() as usize;
+    let mut uncut = Vec::new();
+    for i in 0..=nx {
+        for j in 0..=ny {
+            let p = (min.0 + i as f64 * step, min.1 + j as f64 * step);
+            if floor
+                .iter()
+                .all(|(a, b)| distance_to_segment(p, *a, *b) > radius)
+            {
+                uncut.push(p);
+            }
+        }
+    }
+    uncut
+}
+
+#[test]
+fn pocket_rings_above_the_stepover_cap_would_leave_pins_and_are_refused() {
+    // A 6 mm flat cutter (floor radius 3) in a pocket whose centre path is
+    // 20.4 x 14 mm around (20, 15): two square-cornered rings 5.1 mm apart,
+    // exactly 0.85 of the diameter.
+    let mut pocket = sample_facing_manifest();
+    pocket.tools.push(flat_endmill("tool-em6-3f", 2, 6.0));
+    pocket.operations[0].tool_record_id = "tool-em6-3f".into();
+    pocket.operations[0].strategy = Strategy3Axis::PocketRect {
+        min_xy_mm: [6.8, 5.0],
+        max_xy_mm: [33.2, 25.0],
+        bottom_z_mm: 11.0,
+        max_stepdown_mm: 1.0,
+        stepover_mm: 5.1,
+        radial_stock_to_leave_mm: 0.0,
+        axial_stock_to_leave_mm: 0.0,
+        direction: MillingDirection::Climb,
+    };
+    let compiled = pocket.compile().unwrap();
+    let plan = plan_job(&compiled).unwrap();
+    let feeds: Vec<(Vec3, Vec3)> = plan.operations[0]
+        .moves
+        .iter()
+        .filter(|m| m.kind == PlannedMoveKind::FeedCut)
+        .map(|m| (m.start_part_tip_mm, m.end_part_tip_mm))
+        .collect();
+    let (min, max) = ((9.8, 8.0), (30.2, 22.0));
+
+    // At the cap the 3 mm floor radius leaves nothing inside the outer ring.
+    // The worst point, on a corner diagonal, is 5.1 / (1 + sqrt 2) * sqrt 2
+    // = 2.987 mm from both rings.
+    assert!(uncut_points(&feeds, 11.0, 3.0, min, max).is_empty());
+
+    // The same rings are 0.9 of the diameter of a cutter of floor radius
+    // 5.1 / 1.8. That cutter leaves pins at the corners of the inner ring
+    // that no link crosses, as worked by hand: 0.75 of the radius out along
+    // the diagonal from the inner ring's top-right corner (25.1, 16.9).
+    let narrow = 5.1 / 1.8;
+    let pins = uncut_points(&feeds, 11.0, narrow, min, max);
+    assert!(!pins.is_empty());
+    let t = 0.75 * narrow;
+    let corner_point = (25.1 + t, 16.9 + t);
+    assert!(feeds
+        .iter()
+        .filter(|(_, end)| (end.2 - 11.0).abs() < 1e-9)
+        .all(|(a, b)| distance_to_segment(corner_point, *a, *b) > narrow));
+    assert!(pins
+        .iter()
+        .any(|p| (p.0 - corner_point.0).abs() < 0.1 && (p.1 - corner_point.1).abs() < 0.1));
+
+    // So compile refuses a stepover above 0.85 of the floor diameter, and
+    // says the largest it accepts.
+    let mut wide = pocket.clone();
+    if let Strategy3Axis::PocketRect { stepover_mm, .. } = &mut wide.operations[0].strategy {
+        *stepover_mm = 5.4;
+    }
+    match wide.compile() {
+        Err(CompileError::Operation { reason, .. }) => {
+            assert!(reason.contains("stepover_mm (5.4)"), "{reason}");
+            assert!(reason.contains("0.85"), "{reason}");
+            assert!(reason.contains("(6 mm)"), "{reason}");
+            assert!(reason.contains("use at most 5.1 mm"), "{reason}");
+        }
+        other => panic!("expected a refusal of the wide stepover, got {other:?}"),
+    }
+
+    // A cutter that may be up to 0.1 mm undersize is certain of a smaller
+    // floor, so its cap is lower: 0.85 x 5.8 = 4.93 mm.
+    let mut undersize = pocket;
+    undersize.tools[1].cutter_radial_tolerance_mm = [0.1, 0.0];
+    match undersize.compile() {
+        Err(CompileError::Operation { reason, .. }) => {
+            assert!(reason.contains("(5.8 mm)"), "{reason}");
+            assert!(reason.contains("use at most 4.93 mm"), "{reason}");
+        }
+        other => panic!("expected a refusal for the undersize cutter, got {other:?}"),
+    }
+}
+
+#[test]
+fn compile_and_plan_refuse_a_safe_retract_height_that_cannot_lift_the_tool() {
+    let refusal = |manifest: &JobManifest| match manifest.compile() {
+        Err(CompileError::SafeRetract(reason)) => reason,
+        other => panic!("expected a safe retract refusal, got {other:?}"),
+    };
+
+    // A manifest written before the field reads, so its job can be shown,
+    // and compile refuses it: there is no default height.
+    let mut value = serde_json::to_value(sample_facing_manifest()).unwrap();
+    value["dialect"]
+        .as_object_mut()
+        .unwrap()
+        .remove("safe_retract_machine_z_mm");
+    let old: JobManifest = serde_json::from_value(value).unwrap();
+    assert!(refusal(&old).contains("declares no safe_retract_machine_z_mm"));
+
+    // Outside the Z travel inside its margin (-118 to 118), or finer than
+    // the program's four decimals.
+    let mut high = sample_facing_manifest();
+    high.dialect.safe_retract_machine_z_mm = Some(119.0);
+    assert!(refusal(&high).contains("-118 to 118 mm"));
+    let mut fine = sample_facing_manifest();
+    fine.dialect.safe_retract_machine_z_mm = Some(117.00001);
+    assert!(refusal(&fine).contains("more than the 4 linear decimals"));
+
+    // A Z axis that moves the tool down, or no Z axis at all, cannot be
+    // lifted with G53 Z.
+    let mut down = sample_facing_manifest();
+    down.machine_profile.linear[2].direction = Vec3(0.0, 0.0, -1.0);
+    assert!(refusal(&down).contains("not +Z (0, 0, 1)"));
+    let mut unnamed = sample_facing_manifest();
+    unnamed.machine_profile.linear[2].name = "W".into();
+    assert!(refusal(&unnamed).contains("no linear axis named Z"));
+
+    // At home the 50 mm tool puts machine Z at 35 + 50 - 90 = -5. A safe
+    // height at or below it would not lift the tool, so planning refuses.
+    for safe in [-5.0, -10.0] {
+        let mut low = sample_facing_manifest();
+        low.dialect.safe_retract_machine_z_mm = Some(safe);
+        let compiled = low.compile().unwrap();
+        match plan_job(&compiled) {
+            Err(error @ harness_cam::PlanError::RetractNotAboveHome { .. }) => {
+                let text = error.to_string();
+                assert!(text.contains("machine Z at -5 mm"), "{text}");
+                assert!(text.contains(&format!("machine Z {safe} mm")), "{text}");
+            }
+            other => panic!("expected a retract below home refusal, got {other:?}"),
+        }
+    }
+    let mut lifted = sample_facing_manifest();
+    lifted.dialect.safe_retract_machine_z_mm = Some(-4.0);
+    assert!(plan_job(&lifted.compile().unwrap()).is_ok());
 }

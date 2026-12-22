@@ -5346,7 +5346,8 @@ fn setup_spec() -> Value {
         "spindle_limits": {"min_rpm": 1000.0, "max_rpm": 18000.0, "max_power_kw": 3.5, "max_torque_nm": 4.5},
         "dialect": {"dialect_id": "iso-rs274-g54", "family": "iso_rs274", "post_version": "0.1.0",
                     "linear_decimals": 4, "rotary_decimals": 4, "feed_decimals": 1,
-                    "spindle_decimals": 0, "use_tool_length_comp": true},
+                    "spindle_decimals": 0, "use_tool_length_comp": true,
+                    "safe_retract_machine_z_mm": 58.0},
         "spindle_nose_mm": [{"z_mm": 0.0, "radius_mm": 24.0}, {"z_mm": 20.0, "radius_mm": 24.0}]
     })
 }
@@ -5461,6 +5462,15 @@ fn each_refusal_of_job_declare_setup_comes_from_its_own_rule_and_records_nothing
         *spec.pointer_mut(pointer).unwrap() = value;
         spec
     };
+    let without = |pointer: &str, key: &str| {
+        let mut spec = setup_spec();
+        spec.pointer_mut(pointer)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        spec
+    };
     refused(
         &declare_setup(&hub, &staff("acme"), "s-2", "mill-1", setup_spec()),
         "A machine setup is declared in the shop tenant, shop, not in acme.",
@@ -5535,6 +5545,26 @@ fn each_refusal_of_job_declare_setup_comes_from_its_own_rule_and_records_nothing
             with("/spindle_limits/max_rpm", json!(250000.0)),
             "The fastest speed must be at most 200000 rpm.",
         ),
+        // The safe retract height: given, inside Z travel -60 to 60 less its
+        // 2 mm margin, and exact at the 4 linear decimals.
+        (
+            "s-2",
+            "mill-1",
+            without("/dialect", "safe_retract_machine_z_mm"),
+            "The safe retract height is required.",
+        ),
+        (
+            "s-2",
+            "mill-1",
+            with("/dialect/safe_retract_machine_z_mm", json!(59.0)),
+            "The safe retract height must be inside the Z travel less its margin, -58 to 58 mm.",
+        ),
+        (
+            "s-2",
+            "mill-1",
+            with("/dialect/safe_retract_machine_z_mm", json!(57.00001)),
+            "The safe retract height must have at most 4 decimals, the linear decimals.",
+        ),
     ] {
         let mut spec = spec;
         if id == "s-2" && !needle.starts_with("Profile") {
@@ -5593,6 +5623,20 @@ fn a_hand_written_setup_record_is_refused_on_replay_by_each_rule() {
         shop_replay_check(
             &hub,
             &record("s-2", "mill-1", other.clone(), None, &in_force)
+        ),
+        "accepted"
+    );
+    // A setup declared before the safe retract height was asked for has
+    // none, and still replays: only a new declaration needs it.
+    let mut before_safe_z = other.clone();
+    before_safe_z["dialect"]
+        .as_object_mut()
+        .unwrap()
+        .remove("safe_retract_machine_z_mm");
+    assert_eq!(
+        shop_replay_check(
+            &hub,
+            &record("s-2", "mill-1", before_safe_z, None, &in_force)
         ),
         "accepted"
     );

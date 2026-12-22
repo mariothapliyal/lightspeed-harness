@@ -4,19 +4,22 @@
 //! Per `docs/06-cam-and-verification.md` Rule 3 ("The post is not trusted. The
 //! decoder is separate code"), this module contains its own ISO 6983 / RS-274
 //! lexer, parser and modal state machine, ignores all G-code comments, and has
-//! zero dependency on `crate::post`.
+//! zero dependency on `crate::post`. It reads words to axis positions with its
+//! own linear model of the declared axes ([`AxisModel`]) and times moves
+//! itself; it shares neither the planner's pose solver nor its move timing.
+//! Stage 8 replays the decoded moves through the same stock and collision
+//! verifier as stage 5.
 
 use harness_core::canonical;
 use harness_core::ids::Digest;
 use harness_kinematics::{
     verify::{CuttingLimits, MotionMode, MoveKind},
-    JointPose, ToolPose, Vec3,
+    ControlPoint, JointPose, RotaryKind, Side, Vec3,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::manifest::{CompiledManifest, DialectFamily};
-use crate::motion::{compute_move_duration_s, joints_differ, solve_part_pose, MotionSolveError};
+use crate::manifest::{CompiledManifest, DialectFamily, JobManifest, ToolDeclaration};
 use crate::plan::{PlannedJob, PlannedMoveKind};
 use crate::verify::{
     compute_tolerance_floor, verify_operation_stream, CamFinding, FindingSeverity, RecordedScope,
@@ -36,13 +39,19 @@ pub enum DecodeError {
     ModalState { line: usize, reason: String },
     #[error("line {line}: undeclared tool T{tool_number}")]
     UnknownTool { line: usize, tool_number: u32 },
-    #[error("line {line}: kinematic failure while decoding motion: {source}")]
-    Kinematics {
-        line: usize,
-        source: MotionSolveError,
-    },
+    #[error("line {line}: the axes cannot be read: {reason}")]
+    Axes { line: usize, reason: String },
     #[error("line {line}: {reason}")]
     TurnedFrame { line: usize, reason: String },
+    #[error(
+        "line {line}: {word} comes before a retract to the safe machine Z (G53 G00 Z): the tool \
+         would stop, change or end wherever it stands"
+    )]
+    MissingRetract { line: usize, word: &'static str },
+    #[error("line {line}: {reason}")]
+    Retract { line: usize, reason: String },
+    #[error("line {line}: {reason}")]
+    Approach { line: usize, reason: String },
     #[error("G-code program ended without M30 or M02")]
     MissingProgramEnd,
     #[error("decoded G-code contains zero motion moves")]
@@ -68,6 +77,13 @@ pub struct DecodedMove {
     pub start_joints: JointPose,
     pub end_joints: JointPose,
     pub duration_s: f64,
+    /// A `G53 G00 Z` retract to the safe machine Z: only the Z axis moves.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub machine_retract: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl DecodedMove {
@@ -160,6 +176,220 @@ enum SpindleState {
 enum ToolLengthComp {
     Off,
     Active { h_code: u32 },
+}
+
+/// Where the program is in the approach a tool change needs before the new
+/// tool's first move: `G53 G00 Z` to the safe machine Z from wherever the
+/// change left the spindle, `G00 X Y` across to over home there, then
+/// `G00 Z` straight down to home.
+#[derive(Debug, Clone, PartialEq)]
+enum Approach {
+    /// No tool change waits for its approach.
+    Done,
+    /// Straight after M06: only `G53 G00 Z` may move the spindle.
+    AfterChange,
+    /// At the safe machine Z, X and Y not known: only `G00 X Y`.
+    AtSafeZ,
+    /// Over home at the safe machine Z: only `G00 Z`.
+    OverHome { tip: Vec3, joints: JointPose },
+}
+
+/// Slack on the rest-to-rest time, so a move at an axis's exact top rate is
+/// not read as one a rounding error over it.
+const TIME_GUARD: f64 = 1.0 + 1e-8;
+
+/// The reader's own reading of the machine, from the declarations alone:
+/// each linear axis's direction and side, the spindle nose, the tool axis
+/// and the work offset origin, with each tool's gauge length. With every
+/// rotary at 0 and a work offset that only shifts the part, the tip in part
+/// coordinates is `nose - tool_axis * gauge + sum(direction_i * joint_i) -
+/// origin`, where an axis that moves the table moves the tool the opposite
+/// way. The reader inverts that 3 by 3 linear map itself.
+struct AxisModel {
+    /// How far the tip moves in part coordinates per mm of each joint.
+    columns: [Vec3; 3],
+    /// The inverse of the matrix whose columns are `columns`, by rows.
+    inverse: [Vec3; 3],
+    nose: Vec3,
+    tool_axis: Vec3,
+    origin: Vec3,
+    /// Each linear axis's travel inside its margin, with its name.
+    travel: [(String, f64, f64); 3],
+    rates: [Option<f64>; 3],
+    accels: [Option<f64>; 3],
+    rotaries: usize,
+}
+
+/// How far past a travel limit a position may read and still be taken as
+/// on it: room for the roundoff of the solve, not for a posted decimal.
+const TRAVEL_ROUNDOFF_MM: f64 = 1e-9;
+
+impl AxisModel {
+    fn new(manifest: &JobManifest) -> Result<Self, String> {
+        let profile = &manifest.machine_profile;
+        let unit = |v: Vec3, what: &str| {
+            let norm = v.norm();
+            if norm.is_finite() && (norm - 1.0).abs() <= 1e-6 {
+                Ok(v * norm.recip())
+            } else {
+                Err(format!("{what} is not a unit direction (norm {norm})"))
+            }
+        };
+        let [x, y, z] = match profile.linear.as_slice() {
+            [x, y, z] => [x, y, z],
+            other => return Err(format!("{} linear axes, not 3", other.len())),
+        };
+        for rotary in &profile.rotary {
+            let travel = rotary.travel_deg;
+            let (low, high) = (travel.min + travel.margin, travel.max - travel.margin);
+            if rotary.kind == RotaryKind::Bounded && !(low..=high).contains(&0.0) {
+                return Err(format!(
+                    "rotary {} cannot stand at 0 inside its travel {low} to {high}, and with \
+                     no rotation mode every rotary must stay at 0",
+                    rotary.name
+                ));
+            }
+        }
+        let mut columns = [Vec3(0.0, 0.0, 0.0); 3];
+        let mut travel: [(String, f64, f64); 3] = Default::default();
+        for ((column, limits), axis) in columns.iter_mut().zip(&mut travel).zip([x, y, z]) {
+            let t = axis.travel_mm;
+            *limits = (axis.name.clone(), t.min + t.margin, t.max - t.margin);
+            let direction = unit(axis.direction, &format!("axis {}", axis.name))?;
+            *column = match axis.side {
+                Side::Head => direction,
+                Side::Table => direction * -1.0,
+            };
+        }
+        let [a, b, c] = columns;
+        let det = a.dot(b.cross(c));
+        if !det.is_finite() || det.abs() < 1e-9 {
+            return Err("the linear axes do not span three directions".into());
+        }
+        // The rows of the inverse are the cross products over the determinant.
+        let inverse = [
+            b.cross(c) * det.recip(),
+            c.cross(a) * det.recip(),
+            a.cross(b) * det.recip(),
+        ];
+        Ok(Self {
+            columns,
+            inverse,
+            nose: profile.spindle_nose_mm,
+            tool_axis: unit(profile.tool_axis, "the tool axis")?,
+            origin: manifest.work_offset.origin_mm,
+            travel,
+            rates: [x.max_rate, y.max_rate, z.max_rate],
+            accels: [x.max_accel, y.max_accel, z.max_accel],
+            rotaries: profile.rotary.len(),
+        })
+    }
+
+    /// The length from the gauge line to the point the program positions:
+    /// the measured gauge length when there is one, less the control point's
+    /// height above the tip.
+    fn gauge(tool: &ToolDeclaration) -> f64 {
+        let gauge = tool
+            .settings
+            .measured_gauge_mm
+            .unwrap_or(tool.gauge_length_mm);
+        match tool.settings.control_point {
+            ControlPoint::Tip => gauge,
+            ControlPoint::OnAxis { z_mm } => gauge - z_mm,
+        }
+    }
+
+    /// Where the tip is, in part coordinates, at these joints.
+    fn tip(&self, joints: &JointPose, gauge: f64) -> Vec3 {
+        let [a, b, c] = self.columns;
+        let [j0, j1, j2] = joints.linear_mm;
+        self.nose - self.tool_axis * gauge + a * j0 + b * j1 + c * j2 - self.origin
+    }
+
+    /// The joints that put the tip here, with every rotary at 0.
+    fn joints(&self, tip: Vec3, gauge: f64) -> Result<JointPose, String> {
+        let wanted = tip + self.origin - self.nose + self.tool_axis * gauge;
+        let mut linear_mm = self.inverse.map(|row| row.dot(wanted));
+        for (position, (name, low, high)) in linear_mm.iter_mut().zip(&self.travel) {
+            let (low, high) = (*low, *high);
+            if !position.is_finite() {
+                return Err(format!("no finite axis positions put the tip at {tip:?}"));
+            }
+            if *position < low - TRAVEL_ROUNDOFF_MM || *position > high + TRAVEL_ROUNDOFF_MM {
+                return Err(format!(
+                    "the tip at {tip:?} needs axis {name} at {position}, outside its travel \
+                     {low} to {high}"
+                ));
+            }
+            *position = position.clamp(low, high);
+        }
+        Ok(JointPose {
+            linear_mm,
+            rotary_deg: vec![0.0; self.rotaries],
+        })
+    }
+
+    /// The rest-to-rest seconds of a move from `start` to `end`: every axis
+    /// moves at a share of its declared rate and acceleration so they finish
+    /// together, and a feed move's tip goes no faster than `feed_mm_min`.
+    fn seconds(
+        &self,
+        start: &JointPose,
+        end: &JointPose,
+        feed_mm_min: Option<f64>,
+    ) -> Result<f64, String> {
+        if start.rotary_deg != end.rotary_deg {
+            return Err("the reader moves no rotary".into());
+        }
+        let mut speed: Option<f64> = None;
+        let mut accel: Option<f64> = None;
+        let lower = |slot: &mut Option<f64>, value: f64| {
+            *slot = Some(slot.map_or(value, |now| now.min(value)));
+        };
+        let mut moved = Vec3(0.0, 0.0, 0.0);
+        for i in 0..3 {
+            let delta = end.linear_mm[i] - start.linear_mm[i];
+            moved = moved + self.columns[i] * delta;
+            let distance = delta.abs();
+            if distance > 0.0 {
+                if let Some(rate) = self.rates[i] {
+                    lower(&mut speed, rate / 60.0 / distance);
+                }
+                if let Some(rate) = self.accels[i] {
+                    lower(&mut accel, rate / distance);
+                }
+            }
+        }
+        if let Some(feed) = feed_mm_min {
+            if !(feed.is_finite() && feed > 0.0) {
+                return Err("a feed move needs a positive feed".into());
+            }
+            let path = moved.norm();
+            if path > 0.0 {
+                lower(&mut speed, feed / 60.0 / path);
+            }
+        }
+        let speed = speed.ok_or("no declared rate bounds the time of this move")?;
+        let seconds = match accel {
+            None => 1.0 / speed,
+            // Too short to reach the speed: accelerate half way, brake half.
+            Some(accel) if speed * speed >= accel => 2.0 / accel.sqrt(),
+            Some(accel) => 1.0 / speed + speed / accel,
+        };
+        Ok(seconds * TIME_GUARD)
+    }
+}
+
+/// Whether two poses differ on any axis.
+fn moves_between(a: &JointPose, b: &JointPose) -> bool {
+    a.linear_mm
+        .iter()
+        .zip(&b.linear_mm)
+        .any(|(x, y)| (x - y).abs() > 1e-12)
+        || a.rotary_deg
+            .iter()
+            .zip(&b.rotary_deg)
+            .any(|(x, y)| (x - y).abs() > 1e-12)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -340,6 +570,13 @@ fn decode_iso_rs274(
     let mut spindle = SpindleState::Stopped;
     let mut active_feed_mm_min: Option<f64> = None;
     let mut program_ended = false;
+    // Whether the last motion was the retract to the safe machine Z, which
+    // a spindle stop, a tool length cancel, a tool change and the end need.
+    let mut retracted = false;
+    let safe_z = compiled.safe_retract_machine_z_mm();
+    let safe_z_tol = 0.5 * 10_f64.powi(-i32::from(dialect.linear_decimals)) + 1e-9;
+    let z_index = compiled.safe_retract_z_index();
+    let mut approach = Approach::Done;
 
     let mut current_tip_and_joints: Option<(Vec3, JointPose)> = None;
     let mut segments: Vec<DecodedToolSegment> = Vec::new();
@@ -370,9 +607,13 @@ fn decode_iso_rs274(
             ),
         });
     }
-    let require_zero_rotaries = |line: usize, joints: &JointPose| -> Result<(), DecodeError> {
-        for (letter, angle) in rotary_letters.iter().zip(&joints.rotary_deg) {
-            if angle.abs() > rotary_tol {
+    let axes = AxisModel::new(manifest).map_err(|reason| DecodeError::Axes { line: 1, reason })?;
+    // Every rotary word must put its axis at 0, and with every rotary at 0
+    // the tool must point along the job's tool axis.
+    let axis_off = leans(manifest.tool_axis_part, axes.tool_axis);
+    let rotaries_at_zero = |line: usize, words: &[Option<f64>]| -> Result<(), DecodeError> {
+        for (letter, angle) in rotary_letters.iter().zip(words) {
+            if let Some(angle) = angle.filter(|angle| angle.abs() > rotary_tol) {
                 return Err(DecodeError::TurnedFrame {
                     line,
                     reason: format!(
@@ -382,6 +623,17 @@ fn decode_iso_rs274(
                     ),
                 });
             }
+        }
+        if axis_off {
+            return Err(DecodeError::TurnedFrame {
+                line,
+                reason: format!(
+                    "with every rotary at 0 the tool points along {:?}, not the job's tool axis \
+                     {:?}; with no rotation, tilted-plane or tool-centre-point mode every rotary \
+                     must stay at 0, so no pose of this program has that axis",
+                    axes.tool_axis, manifest.tool_axis_part
+                ),
+            });
         }
         Ok(())
     };
@@ -421,6 +673,7 @@ fn decode_iso_rs274(
         let mut block_tool_change = false;
         let mut block_spindle_cmd: Option<bool> = None; // Some(true)=M03, Some(false)=M05
         let mut block_end_cmd = false;
+        let mut block_machine_coords = false; // G53, this block only
 
         let mut x_val: Option<f64> = None;
         let mut y_val: Option<f64> = None;
@@ -494,6 +747,15 @@ fn decode_iso_rs274(
                                             .into(),
                                 });
                             }
+                        }
+                        53 => {
+                            if block_machine_coords {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "G53 twice on one block".into(),
+                                });
+                            }
+                            block_machine_coords = true;
                         }
                         80 => canned_cycle_off = true,
                         90 => {
@@ -665,6 +927,40 @@ fn decode_iso_rs274(
             }
         }
 
+        // A spindle stop, a tool length cancel, a tool change and the program
+        // end each need the retract to the safe machine Z just before them.
+        let needs_retract = if block_tool_change {
+            Some("M06")
+        } else if block_end_cmd {
+            Some("the program end")
+        } else if block_spindle_cmd == Some(false) {
+            Some("M05")
+        } else if block_tlc_group == Some(false)
+            && matches!(tool_length_comp, ToolLengthComp::Active { .. })
+        {
+            Some("G49")
+        } else {
+            None
+        };
+        if let (Some(word), false) = (needs_retract, retracted) {
+            return Err(DecodeError::MissingRetract {
+                line: line_no,
+                word,
+            });
+        }
+        if (block_tool_change || block_end_cmd)
+            && matches!(approach, Approach::AtSafeZ | Approach::OverHome { .. })
+        {
+            return Err(DecodeError::Approach {
+                line: line_no,
+                reason: "a tool change or the end comes before the approach after the last tool \
+                         change reached home"
+                    .into(),
+            });
+        }
+
+        let block_sets_wcs = block_wcs_group.is_some();
+
         // Apply modal updates in standard RS-274 execution order.
         if let Some(d) = block_distance_group {
             distance_mode = Some(d);
@@ -725,6 +1021,7 @@ fn decode_iso_rs274(
             active_tool = Some(next_tool);
             tool_length_comp = ToolLengthComp::Off;
             current_tip_and_joints = None;
+            approach = Approach::AfterChange;
         }
 
         if let Some(tlc_on) = block_tlc_group {
@@ -759,7 +1056,103 @@ fn decode_iso_rs274(
             }
         }
 
-        if has_coords {
+        if block_machine_coords {
+            // Only the retract is read: G53 G00 Z at the declared safe
+            // machine Z, alone on its block. G53 holds for this block only.
+            let refuse = |reason: &str| DecodeError::Retract {
+                line: line_no,
+                reason: reason.to_owned(),
+            };
+            if block_motion_group != Some(MotionMode::Rapid) {
+                return Err(refuse("G53 is read only with G00 on the same block"));
+            }
+            if x_val.is_some()
+                || y_val.is_some()
+                || rot_vals.iter().any(Option::is_some)
+                || block_tool_change
+                || block_end_cmd
+                || block_spindle_cmd.is_some()
+                || block_tlc_group.is_some()
+                || block_t_word.is_some()
+                || block_s_word.is_some()
+                || block_f_word.is_some()
+                || block_sets_wcs
+            {
+                return Err(refuse(
+                    "G53 G00 is read only as the retract, with a Z word and nothing else",
+                ));
+            }
+            let Some(z) = z_val else {
+                return Err(refuse("G53 G00 without a Z word"));
+            };
+            if !metric_units || distance_mode != Some(DistanceMode::Absolute) {
+                return Err(refuse("G53 needs G21 and G90 in force"));
+            }
+            if (z - safe_z).abs() > safe_z_tol {
+                return Err(DecodeError::Retract {
+                    line: line_no,
+                    reason: format!(
+                        "G53 G00 Z{z} is not the declared safe machine Z {safe_z}, the only \
+                         machine position this program may command"
+                    ),
+                });
+            }
+            if let (Some((prev_tip, prev_joints)), Some(tool_no)) =
+                (&current_tip_and_joints, active_tool)
+            {
+                let tool = compiled
+                    .tool_by_number(tool_no)
+                    .ok_or(DecodeError::UnknownTool {
+                        line: line_no,
+                        tool_number: tool_no,
+                    })?;
+                let mut end = prev_joints.clone();
+                if let Some(slot) = end.linear_mm.get_mut(z_index) {
+                    *slot = z;
+                }
+                let end_tip = axes.tip(&end, AxisModel::gauge(&tool.declaration));
+                if moves_between(prev_joints, &end) {
+                    let duration_s = axes.seconds(prev_joints, &end, None).map_err(|reason| {
+                        DecodeError::Axes {
+                            line: line_no,
+                            reason,
+                        }
+                    })?;
+                    let spindle_rpm = match spindle {
+                        SpindleState::Cw { rpm } => rpm,
+                        SpindleState::Stopped => 0.0,
+                    };
+                    let seg = segments.last_mut().ok_or_else(|| DecodeError::ModalState {
+                        line: line_no,
+                        reason: "internal decoder error: missing active tool segment".into(),
+                    })?;
+                    seg.moves.push(DecodedMove {
+                        global_index: global_move_index,
+                        source_line: line_no,
+                        tool_number: tool_no,
+                        spindle_rpm,
+                        is_rapid: true,
+                        feed_mm_min: None,
+                        start_part_tip_mm: *prev_tip,
+                        end_part_tip_mm: end_tip,
+                        start_joints: prev_joints.clone(),
+                        end_joints: end.clone(),
+                        duration_s,
+                        machine_retract: true,
+                    });
+                    global_move_index += 1;
+                }
+                current_tip_and_joints = Some((end_tip, end));
+            }
+            // From an unknown position (the program start, or straight after a
+            // tool change) the retract is read but makes no move: where it
+            // starts is not known. After a tool change it starts the approach.
+            if approach == Approach::AfterChange {
+                approach = Approach::AtSafeZ;
+            }
+            retracted = true;
+        } else if has_coords {
+            retracted = false;
             if block_end_cmd {
                 return Err(DecodeError::ModalState {
                     line: line_no,
@@ -816,66 +1209,115 @@ fn decode_iso_rs274(
 
             match &current_tip_and_joints {
                 None => {
-                    // Initial home positioning block after tool load.
-                    if dist != DistanceMode::Absolute || mode != MotionMode::Rapid {
-                        return Err(DecodeError::ModalState {
-                            line: line_no,
-                            reason:
-                                "first positioning block after tool change must be absolute G90 G00"
-                                    .into(),
-                        });
-                    }
-                    let (Some(x), Some(y), Some(z)) = (x_val, y_val, z_val) else {
-                        return Err(DecodeError::ModalState {
-                            line: line_no,
-                            reason: "first positioning block after tool change must specify explicit X, Y and Z"
-                                .into(),
-                        });
-                    };
-                    if rot_vals.iter().any(Option::is_none) {
-                        return Err(DecodeError::ModalState {
-                            line: line_no,
-                            reason: "first positioning block after tool change must specify all rotary axes"
-                                .into(),
-                        });
-                    }
-                    let tip = Vec3(x, y, z);
-                    let solved = solve_part_pose(
-                        compiled.machine(),
-                        &tool.assembly,
-                        &manifest.work_offset,
-                        ToolPose {
-                            tip_mm: tip,
-                            axis: manifest.tool_axis_part,
-                        },
-                        None,
-                    )
-                    .map_err(|source| DecodeError::Kinematics {
+                    let refuse = |reason: String| DecodeError::Approach {
                         line: line_no,
-                        source,
-                    })?;
-                    require_zero_rotaries(line_no, &solved.joints)?;
-                    for (r_idx, r_opt) in rot_vals.iter().enumerate() {
-                        if let Some(r_deg) = r_opt {
-                            if (solved.joints.rotary_deg[r_idx] - r_deg).abs() > rotary_tol {
-                                return Err(DecodeError::ModalState {
-                                    line: line_no,
-                                    reason: format!(
-                                        "programmed rotary {}={r_deg} disagrees with manifest tool_axis_part solution {}",
-                                        rotary_letters[r_idx], solved.joints.rotary_deg[r_idx]
-                                    ),
-                                });
+                        reason,
+                    };
+                    if dist != DistanceMode::Absolute || mode != MotionMode::Rapid {
+                        return Err(refuse(
+                            "each move of the approach after a tool change must be absolute \
+                             G90 G00"
+                                .into(),
+                        ));
+                    }
+                    match &approach {
+                        Approach::Done | Approach::AfterChange => {
+                            return Err(refuse(format!(
+                                "after a tool change the first move must be G53 G00 Z{safe_z}, \
+                                 to the safe machine Z from wherever the change left the spindle"
+                            )));
+                        }
+                        Approach::AtSafeZ => {
+                            // Across to over home at the safe machine Z.
+                            let (Some(x), Some(y), None) = (x_val, y_val, z_val) else {
+                                return Err(refuse(
+                                    "after G53 G00 Z the approach must be G00 with X and Y and \
+                                     no Z, across to over home at the safe machine Z"
+                                        .into(),
+                                ));
+                            };
+                            if rot_vals.iter().any(Option::is_none) {
+                                return Err(refuse(
+                                    "the approach over home must give every rotary axis".into(),
+                                ));
                             }
+                            rotaries_at_zero(line_no, &rot_vals)?;
+                            let gauge = AxisModel::gauge(&tool.declaration);
+                            let mut at_safe = JointPose {
+                                linear_mm: [0.0; 3],
+                                rotary_deg: vec![0.0; rot_vals.len()],
+                            };
+                            if let Some(z) = at_safe.linear_mm.get_mut(z_index) {
+                                *z = safe_z;
+                            }
+                            let tip = Vec3(x, y, axes.tip(&at_safe, gauge).2);
+                            let solved =
+                                axes.joints(tip, gauge)
+                                    .map_err(|reason| DecodeError::Axes {
+                                        line: line_no,
+                                        reason,
+                                    })?;
+                            let solved_z = solved.linear_mm.get(z_index).copied();
+                            if solved_z.is_none_or(|z| (z - safe_z).abs() > safe_z_tol) {
+                                return Err(refuse(
+                                    "X and Y move the tool along Z here, so the approach over \
+                                     home cannot stay at the safe machine Z"
+                                        .into(),
+                                ));
+                            }
+                            approach = Approach::OverHome {
+                                tip,
+                                joints: solved,
+                            };
+                        }
+                        Approach::OverHome {
+                            tip: over_tip,
+                            joints: over_joints,
+                        } => {
+                            // Straight down to home: the operation starts there.
+                            let (None, None, Some(z)) = (x_val, y_val, z_val) else {
+                                return Err(refuse(
+                                    "over home the approach must go straight down with G00 Z \
+                                     alone"
+                                        .into(),
+                                ));
+                            };
+                            if rot_vals.iter().any(Option::is_some) {
+                                return Err(refuse(
+                                    "over home the approach must go straight down with G00 Z \
+                                     alone"
+                                        .into(),
+                                ));
+                            }
+                            let tip = Vec3(over_tip.0, over_tip.1, z);
+                            let solved = axes
+                                .joints(tip, AxisModel::gauge(&tool.declaration))
+                                .map_err(|reason| DecodeError::Axes {
+                                    line: line_no,
+                                    reason,
+                                })?;
+                            let others_move = solved
+                                .linear_mm
+                                .iter()
+                                .zip(&over_joints.linear_mm)
+                                .enumerate()
+                                .any(|(i, (a, b))| i != z_index && (a - b).abs() > safe_z_tol);
+                            if others_move {
+                                return Err(refuse(
+                                    "the descent to home moves an axis other than Z".into(),
+                                ));
+                            }
+                            let seg_idx = segments.len();
+                            segments.push(DecodedToolSegment {
+                                segment_index: seg_idx,
+                                tool_number: tool_no,
+                                home_joints: solved.clone(),
+                                moves: Vec::new(),
+                            });
+                            current_tip_and_joints = Some((tip, solved));
+                            approach = Approach::Done;
                         }
                     }
-                    let seg_idx = segments.len();
-                    segments.push(DecodedToolSegment {
-                        segment_index: seg_idx,
-                        tool_number: tool_no,
-                        home_joints: solved.joints.clone(),
-                        moves: Vec::new(),
-                    });
-                    current_tip_and_joints = Some((tip, solved.joints));
                 }
                 Some((prev_tip, prev_joints)) => {
                     let next_tip = match dist {
@@ -923,54 +1365,21 @@ fn decode_iso_rs274(
                         }
                     };
 
-                    let solved = solve_part_pose(
-                        compiled.machine(),
-                        &tool.assembly,
-                        &manifest.work_offset,
-                        ToolPose {
-                            tip_mm: next_tip,
-                            axis: manifest.tool_axis_part,
-                        },
-                        Some(prev_joints),
-                    )
-                    .map_err(|source| DecodeError::Kinematics {
+                    // Every rotary stands at 0, so an incremental rotary
+                    // word is the angle it goes to.
+                    rotaries_at_zero(line_no, &rot_vals)?;
+                    let axes_error = |reason: String| DecodeError::Axes {
                         line: line_no,
-                        source,
-                    })?;
-                    require_zero_rotaries(line_no, &solved.joints)?;
+                        reason,
+                    };
+                    let solved = axes
+                        .joints(next_tip, AxisModel::gauge(&tool.declaration))
+                        .map_err(axes_error)?;
 
-                    for (r_idx, r_opt) in rot_vals.iter().enumerate() {
-                        if let Some(r_val) = r_opt {
-                            let target_deg = match dist {
-                                DistanceMode::Absolute => *r_val,
-                                DistanceMode::Incremental => prev_joints.rotary_deg[r_idx] + *r_val,
-                            };
-                            if (solved.joints.rotary_deg[r_idx] - target_deg).abs() > rotary_tol {
-                                return Err(DecodeError::ModalState {
-                                    line: line_no,
-                                    reason: format!(
-                                        "programmed rotary {}={target_deg} disagrees with solved angle {}",
-                                        rotary_letters[r_idx], solved.joints.rotary_deg[r_idx]
-                                    ),
-                                });
-                            }
-                        }
-                    }
-
-                    if joints_differ(prev_joints, &solved.joints) {
-                        let duration_s = compute_move_duration_s(
-                            compiled.machine(),
-                            &tool.assembly,
-                            &manifest.work_offset,
-                            prev_joints,
-                            &solved.joints,
-                            mode,
-                            feed_for_move,
-                        )
-                        .map_err(|source| DecodeError::Kinematics {
-                            line: line_no,
-                            source,
-                        })?;
+                    if moves_between(prev_joints, &solved) {
+                        let duration_s = axes
+                            .seconds(prev_joints, &solved, feed_for_move)
+                            .map_err(axes_error)?;
 
                         let seg = segments.last_mut().ok_or_else(|| DecodeError::ModalState {
                             line: line_no,
@@ -986,12 +1395,13 @@ fn decode_iso_rs274(
                             start_part_tip_mm: *prev_tip,
                             end_part_tip_mm: next_tip,
                             start_joints: prev_joints.clone(),
-                            end_joints: solved.joints.clone(),
+                            end_joints: solved.clone(),
                             duration_s,
+                            machine_retract: false,
                         });
                         global_move_index += 1;
                     }
-                    current_tip_and_joints = Some((next_tip, solved.joints));
+                    current_tip_and_joints = Some((next_tip, solved));
                 }
             }
         }
@@ -1085,6 +1495,12 @@ pub fn compare_decoded_to_plan(
             mismatches.push(format!(
                 "move {idx} ({op_id}): planned T{p_tool} vs decoded T{} (line {})",
                 d_mv.tool_number, d_mv.source_line
+            ));
+        }
+        if p_mv.machine_retract != d_mv.machine_retract {
+            mismatches.push(format!(
+                "move {idx} ({op_id}): planned machine retract {} vs decoded {} (line {})",
+                p_mv.machine_retract, d_mv.machine_retract, d_mv.source_line
             ));
         }
         let expect_rapid = p_mv.kind == PlannedMoveKind::RapidTraverse;
@@ -1239,13 +1655,27 @@ pub(crate) fn reverify_decoded_with_grids(
     // checked against their own feed/plunge ceiling. Otherwise fall back to tool-wide limits.
     let mut labels = Vec::new();
     let mut stream = Vec::new();
+    // Where each tool change's segment starts in the flat list. An operation
+    // starts after a tool change when its first move is one of these; any
+    // other start, or a segment with no move, leaves a tool change that no
+    // operation would check, so the operations are not aligned.
+    let mut segment_starts = Vec::with_capacity(decoded.segments.len());
+    let mut flat_at = 0usize;
+    for seg in &decoded.segments {
+        segment_starts.push((!seg.moves.is_empty()).then_some(flat_at));
+        flat_at += seg.moves.len();
+    }
     let per_op_aligned = decoded_flat.len() == total_planned && {
         let mut cursor = 0usize;
+        let mut op_starts = Vec::with_capacity(plan.operations.len());
         plan.operations.iter().all(|op| {
             let slice = &decoded_flat[cursor..cursor + op.moves.len()];
+            op_starts.push(cursor);
             cursor += op.moves.len();
             slice.iter().all(|m| m.tool_number == op.tool_number)
-        })
+        }) && segment_starts
+            .iter()
+            .all(|start| start.is_some_and(|start| op_starts.contains(&start)))
     };
 
     if per_op_aligned {
@@ -1254,6 +1684,7 @@ pub(crate) fn reverify_decoded_with_grids(
         }
         let mut cursor = 0usize;
         for (op, label) in plan.operations.iter().zip(&labels) {
+            let after_tool_change = segment_starts.contains(&Some(cursor));
             let slice = &decoded_flat[cursor..cursor + op.moves.len()];
             cursor += op.moves.len();
             let home_joints = slice
@@ -1263,6 +1694,7 @@ pub(crate) fn reverify_decoded_with_grids(
                 label: label.as_str(),
                 tool_number: op.tool_number,
                 home_joints,
+                after_tool_change,
                 cutting_limits: Some(CuttingLimits {
                     max_feed_mm_min: op.max_feed_mm_min,
                     max_plunge_mm_min: op.max_plunge_feed_mm_min,
@@ -1316,6 +1748,7 @@ pub(crate) fn reverify_decoded_with_grids(
                 label: label.as_str(),
                 tool_number: seg.tool_number,
                 home_joints: &seg.home_joints,
+                after_tool_change: true,
                 cutting_limits: fallback_limits_for_tool(seg.tool_number),
                 moves: seg
                     .moves

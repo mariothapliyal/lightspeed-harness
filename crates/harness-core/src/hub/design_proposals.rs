@@ -5,7 +5,10 @@ use serde_json::{json, Map, Value};
 use super::design_commands::ShopRef;
 use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
 use crate::canonical;
-use crate::design::{PreflightInput, ProposalContent, ProposalInput, SourceTree};
+use crate::design::{
+    DesignRequestDecision, DesignRequestStatus, PreflightInput, ProposalContent, ProposalInput,
+    ProposalRecord, SourceTree,
+};
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::ids::{Digest, PartId};
@@ -66,6 +69,7 @@ impl Hub {
             base,
             rationale,
             predictions,
+            request_id,
         } = input;
         let current = state
             .parts
@@ -75,6 +79,9 @@ impl Hub {
             return Ok(stale(&part, &base, current));
         }
         statement("proposal rationale", &rationale)?;
+        if let Some(request_id) = &request_id {
+            state.check_request_base(request_id, &part, Some(&base))?;
+        }
         let base_revision = state
             .revisions
             .get(&base)
@@ -192,7 +199,7 @@ impl Hub {
             STEP_MEDIA_TYPE,
             &format!("{}.step", rebuilt.primary),
         );
-        let report = canonical::to_bytes(&json!({
+        let mut report = json!({
             "part": part,
             "base": base,
             "rationale": rationale,
@@ -201,7 +208,11 @@ impl Hub {
             "predictions": predictions,
             "verification": plan.result.metadata,
             "findings": plan.result.findings,
-        }))?;
+        });
+        if let Some(request_id) = &request_id {
+            report["request_id"] = json!(request_id);
+        }
+        let report = canonical::to_bytes(&report)?;
         let report = plan.add_artifact(
             state,
             report,
@@ -234,12 +245,16 @@ impl Hub {
             .meta("revision", proposal.as_str())
             .meta("current_revision", base.as_str())
             .meta("verification", report.as_str());
+        if let Some(request_id) = &request_id {
+            plan.result = plan.result.meta("request_id", request_id.as_str());
+        }
         Ok(plan.event(EventKind::DesignProposed {
             proposal,
             content: ProposalContent {
                 revision,
                 output: rebuilt.primary,
                 rationale,
+                request_id,
             },
         }))
     }
@@ -254,7 +269,8 @@ impl Hub {
             .products
             .sourcing
             .require_approver(&context.actor, "adopt a design proposal")?;
-        let revision = &state.pending_proposal(&proposal)?.content.revision;
+        let record = state.pending_proposal(&proposal)?;
+        let revision = &record.content.revision;
         let base = revision
             .parent
             .as_ref()
@@ -269,7 +285,7 @@ impl Hub {
         for artifact in revision.artifacts.values() {
             self.artifacts.verify(&context.tenant, artifact)?;
         }
-        Ok(Plan::new(
+        let plan = Plan::new(
             ToolResult::success(format!(
                 "Adopted design proposal {proposal} as the current revision of {}.",
                 revision.part
@@ -278,7 +294,17 @@ impl Hub {
             .meta("part", revision.part.as_str())
             .meta("current_revision", proposal.as_str()),
         )
-        .event(EventKind::DesignAdopted { proposal }))
+        .event(EventKind::DesignAdopted {
+            proposal: proposal.clone(),
+        });
+        Ok(close_linked_request(
+            plan,
+            state,
+            record,
+            proposal,
+            DesignRequestDecision::Resolved,
+            None,
+        ))
     }
 
     pub(super) fn plan_design_decline(
@@ -288,14 +314,25 @@ impl Hub {
         reason: Option<String>,
     ) -> Result<Plan> {
         let record = state.pending_proposal(&proposal)?;
-        Ok(Plan::new(
+        let plan = Plan::new(
             ToolResult::success(format!(
                 "Declined design proposal {proposal}. The current revision is unchanged."
             ))
             .meta("proposal", proposal.as_str())
             .meta("part", record.content.revision.part.as_str()),
         )
-        .event(EventKind::DesignDeclined { proposal, reason }))
+        .event(EventKind::DesignDeclined {
+            proposal: proposal.clone(),
+            reason: reason.clone(),
+        });
+        Ok(close_linked_request(
+            plan,
+            state,
+            record,
+            proposal,
+            DesignRequestDecision::Dismissed,
+            reason,
+        ))
     }
 
     pub(super) fn plan_design_changes(
@@ -350,6 +387,32 @@ impl Hub {
     }
 }
 
+fn close_linked_request(
+    mut plan: Plan,
+    state: &TenantState,
+    record: &ProposalRecord,
+    proposal: Digest,
+    status: DesignRequestDecision,
+    note: Option<String>,
+) -> Plan {
+    if let Some(request_id) = &record.content.request_id {
+        if state
+            .design_requests
+            .get(request_id)
+            .is_some_and(|request| request.status == DesignRequestStatus::Open)
+        {
+            plan.result = plan.result.meta("request_id", request_id.as_str());
+            return plan.event(EventKind::DesignRequestClosed {
+                request_id: request_id.clone(),
+                status,
+                note,
+                proposal: Some(proposal),
+            });
+        }
+    }
+    plan
+}
+
 fn design_change(
     state: &TenantState,
     part: Option<&PartId>,
@@ -363,6 +426,17 @@ fn design_change(
         }
         EventKind::DesignProposed { content, .. } if matches_part(&content.revision.part) => {
             Some("proposal")
+        }
+        EventKind::DesignRequestCreated { content, .. } if matches_part(&content.part) => {
+            Some("design_request")
+        }
+        EventKind::DesignRequestClosed { request_id, .. }
+            if state
+                .design_requests
+                .get(request_id)
+                .is_some_and(|request| matches_part(&request.content.part)) =>
+        {
+            Some("design_request_resolved")
         }
         EventKind::DesignAdopted { proposal } | EventKind::DesignDeclined { proposal, .. }
             if state

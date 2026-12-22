@@ -120,6 +120,16 @@ impl Hub {
             DesignCommand::Changes { part, after_seq } => {
                 self.plan_design_changes(context, state, part.as_ref(), after_seq)
             }
+            DesignCommand::Request(content) => self.plan_design_request(context, state, content),
+            DesignCommand::Requests { part, status } => {
+                self.plan_design_requests(state, part.as_ref(), status)
+            }
+            DesignCommand::ResolveRequest {
+                request_id,
+                status,
+                note,
+                proposal,
+            } => Ok(self.plan_close_design_request(request_id, status, note, proposal)),
         }
     }
 
@@ -766,8 +776,11 @@ impl Hub {
                 });
             }
 
+            body_names = extract_solidcraft_body_names(&design_json);
             if let Some((_, record)) = matched_submission {
-                body_names = record.content.outputs.keys().cloned().collect();
+                if body_names.is_empty() {
+                    body_names = record.content.outputs.keys().cloned().collect();
+                }
                 for (name, output) in &record.content.outputs {
                     if &output.part == part {
                         output_name = Some(name.clone());
@@ -785,8 +798,6 @@ impl Hub {
                         }),
                     );
                 }
-            } else if !design_json.is_null() {
-                body_names = extract_solidcraft_body_names(&design_json);
             }
 
             if let Some((ev_id, ev)) = state.latest_check_with_id(rev_id, INSPECT_CHECK) {
@@ -941,6 +952,19 @@ impl Hub {
             }
         }
 
+        let design_requests: Vec<_> = state
+            .design_requests
+            .values()
+            .filter(|request| {
+                &request.content.part == part
+                    && request.status == crate::design::DesignRequestStatus::Open
+            })
+            .collect();
+        outstanding_requests.extend(
+            design_requests
+                .iter()
+                .map(|request| json!({ "kind": "design_request", "request": request })),
+        );
         let summary = match &revision_id {
             Some(rev_id) => format!(
                 "Design context for part {part} (revision {rev_id}): {} body(s), {} DFM finding(s), {} open question(s), {} simulated FieldCraft result(s), {} outstanding request(s).",
@@ -978,6 +1002,7 @@ impl Hub {
             .meta("open_questions", json!(open_questions))
             .meta("current_quote", current_quote)
             .meta("fieldcraft_results", json!(fieldcraft_results))
+            .meta("design_requests", json!(design_requests))
             .meta("outstanding_requests", json!(outstanding_requests));
         if !design_json.is_null() {
             result = result.next(
@@ -1386,17 +1411,26 @@ fn is_solidcraft_design_json(value: &serde_json::Value) -> bool {
 }
 
 fn extract_solidcraft_body_names(value: &serde_json::Value) -> Vec<String> {
-    value
-        .get("bodies")
-        .and_then(serde_json::Value::as_array)
-        .map(|bodies| {
-            bodies
-                .iter()
-                .filter_map(|body| body.get("name").and_then(serde_json::Value::as_str))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut seen = BTreeSet::new();
+    let names: Vec<_> = value["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|feature| feature["body_names"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_str)
+        .filter(|name| seen.insert(*name))
+        .map(str::to_owned)
+        .collect();
+    if !names.is_empty() {
+        return names;
+    }
+    value["bodies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|body| body["name"].as_str())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn proposal_output_mapping<'a>(

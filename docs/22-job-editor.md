@@ -1,7 +1,7 @@
 ---
 title: "Harness: job editor"
 status: "Steps M1 and M2 built and merged, with a fix pass after review: a job editor in the hub, lsh and the Mac app. Steps S (machine setups), C (cutting numbers from the tool library, material force data) and O (opening the app at a page) built on branch feat/job-machine-setups, with a fix pass after review, and the screens of S and C looked at in Studio light and dark. Design pending Mario's approval"
-last_updated_utc: "2026-12-19"
+last_updated_utc: "2026-12-21"
 ---
 
 # Job editor: spec and plan
@@ -285,7 +285,7 @@ A machine setup is a `JobEvent` in the shop tenant's `JobState`, beside stock an
    "spindle_limits": {"min_rpm": 1000.0, "max_rpm": 18000.0, "max_power_kw": 3.5, "max_torque_nm": 4.5},
    "dialect": {"dialect_id": "iso-rs274-g54", "family": "iso_rs274", "post_version": "0.1.0",
                "linear_decimals": 4, "rotary_decimals": 4, "feed_decimals": 1, "spindle_decimals": 0,
-               "use_tool_length_comp": true},
+               "use_tool_length_comp": true, "safe_retract_machine_z_mm": 118.0},
    "spindle_nose_mm": [{"z_mm": 0.0, "radius_mm": 24.0}, {"z_mm": 20.0, "radius_mm": 24.0}],
    "note": "Optional, in words"}}
 ```
@@ -293,7 +293,7 @@ A machine setup is a `JobEvent` in the shop tenant's `JobState`, beside stock an
 - `setup` is a new id type, `SetupId` in `crates/harness-core/src/ids.rs`, with the same rules as a stock id. It is never reused: a changed setup is declared under a new id.
 - `spec` holds the setup in full, exactly as a job file carries it, except the work coordinate, which each job chooses. It is not stored as a template id plus typed values. A template changed by a later hub then cannot move a stored setup's profile digest, and every qualification step recorded for it keeps counting. `template` and `template_version` record where it came from, for the reads.
 - `machine_profile` is stored as JSON (`Value`), in the shape the sample job file spells it: `side` only on an axis that moves the table, `pole_cone_deg` written as `null`, and `max_accel` written as `null` when it is left blank. The digest is taken over that JSON. It is not stored as `harness_kinematics::MachineProfile`, so a later change to that type's serialised shape cannot change a stored setup's digest, and a later tightening of `MachineProfile::validate` cannot stop the shop's log replaying. On write the hub also reads it as `MachineProfile` and runs `validate`; on replay it runs only the hub's own checks (see the rules below).
-- `spindle_limits` is `SetupSpindleLimits {min_rpm, max_rpm, max_power_kw, max_torque_nm}`, four `Number`s. `dialect` is `SetupDialect {dialect_id, family, post_version, linear_decimals, rotary_decimals, feed_decimals, spindle_decimals, use_tool_length_comp}`: the dialect without `work_coordinate_code`, with `family` a `String` the template fixes (`iso_rs274`). Both are types of `setup.rs`, because `harness-core` cannot name harness-cam's `SpindleLimits`, `ControllerDialect` or `DialectFamily`. Test 7 holds them to harness-cam's types. `spindle_nose_mm` is the wrapper's list of `{z_mm, radius_mm}`.
+- `spindle_limits` is `SetupSpindleLimits {min_rpm, max_rpm, max_power_kw, max_torque_nm}`, four `Number`s. `dialect` is `SetupDialect {dialect_id, family, post_version, linear_decimals, rotary_decimals, feed_decimals, spindle_decimals, use_tool_length_comp, safe_retract_machine_z_mm}`: the dialect without `work_coordinate_code`, with `family` a `String` the template fixes (`iso_rs274`). Both are types of `setup.rs`, because `harness-core` cannot name harness-cam's `SpindleLimits`, `ControllerDialect` or `DialectFamily`. Test 7 holds them to harness-cam's types. `safe_retract_machine_z_mm` is required on write. A setup declared before it was asked for has none and still replays, with its digest unchanged, but compile refuses its jobs ([CAM and verification](06-cam-and-verification.md#what-verification-can-and-cannot-prove)). `spindle_nose_mm` is the wrapper's list of `{z_mm, radius_mm}`.
 - `machine_record` is the digest of the shop machine's record in force when it was declared, as tool capacity names it.
 
 `JobState` gains `setups: BTreeMap<SetupId, SetupRecord>` (`SetupRecord` is the spec, its digest, the machine, the machine record, `by` and `at_ms`). `JobEnv` gains `machine_profiles: &BTreeMap<String, Digest>`, filled from the tenant's state as `ToolingEnv` is, in both places it is built: `TenantState::job_env()`, which the checks on write and on replay use, and the inline `JobEnv` in `apply_kind_with_context`, which stays inline because `self.jobs` is borrowed mutably there. The new code lives in a new module, `crates/harness-core/src/job/setup.rs`.
@@ -319,6 +319,7 @@ One template, `vmc-3-axis-iso` version 1, titled "3-axis vertical mill, ISO RS-2
 | Reading the numbers | Travel and the gauge line point are machine positions, in the frame where every axis reads 0. Jog to each end of an axis and read its machine position from the controller |
 | Rotary decimals | 4 (compile needs 3 to 6 even with no rotary axis) |
 | Tool length compensation | Used (G43 Hn) |
+| Rapid moves | Each axis at its own rate: each rapid is checked over the whole box between its ends. The setup does not carry `rapid_motion`, so the engine reads `independent` ([CAM and verification](06-cam-and-verification.md#what-verification-can-and-cannot-prove)) |
 | Work coordinate | Not part of the setup: each job chooses G54 to G59 in the editor, as today |
 
 These are the values of the sample job file `crates/harness-cli/tests/fixtures/job-face-plate.json`, so a setup declared with that file's typed values composes the same machine fields, key for key. "Fits" was checked in the code: `side` on a linear axis is read only by `LinearAxis::tool_relative_direction` (`crates/harness-kinematics/src/machine.rs`); every other read of `side` in the engine crates is of a rotary axis.
@@ -345,8 +346,9 @@ These are the values of the sample job file `crates/harness-cli/tests/fixtures/j
 | Controller | Linear decimals (`linear_decimals`) | | 3 to 6 | 4 | Compile |
 | | Feed decimals (`feed_decimals`) | | 1 to 4 | 1 | Compile |
 | | Spindle decimals (`spindle_decimals`) | | 0 to 2 | 0 | Compile |
+| | Safe retract height (machine Z) (`safe_retract_z`) | mm | Required; inside the Z travel less its margin; at most the linear decimals | fill: Z Travel to less its margin, "The top of the Z travel inside its margin" | Compile. The post lifts the spindle straight up to it with `G53 G00 Z` before every spindle stop, tool change and the program end. The help says it must clear every fixture and the work at any X and Y, and be above the home position of every job |
 
-Defaults are given only where the template can know a value: the margins and the three decimals. The setup id, profile id and profile version get a `fill` the person may type over. Travel, rates, spindle numbers, the gauge line point and the nose outline are blank and required; accelerations are blank and optional ([decision 11](#decisions-for-mario-1)). Each field's limits and unit are in its `help`, in the hub's words: rates in mm/min, accelerations in mm/s². The app checks nothing.
+Defaults are given only where the template can know a value: the margins and the three decimals. The setup id, profile id, profile version and safe retract height get a `fill` the person may type over. Travel, rates, spindle numbers, the gauge line point and the nose outline are blank and required; accelerations are blank and optional ([decision 11](#decisions-for-mario-1)). Each field's limits and unit are in its `help`, in the hub's words: rates in mm/min, accelerations in mm/s². The app checks nothing.
 
 The Axes section's note is a worked example in the hub's words: "Travel and the gauge line are machine positions, in the frame where every axis reads 0. On the sample machine X runs from -150 to 150 mm, a 300 mm span centred on 0, and the gauge line is at X 0, Y 0, Z 90 mm with every axis at 0. Jog to each end of an axis and read its machine position from the controller. The job's work offset origin is given in the same frame." The editor's Work offset origin help gains the same frame: "In machine positions, the same frame as the setup's travel."
 
@@ -422,7 +424,9 @@ A setup's view in `job.shop_records`:
            {"label": "Gauge line with every axis at 0", "value": "X 0, Y 0, Z 90 mm"},
            {"label": "Spindle nose outline", "value": "2 points, 0 to 20 mm above the gauge line, radius 24 mm"},
            {"label": "Decimals", "value": "linear 4, rotary 4, feed 1, spindle 0"},
-           {"label": "Tool length compensation", "value": "Used"}],
+           {"label": "Tool length compensation", "value": "Used"},
+           {"label": "Rapid moves", "value": "Each axis at its own rate: each rapid is checked over the whole box between its ends"},
+           {"label": "Safe retract height", "value": "machine Z 118 mm (G53 G00 Z)"}],
  "current": true,
  "current_text": "Declared against mill-1 as it is declared now.",
  "note": null, "by": "mario", "at_ms": 0}

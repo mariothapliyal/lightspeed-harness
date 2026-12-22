@@ -231,6 +231,75 @@ fn lsh_proposes_declines_adopts_reads_changes_and_verifies_the_log() {
 }
 
 #[test]
+fn lsh_records_lists_dismisses_and_replays_design_requests() {
+    let lsh = Lsh::new();
+    let spec = lsh.write(
+        "exact.json",
+        r#"{"outputs":{"plate":"plate"},"base_revisions":{"plate":null}}"#,
+    );
+    let plate = format!("plate={}", fixture().display());
+    let (code, first) = lsh.run(None, &["design", "submit", &spec, "--exact", &plate]);
+    assert_eq!(code, 0, "{first:#}");
+    let base = first["metadata"]["outputs"]["plate"]["revision"]
+        .as_str()
+        .unwrap();
+    let (code, list) = lsh.run(
+        None,
+        &["design", "requests", "--part", "plate", "--status", "open"],
+    );
+    assert_eq!(code, 0, "{list:#}");
+    assert_eq!(list["metadata"]["requests"], json!([]));
+    let target = r#"{"kind":"face","entity_id":"face-7","point_mm":[12.123456789,4,10]}"#;
+    let (code, created) = lsh.run(
+        None,
+        &[
+            "design",
+            "request",
+            "plate",
+            "--revision",
+            base,
+            "--goal",
+            "Fix this face",
+            "--target",
+            target,
+        ],
+    );
+    assert_eq!(code, 0, "{created:#}");
+    let id = created["metadata"]["request_id"].as_str().unwrap();
+    let (code, open) = lsh.run(None, &["state"]);
+    assert_eq!(code, 0, "{open:#}");
+    assert_eq!(
+        open["design_requests"][id]["target"],
+        serde_json::from_str::<Value>(target).unwrap()
+    );
+    let args = [
+        "design",
+        "resolve-request",
+        id,
+        "--status",
+        "dismissed",
+        "--note",
+        "Not needed",
+    ];
+    let (code, closed) = lsh.run(None, &args);
+    assert_eq!(code, 0, "{closed:#}");
+    let (code, duplicate) = lsh.run(None, &args);
+    assert_eq!(code, 1, "{duplicate:#}");
+    assert!(duplicate["summary"]
+        .as_str()
+        .unwrap()
+        .contains("already closed"));
+    let (code, replay) = lsh.run(None, &["verify"]);
+    assert_eq!(code, 0, "{replay:#}");
+    assert_eq!(replay["design_requests"][id]["status"], "dismissed");
+    assert_eq!(
+        replay["design_requests"][id]["resolution_note"],
+        "Not needed"
+    );
+    assert_eq!(replay["design_requests"][id]["revision"], base);
+}
+
+#[test]
 fn exact_design_saves_require_a_base_and_report_the_current_revision_on_conflict() {
     let lsh = Lsh::new();
     let mut content = json!({"outputs": {"plate": "plate"}});

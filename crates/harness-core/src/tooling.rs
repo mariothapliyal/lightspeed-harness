@@ -245,7 +245,7 @@ impl CutterSpec {
         positive("cutter shank_diameter_mm", self.shank_diameter_mm)?;
         let cutting = positive("cutter cutting_length_mm", self.cutting_length_mm)?;
         let overall = positive("cutter overall_length_mm", self.overall_length_mm)?;
-        if self.flutes == 0 || self.flutes > MAX_FLUTES {
+        if self.flutes == 0 || crate::rules::over(self.flutes as usize, MAX_FLUTES as usize) {
             return Err(Error::invalid(
                 "cutter flutes",
                 format!("declare 1 to {MAX_FLUTES} flutes"),
@@ -392,7 +392,8 @@ impl HolderSpec {
             ));
         }
         let projection = positive("holder projection_mm", self.projection_mm)?;
-        if self.body.len() < MIN_BODY_POINTS || self.body.len() > MAX_BODY_POINTS {
+        if self.body.len() < MIN_BODY_POINTS || crate::rules::over(self.body.len(), MAX_BODY_POINTS)
+        {
             return Err(Error::invalid(
                 "holder body",
                 format!(

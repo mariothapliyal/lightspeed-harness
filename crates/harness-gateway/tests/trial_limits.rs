@@ -96,7 +96,7 @@ fn call(
 fn register(address: SocketAddr, client: &str) -> (u16, Value) {
     call(
         address,
-        "/oauth/register",
+        "/v1/tokens/trial",
         client,
         None,
         Some(&json!({"client_name": "trial agent"})),
@@ -150,17 +150,27 @@ fn the_shared_sign_up_limit_still_caps_all_addresses_together() {
 }
 
 /// A trial token is rate limited even when the server sets no limit for
-/// other tokens.
+/// other tokens. The test uses a lower limit than the default (60 a minute),
+/// so a bucket refilled while the calls are made cannot hide the limit: at 2
+/// a minute, one call comes back every 30 seconds.
 #[test]
 fn a_trial_token_is_rate_limited_by_default() {
     assert_eq!(HttpConfig::default().rate_limit_per_minute, None);
-    let limit = HttpConfig::default().trial_rate_limit_per_minute;
-    assert_eq!(limit, 60);
+    assert_eq!(HttpConfig::default().trial_rate_limit_per_minute, 60);
+    let limit = 2;
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
     let hub = hub(dir.path(), &clock);
-    let server =
-        HttpServer::bind_with_config("127.0.0.1:0", &hub, Credentials::empty(), config()).unwrap();
+    let server = HttpServer::bind_with_config(
+        "127.0.0.1:0",
+        &hub,
+        Credentials::empty(),
+        HttpConfig {
+            trial_rate_limit_per_minute: limit,
+            ..config()
+        },
+    )
+    .unwrap();
     let statuses: Vec<u16> = serving(&server, |address| {
         let (status, registered) = register(address, "198.51.100.7");
         assert_eq!(status, 201, "{registered}");
