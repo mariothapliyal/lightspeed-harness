@@ -23,21 +23,42 @@ CREDENTIAL_MARKERS = (
     "hf_", "Bearer ", "eyJ", "lsh_live_", "lsh_trial_",
 )
 _PREFIXES = "|".join(re.escape(mark) for mark in CREDENTIAL_MARKERS if mark not in ("-----BEGIN", "Bearer "))
-_SECRET_NAME = r"[\w-]*(?:api[_-]?key|access[_-]?key|private[_-]?key|token|secret|passw(?:or)?d|credential)[\w-]*"
+# A whole word that holds one of these. It is found once and then taken, so that no word is read again and
+# again; the patterns that use it begin where a word does for the same reason.
+_SECRET_NAME = r"(?=[\w-]*?(?:api[_-]?key|access[_-]?key|private[_-]?key|token|secret|passw(?:or)?d|credential))[\w-]+"
+# A quote mark, with the backslashes it has inside JSON that is itself a JSON string.
+_QUOTE = r"\\*['\"]"
+# A quoted value, to the mark that closes it (written with as many backslashes) or the end of the text.
+_QUOTED = (
+    r"(?P<open>(?P<slashes>\\*)(?P<mark>['\"]))(?!\[credential removed\]|(?P=slashes)(?P=mark))"
+    r".+?(?P<close>(?<!\\)(?P=slashes)(?P=mark)|\Z)"
+)
+
+
+def _valued(name: str, bare: str) -> re.Pattern[str]:
+    """`name`, and the value after it: all of a quoted one, or what `bare` matches."""
+    return re.compile(rf"(?is)(?P<name>{name})(?:{_QUOTED}|{bare})")
+
+
+def _without_value(match: re.Match[str]) -> str:
+    return match["name"] + (f"{match['open']}{REMOVED}{match['close']}" if match["open"] else REMOVED)
+
+
 _CREDENTIALS = (
     # A private key, to its end or the end of the text.
     (re.compile(r"-----BEGIN.*?(?:-----END[^-]*-----|\Z)", re.S), REMOVED),
     # Authorization: Basic abc, and Bearer abc wherever it is.
-    (re.compile(r"(?i)\b((?:proxy-)?authorization['\"]?\s*[:=]\s*['\"]?)(?!\[)(?:[a-z]+\s+)?[^\s'\"]+"), rf"\1{REMOVED}"),
-    (re.compile(r"(?i)\bbearer\s+[^\s'\"]+"), REMOVED),
-    # --api-key abc, --token=abc, and the same in a Python list: '--token', 'abc'.
-    (re.compile(rf"(?i)(--?{_SECRET_NAME}(?:=|\s+|['\"],\s*['\"]))(?![-\[])[^\s'\",]+"), rf"\1{REMOVED}"),
-    # API_KEY=abc, "password": "abc".
-    (re.compile(rf"(?i)\b({_SECRET_NAME}['\"]?\s*[:=]\s*['\"]?)(?!\[)[^\s'\",;&]+"), rf"\1{REMOVED}"),
+    (_valued(rf"\b(?:proxy-)?authorization(?:{_QUOTE})?\s*[:=]\s*", r"(?!\[)(?:[a-z]+\s+)?(?:(?!\\+['\"])[^\s'\"])+"),
+     _without_value),
+    (re.compile(r"(?i)\bbearer\s+(?:(?!\\+['\"])[^\s'\"])+"), REMOVED),
+    # --api-key abc, --token=abc, --password 'two words', and the same in a Python list: '--token', 'abc'.
+    (_valued(rf"(?<![\w-])--?{_SECRET_NAME}(?:=|\s+|{_QUOTE},\s*)", r"(?![-\[])(?:(?!\\+['\"])[^\s'\",])+"), _without_value),
+    # API_KEY=abc, "password": "abc", and \"password\": \"abc\".
+    (_valued(rf"(?<![\w-]){_SECRET_NAME}(?:{_QUOTE})?\s*[:=]\s*", r"(?!\[)(?:(?!\\+['\"])[^\s'\",;&])+"), _without_value),
     # https://user:abc@host
     (re.compile(r"(://)[^/\s:@]*:[^/\s@]+@"), rf"\1{REMOVED}@"),
     # Keys known by how they start.
-    (re.compile(rf"[^\s'\"]*(?:{_PREFIXES})[^\s'\"]*"), REMOVED),
+    (re.compile(rf"(?<![^\s'\"])[^\s'\"]*(?:{_PREFIXES})[^\s'\"]*"), REMOVED),
     (re.compile(r"(?<![A-Za-z0-9])sk-[^\s'\"]*"), REMOVED),
 )
 _SECRET_VARIABLE = re.compile(r"(?i)key|token|secret|passw|credential|auth(?!or)")

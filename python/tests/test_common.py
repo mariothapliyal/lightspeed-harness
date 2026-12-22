@@ -1,5 +1,6 @@
 """Outside programs are ended with everything they started, and credentials are taken out of text."""
 
+import json
 import os
 import re
 import subprocess
@@ -105,6 +106,11 @@ class RedactTest(unittest.TestCase):
             "sent bearer abc.def": f"sent {gone}",
             "API_KEY=abc; stopped": f"API_KEY={gone}; stopped",
             '{"password": "hunter2", "speed": 1}': f'{{"password": "{gone}", "speed": 1}}',
+            '{"password": "two \\"odd\\" words", "speed": 1}': f'{{"password": "{gone}", "speed": 1}}',
+            '{"password": "", "speed": 1}': '{"password": "", "speed": 1}',
+            "--password 'two words' --speed 3": f"--password '{gone}' --speed 3",
+            "['--password', 'two words', '--speed']": f"['--password', '{gone}', '--speed']",
+            'PASSWORD="two words" cut off, API_KEY=\'one two': f'PASSWORD="{gone}" cut off, API_KEY=\'{gone}',
             "clone https://me:pw@example.com/x": f"clone https://{gone}@example.com/x",
             "saw ghp_madeup0123 and AKIAMADEUP": f"saw {gone} and {gone}",
             "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\nthen": f"{gone}\nthen",
@@ -114,12 +120,37 @@ class RedactTest(unittest.TestCase):
                 self.assertEqual(redact(left), left)
                 self.assertFalse(looks_like_credential(left))
 
+    def test_a_key_is_taken_out_of_json_that_was_quoted_again(self):
+        """A provider's error body reaches the log as text inside text, each quote behind backslashes."""
+        said: object = {"api_key": "Zx81 plqmN02", "Authorization": "Basic bWU6cHc", "code": 401}
+        for deep in range(4):
+            text = f"server said {json.dumps(said)}, tried 3 times"
+            with self.subTest(deep=deep):
+                left = redact(text)
+                self.assertNotIn("Zx81", left)
+                self.assertNotIn("plqmN02", left)
+                self.assertNotIn("bWU6cHc", left)
+                self.assertEqual(redact(left), left)
+                self.assertTrue(left.startswith("server said ") and left.endswith(", tried 3 times"), left)
+                # What is left is still the reply, so its other fields can be read.
+                inner: object = json.loads(left[len("server said "):-len(", tried 3 times")])
+                for _ in range(deep):
+                    inner = json.loads(inner["error"])
+                self.assertEqual(inner, {"api_key": "[credential removed]", "Authorization": "[credential removed]", "code": 401})
+            said = {"error": json.dumps(said)}
+
     def test_plain_words_are_left_alone(self):
         for text in (
             "tool broke at 40% depth", "the token was rejected", "task-runner stopped after a disk-check",
             "KeyError: 'token'", "No module named 'secrets_tool'", "ran past 3600 s and was stopped",
         ):
             self.assertEqual(redact(text), text)
+
+    def test_a_file_printed_as_one_long_word_is_read_in_a_moment(self):
+        began = time.monotonic()
+        for word in ("QUJD" * 25_000, "ab-" * 30_000, "--token-" * 10_000, "\\" * 100_000):
+            self.assertEqual(redact(word), word)
+        self.assertLess(time.monotonic() - began, 10)
 
     def test_values_known_to_be_secret_are_taken_out_wherever_they_are(self):
         self.assertEqual(redact("open sesame-1 now", ["sesame-1"]), "open [credential removed] now")
