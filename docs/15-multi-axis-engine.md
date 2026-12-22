@@ -8,7 +8,7 @@ last_updated_utc: "2026-12-22"
 
 The harness includes its own machining engine covering 3-axis, 4-axis, 3+2 (positional 5-axis) and full simultaneous 5-axis. This is in scope from the start, by Mario's decision. It is built in-house.
 
-Steps 1–3 are built in `crates/harness-kinematics` and step 4's 3-axis CAM pipeline, ISO postprocessor, independent G-code decoder and release gate are built in `crates/harness-cam` (camlib comparator runs and hub/CLI wiring remain). They have not been checked against a real machine, external simulator or controller. Steps 5 onward are design only.
+Steps 1–3 are built in `crates/harness-kinematics` and step 4's 3-axis CAM pipeline, ISO postprocessor, independent G-code decoder and release gate are built in `crates/harness-cam` (camlib comparator runs remain). The hub and `lsh` run it ([jobs and setup sheets](21-jobs-and-setup-sheets.md)). They have not been checked against a real machine, external simulator or controller. Steps 5 onward are design only.
 
 ## Why build it
 
@@ -147,7 +147,7 @@ Use the refined check to reject gouges into the declared protected region, not t
 - **Simulation, post, independent decode & Stage 8 re-verify (`verify.rs`, `post.rs`, `decode.rs`):** replays planned moves through `VerificationSetup`, posts explicit ISO 6983 / RS-274 G-code with no canned cycles, parses the posted G-code back with a separate lexer and modal interpreter, verifies plan agreement within the declared quantization floor, and replays the decoded motion through stock and collision verification.
 - **Release gate (`gate.rs`):** enforces all eight release conditions against exact hashes, permits named-person finding acceptances only for non-uncertain findings, enforces `A0`–`A3` autonomy rules and four-step ordered machine/post qualification, and outputs the NC program, setup sheet and evidence bundle only when every condition holds.
 
-`cargo test -p harness-cam` exercises canonical hashing, zero-default refusals, all four 3-axis strategies, cutting-physics findings, hand-calculated facing stock volume on a refined target grid, multi-tool and indexed 5-axis jobs, tampered G-code coordinates and feed rates, planted fixture collisions and target gouges, and all eight release gate conditions. Side-by-side camlib comparator jobs and hub/CLI persistence commands are not built yet.
+`cargo test -p harness-cam` exercises canonical hashing, zero-default refusals, all four 3-axis strategies, cutting-physics findings, hand-calculated facing stock volume on a refined target grid, multi-tool and indexed 5-axis jobs, tampered G-code coordinates and feed rates, planted fixture collisions and target gouges, and all eight release gate conditions. It also runs random jobs from a fixed seed, each judged from its program text alone by a small control that shares nothing with the crate. Side-by-side camlib comparator jobs are not built yet.
 
 ## ToolDance X1 4-axis kit
 
