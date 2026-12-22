@@ -9,7 +9,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+from typing import IO, Any, Iterable, Mapping, Sequence
 
 # How long a stopped program and what it started may take to end by themselves.
 STOP_GRACE_S = 3.0
@@ -114,7 +114,7 @@ def run_program(
     env: Mapping[str, str] | None = None,
     cwd: str | os.PathLike[str] | None = None,
     shell: bool = False,
-    capture: bool = True,
+    output: IO[Any] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Runs an outside program and, if it runs past `timeout_s` or this process is interrupted,
     ends it with everything it started.
@@ -123,14 +123,15 @@ def run_program(
     program that drives a machine, would lose the shell and leave the rest running. The program
     gets a process group of its own, so that the whole group can be ended.
 
+    What it writes is returned, or goes to `output`, a file or stream of ours, if one is given.
     Raises OSError if the program cannot be started and `subprocess.TimeoutExpired` past the limit.
     """
-    pipe = subprocess.PIPE if capture else None
+    written = subprocess.PIPE if output is None else output
     with subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
-        stdout=pipe,
-        stderr=pipe,
+        stdout=written,
+        stderr=written,
         env=env,
         cwd=cwd,
         shell=shell,

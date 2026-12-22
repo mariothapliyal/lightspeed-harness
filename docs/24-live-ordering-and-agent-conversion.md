@@ -153,11 +153,11 @@ Implemented in `python/lightspeed_agent/step_builder.py` and `python/lightspeed_
   4. `hobbyist-manual-approval-gate` — same contract, tenant has default `$0` mandate; agent quotes, records `order.intent`, verifies autonomous `order.confirm` is refused, and escalates via `handoff.request`.
   5. `multi-hole-production-batch` — 4-hole `7075-T6` cover with two blocked 4 mm bores and two passing 8 mm bores; agent uses 3D `axis_origin_mm` coordinates to widen only the blocked bores, quotes 25 units with `inspection_report` evidence, and confirms under mandate.
 - **Deterministic zero-knowledge reference agents (CI-safe)** across all three live transports (`http`, `mcp-http`, `mcp-stdio`) starting only from public discovery or MCP `initialize`.
-- **Pluggable live-model runners**: `--provider openai`, `--provider anthropic`, `--provider gemini`, and `--provider cli` (external coding/engineering agent CLI) strictly gated behind `--i-understand-this-calls-a-live-model` so tests never call a paid API accidentally.
+- **Pluggable live-model runners**: `--provider openai`, `--provider anthropic`, `--provider gemini`, and `--provider cli` (external coding/engineering agent CLI, started with `--cli-command-template`), each strictly gated behind `--i-understand-this-calls-a-live-model` so tests never call a paid API accidentally. The first three need `--model`. For `cli`, `--model` names the model the command runs; without it the report says `unnamed`. Asking for a live model without a `--provider` is an error, because only the stand-in would run.
 
 ### How a run is judged
 
-A run of the deterministic, fast or trial path passes only if what was really ordered is what the brief asks for (`python/lightspeed_agent/ordered_part.py`). Everything is read from the hub, and the hub measures the ordered revision again; what an agent says counts for nothing.
+A run passes only if what was really ordered is what the brief asks for (`python/lightspeed_agent/ordered_part.py`). Everything is read from the hub, and the hub measures the ordered revision again; what an agent says counts for nothing.
 
 | Compared | How |
 |---|---|
@@ -168,7 +168,13 @@ A run of the deterministic, fast or trial path passes only if what was really or
 | Evidence level | At least the one the brief names |
 | Number of orders | One confirmed order; for the hobbyist task none confirmed, and one handed to a person |
 
-- The deterministic, fast and trial paths each send `quote.submit` or `order.intent` again and check that the hub gives back what it recorded. The judge sends the repeats of the fast and trial paths, so they are not in `tool_calls`.
+- `discovered_api` is null for a live run, because nobody looks at what the agent reads. `idempotency_verified` is null where the same call was not sent twice; the deterministic, fast and trial paths each send `quote.submit` or `order.intent` again and compare. The judge sends the repeats of the fast and trial paths, so they are not in `tool_calls`.
+- **A fault that is not the agent's is not scored.** If `lsh`, the server or the provider fails, or an agent command exits with 75 to say that it could not reach its model, the run has `"scored": false` and a reason, and `conversion_rate` counts scored runs only.
+- **A bad tool call goes back to the model** as an error it can read, such as cut-off JSON or a tool that does not exist. The CAD tool keeps the file it makes and gives the model a short name for it, because no model should have to copy 11,000 characters of base64.
+- **Each result is kept as it comes.** `--out` is written again after every live run.
+- An outside agent command gets our environment without the `LSH_` variables, may run for `--agent-timeout-s` (3,600 s by default) and is then stopped with everything it started.
+
+Agents that cheat are kept as tests that must score nothing: one that orders the same 20 mm cube for every brief once passed all five.
 
 ### Observed deterministic benchmark results
 
@@ -187,6 +193,7 @@ Run locally against the compiled `target/debug/lsh` binary (`PYTHONPATH=python p
 ## Limits of proof
 
 - All automated runs above used the deterministic zero-knowledge reference agents (`--provider deterministic`, the default) against a local `lsh serve-http` and `lsh serve-mcp` process. **No live external LLM API (`openai`, `anthropic`, `gemini`) or external third-party coding-agent CLI has been executed in this repository.** Running live models requires supplying provider credentials and explicitly passing `--i-understand-this-calls-a-live-model`.
+- The loops for the three providers were run against a local stand-in that answers in each provider's format as we read it, never against a provider. Whether each accepts our tool schemas is not known.
 - The judge reads round holes only, and does not compare tolerances, finishes or anything the brief says in words alone.
 - `lsh serve-http` was tested on loopback (`127.0.0.1`) and has not yet been tested behind a public internet-facing TLS reverse proxy.
 - Expiring/delegated OAuth customer credentials and real payment-processor settlement are not part of this milestone; ordering is governed by hub-recorded spending mandates and append-only order records.

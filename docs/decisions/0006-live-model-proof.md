@@ -23,4 +23,6 @@ Every proof so far drives the harness with scripted agents. No real model has ch
 
 ## Consequences
 
+Both suites now grade what the agent really made or ordered, as the hub measures it, and score nothing when a tool or the provider fails ([how a run is judged](../24-live-ordering-and-agent-conversion.md#how-a-run-is-judged)). Neither reports tokens or cost yet.
+
 It needs an API key stored as a secret, and a spend limit the owner sets. Results go in the run ledger like any other run.

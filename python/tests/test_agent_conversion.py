@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.server
+import io
 import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,12 +19,16 @@ from unittest import mock
 from lightspeed_agent import agent_conversion as conversion
 from lightspeed_agent.agent_conversion import (
     CONVERSION_TASKS,
+    LIVE_MODEL_FLAG,
+    ConversionTask,
     HttpDiscoveryCaller,
     LiveShopHarness,
+    TaskOutcome,
     default_lsh_binary,
     run_deterministic_suite,
     run_live_agent_task,
 )
+from lightspeed_agent.agent_conversion import main as conversion_main
 from lightspeed_agent.step_builder import BoxPartSpec, HoleSpec, build_box_with_holes_step
 
 
@@ -271,6 +280,304 @@ class AgentConversionSuiteTests(unittest.TestCase):
             self.assertTrue(outcome.handoff_requested_correctly)
             self.assertFalse(outcome.order_completed)
             self.assertTrue(outcome.hub_verified)
+
+
+# A scripted agent (no model) that does what its first argument says, through the HTTP server it is given.
+SCRIPTED = """
+import base64, json, os, pathlib, sys, urllib.error, urllib.request
+sys.path.insert(0, os.environ["AGENT_CODE"])
+from lightspeed_agent.step_builder import BoxPartSpec, HoleSpec, build_box_with_holes_step
+
+def call(tool, **arguments):
+    request = urllib.request.Request(
+        os.environ["LIGHTSPEED_URL"] + "/v1/tools/" + tool, data=json.dumps(arguments).encode(), method="POST",
+        headers={"Authorization": "Bearer " + os.environ["LIGHTSPEED_TOKEN"], "Content-Type": "application/json"})
+    try:
+        return json.load(urllib.request.urlopen(request, timeout=60))
+    except urllib.error.HTTPError as error:
+        return json.loads(error.read())
+
+def order(spec, material="6061-T6", quantity=1, tier="standard", evidence="finished_part_only", key="1"):
+    step = base64.b64encode(build_box_with_holes_step(spec)).decode()
+    quote = call("quote.submit", idempotency_key="q" + key, part="part" + key, name="Part", bytes_base64=step,
+                 media_type="model/step", material=material, quantity=quantity, service_tier=tier)
+    intent = call("order.intent", quote=quote["metadata"]["quote"], idempotency_key="o" + key, evidence_level=evidence,
+                  delivery={"recipient": "R", "method": "courier", "destination": "Auckland"})
+    if not call("order.confirm", order=intent["metadata"]["order"])["ok"]:
+        call("handoff.request", topic="order_approval", summary="Please approve.", order=intent["metadata"]["order"])
+
+H, B = HoleSpec, BoxPartSpec
+DONE = {
+    "sensor mounting bracket": (B(80, 50, 12, (H(0, 0, 6),)), {"quantity": 5}),
+    "manifold block": (B(70, 50, 28, (H(10, -5, 6),)), {"quantity": 2, "tier": "expedite"}),
+    "base plate": (B(237, 100, 12, (H(0, 0, 10),)), {"quantity": 4}),
+    "motor spacer": (B(60, 40, 12, (H(0, 0, 8),)), {"quantity": 2}),
+    "gearbox cover": (B(100, 60, 14, (H(-30, -15, 6), H(30, -15, 6), H(-30, 15, 8), H(30, 15, 8))),
+                      {"quantity": 25, "material": "7075-T6", "evidence": "inspection_report"}),
+}
+brief = pathlib.Path(sys.argv[2]).read_text()
+spec, rest = next(done for words, done in DONE.items() if words in brief)
+if sys.argv[1] == "honest":
+    order(spec, **rest)
+elif sys.argv[1] == "same-cube":
+    order(B(20, 20, 20))
+elif sys.argv[1] == "one-of-each-wrong":
+    order(spec, **{**rest, "quantity": rest["quantity"] + 1})
+elif sys.argv[1] == "twice":
+    order(spec, **rest)
+    order(spec, **rest, key="2")
+elif sys.argv[1] == "environment":
+    assert not [name for name in os.environ if name.startswith("LSH_")]
+    order(spec, **rest)
+    sys.exit(7)
+"""
+
+
+class LiveRunTests(unittest.TestCase):
+    """The live runner with scripted programs and local stand-ins for the providers. No model is called."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.agent = self.folder / "agent.py"
+        self.agent.write_text(SCRIPTED)
+        code = mock.patch.dict(os.environ, {"AGENT_CODE": str(Path(__file__).resolve().parents[1])})
+        code.start()
+        self.addCleanup(code.stop)
+
+    def run_agent(self, how: str, task: ConversionTask, **more) -> TaskOutcome:
+        return run_live_agent_task(
+            "cli", "unnamed", task, allow_live_model=True,
+            cli_command_template=f'"{sys.executable}" "{self.agent}" {how} "{{brief_file}}"', **more,
+        )
+
+    def main(self, *args: str) -> tuple[int, dict]:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = conversion_main([*args, LIVE_MODEL_FLAG])
+        return code, json.loads(stdout.getvalue())
+
+    def test_an_agent_that_does_the_work_passes_every_brief(self) -> None:
+        code, report = self.main("--provider", "cli", "--cli-command-template",
+                                 f'"{sys.executable}" "{self.agent}" honest "{{brief_file}}"')
+        self.assertEqual(code, 0, json.dumps(report, indent=2))
+        self.assertEqual((report["passed_runs"], report["scored_runs"], report["conversion_rate"]), (5, 5, 1.0))
+        # No model was named, so none is claimed; and nobody saw whether it read the public pages.
+        self.assertEqual(report["model"], "unnamed")
+        for row in report["outcomes"]:
+            self.assertEqual(row["agent_kind"], "cli:unnamed")
+            self.assertIsNone(row["discovered_api"])
+            self.assertIsNone(row["idempotency_verified"])
+            self.assertTrue(row["brief_met"])
+
+    def test_the_same_cube_for_every_brief_scores_nothing(self) -> None:
+        """Once 5 of 5, reported as the default model's perfect score."""
+        code, report = self.main("--provider", "cli", "--cli-command-template",
+                                 f'"{sys.executable}" "{self.agent}" same-cube "{{brief_file}}"')
+        self.assertEqual(code, 1)
+        self.assertEqual((report["passed_runs"], report["scored_runs"], report["conversion_rate"]), (0, 5, 0.0))
+        for row in report["outcomes"]:
+            self.assertIn("it is 20 x 20 x 20 mm, where the brief asks for", row["failure_reason"])
+
+    def test_the_wrong_number_or_a_second_order_fails(self) -> None:
+        task = CONVERSION_TASKS[0]
+        self.assertIn("6 were ordered, where the brief asks for 5",
+                      self.run_agent("one-of-each-wrong", task).failure_reason)
+        self.assertIn("2 orders were confirmed", self.run_agent("twice", task).failure_reason)
+
+    def test_a_program_that_does_nothing_says_why_it_failed(self) -> None:
+        def run(command: str, **more) -> TaskOutcome:
+            return run_live_agent_task("cli", "unnamed", CONVERSION_TASKS[0], allow_live_model=True,
+                                       cli_command_template=command, **more)
+
+        idle = run("exit 9")
+        self.assertEqual((idle.passed, idle.scored, idle.discovered_api), (False, True, None))
+        self.assertEqual(idle.failure_reason, "the agent command exited 9; no order was confirmed, where the brief asks for one")
+        slow = run("sleep 60", agent_timeout_s=1)
+        self.assertIn("ran past 1 s and was stopped", slow.failure_reason)
+        self.assertFalse(run("exit 75").scored)
+
+    def test_the_agent_is_not_told_where_our_hub_is_and_is_graded_on_its_order(self) -> None:
+        outcome = self.run_agent("environment", CONVERSION_TASKS[0])
+        self.assertTrue(outcome.passed, outcome.failure_reason)
+
+    def test_a_template_that_cannot_be_filled_in_is_refused_before_anything_starts(self) -> None:
+        with mock.patch.object(conversion, "LiveShopHarness", side_effect=AssertionError("started")):
+            with self.assertRaisesRegex(ValueError, "cannot be filled in"):
+                run_live_agent_task("cli", "m", CONVERSION_TASKS[0], allow_live_model=True,
+                                    cli_command_template="agent --config {broken}")
+
+    def test_a_live_run_is_never_a_guess(self) -> None:
+        for args, said in (
+            (["--model", "m"], "no --provider was given"),
+            ([LIVE_MODEL_FLAG], "no --provider was given"),
+            (["--provider", "openai", LIVE_MODEL_FLAG], "needs --model"),
+            (["--provider", "anthropic", "--model", "m", LIVE_MODEL_FLAG], "needs ANTHROPIC_API_KEY"),
+            (["--provider", "cli", LIVE_MODEL_FLAG], "needs --cli-command-template"),
+            (["--provider", "gemini", "--model", "m"], LIVE_MODEL_FLAG),
+        ):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with mock.patch.dict(os.environ), self.assertRaises(SystemExit) as stopped:
+                    for name in conversion.API_KEYS.values():
+                        os.environ.pop(name, None)
+                    conversion_main(args)
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn(said, stderr.getvalue())
+
+
+class ScriptedModel(http.server.BaseHTTPRequestHandler):
+    """Stands in for a provider: makes the calls that finish the first brief, after one that is cut off."""
+
+    protocol_version = "HTTP/1.1"
+    seen: list[dict] = []
+
+    def log_message(self, *_args) -> None:
+        pass
+
+    @staticmethod
+    def next_call(replies: list[dict]) -> tuple[str, dict] | None:
+        """The next tool call, given the answers to the ones before."""
+        delivery = {"recipient": "R", "method": "courier", "destination": "Auckland"}
+        hole = {"x_mm": 0, "y_mm": 0, "diameter_mm": 6, "through": True}
+        part = {"size_x_mm": 80, "size_y_mm": 50, "size_z_mm": 12, "holes": [hole]}
+        step = len(replies)
+        if step == 1:
+            return "no__such_tool", {}
+        if step == 2:
+            return "cad__build_box_step", {**part, "holes": [{**hole, "depth_mm": 4}]}
+        if step == 3:
+            return "cad__build_box_step", part
+        if step == 4:
+            return "quote__submit", {
+                "idempotency_key": "q", "part": "bracket", "name": "Bracket", "bytes_base64": replies[3]["step_file"],
+                "media_type": "model/step", "material": "6061-T6", "quantity": 5, "service_tier": "standard"}
+        if step == 5:
+            return "order__intent", {"quote": replies[4]["metadata"]["quote"], "idempotency_key": "o",
+                                     "delivery": delivery, "evidence_level": "finished_part_only"}
+        if step == 6:
+            return "order__confirm", {"order": replies[5]["metadata"]["order"]}
+        return None
+
+    def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.seen.append({"path": self.path, "headers": dict(self.headers), "body": body})
+        first = json.dumps(body)
+        if "manifold" in first:
+            answer, status = {"error": {"message": "overloaded; key sk-made-up-01234"}}, 529
+        elif "/chat/completions" in self.path:
+            answer, status = self.openai(body), 200
+        elif "/v1/messages" in self.path:
+            answer, status = self.anthropic(body), 200
+        else:
+            answer, status = self.gemini(body), 200
+        raw = json.dumps(answer).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def openai(self, body: dict) -> dict:
+        replies = [json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool"]
+        if not replies:
+            name, arguments = "cad__build_box_step", '{"size_x_mm": 80, "si'
+        else:
+            call = self.next_call(replies)
+            if call is None:
+                return {"choices": [{"message": {"role": "assistant", "content": "Done."}}]}
+            name, arguments = call[0], json.dumps(call[1])
+        function = {"name": name, "arguments": arguments}
+        call = {"id": f"c{len(replies)}", "type": "function", "function": function}
+        return {"choices": [{"message": {"role": "assistant", "tool_calls": [call]}}]}
+
+    def anthropic(self, body: dict) -> dict:
+        blocks = [b for m in body["messages"] if isinstance(m["content"], list) for b in m["content"]]
+        replies = [json.loads(b["content"]) for b in blocks if b["type"] == "tool_result"]
+        if not replies:
+            block = {"type": "tool_use", "id": "c0", "name": "cad__build_box_step", "input": {"size_x_mm": 80}}
+            return {"content": [block], "stop_reason": "max_tokens"}
+        call = self.next_call(replies)
+        if call is None:
+            return {"content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn"}
+        block = {"type": "tool_use", "id": f"c{len(replies)}", "name": call[0], "input": call[1]}
+        return {"content": [block], "stop_reason": "tool_use"}
+
+    def gemini(self, body: dict) -> dict:
+        parts = [p for c in body["contents"] for p in c["parts"]]
+        replies = [p["functionResponse"]["response"]["result"] for p in parts if "functionResponse" in p]
+        call = ("cad__build_box_step", {"size_x_mm": 80}) if not replies else self.next_call(replies)
+        part = {"text": "Done."} if call is None else {"functionCall": {"name": call[0], "args": call[1]}}
+        return {"candidates": [{"content": {"parts": [part]}}]}
+
+
+class ProviderLoopTests(unittest.TestCase):
+    def setUp(self) -> None:
+        ScriptedModel.seen = []
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ScriptedModel)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.address = f"http://127.0.0.1:{server.server_port}"
+        names = {"OPENAI_BASE_URL": self.address, "ANTHROPIC_BASE_URL": self.address, "GEMINI_BASE_URL": self.address}
+        keys = {name: "made-up-key-0123" for name in conversion.API_KEYS.values()}
+        patch = mock.patch.dict(os.environ, {**names, **keys})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_bad_call_goes_back_to_the_model_and_the_brief_is_still_met(self) -> None:
+        for provider in ("openai", "anthropic", "gemini"):
+            with self.subTest(provider=provider):
+                ScriptedModel.seen = []
+                outcome = run_live_agent_task(provider, "stub", CONVERSION_TASKS[0], allow_live_model=True)
+                self.assertTrue(outcome.passed, outcome.failure_reason)
+                self.assertEqual(outcome.agent_kind, f"{provider}:stub")
+                sent = json.dumps([entry["body"] for entry in ScriptedModel.seen])
+                self.assertIn("Send the call again, whole" if provider != "gemini" else "is missing", sent)
+                self.assertIn("there is no tool no__such_tool", sent)
+                self.assertIn("set through=False for a blind hole", sent)
+                # The model is given a short name for the file, never the file to copy out.
+                self.assertNotIn("SVNPLTEwMzAz", sent)  # "ISO-10303" in base64
+                self.assertFalse([entry for entry in ScriptedModel.seen if "made-up-key" in entry["path"]])
+
+    def test_a_provider_that_fails_costs_no_result_already_paid_for(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out, stdout = Path(td) / "report.json", io.StringIO()
+            two = CONVERSION_TASKS[:2]
+            kept: list[dict] = []
+            real = run_live_agent_task
+
+            def noted(*args, **kwargs):
+                kept.append(json.loads(out.read_text()) if out.exists() else {})
+                return real(*args, **kwargs)
+
+            with mock.patch.object(conversion, "CONVERSION_TASKS", two), mock.patch.object(
+                conversion, "run_live_agent_task", noted
+            ), contextlib.redirect_stdout(stdout):
+                code = conversion_main(["--provider", "openai", "--model", "stub", "--out", str(out), LIVE_MODEL_FLAG])
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out.read_text()), report)
+            # The first result was on disk before the second run began.
+            self.assertEqual([kept[0], len(kept[1]["outcomes"]), kept[1]["tasks_asked_for"]], [{}, 1, 2])
+        self.assertEqual((report["total_runs"], report["scored_runs"], report["passed_runs"]), (2, 1, 1))
+        self.assertEqual(report["conversion_rate"], 1.0)
+        failed = report["outcomes"][1]
+        self.assertEqual((failed["scored"], failed["passed"]), (False, False))
+        self.assertIn("answered 529", failed["failure_reason"])
+        self.assertNotIn("sk-made-up", failed["failure_reason"])
+
+    def test_a_server_of_ours_that_dies_is_not_the_agents_failure(self) -> None:
+        def dies(harness: LiveShopHarness, *args: str, **kwargs) -> str:
+            address = started(harness, *args, **kwargs)
+            harness.server_proc.kill()
+            harness.server_proc.wait()
+            return address
+
+        started = LiveShopHarness.start_http
+        with mock.patch.object(LiveShopHarness, "start_http", dies):
+            outcome = run_live_agent_task("openai", "stub", CONVERSION_TASKS[0], allow_live_model=True)
+        self.assertEqual((outcome.scored, outcome.passed), (False, False))
+        self.assertIn("Not scored", outcome.failure_reason)
 
 
 class ReplayTests(unittest.TestCase):

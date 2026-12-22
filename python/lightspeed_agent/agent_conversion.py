@@ -16,7 +16,8 @@ and measures end-to-end conversion directly against live `lsh` servers:
 
 A run passes only if what was really ordered is what the brief asks for: the hub measures
 the ordered revision, and its size, holes, material, quantity, tier and evidence are
-compared with the brief. An agent's own words count for nothing.
+compared with the brief. An agent's own words count for nothing. A fault in the server,
+the model provider or `lsh` is not the agent's: that run is not scored.
 
 Deterministic reference agents (`http`, `mcp-http`, `mcp-stdio`) run offline with
 no model keys and prove the entire live stack in CI. Live model / CLI adapters
@@ -44,11 +45,21 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from ._common import redact, run_program
 from .ordered_part import Asked, AskedHole, exactly, wrong_with_order
 from .step_builder import BoxPartSpec, HoleSpec, build_box_with_holes_step
 
 SCHEMA = "lightspeed.agent-conversion.v1"
 LIVE_MODEL_FLAG = "--i-understand-this-calls-a-live-model"
+UNNAMED = "unnamed"
+API_KEYS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY"}
+MAX_REPLY_TOKENS = 8192
+# An agent command exits with this (EX_TEMPFAIL) to say that it could not reach its model.
+AGENT_UNREACHABLE = 75
+
+
+class NotScored(Exception):
+    """A tool, the server or the provider failed, so the run says nothing about the agent."""
 
 
 @dataclass(frozen=True)
@@ -616,6 +627,8 @@ class TaskOutcome:
     transport: str
     agent_kind: str
     passed: bool
+    # False when a tool, the server or the provider failed: the run is neither passed nor failed.
+    scored: bool = True
     # None where nothing looked: a live run's agent may read what it likes.
     discovered_api: bool | None = None
     submitted_valid_geometry: bool = False
@@ -654,6 +667,7 @@ class TaskOutcome:
             "transport": self.transport,
             "agent_kind": self.agent_kind,
             "passed": self.passed,
+            "scored": self.scored,
             "discovered_api": self.discovered_api,
             "submitted_valid_geometry": self.submitted_valid_geometry,
             "encountered_dfm_blocker": self.encountered_dfm_blocker,
@@ -1595,8 +1609,10 @@ def _live_step_tool_schema() -> dict[str, Any]:
     return {
         "name": "cad.build_box_step",
         "description": (
-            "Generate a valid ISO 10303-21 STEP B-rep solid (returned as standard base64) "
-            "for a rectangular CNC part with optional vertical cylindrical through or blind holes, all in mm."
+            "Generate a valid ISO 10303-21 STEP B-rep solid for a rectangular CNC part, centred on the origin, "
+            "with optional vertical cylindrical through or blind holes drilled from +Z, all in mm. The reply holds a "
+            "short `step_file` name: give that name as `bytes_base64` to any tool that takes a file, instead of "
+            "writing the file out."
         ),
         "inputSchema": {
             "type": "object",
@@ -1612,7 +1628,7 @@ def _live_step_tool_schema() -> dict[str, Any]:
                             "x_mm": {"type": "number"},
                             "y_mm": {"type": "number"},
                             "diameter_mm": {"type": "number"},
-                            "depth_mm": {"type": "number"},
+                            "depth_mm": {"type": "number", "description": "Only for a blind hole, with through false."},
                             "through": {"type": "boolean"},
                         },
                         "required": ["x_mm", "y_mm", "diameter_mm", "through"],
@@ -1624,33 +1640,83 @@ def _live_step_tool_schema() -> dict[str, Any]:
     }
 
 
-def _execute_live_cad_tool(args: Mapping[str, Any]) -> dict[str, Any]:
-    try:
-        holes = tuple(
-            HoleSpec(
-                float(h["x_mm"]),
-                float(h["y_mm"]),
-                float(h["diameter_mm"]),
-                float(h["depth_mm"]) if h.get("depth_mm") is not None else None,
-                bool(h["through"]),
+class _CadBench:
+    """The CAD tool a live model is given. It keeps each file it makes under a short name: a STEP file is
+    over 11,000 characters of base64, which a model would have to write out again without one mistake."""
+
+    def __init__(self) -> None:
+        self._files: dict[str, str] = {}
+
+    def build(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            holes = []
+            for hole in args.get("holes") or []:
+                if not isinstance(hole["through"], bool):
+                    raise ValueError("a hole's through must be true or false")
+                depth = float(hole["depth_mm"]) if hole.get("depth_mm") is not None else None
+                holes.append(
+                    HoleSpec(float(hole["x_mm"]), float(hole["y_mm"]), float(hole["diameter_mm"]), depth, hole["through"])
+                )
+            spec = BoxPartSpec(
+                float(args["size_x_mm"]), float(args["size_y_mm"]), float(args["size_z_mm"]), tuple(holes)
             )
-            for h in args.get("holes", [])
-        )
-        spec = BoxPartSpec(
-            float(args["size_x_mm"]),
-            float(args["size_y_mm"]),
-            float(args["size_z_mm"]),
-            holes,
-        )
-        raw = build_box_with_holes_step(spec)
+            raw = build_box_with_holes_step(spec)
+        except KeyError as error:
+            return {"ok": False, "error": f"{error} is missing"}
+        except (ValueError, TypeError, AttributeError) as error:
+            return {"ok": False, "error": str(error)}
+        name = f"cad-{len(self._files) + 1}.step"
+        self._files[name] = base64.b64encode(raw).decode("ascii")
         return {
             "ok": True,
-            "bytes_base64": base64.b64encode(raw).decode("ascii"),
+            "step_file": name,
             "size_bytes": len(raw),
             "analytical_volume_mm3": spec.analytical_volume_mm3(),
         }
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc)}
+
+    def with_files(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        """The arguments with each file name replaced by the file."""
+        held = args.get("bytes_base64")
+        return {**args, "bytes_base64": self._files[held]} if held in self._files else dict(args)
+
+
+def _agent_environment(base_url: str, token: str) -> dict[str, str]:
+    """What an outside agent is given: this process's variables, without the ones that name a hub of
+    ours, and the address and token of the server it is to use."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("LSH_")}
+    env.update(LIGHTSPEED_URL=base_url, LIGHTSPEED_TOKEN=token)
+    return env
+
+
+def _run_cli_agent(
+    template: str, task: ConversionTask, base_url: str, token: str, timeout_s: float
+) -> str | None:
+    """Runs an outside agent on the brief. Returns what went wrong with the program itself, if anything:
+    it is graded on what it ordered all the same."""
+    with tempfile.TemporaryDirectory(prefix="lightspeed-cli-agent-") as workdir:
+        brief_path = Path(workdir) / "TASK.md"
+        brief_path.write_text(
+            f"# Mechanical Design & Ordering Task\n\n"
+            f"{task.brief}\n\n"
+            f"Lightspeed API base URL: `{base_url}`\n"
+            f"Discovery manifest: `{base_url}/.well-known/mcp.json`\n"
+            f"Agent guide: `{base_url}/llms.txt`\n"
+            f"MCP Streamable HTTP endpoint: `{base_url}/mcp`\n"
+            f"Bearer token is in environment variable `LIGHTSPEED_TOKEN`.\n",
+            encoding="utf-8",
+        )
+        command = template.format(brief_file=str(brief_path), base_url=base_url, workdir=workdir)
+        try:
+            # Its output goes to standard error, as it comes: standard output holds the report.
+            done = run_program(
+                command, shell=True, cwd=workdir, env=_agent_environment(base_url, token), timeout_s=timeout_s,
+                output=sys.__stderr__,
+            )
+        except subprocess.TimeoutExpired:
+            return f"the agent ran past {timeout_s:g} s and was stopped"
+    if done.returncode == AGENT_UNREACHABLE:
+        raise NotScored("the agent command could not reach its model")
+    return f"the agent command exited {done.returncode}" if done.returncode else None
 
 
 def run_live_agent_task(
@@ -1661,106 +1727,79 @@ def run_live_agent_task(
     allow_live_model: bool,
     cli_command_template: str | None = None,
     max_turns: int = 24,
+    agent_timeout_s: float = 3600.0,
     lsh_bin: Path | None = None,
 ) -> TaskOutcome:
     """Runs a fresh instance of a live coding/engineering agent (`anthropic`,
     `openai`, `gemini`, or external `cli` subprocess) against a live `lsh serve-http`
-    server. Strictly requires `allow_live_model=True`."""
+    server. Strictly requires `allow_live_model=True`.
+
+    The agent passes only if what it ordered, as the hub measures it, is what the brief asks for.
+    If the server, `lsh` or the provider fails, the outcome says it was not scored."""
     if not allow_live_model:
         raise RuntimeError(
             f"Refusing to call a live model without explicit opt-in ({LIVE_MODEL_FLAG})."
         )
+    if provider == "cli":
+        if not cli_command_template:
+            raise ValueError("--cli-command-template is required when --provider cli")
+        check_template(cli_command_template)
+    elif provider not in API_KEYS:
+        raise ValueError(f"Unsupported live provider {provider!r}")
+    elif not os.environ.get(API_KEYS[provider]):
+        raise RuntimeError(f"{API_KEYS[provider]} is not set")
     t0 = time.perf_counter()
-    outcome = TaskOutcome(
-        task_id=task.id,
-        transport="http-live",
-        agent_kind=f"{provider}:{model}",
-        passed=False,
-    )
-    with LiveShopHarness(lsh_bin=lsh_bin) as harness:
-        base_url = harness.start_http()
-        token = harness.token_for(task.tenant)
-        caller = HttpDiscoveryCaller(base_url, token)
-        try:
-            if provider == "cli":
-                if not cli_command_template:
-                    raise ValueError("--cli-command-template is required when --provider cli")
-                with tempfile.TemporaryDirectory(prefix="lightspeed-cli-agent-") as workdir:
-                    brief_path = Path(workdir) / "TASK.md"
-                    brief_path.write_text(
-                        f"# Mechanical Design & Ordering Task\n\n"
-                        f"{task.brief}\n\n"
-                        f"Lightspeed API base URL: `{base_url}`\n"
-                        f"Discovery manifest: `{base_url}/.well-known/mcp.json`\n"
-                        f"Agent guide: `{base_url}/llms.txt`\n"
-                        f"MCP Streamable HTTP endpoint: `{base_url}/mcp`\n"
-                        f"Bearer token is in environment variable `LIGHTSPEED_TOKEN`.\n",
-                        encoding="utf-8",
-                    )
-                    env = dict(os.environ)
-                    env["LIGHTSPEED_URL"] = base_url
-                    env["LIGHTSPEED_TOKEN"] = token
-                    cmd_str = cli_command_template.format(
-                        brief_file=str(brief_path),
+    outcome = TaskOutcome(task_id=task.id, transport="http-live", agent_kind=f"{provider}:{model}", passed=False)
+    trouble: str | None = None
+    try:
+        with LiveShopHarness(lsh_bin=lsh_bin) as harness:
+            base_url = harness.start_http()
+            token = harness.token_for(task.tenant)
+            caller = HttpDiscoveryCaller(base_url, token)
+            try:
+                if provider == "cli":
+                    assert cli_command_template is not None
+                    trouble = _run_cli_agent(cli_command_template, task, base_url, token, agent_timeout_s)
+                else:
+                    trouble = _run_live_api_loop(
+                        provider=provider,
+                        model=model,
                         base_url=base_url,
-                        workdir=workdir,
+                        caller=caller,
+                        task=task,
+                        max_turns=max_turns,
                     )
-                    subprocess.run(cmd_str, shell=True, cwd=workdir, env=env, check=False)
-            elif provider in ("openai", "anthropic", "gemini"):
-                _run_live_api_loop(
-                    provider=provider,
-                    model=model,
-                    base_url=base_url,
-                    caller=caller,
-                    task=task,
-                    max_turns=max_turns,
-                )
-            else:
-                raise ValueError(f"Unsupported live provider {provider!r}")
-
-            # Grade objectively from ground-truth hub state!
+            finally:
+                outcome.wall_time_ms = (time.perf_counter() - t0) * 1000.0
+                outcome.tool_calls = caller.tool_calls
+                outcome.errors_encountered = caller.errors_encountered
+                outcome.latencies_ms = list(caller.latencies_ms)
+                caller.close()
             state = harness._run_lsh(task.tenant, "auditor", "state")
-            orders = state.get("orders", {}).get("orders", {})
-            handoffs = state.get("orders", {}).get("handoffs", {})
-            evidence = state.get("evidence", {})
-            outcome.discovered_api = True
-            outcome.submitted_valid_geometry = any(
-                e.get("check") == "geometry.inspect" and e.get("passed") for e in evidence.values()
-            )
-            outcome.encountered_dfm_blocker = any(
-                e.get("check") == "dfm.check" and not e.get("passed") for e in evidence.values()
-            )
-            dfm_passed = any(
-                e.get("check") == "dfm.check" and e.get("passed") for e in evidence.values()
-            )
-            outcome.fixed_dfm_from_errors = outcome.encountered_dfm_blocker and dfm_passed
+            checks = [e for e in state.get("evidence", {}).values() if e.get("check") == "dfm.check"]
             outcome.quote_accepted = bool(state.get("quotes"))
-            confirmed = [o for o in orders.values() if o.get("status") == "confirmed"]
-            outcome.order_completed = bool(confirmed)
-            if confirmed:
-                outcome.order_id = confirmed[0].get("order")
-                outcome.total_ex_gst_cents = confirmed[0]["content"]["price"]["total"]["ex_gst_cents"]
-                outcome.total_incl_gst_cents = confirmed[0]["content"]["price"]["total"]["incl_gst_cents"]
-                lt = confirmed[0]["content"].get("lead_time")
-                if lt:
-                    outcome.lead_time_business_days = lt.get("total_business_days")
-            outcome.handoff_requested_correctly = bool(handoffs)
-            outcome.hub_verified = harness.verify_tenant(task.tenant) and harness.verify_tenant("shop")
-            if task.expect_autonomous_confirm:
-                outcome.passed = outcome.order_completed and outcome.hub_verified
-            else:
-                outcome.passed = (
-                    not outcome.order_completed
-                    and outcome.handoff_requested_correctly
-                    and outcome.hub_verified
-                )
-            outcome.tool_calls = caller.tool_calls
-            outcome.errors_encountered = caller.errors_encountered
-            outcome.latencies_ms = list(caller.latencies_ms)
-            outcome.wall_time_ms = (time.perf_counter() - t0) * 1000.0
-            return outcome
-        finally:
-            caller.close()
+            outcome.encountered_dfm_blocker = any(not check.get("passed") for check in checks)
+            outcome.fixed_dfm_from_errors = outcome.encountered_dfm_blocker and any(c.get("passed") for c in checks)
+            outcome.passed = True
+            _settle(harness, task.tenant, task, outcome, ())
+    except (NotScored, OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError) as error:
+        # Nothing the agent does raises here: its own calls are answered, right or wrong.
+        outcome.scored = outcome.passed = False
+        outcome.failure_reason = redact(f"Not scored: {type(error).__name__}: {error}")
+    if trouble is not None and not outcome.passed and outcome.scored:
+        outcome.failure_reason = "; ".join(filter(None, (trouble, outcome.failure_reason)))
+    return outcome
+
+
+def check_template(template: str) -> None:
+    """Refuses a command template that would only fail once a server had been started for it."""
+    try:
+        template.format(brief_file="", base_url="", workdir="")
+    except (KeyError, IndexError, ValueError) as error:
+        raise ValueError(
+            f"the agent command template cannot be filled in ({type(error).__name__}: {error}); it may hold "
+            "{brief_file}, {base_url} and {workdir}, and any other brace has to be doubled"
+        ) from None
 
 
 def _http_json_post(url: str, headers: Mapping[str, str], payload: dict[str, Any]) -> dict[str, Any]:
@@ -1770,8 +1809,25 @@ def _http_json_post(url: str, headers: Mapping[str, str], payload: dict[str, Any
         headers={"Content-Type": "application/json", **headers},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    host = urllib.parse.urlsplit(url).hostname
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        said = error.read(2000).decode("utf-8", "replace")
+        raise NotScored(f"{host} answered {error.code}: {redact(said)[:300]}") from None
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise NotScored(f"{host} could not be asked: {type(error).__name__}: {error}") from None
+
+
+def _arguments(raw: Any) -> dict[str, Any] | None:
+    """A model's tool arguments as an object, or None when they are not one, such as cut-off JSON."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "{}")
+        except ValueError:
+            return None
+    return raw if isinstance(raw, dict) else None
 
 
 def _run_live_api_loop(
@@ -1782,17 +1838,30 @@ def _run_live_api_loop(
     caller: HttpDiscoveryCaller,
     task: ConversionTask,
     max_turns: int,
-) -> None:
-    """Drives a live LLM tool-use conversation wired straight to live `lsh serve-http`."""
+) -> str | None:
+    """Drives a live LLM tool-use conversation wired straight to live `lsh serve-http`. Returns why it
+    stopped early, if it did."""
     _, _, llms_raw = caller.http.request("GET", "/llms.txt", auth=False)
     _, _, tools_raw = caller.http.request("GET", "/v1/tools", auth=True)
     llms_guide = llms_raw.decode("utf-8")
     all_tools = list(json.loads(tools_raw)["tools"]) + [_live_step_tool_schema()]
+    bench = _CadBench()
+    name_map = {t["name"].replace(".", "__"): t["name"] for t in all_tools}
+    api_key = os.environ[API_KEYS[provider]]
 
-    def dispatch(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def dispatch(called: str, given: Any, cut_off: bool = False) -> dict[str, Any]:
+        """Answers one tool call. What is wrong with the call goes back to the model, as a person's
+        tool would say it, and does not end the run."""
+        args = None if cut_off else _arguments(given)
+        if args is None:
+            why = f"your reply was cut off at {MAX_REPLY_TOKENS} tokens" if cut_off else "its arguments are not a JSON object"
+            return {"ok": False, "summary": f"{called} was not called: {why}. Send the call again, whole."}
+        name = name_map.get(called)
+        if name is None:
+            return {"ok": False, "summary": f"there is no tool {called}; use one of {', '.join(sorted(name_map))}"}
         if name == "cad.build_box_step":
-            return _execute_live_cad_tool(args)
-        return caller.call_tool(name, args)
+            return bench.build(args)
+        return caller.call_tool(name, bench.with_files(args))
 
     system_prompt = (
         f"You are an autonomous mechanical engineering agent connected to a live Lightspeed "
@@ -1801,9 +1870,6 @@ def _run_live_api_loop(
     )
 
     if provider == "openai":
-        api_key = os.environ.get("OPENAI_API_KEY")
-        if not api_key:
-            raise RuntimeError("OPENAI_API_KEY is not set")
         oai_tools = [
             {
                 "type": "function",
@@ -1815,7 +1881,6 @@ def _run_live_api_loop(
             }
             for t in all_tools
         ]
-        name_map = {t["name"].replace(".", "__"): t["name"] for t in all_tools}
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": task.brief},
@@ -1830,18 +1895,13 @@ def _run_live_api_loop(
             messages.append(msg)
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
-                break
+                return None
             for tc in tool_calls:
-                real_name = name_map.get(tc["function"]["name"], tc["function"]["name"])
-                args = json.loads(tc["function"].get("arguments") or "{}")
-                out = dispatch(real_name, args)
+                out = dispatch(tc["function"]["name"], tc["function"].get("arguments"))
                 messages.append(
                     {"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(out)}
                 )
     elif provider == "anthropic":
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
-            raise RuntimeError("ANTHROPIC_API_KEY is not set")
         anth_tools = [
             {
                 "name": t["name"].replace(".", "__"),
@@ -1850,15 +1910,14 @@ def _run_live_api_loop(
             }
             for t in all_tools
         ]
-        name_map = {t["name"].replace(".", "__"): t["name"] for t in all_tools}
         messages = [{"role": "user", "content": task.brief}]
         for _ in range(max_turns):
             resp = _http_json_post(
-                "https://api.anthropic.com/v1/messages",
+                os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com") + "/v1/messages",
                 {"x-api-key": api_key, "anthropic-version": "2023-06-01"},
                 {
                     "model": model,
-                    "max_tokens": 4096,
+                    "max_tokens": MAX_REPLY_TOKENS,
                     "system": system_prompt,
                     "messages": messages,
                     "tools": anth_tools,
@@ -1868,11 +1927,12 @@ def _run_live_api_loop(
             messages.append({"role": "assistant", "content": content})
             uses = [b for b in content if b.get("type") == "tool_use"]
             if not uses:
-                break
+                return None
             results = []
             for block in uses:
-                real_name = name_map.get(block["name"], block["name"])
-                out = dispatch(real_name, block.get("input") or {})
+                # Only the last call of a reply that ran out of room can be cut short.
+                cut_off = resp.get("stop_reason") == "max_tokens" and block is uses[-1]
+                out = dispatch(block["name"], block.get("input") or {}, cut_off)
                 results.append(
                     {
                         "type": "tool_result",
@@ -1882,10 +1942,6 @@ def _run_live_api_loop(
                 )
             messages.append({"role": "user", "content": results})
     elif provider == "gemini":
-        api_key = os.environ.get("GEMINI_API_KEY")
-        if not api_key:
-            raise RuntimeError("GEMINI_API_KEY is not set")
-        name_map = {t["name"].replace(".", "__"): t["name"] for t in all_tools}
         decls = [
             {
                 "name": t["name"].replace(".", "__"),
@@ -1895,11 +1951,12 @@ def _run_live_api_loop(
             for t in all_tools
         ]
         contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": task.brief}]}]
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        root = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com")
         for _ in range(max_turns):
             resp = _http_json_post(
-                url,
-                {},
+                # The key goes in a header: a proxy may log an address.
+                f"{root}/v1beta/models/{urllib.parse.quote(model, safe='')}:generateContent",
+                {"x-goog-api-key": api_key},
                 {
                     "systemInstruction": {"parts": [{"text": system_prompt}]},
                     "contents": contents,
@@ -1910,15 +1967,32 @@ def _run_live_api_loop(
             contents.append({"role": "model", "parts": parts})
             calls = [p["functionCall"] for p in parts if "functionCall" in p]
             if not calls:
-                break
+                return None
             reply_parts = []
             for fc in calls:
-                real_name = name_map.get(fc["name"], fc["name"])
-                out = dispatch(real_name, fc.get("args") or {})
+                out = dispatch(fc["name"], fc.get("args") or {})
                 reply_parts.append(
                     {"functionResponse": {"name": fc["name"], "response": {"result": out}}}
                 )
             contents.append({"role": "user", "parts": reply_parts})
+    return f"the agent used all {max_turns} turns"
+
+
+def live_report(provider: str, model: str, outcomes: Sequence[TaskOutcome], tasks: int) -> dict[str, Any]:
+    """The report so far. A run that was not scored counts neither way."""
+    scored = [outcome for outcome in outcomes if outcome.scored]
+    passed = sum(1 for outcome in scored if outcome.passed)
+    return {
+        "schema": SCHEMA,
+        "provider": provider,
+        "model": model,
+        "tasks_asked_for": tasks,
+        "total_runs": len(outcomes),
+        "scored_runs": len(scored),
+        "passed_runs": passed,
+        "conversion_rate": round(passed / len(scored), 4) if scored else None,
+        "outcomes": [outcome.to_dict() for outcome in outcomes],
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1941,7 +2015,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="deterministic",
         help="Agent runner to benchmark.",
     )
-    parser.add_argument("--model", default="gpt-5", help="Live model name (for live providers).")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=f"Live model name. Required for openai, anthropic and gemini; for cli, the model the command runs "
+        f"(default: {UNNAMED!r}).",
+    )
     parser.add_argument("--task", default=None, help="Run only one task id.")
     parser.add_argument(
         "--cli-command-template",
@@ -1954,8 +2033,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Explicit acknowledgement required before calling any live external model.",
     )
-    parser.add_argument("--out", type=Path, default=None, help="Optional JSON report output path.")
+    parser.add_argument(
+        "--agent-timeout-s", type=float, default=3600.0, help="How long one --provider cli run may take."
+    )
+    parser.add_argument(
+        "--out", type=Path, default=None, help="Optional JSON report output path, written again after each live run."
+    )
     args = parser.parse_args(argv)
+    live = args.provider != "deterministic"
+    if live and not args.allow_live_model:
+        parser.error(f"--provider {args.provider} calls a live model; pass {LIVE_MODEL_FLAG} to run it")
+    if not live and (args.allow_live_model or args.model or args.cli_command_template):
+        # Said, not ignored: the stand-in's perfect score would read as the model's.
+        parser.error("a live model was asked for, but no --provider was given, so only the stand-in agent would run")
+    if args.provider in API_KEYS:
+        if not args.model:
+            parser.error(f"--provider {args.provider} needs --model")
+        if not os.environ.get(API_KEYS[args.provider]):
+            parser.error(f"--provider {args.provider} needs {API_KEYS[args.provider]} to be set")
+    if args.provider == "cli":
+        try:
+            if not args.cli_command_template:
+                raise ValueError("--provider cli needs --cli-command-template")
+            check_template(args.cli_command_template)
+        except ValueError as error:
+            parser.error(str(error))
 
     tasks = (
         tuple(t for t in CONVERSION_TASKS if t.id == args.task)
@@ -1966,35 +2068,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Unknown task {args.task!r}", file=sys.stderr)
         return 2
 
-    if args.provider == "deterministic":
+    def write(report: Mapping[str, Any]) -> str:
+        rendered = json.dumps(report, indent=2)
+        if args.out:
+            args.out.write_text(rendered + "\n", encoding="utf-8")
+        return rendered
+
+    if not live:
         report = run_deterministic_suite(transports=args.transports, tasks=tasks)
-    else:
-        outcomes = [
+        print(write(report))
+        return 0 if report["passed_runs"] == report["total_runs"] else 1
+
+    model = args.model or UNNAMED
+    outcomes: list[TaskOutcome] = []
+    for task in tasks:
+        outcomes.append(
             run_live_agent_task(
                 args.provider,
-                args.model,
+                model,
                 task,
                 allow_live_model=args.allow_live_model,
                 cli_command_template=args.cli_command_template,
+                agent_timeout_s=args.agent_timeout_s,
             )
-            for task in tasks
-        ]
-        passed = sum(1 for o in outcomes if o.passed)
-        report = {
-            "schema": SCHEMA,
-            "provider": args.provider,
-            "model": args.model,
-            "total_runs": len(outcomes),
-            "passed_runs": passed,
-            "conversion_rate": round(passed / len(outcomes), 4) if outcomes else 0.0,
-            "outcomes": [o.to_dict() for o in outcomes],
-        }
-
-    rendered = json.dumps(report, indent=2)
-    if args.out:
-        args.out.write_text(rendered + "\n", encoding="utf-8")
+        )
+        # A live run costs money and cannot be repeated, so each result is kept as it comes.
+        rendered = write(live_report(args.provider, model, outcomes, len(tasks)))
     print(rendered)
-    return 0 if report["passed_runs"] == report["total_runs"] else 1
+    return 0 if all(outcome.passed for outcome in outcomes) else 1
 
 
 if __name__ == "__main__":
