@@ -17,5 +17,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      # The same steps, in the same order, as the docs part of scripts/check.sh.
       - run: python3 scripts/check_docs.py
+      - run: python3 scripts/status.py --check
+      - run: python3 scripts/check_clients.py
       - run: python3 -m unittest discover -s scripts -p "test_*.py" -v

@@ -1,0 +1,29 @@
+# Changelog
+
+What changed for people and agents that use the harness. Each pull request adds a line under Unreleased; a release moves those lines under its version and date.
+
+## Unreleased
+
+### Machining
+
+- The ISO post refuses a work offset that turns the part's axes, and a rotary axis away from zero; the independent reader refuses both too. Before, a turned offset was posted as a plain shift, so the program cut in the wrong place.
+- More than one tool in a job needs tool length compensation, or the job is refused.
+- Pocket stepover is capped at 0.85 of the smallest certain floor diameter.
+- Programs retract to a declared machine-coordinate safe height (`G53 G00 Z`) before a tool change, a spindle stop and the end, and the reader checks it.
+- Rapid moves are checked over the whole box they may sweep, with the declared rapid motion of the controller.
+- The independent reader keeps its own axis model and move timing.
+
+### Storage and speed
+
+- Event logs roll over into segments of 16 MiB; the hash chain links segments.
+- Digests are taken over the stored JSON, with a format version, so a log written by a newer `lsh` is refused rather than misread.
+- Size and text limits are checked when a command arrives, not when an old log is replayed.
+- The shop queue keeps a cache of each customer's orders, so a shop read does not replay every customer.
+- Commands are planned on a copy of the state and committed under the lock only if nothing changed meanwhile.
+
+### Agents and contributors
+
+- `AGENTS.md` is a map; build status lives in `docs/status.toml`.
+- `bash scripts/check.sh` runs what CI runs.
+- `lsh commands` lists every command, flag, hub command and gateway tool; `schema/commands.json` is its checked-in copy.
+- Recipes, a glossary and decision records are in `docs/`.

@@ -1,6 +1,6 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Steps D1 through D4.4 built; D4.5 and D4.6 planned
+status: Current
 last_updated_utc: "2026-12-22"
 ---
 

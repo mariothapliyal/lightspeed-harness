@@ -1,0 +1,84 @@
+---
+title: "Recipe: run tests fast"
+status: Current
+last_updated_utc: "2026-12-22"
+---
+
+# Run tests fast
+
+`cargo test --workspace` runs everything and takes a while. While you work, run only the test you are changing, then the whole check once before you push.
+
+## One test, one file, one crate
+
+1. **One integration test file**: `cargo test -p <crate> --test <file> [filter]`. The file name has no `.rs`. The filter matches any part of a test's name.
+
+   ```bash
+   cargo test -p harness-core --test job stock_and_fixtures
+   cargo test -p harness-cli --test job_toolpath
+   ```
+
+2. **Unit tests inside a library**: `cargo test -p <crate> --lib [filter]`. The filter matches the module path too, such as `rules::` or `event::line`.
+
+   ```bash
+   cargo test -p harness-core --lib every_implemented_command_kind
+   cargo test -p harness-gateway --lib registry
+   ```
+
+3. **Unit tests inside `lsh`** (in `crates/harness-cli/src/main.rs` and `crates/harness-cli/src/worker.rs`): `cargo test -p harness-cli --bin lsh [filter]`.
+4. **One crate**: `cargo test -p <crate>`. The crate names are the folder names under `crates/`.
+
+The integration tests of `harness-cli` run the real `lsh` binary; Cargo builds it first.
+
+## Where the tests are
+
+| Crate | Test files in `tests/` |
+|---|---|
+| `harness-core` | `job.rs`, `tooling.rs`, `product.rs`, `phase0.rs` (parts, revisions, tenancy, the log), `golden.rs`, `research.rs`, `ledger.rs`, `run_lifecycle.rs`, `run_link.rs`, `gate.rs`, `autonomy.rs`, `build.rs`, `lots.rs`, `study.rs`, `sourcing.rs`, `structure.rs`, `verification.rs`, `assembly.rs`, `exchange.rs`, `design_context_preflight.rs`, `slow_plans.rs`, `matrix_golden.rs`, `rollup_golden.rs` |
+| `harness-cli` | `cli.rs`, `commands.rs`, `design.rs`, `golden.rs`, `job.rs`, `job_cutting.rs`, `job_editor.rs`, `job_setup.rs`, `job_toolpath.rs`, `order.rs`, `run_ledger.rs`, `serve.rs`, `stock_trial.rs` |
+| `harness-gateway` | `exit_proof.rs`, `http.rs`, `live_ordering.rs`, `product.rs` |
+| `harness-cam` | `engine.rs`, `library_tools.rs`, `manifest_and_plan.rs`, `post_decode_and_verify.rs`, `release_gate.rs`, `release_gate_conditions.rs` |
+| `harness-kinematics` | `kinematics.rs`, `stock.rs`, `verify.rs` |
+| `harness-geometry` | `design.rs`, `measure.rs`, `phase1.rs`, `phase2.rs` |
+| `harness-cutting`, `harness-measurements`, `harness-experiment-design` | `cutting.rs`, `readers.rs`, `design.rs` |
+
+Shared helpers are in `tests/common/` of `harness-core`, `harness-cli`, `harness-gateway` and `harness-cam`, such as `crates/harness-core/tests/common/mod.rs` and `crates/harness-cli/tests/common/mod.rs`. Tests of the worker sandbox (`sandbox-exec`) run only on macOS; CI runs the workspace on macOS too.
+
+## Python
+
+The Python tests drive the real `lsh`, so build it first from the repository root, then run the suite, one module or one class from `python/`:
+
+```bash
+cargo build -p harness-cli
+cd python
+python3 -m unittest discover -t . -s tests
+python3 -m unittest tests.test_hub
+python3 -m unittest tests.test_hub.Timeout
+```
+
+`LSH_BIN` points the tests at another `lsh` (`python/tests/support.py`). Tests of a pinned engine skip unless its `LSH_*_TEST_BIN` variable is set ([add a worker](add-a-worker.md)).
+
+## Docs
+
+```bash
+python3 scripts/check_docs.py
+python3 -m unittest discover -s scripts -p "test_*.py"
+```
+
+## When a test asks you to write something
+
+- **`engine_revision_names_the_source`** (`crates/harness-cam/tests/engine.rs`) hashes every `.rs` file under `src/` of `harness-cam`, `harness-cutting` and `harness-kinematics`. Any byte changed there, a comment or formatting too, fails it. Add the next entry to `ENGINE_REVISIONS` in `crates/harness-cam/src/engine_revision.rs` with the digest the failure prints, and a comment saying what changed.
+- **`the_checked_in_catalogue_matches_lsh`** (`crates/harness-cli/tests/commands.rs`): `LSH_BLESS=1 cargo test -p harness-cli --test commands`, then read the diff of `schema/commands.json`.
+- **`the_job_fixtures_are_current`** (`crates/harness-cam/tests/engine.rs`): `LSH_WRITE_FIXTURES=1`. The matrix and roll-up goldens in `crates/harness-core/tests/fixtures/`: `LSH_BLESS_MATRIX=1` and `LSH_BLESS_ROLLUP=1`.
+- Never write `crates/harness-core/tests/fixtures/golden-v1` again: it is an old workspace that must keep loading ([add an event kind](add-an-event-kind.md)).
+
+Read the diff of anything rewritten before you commit it.
+
+## Everything CI runs
+
+```bash
+bash scripts/check.sh
+bash scripts/check.sh --fast harness-core
+bash scripts/check.sh --python
+```
+
+`bash scripts/check.sh` runs what the `rust` and `docs` workflows run on Linux, in the same order, and stops at the first failure. `--fast <crate>` runs format, clippy and tests of that crate only, for quick feedback. `--python` also builds `lsh` and runs the Python suite. Run the full check once before you push; it does not run the macOS job, the Mac app or the pinned-engine jobs. CI itself is `.github/workflows/rust.yml`, `.github/workflows/python.yml`, `.github/workflows/docs.yml` and `.github/workflows/mac-app.yml`.

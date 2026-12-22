@@ -1,6 +1,6 @@
 ---
 title: "Harness: run ledger (spec and plan)"
-status: Steps 1–7 and step 8 tooling built; measures experiment pending
+status: Current
 last_updated_utc: "2026-11-29T10:50:38Z"
 ---
 

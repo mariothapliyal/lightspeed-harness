@@ -1,6 +1,6 @@
 ---
 title: "Harness: tool management"
-status: Steps 1 to 9, a Mac app Tools section and its tool forms built; decisions pending
+status: Proposed
 last_updated_utc: "2026-12-21"
 ---
 
@@ -8,7 +8,7 @@ last_updated_utc: "2026-12-21"
 
 Tool management is the shop's record of its cutting tools. The hub holds it like every other record, so that planning, posting, simulation and machine set-up all agree on which tool is which. It is a module of this repository, `crates/harness-core/src/tooling.rs`, on the same hub, event log, artifact store and tenant boundary as everything else.
 
-**Status: steps 1 to 9 and a Tools section in the Mac app built on branch `feat/tool-management`, merged into `main` at `d85ba19`. The Mac app forms to define cutters and holders, declare a tool capacity, record cutting data and attach evidence are built on branch `feat/jobs-mac-app`, as [step D of jobs and setup sheets](21-jobs-and-setup-sheets.md#step-d-the-tool-forms); not merged.** This page was written on 2026-12-10 from the documents and code on `main` at `afedbfb`, then corrected to match what was built. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise, and the code follows those defaults. [Built so far](#built-so-far) says what exists, and [Limits](#limits) says what it does not do.
+**Status: steps 1 to 9 and a Tools section in the Mac app built on branch `feat/tool-management`, merged into `main` at `d85ba19`. The Mac app forms to define cutters and holders, declare a tool capacity, record cutting data and attach evidence are built as [step D of jobs and setup sheets](21-jobs-and-setup-sheets.md#step-d-the-tool-forms), merged into `main` by PR 96.** This page was written on 2026-12-10 from the documents and code on `main` at `afedbfb`, then corrected to match what was built. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise, and the code follows those defaults. [Built so far](#built-so-far) says what exists, and [Limits](#limits) says what it does not do.
 
 This is records, rules and commands only. Nothing here writes G-code, talks to a machine or changes the machining engine.
 

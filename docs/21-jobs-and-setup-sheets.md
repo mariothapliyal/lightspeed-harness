@@ -1,6 +1,6 @@
 ---
 title: "Harness: jobs and setup sheets"
-status: "Steps A1, A2, B, C and D built: jobs, the release gate, export and the setup sheet in the hub and the Mac app; decisions pending"
+status: Proposed
 last_updated_utc: "2026-12-19"
 ---
 
@@ -872,7 +872,7 @@ These would hold for what is designed here.
 | Acceptances, approvals, qualification steps and releases in the job page's History tab (they are on the Gate tab) | A small change to the tab |
 | The job screens looked at in the five themes other than Studio, and at the minimum window size | Nothing |
 | Key settings per operation and a fixture's frame on the Declaration tab | A small change to `job show` and the tab |
-| A form-based job editor | Out of scope here; planned in [job editor](22-job-editor.md) and built on branch `feat/job-editor` |
+| A form-based job editor | Out of scope here; planned in [job editor](22-job-editor.md) and built in PR 99 |
 | A 3D viewer, feed optimisation | Out of scope |
 | Sending a program to a machine | Phase 5 and the device ladder |
 | MCP and HTTP job tools | A decision to expose jobs to agents through the gateway |

@@ -1,6 +1,6 @@
 ---
 title: "Harness: product development"
-status: Steps 1 to 10, 3b and step 11 (gateway tools and Mac app Products screens) built and tested; steps 12 and 13 not started
+status: Current
 last_updated_utc: "2026-12-21"
 ---
 
