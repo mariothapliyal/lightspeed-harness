@@ -810,6 +810,26 @@ fn the_register_on_the_sheet_puts_every_axis_where_the_plan_has_it() {
             mv.index
         );
     }
+    // Every machine compile takes has one: a direction worked out from
+    // measurements may miss a whole number by a hair. One it refuses has none.
+    for (lean, compiles) in [(0.0, true), (2e-7, true), (9e-7, true), (2e-6, false)] {
+        let mut manifest = library_manifest(fixture_revision());
+        manifest.machine_profile.linear[0].direction = Vec3(-1.0, lean, 0.0);
+        let (resolved, _) = resolve(&job_file(&manifest));
+        let mut stored: Value = serde_json::from_slice(&plan_bytes).unwrap();
+        stored["manifest_digest"] = json!(Digest::of(&resolved));
+        let sheet = LocalCamEngine
+            .sheet(&resolved, &serde_json::to_vec(&stored).unwrap())
+            .unwrap();
+        let register = &sheet["work_zero"]["register"];
+        let taken: JobManifest = serde_json::from_slice(&resolved).unwrap();
+        assert_eq!(taken.compile().is_ok(), compiles, "{lean}");
+        assert_eq!(
+            register["values"].is_array(),
+            compiles,
+            "{lean}: {register}"
+        );
+    }
     // An axis that runs the other way has no one register value. Compile
     // refuses such a machine now; a job stored before it did can still be read.
     let mut stored: Value = serde_json::from_slice(&resolved).unwrap();

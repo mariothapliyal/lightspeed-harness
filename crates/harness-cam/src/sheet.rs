@@ -11,9 +11,9 @@ use harness_kinematics::{Side, Vec3};
 use serde_json::{json, Value};
 
 use crate::manifest::{
-    tool_relative_direction, ControllerDialect, DataSourceKind, DeclaredBodyFrame, DrillRetract,
-    FixtureDeclaration, JobManifest, MillingDirection, OperationDeclaration, StockBlankShape,
-    Strategy3Axis, ToolDeclaration,
+    moves_tool_along, tool_relative_direction, ControllerDialect, DataSourceKind,
+    DeclaredBodyFrame, DrillRetract, FixtureDeclaration, JobManifest, MillingDirection,
+    OperationDeclaration, StockBlankShape, Strategy3Axis, ToolDeclaration, AXIS_WORDS,
 };
 use crate::plan::{PlannedJob, PlannedOperation};
 
@@ -141,19 +141,14 @@ fn register(manifest: &JobManifest) -> std::result::Result<[f64; 3], String> {
     let origin = point(manifest.work_offset.origin_mm);
     let gauge = point(manifest.machine_profile.spindle_nose_mm);
     let mut values = [0.0; 3];
-    for (index, name) in AXES.into_iter().enumerate() {
+    for (index, (name, wanted)) in AXIS_WORDS.into_iter().enumerate() {
         let axis = manifest
             .machine_profile
             .linear
             .iter()
             .find(|axis| axis.name == name)
             .ok_or_else(|| format!("the machine profile has no linear axis named {name}"))?;
-        let moves = point(tool_relative_direction(axis));
-        let along = (0..3).all(|k| {
-            let expected = if k == index { 1.0 } else { 0.0 };
-            (moves[k] - expected).abs() <= SAME_MM
-        });
-        if !along {
+        if !moves_tool_along(axis, wanted) {
             return Err(format!(
                 "axis {name} moves the tool along {} relative to the work, not +{name}",
                 direction_text(tool_relative_direction(axis))

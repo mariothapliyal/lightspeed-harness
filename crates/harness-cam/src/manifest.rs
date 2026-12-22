@@ -666,16 +666,29 @@ pub(crate) fn effective_travel(travel: Travel) -> (f64, f64) {
 /// that direction: 1e-6 of a radian, a micrometre across a metre of travel.
 const AXIS_WORD_TOLERANCE: f64 = 1e-6;
 
+/// Each linear word and the part direction its axis must move the tool.
+pub(crate) const AXIS_WORDS: [(&str, Vec3); 3] = [
+    ("X", Vec3(1.0, 0.0, 0.0)),
+    ("Y", Vec3(0.0, 1.0, 0.0)),
+    ("Z", Vec3(0.0, 0.0, 1.0)),
+];
+
+/// Whether positive motion of the axis moves the tool along `wanted`, a part
+/// axis: the one rule compile refuses a machine by and the setup sheet gives
+/// a work offset register by.
+pub(crate) fn moves_tool_along(axis: &LinearAxis, wanted: Vec3) -> bool {
+    let lean = tool_relative_direction(axis) - wanted;
+    [lean.0, lean.1, lean.2]
+        .iter()
+        .all(|d| d.abs() <= AXIS_WORD_TOLERANCE)
+}
+
 /// Refuses linear axes the post cannot write. A control moves the axis
 /// *named* X by the X word, and the post writes part coordinates, so the axes
 /// must be named X, Y and Z and each must move the tool toward its own
 /// positive part direction.
 fn check_axis_words(profile: &MachineProfile) -> Result<(), CompileError> {
-    for (name, wanted) in [
-        ("X", Vec3(1.0, 0.0, 0.0)),
-        ("Y", Vec3(0.0, 1.0, 0.0)),
-        ("Z", Vec3(0.0, 0.0, 1.0)),
-    ] {
+    for (name, wanted) in AXIS_WORDS {
         let Some(axis) = profile.linear.iter().find(|axis| axis.name == name) else {
             let named: Vec<&str> = profile.linear.iter().map(|a| a.name.as_str()).collect();
             return Err(CompileError::AxisNames {
@@ -683,15 +696,10 @@ fn check_axis_words(profile: &MachineProfile) -> Result<(), CompileError> {
                 named: named.join(", "),
             });
         };
-        let direction = tool_relative_direction(axis);
-        let lean = direction - wanted;
-        if ![lean.0, lean.1, lean.2]
-            .iter()
-            .all(|d| d.abs() <= AXIS_WORD_TOLERANCE)
-        {
+        if !moves_tool_along(axis, wanted) {
             return Err(CompileError::AxisDirection {
                 axis: name,
-                direction,
+                direction: tool_relative_direction(axis),
                 wanted,
             });
         }
