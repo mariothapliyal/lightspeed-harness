@@ -123,6 +123,8 @@ private struct Snapshot: Sendable {
     let declarations: Declarations
     let error: String?
     let shopError: String?
+    /// The logs' heads just before the states were read: entries that land meanwhile are read next time.
+    let heads: LogHeads
 }
 
 /// The shop's machine profiles and price book as decoded, by the digest they are stored under. A stored
@@ -136,15 +138,15 @@ private struct Declarations: Sendable {
 final class WorkspaceStore: ObservableObject {
     let designEditor = DesignEditor()
     private var designScope = DesignWorkspaceScope()
-    private var designWatchWorkspace: String?
-    private var designWatchID = UUID()
-    private var designWatchSources: [DispatchSourceFileSystemObject] = []
-    private var designDebounce: Task<Void, Never>?
-    private var designSyncing = false
-    private var designSyncAgain = false
-    private var designCursor = 0
-    private var designLogInode: UInt64?
-    @Published private(set) var designSyncError: String?
+    private var logWatchWorkspace: String?
+    private var logWatchID = UUID()
+    private var logWatchSources: [DispatchSourceFileSystemObject] = []
+    /// The next comparison of the logs' heads, a moment after a log changed.
+    private var logCheck: Task<Void, Never>?
+    private var logChecking = false
+    private var logCheckAgain = false
+    /// The heads the state on screen was read at.
+    private var shownHeads = LogHeads()
     @Published var designAgentDraft = DesignAgentDraft()
     @Published private var designAgentRunStatus: DesignAgentStatus?
     @Published private var designAgentRun: UUID?
@@ -240,7 +242,11 @@ final class WorkspaceStore: ObservableObject {
     private var launch: LaunchTarget?
     private var launchRead = false
 
-    init() {
+    /// The bundled `lsh`. A test gives its own.
+    let executable: URL?
+
+    init(executable: URL? = Bundle.main.url(forAuxiliaryExecutable: "lsh")) {
+        self.executable = executable
         _ = designScope.changed(to: workspaceKey)
         loadRenderIndex()
     }
@@ -268,8 +274,6 @@ final class WorkspaceStore: ObservableObject {
         guard let value = value?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
         return value
     }
-
-    var executable: URL? { Bundle.main.url(forAuxiliaryExecutable: "lsh") }
 
     var client: HarnessClient? {
         executable.map {
@@ -302,7 +306,7 @@ final class WorkspaceStore: ObservableObject {
         watchForWake()
         let opening = readLaunchTarget()
         await refresh()
-        startDesignWatch()
+        startLogWatch()
         if let opening { route = opening.route }
         loaded = true
     }
@@ -334,12 +338,13 @@ final class WorkspaceStore: ObservableObject {
         return sheet
     }
 
-    /// A Mac that slept, or an app brought forward again, may hold a quote that ran out meanwhile.
+    /// A Mac that slept, or an app brought forward again, may hold a quote that ran out meanwhile, and
+    /// entries others wrote whose wake it missed.
     private func watchForWake() {
         guard wakeObservers.isEmpty else { return }
         let ask: @Sendable (Notification) -> Void = { [weak self] _ in
             Task { @MainActor in
-                if let self { self.queueDesignSync(self.designWatchID) }
+                if let self { self.queueLogCheck(self.logWatchID) }
                 await self?.refreshQuoteStatuses()
             }
         }
@@ -377,13 +382,13 @@ final class WorkspaceStore: ObservableObject {
             designAgentRunStatus = nil
             designAgentDraft = DesignAgentDraft()
             designEditor.reset()
-            stopDesignWatch()
+            stopLogWatch()
         }
         objectWillChange.send()
         hubCache.reset()
         loadRenderIndex()
         await refresh()
-        startDesignWatch()
+        startLogWatch()
         await refreshQuoteStatuses()
         if case .part(let id) = route, state.part(id) == nil { route = .parts }
         if case .product(let id) = route, state.products.product(id) == nil { route = .products }
@@ -470,88 +475,76 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    private func startDesignWatch() {
-        guard designWatchWorkspace != workspaceKey, let client else { return }
-        stopDesignWatch()
-        designWatchWorkspace = workspaceKey
-        designCursor = stateWorkspace == workspaceKey ? state.seq : 0
-        designLogInode = DesignLogWatch.inode(at: client.designLogURL)
-        armDesignWatch(client, id: designWatchID)
-        queueDesignSync(designWatchID)
+    // MARK: Entries others write
+
+    /// Watches the workspace's log and the shop's from now on, and catches up with what was written
+    /// before the watch began.
+    private func startLogWatch() {
+        guard logWatchWorkspace != workspaceKey, let client, let shopClient else { return }
+        stopLogWatch()
+        logWatchWorkspace = workspaceKey
+        armLogWatch([client.logURL, shopClient.logURL], id: logWatchID)
+        queueLogCheck(logWatchID)
     }
 
-    private func stopDesignWatch() {
-        designWatchID = UUID()
-        designWatchWorkspace = nil
-        designWatchSources.forEach { $0.cancel() }
-        designWatchSources = []
-        designDebounce?.cancel()
-        designDebounce = nil
-        designSyncing = false
-        designSyncAgain = false
-        designLogInode = nil
-        designSyncError = nil
+    private func stopLogWatch() {
+        logWatchID = UUID()
+        logWatchWorkspace = nil
+        logWatchSources.forEach { $0.cancel() }
+        logWatchSources = []
+        logCheck?.cancel()
+        logCheck = nil
+        logChecking = false
+        logCheckAgain = false
     }
 
-    private func armDesignWatch(_ client: HarnessClient, id: UUID) {
-        let previous = designWatchSources
-        designWatchSources = DesignLogWatch.start(at: client.designLogURL) { [weak self] in
-            Task { @MainActor in self?.queueDesignSync(id) }
+    private func armLogWatch(_ logs: [URL], id: UUID) {
+        let previous = logWatchSources
+        logWatchSources = logs.flatMap { log in
+            LogWatch.start(at: log) { [weak self] in
+                Task { @MainActor in self?.queueLogCheck(id) }
+            }
         }
         previous.forEach { $0.cancel() }
     }
 
-    private func queueDesignSync(_ id: UUID) {
-        guard id == designWatchID, designWatchWorkspace == workspaceKey else { return }
-        if designSyncing {
-            designSyncAgain = true
+    /// Compares the heads a moment from now. Changes that land in that moment are read together, and a
+    /// writer that never pauses does not hold the comparison off.
+    private func queueLogCheck(_ id: UUID) {
+        guard id == logWatchID, logWatchWorkspace == workspaceKey else { return }
+        if logChecking {
+            logCheckAgain = true
             return
         }
-        designDebounce?.cancel()
-        designDebounce = Task { [weak self] in
+        guard logCheck == nil else { return }
+        logCheck = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
-            await self?.syncDesignChanges(id)
+            await self?.checkLogs(id)
         }
     }
 
-    private func syncDesignChanges(_ id: UUID) async {
-        guard id == designWatchID, designWatchWorkspace == workspaceKey, let client else { return }
-        designDebounce = nil
-        designSyncing = true
-        armDesignWatch(client, id: id)
-        let inode = DesignLogWatch.inode(at: client.designLogURL)
-        let logReplaced = designLogInode != inode
-        let cursor = logReplaced ? 0 : designCursor
-        let result = await Task.detached {
-            Result {
-                do { return try client.drainDesignChanges(afterSeq: cursor) }
-                catch {
-                    guard let seq = try? client.state()["seq"]?.int, seq < cursor else { throw error }
-                    let reset = try client.drainDesignChanges(afterSeq: 0)
-                    return (nextSeq: reset.nextSeq, hasChanges: true)
-                }
-            }
-        }.value
-        guard id == designWatchID, designWatchWorkspace == workspaceKey else { return }
-        switch result {
-        case .success(let page):
-            let needsRefresh = logReplaced || page.hasChanges
-            if needsRefresh { await refresh() }
-            guard id == designWatchID, designWatchWorkspace == workspaceKey else { return }
-            if needsRefresh, let readError {
-                designSyncError = readError
-            } else {
-                designCursor = page.nextSeq
-                designLogInode = inode
-                designSyncError = nil
-            }
-        case .failure(let error):
-            designSyncError = error.localizedDescription
+    /// Reads the state again when either log has moved past what is on screen.
+    private func checkLogs(_ id: UUID) async {
+        guard id == logWatchID else { return }
+        logCheck = nil
+        guard logWatchWorkspace == workspaceKey, let client, let shopClient else { return }
+        // The entries of a batch of drawings are read once, when the last of them ends (`render`).
+        guard rendering.isEmpty else { return }
+        logChecking = true
+        let (log, shopLog) = (client.logURL, shopClient.logURL)
+        // Watched anew before the heads are read: a commit replaces the head file, and a first one makes the log.
+        armLogWatch([log, shopLog], id: id)
+        let now = await Task.detached { LogHeads.read(workspace: log, shop: shopLog) }.value
+        guard id == logWatchID else { return }
+        if now != shownHeads {
+            await refresh()
+            await refreshQuoteStatuses()
         }
-        designSyncing = false
-        if designSyncAgain {
-            designSyncAgain = false
-            queueDesignSync(id)
+        guard id == logWatchID else { return }
+        logChecking = false
+        if logCheckAgain {
+            logCheckAgain = false
+            queueLogCheck(id)
         }
     }
 
@@ -591,6 +584,7 @@ final class WorkspaceStore: ObservableObject {
             ledgerCache = snapshot.ledgerCache
             events = snapshot.ledgerCache.events
             stateWorkspace = workspace
+            shownHeads.workspace = snapshot.heads.workspace
             readError = nil
         } else {
             if stateWorkspace != workspace {
@@ -600,6 +594,7 @@ final class WorkspaceStore: ObservableObject {
                 ledgerCache = LedgerLogCache()
                 events = []
                 stateWorkspace = nil
+                shownHeads.workspace = nil
             }
             readError = snapshot.error ?? "The workspace could not be read."
         }
@@ -610,6 +605,7 @@ final class WorkspaceStore: ObservableObject {
             priceBook = snapshot.priceBook
             declarations = snapshot.declarations
             shopWorkspace = workspace
+            shownHeads.shop = snapshot.heads.shop
             shopReadError = nil
         } else {
             if shopWorkspace != workspace {
@@ -618,6 +614,7 @@ final class WorkspaceStore: ObservableObject {
                 profiles = []
                 priceBook = nil
                 shopWorkspace = nil
+                shownHeads.shop = nil
             }
             shopReadError = snapshot.shopError ?? "The shop could not be read."
         }
@@ -631,10 +628,11 @@ final class WorkspaceStore: ObservableObject {
     nonisolated private static func loadSnapshot(
         client: HarnessClient, shopClient: HarnessClient, root: URL, known: Declarations, priorLedger: LedgerLogCache
     ) async -> Snapshot {
+        let heads = LogHeads.read(workspace: client.logURL, shop: shopClient.logURL)
         async let workspaceTask = Task.detached { () -> (WorkspaceState?, String?, LedgerLogCache) in
             do {
                 let state = WorkspaceState(json: try client.state())
-                let ledger = LedgerEvent.readIncremental(from: client.designLogURL, cache: priorLedger)
+                let ledger = LedgerEvent.readIncremental(from: client.logURL, cache: priorLedger)
                 return (state, nil, ledger)
             } catch let failure {
                 return (nil, failure.localizedDescription, LedgerLogCache())
@@ -669,7 +667,7 @@ final class WorkspaceStore: ObservableObject {
         let (state, error, ledger) = await workspaceTask
         let (shopState, shopError, profiles, book, declarations) = await shopTask
         return Snapshot(state: state, shopState: shopState, ledgerCache: ledger, profiles: profiles, priceBook: book,
-                        declarations: declarations, error: error, shopError: shopError)
+                        declarations: declarations, error: error, shopError: shopError, heads: heads)
     }
 
     // MARK: Stored files
@@ -818,10 +816,13 @@ final class WorkspaceStore: ObservableObject {
         // `rendering` is not published: tell the views that the spinner has stopped (and drawing arrived).
         objectWillChange.send()
         // The drawing shows from the render index; the state is read once, when the batch of renders ends.
-        if rendering.isEmpty, renderFinished {
+        guard rendering.isEmpty else { return }
+        if renderFinished {
             renderFinished = false
             await refresh()
         }
+        // What others wrote during the batch, when no drawing of it was recorded.
+        queueLogCheck(logWatchID)
     }
 
     // MARK: Running commands

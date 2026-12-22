@@ -23,9 +23,6 @@ struct DesignResultsPanel: View {
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Proposal inbox").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
-                        if let error = store.designSyncError {
-                            AlertRow(text: "Live design updates could not sync: \(error)", tone: .warning)
-                        }
                         if store.designProposals.isEmpty {
                             Text("No open proposals.").font(Typeface.caption).foregroundStyle(Palette.secondary)
                         }

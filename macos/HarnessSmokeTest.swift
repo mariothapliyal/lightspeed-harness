@@ -151,6 +151,7 @@ struct HarnessSmokeTest {
                      "An open mesh should return a failed inspection report, not a refusal")
 
         try workspaceFlow(app: app, root: root, step: step)
+        try storeFlow(app: app, root: root, step: step)
         try signingFlow(app: app, root: root)
         try jobFlow(app: app, root: root, fixtures: jobFixtures)
         try releaseFlow(app: app, root: root, fixtures: jobFixtures)
@@ -429,7 +430,7 @@ struct HarnessSmokeTest {
             return source
         }
         let appeared = DispatchSemaphore(value: 0)
-        let fallback = DesignLogWatch.start(at: client.designLogURL) { appeared.signal() }
+        let fallback = LogWatch.start(at: client.logURL) { appeared.signal() }
         defer { fallback.forEach { $0.cancel() } }
         try client.createPart("plate", name: "Plate")
         precondition(appeared.wait(timeout: .now() + 5) == .success, "A new tenant log must wake its directory watcher")
@@ -479,7 +480,7 @@ struct HarnessSmokeTest {
         precondition(requestChanges.hasChanges)
 
         let changed = DispatchSemaphore(value: 0)
-        let watch = DesignLogWatch.start(at: client.designLogURL) { changed.signal() }
+        let watch = LogWatch.start(at: client.logURL) { changed.signal() }
         defer { watch.forEach { $0.cancel() } }
         func propose(_ name: String, length: Int, requestID: String? = nil) throws -> (String, String) {
             let source = try seed(name, length: length)
@@ -564,7 +565,7 @@ struct HarnessSmokeTest {
                      && decided.designRequests[faceID]?.resolvedByProposal == id
                      && decided.designRequests[faceID]?.closedBy == client.actor
                      && decided.designRequests[faceID]?.closedAt != nil)
-        let events = LedgerEvent.read(from: client.designLogURL)
+        let events = LedgerEvent.read(from: client.logURL)
         precondition(events.contains { $0.type == "design_declined" && $0.kind["reason"]?.string == "Keep the longer plate" })
         guard let revision = decided.designRevisions(events: events).first, revision.id == id, revision.number == 2 else {
             throw HarnessError.message("The adopted revision did not appear in the Design revision picker.")
@@ -618,7 +619,7 @@ struct HarnessSmokeTest {
                      "A command-script proposal previews its recorded STEP, not the script")
         _ = try client.adoptDesignProposal(scriptID)
         let scriptAdopted = try WorkspaceState(json: client.state())
-        guard let picked = scriptAdopted.designRevisions(events: LedgerEvent.read(from: client.designLogURL)).first,
+        guard let picked = scriptAdopted.designRevisions(events: LedgerEvent.read(from: client.logURL)).first,
               picked.id == scriptID else { throw HarnessError.message("The adopted command script is missing from the picker.") }
         let scriptReopened = try client.openDesign(picked.input, worker: worker)
         let reimported = try JSON.parse(Data(scriptReopened.text.utf8))
@@ -1473,6 +1474,56 @@ struct HarnessSmokeTest {
     }
 
     /// Drives the app's workspace path: shop declarations, a part, its checks and a quote.
+    /// Runs the main loop until `done` holds, so that the store's own tasks run. False after 20 seconds.
+    @MainActor static func settles(_ done: () -> Bool) -> Bool {
+        let limit = Date().addingTimeInterval(20)
+        while !done() {
+            guard Date() < limit else { return false }
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        return true
+    }
+
+    /// The store the windows read, over a real workspace that somebody else writes to while it is open.
+    @MainActor static func storeFlow(app: URL, root: URL, step: URL) throws {
+        let data = root.appendingPathComponent("Store data")
+        let lsh = app.appendingPathComponent("Contents/MacOS/lsh")
+        let other = HarnessClient(executable: lsh, root: data, tenant: "workspace", actor: "agent", shop: "shop")
+        let shop = other.with(tenant: "shop", actor: "staff")
+        func heads() -> LogHeads { LogHeads.read(workspace: other.logURL, shop: shop.logURL) }
+        precondition(heads() == LogHeads(), "Before anyone has written, neither log has a head")
+        try other.createPart("plate", name: "Plate")
+        let created = heads()
+        let first = WorkspaceState(json: try other.state())
+        precondition(created.workspace?.seq == first.seq && first.seq > 0 && created.shop == nil,
+                     "A log's head names the newest entry the hub committed")
+
+        // For this process only: nothing is written to the Mac's preferences.
+        UserDefaults.standard.register(defaults: [
+            SettingsKey.dataRoot: data.path, SettingsKey.tenant: "workspace", SettingsKey.shop: "shop", SettingsKey.actor: "tester"
+        ])
+        let store = WorkspaceStore(executable: lsh)
+        Task { await store.start() }
+        let opened = settles { store.loaded && store.state.part("plate") != nil }
+        precondition(opened, "The store reads the workspace it is opened on")
+
+        let file = try other.addArtifact(step, mediaType: "model/step")
+        let revision = try other.createRevision(part: "plate", artifacts: ["geometry": file], material: "6061-T6", quantity: 4)
+        _ = try other.inspect(revision)
+        // An inspection is not a design change, so the change feed alone would not show it.
+        let sawInspection = settles { store.state.latestEvidence("geometry.inspect", for: revision)?.passed == true }
+        precondition(sawInspection, "What somebody else records in the workspace must show while the app stays in front")
+
+        let profile = MachineProfile(name: "example-mill", travel_mm: [300, 200, 150], materials: ["6061-T6"],
+                                     tools: [.init(diameter_mm: 20, reach_mm: 15)])
+        let profileFile = root.appendingPathComponent("store-profile.json")
+        try JSONEncoder().encode(profile).write(to: profileFile)
+        _ = try shop.declareMachineProfile(profileFile)
+        let sawMachine = settles { store.profiles.map(\.name) == ["example-mill"] }
+        precondition(sawMachine, "What somebody else declares in the shop must show while the app stays in front")
+        print("The store shows what others write to the workspace and the shop.")
+    }
+
     static func workspaceFlow(app: URL, root: URL, step: URL) throws {
         let data = root.appendingPathComponent("Workspace data")
         let workspace = HarnessClient(
@@ -3750,6 +3801,28 @@ struct HarnessSmokeTest {
                      "Appending a row preserves existing row UUIDs")
         let sameValues = JobEditorItem(values: ["id": "drill-1"], rows: [["10", "20"], ["50", "99"], ["70", "80"]])
         precondition(item == sameValues, "JobEditorItem equality stays value-based and ignores rowIDs")
+    }
+}
+
+/// The design change feed, as an agent reads it. The app itself compares the logs' heads (`LogHeads`).
+private extension HarnessClient {
+    func designChanges(afterSeq: Int) throws -> DesignChangePage {
+        let reply = try command(["design", "changes"], [.value("after-seq", String(afterSeq))])
+        guard let page = DesignChangePage(metadata: reply.metadata, afterSeq: afterSeq) else {
+            throw HarnessError.message("The change feed is not complete: \(reply.summary)")
+        }
+        return page
+    }
+
+    func drainDesignChanges(afterSeq: Int) throws -> (nextSeq: Int, hasChanges: Bool) {
+        var cursor = afterSeq
+        var changed = false
+        while true {
+            let page = try designChanges(afterSeq: cursor)
+            cursor = page.nextSeq
+            changed = changed || page.hasChanges
+            if !page.hasMore { return (cursor, changed) }
+        }
     }
 }
 

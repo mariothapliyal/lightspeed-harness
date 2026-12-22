@@ -140,8 +140,7 @@ private struct DesignWorkspace: View {
                 .id(editor.session)
                 .allowsHitTesting(!editor.busy)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !store.designFullScreen, editor.documentVisible || !store.designProposals.isEmpty || !store.designRequests.isEmpty
-                || store.designSyncError != nil {
+            if !store.designFullScreen, editor.documentVisible || !store.designProposals.isEmpty || !store.designRequests.isEmpty {
                 Divider()
                 DesignResultsPanel(results: editor.results, actionsDisabled: !editor.ready || editor.busy,
                                    preview: preview, adopt: adopt, decline: { proposal in

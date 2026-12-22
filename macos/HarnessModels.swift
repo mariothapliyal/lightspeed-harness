@@ -2215,7 +2215,7 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         if segments.count > 1 {
             return readSegments(segments, of: url, cache: cache)
         }
-        let committed = committedSeq(beside: url)
+        let committed = LogHead.read(beside: url)?.seq
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let sizeNum = attrs[.size] as? NSNumber else {
             return LedgerLogCache(url: url)
@@ -2297,7 +2297,7 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
     /// again in order. Like the hub, it keeps only the entries the head commits, and stops at a line
     /// that does not follow the one before it.
     private static func readSegments(_ segments: [URL], of url: URL, cache: LedgerLogCache) -> LedgerLogCache {
-        let committed = committedSeq(beside: url)
+        let committed = LogHead.read(beside: url)?.seq
         let lastIndex = segments.count - 1
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: segments[lastIndex].path),
               let sizeNum = attrs[.size] as? NSNumber else {
@@ -2338,14 +2338,6 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
             url: url, inode: inode, modTime: modTime, offset: UInt64(offset),
             events: parsed, indexBySeq: index, segment: lastIndex
         )
-    }
-
-    /// The newest committed entry's number from the `events.head` beside the log, or nil when
-    /// there is no head to read.
-    private static func committedSeq(beside log: URL) -> Int? {
-        let head = log.deletingLastPathComponent().appendingPathComponent("events.head")
-        guard let data = try? Data(contentsOf: head), let json = try? JSON.parse(data) else { return nil }
-        return json["seq"]?.int
     }
 
     /// The new entries in `data`, read after the cached entry `last`, and the bytes they take up.
@@ -2395,6 +2387,33 @@ struct LedgerLogCache: Sendable, Equatable {
     func event(seq: Int) -> LedgerEvent? {
         guard let idx = indexBySeq[seq], idx < events.count else { return nil }
         return events[idx]
+    }
+}
+
+/// The newest entry a log commits, from the `events.head` beside it.
+struct LogHead: Sendable, Equatable {
+    let seq: Int
+    let digest: String
+
+    /// Nil when there is no head to read, as before anyone has written.
+    static func read(beside log: URL) -> LogHead? {
+        let head = log.deletingLastPathComponent().appendingPathComponent("events.head")
+        guard let data = try? Data(contentsOf: head), let json = try? JSON.parse(data),
+              let seq = json["seq"]?.int else { return nil }
+        return LogHead(seq: seq, digest: json["digest"]?.string ?? "")
+    }
+}
+
+/// The heads of the workspace's log and the shop's. The app is not the only writer: an agent, a
+/// script or another person may write to either. The heads the screens were read at are compared with
+/// the heads now, and the screens are read again when either differs, whatever kind of entry it was.
+/// Comparing runs no command.
+struct LogHeads: Sendable, Equatable {
+    var workspace: LogHead?
+    var shop: LogHead?
+
+    static func read(workspace: URL, shop: URL) -> LogHeads {
+        LogHeads(workspace: LogHead.read(beside: workspace), shop: LogHead.read(beside: shop))
     }
 }
 

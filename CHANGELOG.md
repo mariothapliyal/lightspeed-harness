@@ -42,6 +42,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Mac app
 
+- The app shows what others write to the workspace or the shop within a second or so, on every page. Before, it followed only design changes, so an inspection, a job run or a new price made elsewhere stayed hidden until you ran a command.
 - Revising a machine or the price book keeps every declared field the form does not show, such as wall limits, lead times and physics pricing, and lists them. Before, a revision deleted them.
 - A signing key belongs to the name it was made for. Settings says when the registered key is on another Mac, warns a sole approver before they register, and can revoke a key.
 - One thing you ask for asks for Touch ID once, however many commands it takes, and drawing a part never asks.

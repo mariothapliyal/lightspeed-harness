@@ -1,7 +1,7 @@
 ---
 title: "Harness: job editor"
 status: Proposed
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # Job editor: spec and plan
@@ -225,7 +225,7 @@ Not seen after the fix pass: the clash problem and the twin choice on screen (bo
 - The editor proves that a draft becomes a job file import accepts and compile accepts. It does not prove the job is a good one: the pipeline run and the release gate still decide that.
 - Compile problems come one at a time: compile stops at its first problem. So do import-check problems, placed against a section only.
 - Compile has one refusal for the stock and the finished part envelope together ("invalid stock or target declaration"), and it names the blank. The editor shows it against the Stock and grid section with no field, even when the field to change is in the envelope.
-- The sheet asks the hub again when the app reads a new log position: after any command the app runs, or when the app is brought forward. A change made elsewhere while the app stays in front shows when the app next reads the log; `lsh` reads the hub again before it imports, so a stale sheet gives a refusal, not a wrong record.
+- The sheet asks the hub again when the app reads a new log position: after any command the app runs, and within a second or so of anyone else writing to the workspace's log or the shop's, which the app watches. `lsh` reads the hub again before it imports, so a stale sheet gives a refusal, not a wrong record.
 - The launch option's pages taking their tab and sheet, and the narrow Tools table, are view code: the smoke test covers `LaunchTarget.parse`, and the run skill's screenshots showed the rest.
 - The run skill's in-app helper is loaded only into its test copy and reaches the app as a person would not: it chooses through a pop-up's menu, clicks at a point and draws windows itself. A screen it drives proves the screen draws and answers; it does not prove a person can reach every control by pointer and keyboard.
 - The sheet's own view code (the footer on a failed check, the fields held while Record runs, the cancelled check) is not in the smoke test, which cannot build `macos/App`; the rules under it (`JobEditorCheck` and the item lookup) are. The same holds for the machine setup and force data sheet, the Machines tab's setups block, the Library tab's force data panel, the cutting data sheet's material picker, the typed-over note and its Use button, and the editor's action buttons: the smoke test covers the model they read (fills, typed-over notes, stamps, field facts, actions, section and draft rows, the material choice) and the client calls they make, not the views.

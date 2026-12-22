@@ -25,12 +25,8 @@ enum STLUnit: String, CaseIterable, Identifiable, Sendable {
     static let choices: [STLUnit] = [.mm, .in, .cm, .m, .ft, .um]
 }
 
-enum DesignLogWatch {
-    static func inode(at log: URL) -> UInt64? {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: log.path)
-        return (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
-    }
-
+/// Wakes when a tenant's log, or the folder its head is replaced in, changes.
+enum LogWatch {
     static func start(at log: URL, onChange: @escaping @Sendable () -> Void) -> [DispatchSourceFileSystemObject] {
         let tenant = log.deletingLastPathComponent()
         var sources = [log, tenant].compactMap { watch($0, onChange: onChange) }
@@ -879,26 +875,8 @@ struct HarnessClient: Sendable {
         return try String(contentsOf: directory.appendingPathComponent("editable.json"), encoding: .utf8)
     }
 
-    var designLogURL: URL { root.appendingPathComponent(tenant).appendingPathComponent("events.jsonl") }
-
-    func designChanges(afterSeq: Int, part: String? = nil) throws -> DesignChangePage {
-        var options: [LshOption] = [.value("after-seq", String(afterSeq))]
-        if let part { options.append(.value("part", part)) }
-        let reply = try command(["design", "changes"], options)
-        guard let page = DesignChangePage(metadata: reply.metadata, afterSeq: afterSeq) else { throw incomplete }
-        return page
-    }
-
-    func drainDesignChanges(afterSeq: Int) throws -> (nextSeq: Int, hasChanges: Bool) {
-        var cursor = afterSeq
-        var changed = false
-        while true {
-            let page = try designChanges(afterSeq: cursor)
-            cursor = page.nextSeq
-            changed = changed || page.hasChanges
-            if !page.hasMore { return (cursor, changed) }
-        }
-    }
+    /// The tenant's event log. A long log goes on in further segments beside it.
+    var logURL: URL { root.appendingPathComponent(tenant).appendingPathComponent("events.jsonl") }
 
     func adoptDesignProposal(_ id: String) throws -> Reply {
         try command(["design", "adopt"], positionals: [id])
