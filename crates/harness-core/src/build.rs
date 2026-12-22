@@ -779,9 +779,14 @@ impl ProductState {
                 ))
             }
             BuildCommand::Finish { build } => {
-                let result = ToolResult::success(format!("Finished build {build}."))
+                let mut result = ToolResult::success(format!("Finished build {build}."))
                     .meta("build", build.as_str())
                     .next("Read what went into it with build.as_built.");
+                if let Some(untraced) = self.untraced(self.builds.build(&build)?, tenant) {
+                    result.findings.push(format!(
+                        "{untraced} A finished build takes no serial number or first install, so a recall cannot find these."
+                    ));
+                }
                 Ok((event(BuildEvent::Finished { build }), result))
             }
             BuildCommand::Units(command) => self.plan_units(command, tenant, env),
@@ -869,7 +874,53 @@ impl ProductState {
                 ));
             }
         }
+        if complete && record.finished.is_none() {
+            if let Some(untraced) = self.untraced(record, tenant) {
+                result = result.next(format!(
+                    "{untraced} Record them with build.assign_serials and build.install before the build is finished, if a lot must be traced to its units."
+                ));
+            }
+        }
         Ok(result.meta("differences", differences))
+    }
+
+    /// What of a build no lot lookup could find: units with no serial
+    /// number, or lines whose units do not hold all they take. `None` when
+    /// every unit is accounted for.
+    fn untraced(&self, record: &BuildRecord, tenant: &TenantState) -> Option<String> {
+        if record.serials.is_empty() {
+            return Some(format!(
+                "None of the {} unit(s) has a serial number, so no lot is traced to a unit.",
+                record.quantity
+            ));
+        }
+        let short: Vec<String> = record
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let units: Vec<&str> = record
+                    .serials
+                    .iter()
+                    .filter(|serial| line.installed_in(serial) < record.per_unit(line))
+                    .map(|serial| serial.as_str())
+                    .collect();
+                let entry = self.describe(line.used(), tenant);
+                (!units.is_empty()).then(|| {
+                    format!(
+                        "line {index} ({}) of unit(s) {}",
+                        ProductState::label(&entry, line.used()),
+                        units.join(", ")
+                    )
+                })
+            })
+            .collect();
+        (!short.is_empty()).then(|| {
+            format!(
+                "No install, or not all of it, is recorded for {}.",
+                crate::hub::bounded_list(&short, "; ", "line(s)")
+            )
+        })
     }
 
     /// One step per line to get or make, then a step to finish. It is a

@@ -96,6 +96,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - A design proposal that was declined, or that nobody has adopted, can no longer be put in a product, priced or bought. Lines already recorded still read, and the `concept` gate names them.
 - `product revise` refuses a revision based on one that is no longer the latest, and names what changed since. Before, the second of two agents working at once undid the first one's change without a word.
 - A lot recorded on the wrong unit, a delivery counted wrong or a replaced part can be put right with `build correct-install` and `build correct-delivery`, also after the build is finished. The first record is kept with the reason, and `build where-lot` names units that no longer hold a lot. Before, a recall found the wrong units and nothing could change that.
+- Finishing a build names the units that no lot is traced to.
 
 ### Signed acts
 

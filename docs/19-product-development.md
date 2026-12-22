@@ -1194,7 +1194,7 @@ This is the one current list of what the built steps do not do. It replaces the 
 
 - **No substitution history is kept.** A replaced substitution's actor, reason and time survive only in the log. Open decision; the default keeps only the current substitution.
 - **A substitution is a build record.** It is not also written as a run ledger deviation. The as-built view computes the difference from the design.
-- **Serial numbers, lots and installs are recorded by hand or by an agent.** Nothing reads a label or a scanner. A lot is a name: the same lot name on two items is one lot to the lookup, which lists each use with its item. An install is not required before a build is finished.
+- **Serial numbers, lots and installs are recorded by hand or by an agent.** Nothing reads a label or a scanner. A lot is a name: the same lot name on two items is one lot to the lookup, which lists each use with its item. An install is not required before a build is finished; `build.finish` names the units and lines with none, and `build.as_built` names them before that. A finished build takes no serial number and no first install.
 - **An assembly plan gives an order and a tool per step.** It does not check that a tool can reach a fastener.
 - **A line that is part designed item and part substitute cannot be recorded.** A substitution replaces the whole line. Open decision; the default is as built.
 - **A build does not check the product revision's maturity.**

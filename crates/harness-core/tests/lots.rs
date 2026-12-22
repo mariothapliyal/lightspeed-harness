@@ -1140,3 +1140,66 @@ fn a_forged_lot_correction_by_an_agent_fails_replay() {
         .to_string();
     assert!(error.contains("correct an install"), "{error}");
 }
+
+#[test]
+fn finishing_a_build_says_which_units_no_lot_is_traced_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = two_stands(&hub);
+    ok(receive(
+        &hub,
+        "mario",
+        &f.bracket,
+        "2",
+        "lot-m",
+        stock("Shelf"),
+    ));
+    ok(install(&hub, &f.screw, "s1", "lot-a", "4"));
+    ok(install(&hub, &f.bracket, "s1", "lot-m", "1"));
+    ok(install(&hub, &f.bracket, "s2", "lot-m", "1"));
+    // Said while it can still be put right, and again when it no longer can.
+    let missing = "line 1 (M5 x 16 screw) of unit(s) s2";
+    let next = as_built(&hub).next_actions.join(" ");
+    assert!(next.contains(missing), "{next}");
+    let done = ok(build(
+        &hub,
+        "mario",
+        BuildCommand::Finish { build: id("b1") },
+    ));
+    assert!(done.findings[0].contains(missing), "{done:#?}");
+    assert!(!done.findings[0].contains("line 0"), "{done:#?}");
+
+    // With no serial numbers nothing is traced at all.
+    ok(build(
+        &hub,
+        "mario",
+        BuildCommand::Start {
+            build: id("b2"),
+            revision: f.stand.clone(),
+            quantity: 1,
+        },
+    ));
+    for (item, count) in [(&f.screw, "4"), (&f.bracket, "1")] {
+        ok(units(
+            &hub,
+            "mario",
+            UnitCommand::Receive {
+                build: id("b2"),
+                line: on(item),
+                quantity: amount(count),
+                lot: lot("lot-z"),
+                source: stock("Shelf"),
+                reason: None,
+            },
+        ));
+    }
+    let done = ok(build(
+        &hub,
+        "mario",
+        BuildCommand::Finish { build: id("b2") },
+    ));
+    assert!(
+        done.findings[0].contains("None of the 1 unit(s) has a serial number"),
+        "{done:#?}"
+    );
+}
