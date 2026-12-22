@@ -8,8 +8,8 @@ use harness_kinematics::{
         VerificationError, VerificationScope, VerificationSetup,
     },
     Cutter, InverseOptions, JointPose, Machine, MachineProfile, ProfilePoint, RotaryEnvelope,
-    RotaryKind, RotaryLoad, Side, ToolAssembly, ToolSegment, Vec3, WorkOffset, Workpiece,
-    WorkpieceViolation,
+    RotaryKind, RotaryLoad, Side, ToolAssembly, ToolSegment, ToolSettings, Vec3, WorkOffset,
+    Workpiece, WorkpieceViolation,
 };
 
 const HOME: WorkOffset = WorkOffset::identity();
@@ -1355,6 +1355,136 @@ fn a_lift_along_a_tilted_tool_survives_rounding_but_not_a_sideways_drift() {
     }
 }
 
+/// Only a cylinder of exactly known radius may rub the wall it has just cut on
+/// the way out. A cutter wider at its tip, or of uncertain radius, may not.
+#[test]
+fn only_an_exact_cylinder_may_lift_against_the_wall_it_cut() {
+    let (machine, cylinder) = tilting_mill();
+    let block = Stock::new(
+        Vec3(-10.0, -10.0, -1.0),
+        Vec3(10.0, 10.0, 3.0),
+        [40, 40, 16],
+    )
+    .unwrap();
+    let at = |z: f64| JointPose {
+        linear_mm: [0.0, 0.0, z],
+        rotary_deg: vec![0.0],
+    };
+    let lift =
+        |tool: &ToolAssembly| cut_then_lift(&machine, tool, &block, [&at(0.0), &at(20.0)], false);
+    let rubs = |report: &InPlaceMoveReport| {
+        report.contacts.iter().any(|contact| {
+            contact.tool_member == Some(ToolMember::Cutter) && contact.obstacle == Obstacle::Stock
+        })
+    };
+    assert!(lift(&cylinder).applied);
+    // 5 mm at the tip and about 4.1 mm where it leaves the block: the tip
+    // pulls through the wall above it.
+    let dovetail = lift(&mill(5.0, 1.5));
+    assert!(!dovetail.applied && rubs(&dovetail), "{dovetail:?}");
+    let uncertain = cylinder.with_cutter_radial_tolerance(0.2, 0.2).unwrap();
+    let uncertain = lift(&uncertain);
+    assert!(!uncertain.applied && rubs(&uncertain), "{uncertain:?}");
+}
+
+/// Along a tilted tool two axes move. Moving together they draw it straight
+/// out; each at its own rate they may first drag it through the wall.
+#[test]
+fn a_tilted_lift_is_not_excused_when_its_axes_move_apart() {
+    let (machine, tool) = tilting_mill();
+    let plate = Stock::new(Vec3(-10.0, -10.0, -1.0), Vec3(10.0, 10.0, 1.0), [40, 40, 8]).unwrap();
+    let bottom = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![30.0],
+    };
+    let axis = machine.forward(&bottom, &tool, &HOME).unwrap().axis;
+    let lifted = JointPose {
+        linear_mm: [20.0 * axis.0, 0.0, 20.0 * axis.2],
+        rotary_deg: vec![30.0],
+    };
+    let ends = [&bottom, &lifted];
+    assert!(cut_then_lift(&machine, &tool, &plate, ends, false).applied);
+    let apart = cut_then_lift(&machine, &tool, &plate, ends, true);
+    assert!(
+        apart.contacts.iter().any(|contact| {
+            contact.tool_member == Some(ToolMember::Cutter) && contact.obstacle == Obstacle::Stock
+        }),
+        "{apart:?}"
+    );
+}
+
+/// The cutter is 0.5 mm in radius with its tip at (10, 0, 0). A post 0.55 mm
+/// from its axis is clear of it, and in reach of one up to 0.1 mm oversize.
+#[test]
+fn an_oversize_cutter_is_checked_at_its_largest_radius() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let grid = remote_grid();
+    let post = [Body {
+        id: "post",
+        frame: BodyFrame::Part,
+        min_mm: Vec3(10.55, -0.1, 0.2),
+        max_mm: Vec3(10.75, 0.1, 0.6),
+        allow_stock_contact: false,
+    }];
+    let contacts = |tool: &ToolAssembly| {
+        let mut setup = setup(&machine, tool, &grid);
+        setup.bodies = &post;
+        let still = joint(0.0, 0.0);
+        run(&setup, &grid, &still, &still, 1.0, MoveKind::Traverse).contacts
+    };
+    assert_eq!(contacts(&tool()), []);
+    let oversize = tool().with_cutter_radial_tolerance(0.0, 0.1).unwrap();
+    let found = contacts(&oversize);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].tool_member, Some(ToolMember::Cutter));
+    assert_eq!(found[0].obstacle, Obstacle::Body("post".into()));
+}
+
+/// Measured 0.4 mm longer than nominal, the tool stands further out of its
+/// holder, so more shank shows: 2.0 to 2.4 mm above the tip, at z 1.6 to 2.0.
+#[test]
+fn a_longer_measured_gauge_leaves_no_gap_between_shank_and_holder() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let grid = remote_grid();
+    let post = [body("post", BodyFrame::Part, Vec3(10.3, 0.0, 1.8), 0.05)];
+    let longer = tool()
+        .with_settings(ToolSettings {
+            measured_gauge_mm: Some(3.4),
+            measured_tolerance_mm: Some(0.5),
+            ..ToolSettings::default()
+        })
+        .unwrap();
+    let mut setup = setup(&machine, &longer, &grid);
+    setup.bodies = &post;
+    let still = joint(0.0, 0.0);
+    let found = run(&setup, &grid, &still, &still, 1.0, MoveKind::Traverse).contacts;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].tool_member, Some(ToolMember::Shank));
+}
+
+/// A move that starts outside the travel is refused even when it ends inside:
+/// X runs to 50 mm less a 2 mm margin.
+#[test]
+fn a_move_that_starts_outside_the_travel_is_refused() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    let grid = remote_grid();
+    let mut outside = joint(0.0, 0.0);
+    outside.linear_mm = [49.0, -40.0, 0.0];
+    let mut inside = outside.clone();
+    inside.linear_mm[0] = 40.0;
+    let setup = setup(&machine, &tool, &grid);
+    let report = run(&setup, &grid, &outside, &inside, 100.0, MoveKind::Traverse);
+    assert!(
+        matches!(
+            report.limits.as_slice(),
+            [LimitFinding::Travel { axis, position, .. }] if axis == "X" && *position == 49.0
+        ),
+        "{report:?}"
+    );
+    assert!(report.next_stock.is_none());
+}
+
 /// A straight cut leaves an exact slot however few samples it is checked at:
 /// a 240 mm pass checked in one piece. A rotary axis at rest changes nothing.
 #[test]
@@ -1387,6 +1517,11 @@ fn a_long_straight_cut_clears_its_whole_slot_in_one_subdivision() {
             (slotted.possible_mm3 - without_gone_cells).abs() < 1e-6,
             "{slotted:?}, expected at most {without_gone_cells}"
         );
+
+        // A cut that stops at x 100 ends in a round nose, not a square one: the
+        // cell from x 102 to 104 and y 3.5 to 4 is only partly inside it.
+        let stopped = cut(&at(-6.0, 1.9), &at(100.0, 1.9));
+        assert_eq!(stopped.material_at([51, 27, 5]), Some(Material::Possible));
 
         // A ramp from z 3 at one end to z 1 at the other is not a level slot: the
         // cells it has not reached yet, low down near its start, must stay.
