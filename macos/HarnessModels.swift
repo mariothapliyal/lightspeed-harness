@@ -1366,6 +1366,26 @@ struct Characteristic: Identifiable, Sendable {
         return (measured - (nominal + lower)) / (upper - lower)
     }
 
+    /// The lower and upper limits in millimetres; empty without a requirement, or with a unit that is not known.
+    private var limitsMM: [Double] {
+        guard let stated, let nominal = stated.nominal.mm, let upper = stated.upper.mm, let lower = stated.lower.mm else { return [] }
+        return [nominal + lower, nominal + upper]
+    }
+
+    /// The measurement with its unit, such as "20.01 mm", with enough decimals to agree with the verdict beside it.
+    var measuredText: String? {
+        measured.map { "\(Format.measured($0, limits: limitsMM, decimals: 3)) mm" }
+    }
+
+    /// The same measurement in the unit the requirement is stated in, when that is not mm, such as "0.7878 in".
+    var measuredAsStated: String? {
+        guard let measured, let stated, stated.nominal.unit != "mm", !limitsMM.isEmpty,
+              let scale = Tolerance.mmPerUnit(stated.nominal.unit) else { return nil }
+        let decimals = [stated.nominal, stated.upper, stated.lower]
+            .filter { $0.unit == stated.nominal.unit }.map { Format.decimals($0.value) }.max() ?? 0
+        return "\(Format.measured(measured / scale, limits: limitsMM.map { $0 / scale }, decimals: decimals)) \(stated.nominal.unit)"
+    }
+
     /// Builds the rows from the inspection, the part's requirements and the latest check outcomes.
     /// A feature gets one row per requirement on it, or one reference row when it has none.
     static func rows(inspection: InspectionReport, requirements: [RequirementRecord], outcomes: [JSON]) -> [Characteristic] {
@@ -2772,6 +2792,30 @@ enum Format {
         let text = String(value)
         guard text.contains("e") else { return text }
         return Decimal(string: text).map { NSDecimalNumber(decimal: $0).stringValue } ?? text
+    }
+
+    /// How many decimals a figure has when it is written in full.
+    static func decimals(_ value: Double) -> Int {
+        let parts = exact(value).split(separator: ".")
+        return parts.count == 2 ? parts[1].count : 0
+    }
+
+    /// A measured figure to `decimals` places, or to as many more as it takes not to round onto or past a
+    /// limit the figure itself is clear of: 20.0214 against 20.021 shows "20.0214", not "20.021". A figure
+    /// that is not zero never shows as zero.
+    static func measured(_ value: Double, limits: [Double], decimals: Int) -> String {
+        func side(_ figure: Double, of limit: Double) -> Int {
+            abs(figure - limit) <= 1e-9 * max(abs(limit), 1) ? 0 : (figure < limit ? -1 : 1)
+        }
+        let marks = limits + [0]
+        var places = decimals
+        while places < decimals + 6 {
+            let scale = pow(10, Double(places))
+            let shown = (value * scale).rounded(.toNearestOrEven) / scale
+            if marks.allSatisfy({ side(shown, of: $0) == side(value, of: $0) }) { break }
+            places += 1
+        }
+        return value.formatted(.number.precision(.fractionLength(0...places)))
     }
 
     /// The largest magnitude a Double holds with every whole number exact.

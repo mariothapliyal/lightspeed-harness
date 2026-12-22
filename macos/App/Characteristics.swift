@@ -27,7 +27,7 @@ struct CharacteristicsTable: View {
             MonoLabel("Characteristic").frame(maxWidth: .infinity, alignment: .leading)
             MonoLabel("Nominal").frame(width: 96, alignment: .trailing)
             MonoLabel("Tolerance").frame(width: 138, alignment: .trailing)
-            MonoLabel("Measured").frame(width: 84, alignment: .trailing)
+            MonoLabel("Measured").frame(width: 96, alignment: .trailing)
             MonoLabel("Band").frame(width: 84)
             MonoLabel("Status").frame(width: 104, alignment: .leading)
         }
@@ -60,7 +60,15 @@ private struct CharacteristicRow: View {
                     .fixedSize(horizontal: false, vertical: true).frame(width: 96, alignment: .trailing).help(row.nominalText)
                 Text(row.toleranceText).lineLimit(2).multilineTextAlignment(.trailing)
                     .fixedSize(horizontal: false, vertical: true).frame(width: 138, alignment: .trailing).help(row.toleranceText)
-                Text(row.measured.map { Format.mm($0) } ?? "—").frame(width: 84, alignment: .trailing)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(row.measuredText ?? "—")
+                    if let stated = row.measuredAsStated {
+                        Text(stated).font(Typeface.mono(10.5)).foregroundStyle(Palette.secondary)
+                    }
+                }
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(width: 96, alignment: .trailing)
+                .help([row.measuredText, row.measuredAsStated].compactMap { $0 }.joined(separator: " · "))
                 ToleranceBand(position: row.bandPosition, status: row.status).frame(width: 84, height: 14)
                 statusLabel.frame(width: 104, alignment: .leading)
             }
@@ -74,7 +82,7 @@ private struct CharacteristicRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(row.balloon), \(row.title), measured \(row.measured.map { Format.mm($0) } ?? "none")")
+        .accessibilityLabel("\(row.balloon), \(row.title), measured \([row.measuredText, row.measuredAsStated].compactMap { $0 }.joined(separator: ", "))")
     }
 
     @ViewBuilder private var statusLabel: some View {

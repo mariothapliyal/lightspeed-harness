@@ -1228,6 +1228,20 @@ struct HarnessSmokeTest {
                      && Characteristic.status(of: inches, outcome: nil) == .notChecked
                      && Characteristic.status(of: unconfirmed, outcome: nil) == .unconfirmed,
                      "The row rule gives met, not checked and unconfirmed as the table does")
+        // The measured figure has its unit, the requirement's own too, and never rounds onto a limit it is past.
+        func places(_ value: Double, _ decimals: Int) -> String { value.formatted(.number.precision(.fractionLength(0...decimals))) }
+        precondition(fresh.measuredText == "\(places(20, 3)) mm" && fresh.measuredAsStated == nil && inch.measuredText == "\(places(20, 3)) mm"
+                     && inch.measuredAsStated == "\(places(20 / 25.4, 6)) in",
+                     "A measurement is in mm, and in inches beside a requirement in inches: \(String(describing: inch.measuredAsStated))")
+        let bigger = InspectionReport(json: .object(["features": .array([
+            .object(["id": .string("f1"), "kind": .string("hole"), "diameter_mm": .number(20.0214), "through": .bool(true)])
+        ])]))
+        let past = Characteristic.rows(inspection: bigger, requirements: [microns], outcomes: []).first
+        precondition(past?.measuredText == "\(places(20.0214, 4)) mm", "20.0214 mm against 20.021 does not read as 20.021: \(String(describing: past))")
+        let middle = Characteristic.rows(inspection: bigger, requirements: [unconfirmed], outcomes: []).first
+        precondition(middle?.measuredText == "\(places(20.0214, 3)) mm", "Well inside its band it keeps three decimals")
+        precondition(Format.measured(0.0004, limits: [], decimals: 3) == places(0.0004, 4), "A small measurement is not shown as zero")
+
         let odd = requirement("d-odd", nominal: length(20, "furlong"), upper: length(1, "furlong"), lower: length(0, "furlong"),
                               confirmedBy: "mario")
         precondition(Characteristic.rows(inspection: inspection, requirements: [odd], outcomes: []).first?.bandPosition == nil,
