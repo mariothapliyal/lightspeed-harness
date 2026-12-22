@@ -6911,3 +6911,190 @@ fn a_hand_written_force_data_record_is_refused_on_replay_by_each_rule() {
         assert!(message.contains(needle), "{needle:?}: {message}");
     }
 }
+
+/// An order with full traceability is dispatched only with the released result
+/// of a job for its own part: the copy the shop made of it, requirements and
+/// all, and not another part's.
+#[test]
+fn an_order_is_dispatched_with_the_released_result_of_its_own_part_only() {
+    use harness_core::order::{EvidenceLevel, OrderCommand, OrderStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StandIn::default();
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(CUBE));
+    shop_floor(&hub);
+    let get = |result: &ToolResult, key: &str| {
+        Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
+    };
+    let order = |tenant: &str, command| hub.execute(&staff(tenant), Command::Order(command));
+    let advance = |id: &Digest, status, release: Option<&Digest>, file: Option<&Digest>| {
+        order(
+            "acme",
+            OrderCommand::Advance {
+                order: id.clone(),
+                status,
+                note: None,
+                job: None,
+                release_result: release.cloned(),
+                carrier: None,
+                tracking_number: None,
+                evidence_artifacts: file.cloned().into_iter().collect(),
+                action_required: None,
+                without_evidence: None,
+            },
+        )
+    };
+    ok(hub.execute(
+        &staff("shop"),
+        Command::DeclarePriceBook {
+            content: serde_json::from_value(json!({
+                "materials": {"6061-T6": {"density_kg_m3": 2700.0, "price_per_kg_cents": 1000,
+                                          "removal_rate_mm3_min": 1000.0}},
+                "machine_rate_cents_per_hour": {"mill-1": 6000}, "setup_cents": 2500,
+                "per_hole_minutes": 1.0, "stock_allowance_mm_per_side": 1.0,
+                "gst_basis_points": 1500, "validity_days": 14
+            }))
+            .unwrap(),
+        },
+    ));
+    ok(hub.execute(
+        &staff("shop"),
+        Command::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({
+                "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"]
+            }))
+            .unwrap(),
+        })),
+    ));
+    shop_records(&hub, stock_spec());
+
+    // Two parts are ordered; the bracket has a thread the shop must take on.
+    let revisions = ["bracket", "lid"].map(|part| workspace(&hub, part));
+    requires(&hub, json!({"kind": "thread", "designation": "M6"}));
+    let orders = revisions.each_ref().map(|revision| {
+        inspect(&hub, revision);
+        for command in [
+            Command::CheckRequirements {
+                revision: revision.clone(),
+            },
+            Command::CheckDfm {
+                revision: revision.clone(),
+            },
+        ] {
+            ok(hub.execute(&staff("acme"), command));
+        }
+        let quote = ok(hub.execute(
+            &staff("acme"),
+            Command::RequestQuote {
+                revision: revision.clone(),
+                quantity: None,
+                service_tier: None,
+            },
+        ));
+        let intent = ok(order(
+            "acme",
+            OrderCommand::RecordIntent {
+                quote: get(&quote, "quote"),
+                idempotency_key: format!("order-{}", revision.short()),
+                delivery: serde_json::from_value(
+                    json!({"recipient": "Receiving", "destination": "Auckland"}),
+                )
+                .unwrap(),
+                evidence_level: EvidenceLevel::FullTraceability,
+                repeat: false,
+            },
+        ));
+        let id = get(&intent, "order");
+        ok(order("acme", OrderCommand::Confirm { order: id.clone() }));
+        ok(advance(&id, OrderStatus::InProduction, None, None));
+        id
+    });
+
+    // The bracket's job is made, run and released in the shop, on the shop's copy.
+    let draft = ok(order(
+        "shop",
+        OrderCommand::JobDraft {
+            order: orders[0].clone(),
+            customer: None,
+        },
+    ));
+    let values = &draft.metadata["draft"]["values"];
+    let made = Digest::parse(values["revision"].as_str().unwrap()).unwrap();
+    let state = hub.state(&tenant("shop")).unwrap();
+    let part = PartId::parse(values["part"].as_str().unwrap()).unwrap();
+    let carried = state.requirements_of(&part).next().unwrap().0.clone();
+    for command in [
+        Command::InspectGeometry {
+            revision: made.clone(),
+            role: "geometry".into(),
+            cross_check: None,
+        },
+        Command::ConfirmRequirement {
+            requirement: carried,
+            feature: None,
+        },
+        Command::CheckRequirements {
+            revision: made.clone(),
+        },
+    ] {
+        ok(hub.execute(&staff("shop"), command));
+    }
+    let run_job = |command| hub.execute(&staff("shop"), Command::Job(command));
+    let mut manifest = manifest(&made);
+    manifest["tenant"] = json!("shop");
+    ok(run_job(JobCommand::Import {
+        bytes: serde_json::to_vec(&wrap(manifest, one_tool())).unwrap(),
+    }));
+    let result = result_id(&ok(run_job(JobCommand::Run {
+        job: job_id("bracket-op1"),
+        version: None,
+    })));
+    let file = |tenant: &str, text: &str| {
+        ok(hub.execute(
+            &staff(tenant),
+            Command::AddArtifact {
+                bytes: text.as_bytes().to_vec(),
+                media_type: "text/plain".into(),
+                name: Some("inspection.txt".into()),
+            },
+        ))
+        .artifacts[0]
+            .clone()
+    };
+    for step in 1..=4 {
+        let evidence = file("shop", &format!("step {step}"));
+        ok(qualify(&hub, &staff("shop"), &result, step, &evidence));
+    }
+    ok(approve(&hub, &staff("shop"), &result));
+    let report = file("acme", "bore 20.004 mm");
+    let dispatch = |id: &Digest| advance(id, OrderStatus::Dispatched, Some(&result), Some(&report));
+    // Finished and approved is not released.
+    refused(
+        &dispatch(&orders[0]),
+        "is not a released result, in the shop, of a job for the part",
+    );
+    ok(run_job(JobCommand::Export {
+        result: result.clone(),
+    }));
+    refused(
+        &dispatch(&orders[1]),
+        "is not a released result, in the shop, of a job for the part",
+    );
+    ok(dispatch(&orders[0]));
+    let seen = ok(order(
+        "acme",
+        OrderCommand::Get {
+            order: orders[0].clone(),
+        },
+    ));
+    assert_eq!(
+        seen.findings,
+        [
+            format!("Evidence sent: inspection.txt ({report}, at dispatched). Read a file with artifact.get."),
+            format!("Made with released job result {result}."),
+        ]
+    );
+    for name in ["acme", "shop"] {
+        hub.verify(&tenant(name)).unwrap();
+    }
+}

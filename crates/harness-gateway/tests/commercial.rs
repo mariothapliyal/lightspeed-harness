@@ -1168,6 +1168,11 @@ fn a_mandate_can_limit_open_orders_and_says_when_it_has_no_total() {
 }
 
 fn advance(order: &Digest, status: OrderStatus) -> Command {
+    advance_with(order, status, None)
+}
+
+/// Advances `order` with this file recorded on the milestone.
+fn advance_with(order: &Digest, status: OrderStatus, file: impl Into<Option<Digest>>) -> Command {
     Command::Order(OrderCommand::Advance {
         order: order.clone(),
         status,
@@ -1176,7 +1181,7 @@ fn advance(order: &Digest, status: OrderStatus) -> Command {
         release_result: None,
         carrier: None,
         tracking_number: None,
-        evidence_artifacts: Vec::new(),
+        evidence_artifacts: file.into().into_iter().collect(),
         action_required: None,
         without_evidence: None,
     })
@@ -1277,6 +1282,16 @@ fn dispatch(
     })
 }
 
+/// `order.get`, as the customer reads it.
+fn look(shop: &Shop, order: &Digest) -> ToolResult {
+    ok(shop.agent(
+        "acme",
+        Command::Order(OrderCommand::Get {
+            order: order.clone(),
+        }),
+    ))
+}
+
 /// An order for an inspection report does not leave without one unless staff
 /// say why, and the customer reads the reason.
 #[test]
@@ -1329,35 +1344,86 @@ fn an_order_that_asked_for_evidence_is_not_dispatched_without_it_in_silence() {
             None,
         ),
     ));
-    let seen = ok(shop.agent(
-        "acme",
-        Command::Order(OrderCommand::Get {
-            order: order.clone(),
-        }),
-    ));
+    let seen = look(&shop, &order);
     assert_eq!(
         seen.findings,
-        ["Dispatched without the inspection_report evidence it was ordered with: The probe failed; the report follows."]
+        ["Dispatched without the inspection_report evidence it was ordered with. Missing: an evidence file recorded at the quality check or at dispatch. The shop's reason: The probe failed; the report follows."]
     );
     shop.verify();
 
     // With a file it goes, and there is nothing to explain.
-    let (shop, order) = ordered(EvidenceLevel::FullTraceability);
-    let report = ok(shop.staff(
-        "acme",
-        Command::AddArtifact {
-            bytes: b"bore 20.004 mm".to_vec(),
-            media_type: "text/plain".to_owned(),
-            name: None,
-        },
-    ))
-    .artifacts[0]
-        .clone();
+    let report_in = |shop: &Shop| {
+        ok(shop.staff(
+            "acme",
+            Command::AddArtifact {
+                bytes: b"bore 20.004 mm".to_vec(),
+                media_type: "text/plain".to_owned(),
+                name: Some("inspection.txt".to_owned()),
+            },
+        ))
+        .artifacts[0]
+            .clone()
+    };
+    let (shop, order) = ordered(EvidenceLevel::InspectionReport);
+    let report = report_in(&shop);
     refused(shop.staff(
         "acme",
         dispatch(&order, std::slice::from_ref(&report), Some("None."), None),
     ));
-    ok(shop.staff("acme", dispatch(&order, &[report], None, None)));
+    ok(shop.staff(
+        "acme",
+        dispatch(&order, std::slice::from_ref(&report), None, None),
+    ));
+    assert_eq!(
+        look(&shop, &order).findings,
+        [format!("Evidence sent: inspection.txt ({report}, at dispatched). Read a file with artifact.get.")]
+    );
+
+    // Full traceability also needs the released result of the job. Where there
+    // is none, the customer reads what came and what did not.
+    let (shop, order) = ordered(EvidenceLevel::FullTraceability);
+    let report = report_in(&shop);
+    ok(shop.staff(
+        "acme",
+        advance_with(&order, OrderStatus::QualityCheck, report.clone()),
+    ));
+    let answer = refused(shop.staff("acme", dispatch(&order, &[], None, None)));
+    assert!(
+        answer
+            .summary
+            .contains("It still needs the released result of the job that made the parts."),
+        "{answer:#?}"
+    );
+    ok(shop.staff("acme", dispatch(&order, &[], Some("Turned by hand."), None)));
+    assert_eq!(
+        look(&shop, &order).findings,
+        [
+            format!("Evidence sent: inspection.txt ({report}, at quality_check). Read a file with artifact.get."),
+            "Dispatched without the full_traceability evidence it was ordered with. Missing: the released result of the job that made the parts. The shop's reason: Turned by hand.".to_owned(),
+        ]
+    );
+    shop.verify();
+
+    // Neither the customer's own model nor a file from before the parts were
+    // finished says anything about them.
+    let (shop, order) = ordered(EvidenceLevel::InspectionReport);
+    let model = Digest::of(PLATE);
+    let answer = refused(shop.staff(
+        "acme",
+        dispatch(&order, std::slice::from_ref(&model), None, None),
+    ));
+    assert!(
+        answer
+            .summary
+            .contains("is the geometry file the customer ordered from"),
+        "{answer:#?}"
+    );
+    ok(shop.staff("acme", advance(&order, OrderStatus::OnHold)));
+    ok(shop.staff(
+        "acme",
+        advance_with(&order, OrderStatus::InProduction, report_in(&shop)),
+    ));
+    refused(shop.staff("acme", dispatch(&order, &[], None, None)));
 
     // An order for the finished part alone owes nothing.
     let (shop, order) = ordered(EvidenceLevel::FinishedPartOnly);

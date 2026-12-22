@@ -44,6 +44,19 @@ impl EvidenceLevel {
         }
     }
 
+    /// What this level still needs, given whether an evidence file and a
+    /// released job result are recorded.
+    pub fn missing(self, file: bool, release: bool) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self >= Self::InspectionReport && !file {
+            missing.push("an evidence file recorded at the quality check or at dispatch");
+        }
+        if self >= Self::FullTraceability && !release {
+            missing.push("the released result of the job that made the parts");
+        }
+        missing
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         match text {
             "finished_part_only" => Ok(Self::FinishedPartOnly),
@@ -55,6 +68,11 @@ impl EvidenceLevel {
             )),
         }
     }
+}
+
+/// Whether files recorded at this milestone are evidence of the finished parts.
+pub fn carries_evidence(status: OrderStatus) -> bool {
+    matches!(status, OrderStatus::QualityCheck | OrderStatus::Dispatched)
 }
 
 /// How the finished part leaves the shop.
@@ -545,7 +563,7 @@ pub struct FulfillmentUpdate {
     /// Structured guidance shown to the customer agent if an order is placed OnHold or needs attention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_required: Option<String>,
-    /// Why an order that asked for evidence was dispatched without any. The customer sees it.
+    /// Why an order was dispatched without the evidence it asked for. The customer sees it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub without_evidence: Option<String>,
 }
@@ -588,11 +606,36 @@ impl OrderRecord {
         })
     }
 
-    /// Whether an evidence file is recorded on any milestone.
-    pub fn has_evidence(&self) -> bool {
+    /// The files that count as evidence of the finished parts, with the
+    /// milestone each is on: those recorded at the quality check or at
+    /// dispatch. A picture of the vise taken earlier is not one.
+    pub fn evidence_files(&self) -> impl Iterator<Item = (&FulfillmentUpdate, &Digest)> {
         self.fulfillment
             .iter()
-            .any(|update| !update.evidence_artifacts.is_empty())
+            .filter(|update| carries_evidence(update.status))
+            .flat_map(|update| {
+                update
+                    .evidence_artifacts
+                    .iter()
+                    .map(move |file| (update, file))
+            })
+    }
+
+    /// The released job result recorded last on a milestone.
+    pub fn release_result(&self) -> Option<&Digest> {
+        self.fulfillment
+            .iter()
+            .rev()
+            .find_map(|update| update.release_result.as_ref())
+    }
+
+    /// What the customer asked for with the parts and nobody has recorded,
+    /// as words for a sentence.
+    pub fn missing_evidence(&self) -> Vec<&'static str> {
+        self.content.evidence_level.missing(
+            self.evidence_files().next().is_some(),
+            self.release_result().is_some(),
+        )
     }
 
     /// Why it was dispatched without the evidence it was ordered with.
@@ -861,7 +904,7 @@ pub enum OrderCommand {
         tracking_number: Option<String>,
         evidence_artifacts: Vec<Digest>,
         action_required: Option<String>,
-        /// Why an order that asked for evidence is dispatched without any.
+        /// Why an order is dispatched without the evidence it asked for.
         without_evidence: Option<String>,
     },
     /// Staff reads the shop's live production queue and committed backlog by profile.

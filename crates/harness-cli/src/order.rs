@@ -70,17 +70,19 @@ pub(super) enum Action {
         note: Option<String>,
         #[arg(long)]
         job: Option<String>,
+        /// The released result of the job that made the parts, for an order with full traceability.
         #[arg(long)]
         release_result: Option<String>,
         #[arg(long)]
         carrier: Option<String>,
         #[arg(long)]
         tracking: Option<String>,
+        /// A recorded file about the finished parts. It counts as the customer's evidence at quality_check and dispatched.
         #[arg(long = "evidence")]
         evidence_artifacts: Vec<String>,
         #[arg(long)]
         action_required: Option<String>,
-        /// Why an order that asked for evidence is dispatched without any. The customer sees it.
+        /// Why an order is dispatched without the evidence it asked for. The customer sees it.
         #[arg(long)]
         without_evidence: Option<String>,
     },

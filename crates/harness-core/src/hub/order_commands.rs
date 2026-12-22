@@ -146,18 +146,65 @@ fn order_summary_json(record: &OrderRecord) -> Result<serde_json::Value> {
     }))
 }
 
-fn order_detail_result(summary: String, record: &OrderRecord) -> Result<ToolResult> {
+/// What a customer who asked for evidence is told was sent with the parts, and
+/// what was not. Nothing before they are dispatched.
+fn evidence_sent(state: &TenantState, record: &OrderRecord) -> Vec<String> {
+    let sent = matches!(
+        record.status,
+        OrderStatus::Dispatched | OrderStatus::Delivered
+    );
+    if !sent || record.content.evidence_level == EvidenceLevel::FinishedPartOnly {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let files: Vec<String> = record
+        .evidence_files()
+        .map(|(update, file)| {
+            let name = state
+                .artifacts
+                .get(file)
+                .and_then(|info| info.name.as_deref())
+                .unwrap_or("a file with no name");
+            format!("{name} ({file}, at {})", update.status.as_str())
+        })
+        .collect();
+    if !files.is_empty() {
+        lines.push(format!(
+            "Evidence sent: {}. Read a file with artifact.get.",
+            super::bounded_list(&files, "; ", "file(s)")
+        ));
+    }
+    if record.content.evidence_level == EvidenceLevel::FullTraceability {
+        if let Some(result) = record.release_result() {
+            lines.push(format!("Made with released job result {result}."));
+        }
+    }
+    let missing = record.missing_evidence();
+    if !missing.is_empty() {
+        lines.push(format!(
+            "Dispatched without the {} evidence it was ordered with. Missing: {}.{}",
+            record.content.evidence_level.as_str(),
+            missing.join(", and "),
+            record
+                .without_evidence()
+                .map(|reason| format!(" The shop's reason: {reason}"))
+                .unwrap_or_default()
+        ));
+    }
+    lines
+}
+
+fn order_detail_result(
+    state: &TenantState,
+    summary: String,
+    record: &OrderRecord,
+) -> Result<ToolResult> {
     let mut result = ToolResult::success(summary)
         .meta("order", record.order.as_str())
         .meta("status", record.status.as_str())
         .meta("updated_at_ms", record.updated_at_ms)
         .meta("record", serde_json::to_value(record)?);
-    if let Some(reason) = record.without_evidence() {
-        result.findings.push(format!(
-            "Dispatched without the {} evidence it was ordered with: {reason}",
-            record.content.evidence_level.as_str()
-        ));
-    }
+    result.findings.extend(evidence_sent(state, record));
     if record.status == OrderStatus::OnHold {
         if let Some(action) = record
             .fulfillment
@@ -256,6 +303,29 @@ fn shop_revision(
     content.part = shop_part_id(customer, source, requirements)?;
     content.parent = None;
     Ok(content)
+}
+
+/// The revision that the part of a confirmed order became in the shop.
+fn revision_in_shop(
+    customer: &TenantId,
+    record: &OrderRecord,
+    state: &TenantState,
+) -> Result<Digest> {
+    let requirements = state
+        .orders
+        .queue_intents
+        .get(&record.order)
+        .and_then(|intent| intent.job_brief.as_ref())
+        .map(ShopJobBrief::requirement_set)
+        .transpose()?
+        .flatten();
+    shop_revision(
+        customer,
+        &record.content.revision,
+        requirements.as_ref(),
+        state,
+    )?
+    .id()
 }
 
 impl Hub {
@@ -951,26 +1021,7 @@ impl Hub {
                         entry.state.seq,
                         entry.head_digest.clone(),
                         &entry.state,
-                        |record| {
-                            let set = entry
-                                .state
-                                .orders
-                                .queue_intents
-                                .get(&record.order)
-                                .and_then(|intent| intent.job_brief.as_ref())
-                                .map(ShopJobBrief::requirement_set)
-                                .transpose()
-                                .ok()?
-                                .flatten();
-                            shop_revision(
-                                tenant,
-                                &record.content.revision,
-                                set.as_ref(),
-                                &entry.state,
-                            )
-                            .and_then(|content| content.id())
-                            .ok()
-                        },
+                        |record| revision_in_shop(tenant, record, &entry.state).ok(),
                     );
                     kept.keep(tenant, read);
                     &entry.state
@@ -1358,6 +1409,7 @@ impl Hub {
                                 .orders
                                 .evaluate_mandate(&ask(&context.actor, existing), now_ms);
                             let mut result = order_detail_result(
+                                state,
                                 format!(
                                     "Idempotent replay: order {} already recorded for key {:?} (status: {}).",
                                     existing.order,
@@ -1513,6 +1565,7 @@ impl Hub {
                     .ok_or_else(|| Error::not_found("order", &order))?;
                 if let Some(confirmation) = &record.confirmation {
                     let result = order_detail_result(
+                        state,
                         format!("Order {order} is already confirmed."),
                         record,
                     )?
@@ -1673,6 +1726,7 @@ impl Hub {
                     .ok_or_else(|| Error::not_found("order", &order))?;
                 if record.status == OrderStatus::Cancelled {
                     let result = order_detail_result(
+                        state,
                         format!("Order {order} is already cancelled."),
                         record,
                     )?
@@ -1755,6 +1809,7 @@ impl Hub {
                     record.content.price.total.incl_gst_cents,
                 );
                 let result = order_detail_result(
+                    state,
                     format!(
                         "Order {order} is {}: {} x {} ({price_text}).",
                         record.status.as_str(),
@@ -1861,6 +1916,7 @@ impl Hub {
                     })
                 {
                     let result = order_detail_result(
+                        state,
                         format!("Order {order} is already {}.", status.as_str()),
                         record,
                     )?
@@ -1900,45 +1956,83 @@ impl Hub {
                         None,
                     ));
                 }
+                let ordered = state.revisions.get(&record.content.revision);
                 for digest in &evidence_artifacts {
                     if !state.artifacts.contains_key(digest) {
                         return Err(Error::not_found("evidence artifact", digest));
                     }
+                    if let Some((role, _)) = ordered.and_then(|revision| {
+                        revision.artifacts.iter().find(|(_, file)| *file == digest)
+                    }) {
+                        return Ok((
+                            refused(
+                                format!(
+                                    "File {digest} is the {role} file the customer ordered from. It says nothing about the parts that were made."
+                                ),
+                                "Record the report of the finished parts with lsh add-artifact, and name that file with --evidence.",
+                            ),
+                            None,
+                        ));
+                    }
                 }
                 if let Some(result) = &release_result {
-                    let released = |state: &TenantState| {
-                        state
-                            .jobs
-                            .releases
-                            .iter()
-                            .any(|release| &release.result == result)
-                    };
-                    if !released(state) && !shop.is_some_and(|(_, shop)| released(shop)) {
-                        return Err(Error::not_found("released job result", result));
+                    let made = shop
+                        .map(|(tenant, shop)| {
+                            let revision = if tenant == &context.tenant {
+                                record.content.revision.clone()
+                            } else {
+                                revision_in_shop(&context.tenant, record, state)?
+                            };
+                            Ok::<_, Error>(
+                                shop.jobs.releases_of(result).next().is_some()
+                                    && shop
+                                        .jobs
+                                        .results
+                                        .get(result)
+                                        .is_some_and(|found| found.content.revision == revision),
+                            )
+                        })
+                        .transpose()?;
+                    if made != Some(true) {
+                        return Ok((
+                            refused(
+                                format!(
+                                    "Result {result} is not a released result, in the shop, of a job for the part that order {order} is for."
+                                ),
+                                "Name the result whose program made these parts. lsh order job-draft gives the shop's part and revision, and lsh job export releases a result.",
+                            ),
+                            None,
+                        ));
                     }
                 }
                 let level = record.content.evidence_level;
-                let owes_evidence = status == OrderStatus::Dispatched
-                    && level != EvidenceLevel::FinishedPartOnly
-                    && evidence_artifacts.is_empty()
-                    && !record.has_evidence();
-                if owes_evidence && without_evidence.is_none() {
+                let missing = if status == OrderStatus::Dispatched {
+                    level.missing(
+                        !evidence_artifacts.is_empty()
+                            || record.evidence_files().next().is_some(),
+                        release_result.is_some() || record.release_result().is_some(),
+                    )
+                } else {
+                    Vec::new()
+                };
+                if !missing.is_empty() && without_evidence.is_none() {
                     return Ok((
                         refused(
                             format!(
-                                "Order {order} was ordered with {} evidence, and no evidence file is recorded on it.",
-                                level.as_str()
+                                "Order {order} was ordered with {} evidence. It still needs {}.",
+                                level.as_str(),
+                                missing.join(", and ")
                             ),
-                            "Record the files with --evidence, or say why there are none with --without-evidence. The customer sees the reason.",
+                            "Record it with --evidence or --release-result, or say why it is missing with --without-evidence. The customer sees the reason.",
                         ),
                         None,
                     ));
                 }
-                if !owes_evidence && without_evidence.is_some() {
+                if missing.is_empty() && without_evidence.is_some() {
                     return Ok((
                         refused(
                             format!("Order {order} owes no evidence at this step, so there is nothing to explain."),
-                            "Leave out --without-evidence. It is for dispatching an order that asked for evidence and has none.",
+                            "Leave out --without-evidence. It is for dispatching an order without the evidence it asked for.",
                         ),
                         None,
                     ));

@@ -6713,6 +6713,7 @@
               },
               {
                 "flag": "--release-result",
+                "help": "The released result of the job that made the parts, for an order with full traceability",
                 "id": "release_result",
                 "takes_value": true
               },
@@ -6728,6 +6729,7 @@
               },
               {
                 "flag": "--evidence",
+                "help": "A recorded file about the finished parts. It counts as the customer's evidence at quality_check and dispatched",
                 "id": "evidence_artifacts",
                 "repeats": true,
                 "takes_value": true
@@ -6739,7 +6741,7 @@
               },
               {
                 "flag": "--without-evidence",
-                "help": "Why an order that asked for evidence is dispatched without any. The customer sees it",
+                "help": "Why an order is dispatched without the evidence it asked for. The customer sees it",
                 "id": "without_evidence",
                 "takes_value": true
               }
