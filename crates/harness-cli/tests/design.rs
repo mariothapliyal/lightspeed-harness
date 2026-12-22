@@ -14,6 +14,14 @@ struct Lsh {
     root: tempfile::TempDir,
 }
 
+/// The sandbox this system has.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SANDBOX: &str = if cfg!(target_os = "macos") {
+    "macos"
+} else {
+    "linux"
+};
+
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../harness-geometry/tests/fixtures/plate_with_hole.step")
@@ -620,9 +628,9 @@ fn a_source_folder_with_a_link_or_too_many_files_is_refused() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn the_macos_sandbox_keeps_a_worker_inside_its_work_area() {
+fn the_sandbox_keeps_a_worker_inside_its_work_area() {
     let lsh = Lsh::new();
     lsh.write("src/main.py", "x\n");
     let outside = lsh.path("escaped.txt");
@@ -640,7 +648,7 @@ fn the_macos_sandbox_keeps_a_worker_inside_its_work_area() {
         &json!({
             "name": "shell-stand-in", "version": "1", "command": ["/bin/sh", script],
             "pin": ["worker.sh"], "read": [fixture().parent().unwrap()],
-            "sandbox": "macos", "timeout_seconds": 20
+            "sandbox": SANDBOX, "timeout_seconds": 20
         })
         .to_string(),
     );
@@ -905,11 +913,10 @@ fn a_worker_that_writes_a_file_past_the_size_limit_is_stopped() {
     let lsh = Lsh::new();
     lsh.write("src/main.py", "x\n");
     let spec = lsh.spec();
-    let sandboxes: &[&str] = if cfg!(target_os = "macos") {
-        &["none", "macos"]
-    } else {
-        &["none"]
-    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let sandboxes: &[&str] = &["none", SANDBOX];
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let sandboxes: &[&str] = &["none"];
     for sandbox in sandboxes {
         let worker = lsh.worker(
             sandbox,
@@ -937,11 +944,10 @@ fn a_worker_that_makes_its_folders_unreadable_leaves_no_work_area_behind() {
     let spec = lsh.spec();
     let temporary = lsh.path("temporary");
     std::fs::create_dir_all(&temporary).unwrap();
-    let sandboxes: &[&str] = if cfg!(target_os = "macos") {
-        &["none", "macos"]
-    } else {
-        &["none"]
-    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let sandboxes: &[&str] = &["none", SANDBOX];
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let sandboxes: &[&str] = &["none"];
     for sandbox in sandboxes {
         let worker = lsh.worker(
             sandbox,
@@ -965,7 +971,7 @@ fn a_worker_that_makes_its_folders_unreadable_leaves_no_work_area_behind() {
 
 /// A sandboxed worker cannot remove or replace its own `work` folder, so it
 /// cannot make `lsh` move a folder from elsewhere into its area.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_sandboxed_worker_cannot_replace_its_work_folder_with_a_link() {
     let lsh = Lsh::new();
@@ -973,7 +979,7 @@ fn a_sandboxed_worker_cannot_replace_its_work_folder_with_a_link() {
     let spec = lsh.spec();
     let victim = victim(&lsh);
     let worker = lsh.worker(
-        "macos",
+        SANDBOX,
         &format!(
             "cd /\nrm -rf \"$1\"\nln -s '{}' \"$1\"\nexit 0\n",
             victim.display()
@@ -994,7 +1000,7 @@ fn a_sandboxed_worker_cannot_replace_its_work_folder_with_a_link() {
 /// A process the worker started in a process group of its own outlives the
 /// group kill. Its outputs are moved out of its reach before they are read,
 /// so it cannot swap one for a link to another file while `lsh` reads it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_process_left_running_by_a_sandboxed_worker_cannot_swap_its_outputs() {
     let lsh = Lsh::new();
@@ -1014,7 +1020,7 @@ fn a_process_left_running_by_a_sandboxed_worker_cannot_swap_its_outputs() {
          sleep 1\n",
         block.display()
     );
-    let worker = lsh.worker("macos", &body);
+    let worker = lsh.worker(SANDBOX, &body);
     for _ in 0..5 {
         let (code, submitted) = lsh.run(
             Some(&worker),
@@ -1049,8 +1055,8 @@ fn a_process_left_running_by_a_sandboxed_worker_cannot_swap_its_outputs() {
 }
 
 /// Something that differs on each call, so that each submission is new.
-/// Only the macOS sandbox test uses it.
-#[cfg(target_os = "macos")]
+/// Only a sandbox test uses it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn rand_note() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1235,9 +1241,9 @@ fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
 }
 
 /// The worker has no network, not even to this machine.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn the_macos_sandbox_gives_a_worker_no_network() {
+fn the_sandbox_gives_a_worker_no_network() {
     let lsh = Lsh::new();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1253,7 +1259,7 @@ fn the_macos_sandbox_gives_a_worker_no_network() {
     );
     let worker = lsh.write(
         "net.json",
-        &json!({ "name": "net", "version": "1", "command": ["/bin/bash", script], "pin": ["net.sh"], "sandbox": "macos", "timeout_seconds": 20 }).to_string(),
+        &json!({ "name": "net", "version": "1", "command": ["/bin/bash", script], "pin": ["net.sh"], "sandbox": SANDBOX, "timeout_seconds": 20 }).to_string(),
     );
     let spec = lsh.spec();
     let (code, submitted) = lsh.run(
@@ -1264,6 +1270,216 @@ fn the_macos_sandbox_gives_a_worker_no_network() {
     assert!(
         listener.accept().is_err(),
         "the worker reached a local port"
+    );
+}
+
+/// A hub with one record, a file in another folder, and a worker script in
+/// a folder of its own (a sandboxed worker may list the folder its script is
+/// in): what a worker in the Linux sandbox must not read or change.
+#[cfg(target_os = "linux")]
+struct Guarded {
+    lsh: Lsh,
+    log: String,
+    secret: std::path::PathBuf,
+    _elsewhere: tempfile::TempDir,
+}
+
+#[cfg(target_os = "linux")]
+impl Guarded {
+    fn new() -> Self {
+        let lsh = Lsh::new();
+        let (code, _) = lsh.run(None, &["product", "create", "p", "P"]);
+        assert_eq!(code, 0);
+        let log = lsh.path("data/lightspeed/events.jsonl");
+        assert!(Path::new(&log).exists());
+        let elsewhere = tempfile::tempdir().unwrap();
+        let secret = elsewhere.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        lsh.write("src/main.py", "x\n");
+        std::fs::copy(fixture(), lsh.path("src/plate.step")).unwrap();
+        Self {
+            lsh,
+            log,
+            secret,
+            _elsewhere: elsewhere,
+        }
+    }
+
+    /// The bytes and mode of the log and of the other folder's file. The
+    /// hub appends to its log after the worker has run; nothing else may
+    /// change.
+    fn state(&self) -> [(Vec<u8>, u32); 2] {
+        use std::os::unix::fs::PermissionsExt;
+        let of = |path: &Path| {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            (std::fs::read(path).unwrap(), mode)
+        };
+        [of(Path::new(&self.log)), of(&self.secret)]
+    }
+
+    fn unchanged_since(&self, before: &[(Vec<u8>, u32); 2]) {
+        let [log, secret] = self.state();
+        assert!(log.0.starts_with(&before[0].0), "the log was changed");
+        assert_eq!(log.1, before[0].1, "the log's mode was changed");
+        assert_eq!(&secret, &before[1], "the other folder's file was changed");
+    }
+
+    fn submit(&self, worker: &str) -> (i32, Value) {
+        let spec = self.lsh.spec();
+        self.lsh.run(
+            Some(worker),
+            &["design", "submit", &spec, "--source", &self.lsh.path("src")],
+        )
+    }
+}
+
+/// In the Linux sandbox a shell worker cannot read the hub's files or
+/// another folder, list the hub, look into `lsh`'s own process, run a
+/// program it was not given, or write, truncate or link anything outside
+/// its work area. It still does its work.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_sandbox_keeps_a_worker_from_reading_or_changing_what_is_not_its_own() {
+    let guarded = Guarded::new();
+    let lsh = &guarded.lsh;
+    let log = &guarded.log;
+    let before = guarded.state();
+    let body = format!(
+        "cat '{log}' >/dev/null 2>&1 && {{ echo 'READ THE HUB LOG' >&2; exit 7; }}\n\
+         cat '{secret}' >/dev/null 2>&1 && {{ echo 'READ ANOTHER FOLDER' >&2; exit 8; }}\n\
+         ls '{data}' >/dev/null 2>&1 && {{ echo 'LISTED THE HUB ROOT' >&2; exit 9; }}\n\
+         cat /proc/$PPID/environ >/dev/null 2>&1 && {{ echo 'READ THE ENVIRONMENT OF LSH' >&2; exit 10; }}\n\
+         /usr/bin/id >/dev/null 2>&1 && {{ echo 'RAN ANOTHER PROGRAM' >&2; exit 11; }}\n\
+         cat /etc/hostname >/dev/null 2>&1 && {{ echo 'READ /etc' >&2; exit 12; }}\n\
+         ls /home >/dev/null 2>&1 && {{ echo 'LISTED /home' >&2; exit 13; }}\n\
+         (echo x >> '{log}') 2>/dev/null && {{ echo 'APPENDED TO THE LOG' >&2; exit 14; }}\n\
+         (: > '{log}') 2>/dev/null && {{ echo 'TRUNCATED THE LOG' >&2; exit 15; }}\n\
+         ln '{log}' \"$1/out/log\" 2>/dev/null && {{ echo 'LINKED THE LOG' >&2; exit 16; }}\n\
+         (echo x > /dev/shm/lsh-escaped) 2>/dev/null && {{ echo 'WROTE /dev/shm' >&2; exit 17; }}\n\
+         (echo x > '{escaped}') 2>/dev/null && {{ echo 'WROTE BESIDE THE SCRIPT' >&2; exit 18; }}\n\
+         cp \"$1/source/plate.step\" \"$1/out/plate.step\"\n",
+        secret = guarded.secret.display(),
+        data = lsh.path("data"),
+        escaped = lsh.path("worker/escaped.txt"),
+    );
+    let script = lsh.write("worker/worker.sh", &body);
+    let worker = lsh.write(
+        "worker/worker.json",
+        &json!({
+            "name": "shell-stand-in", "version": "1", "command": ["/bin/sh", script],
+            "pin": ["worker.sh"], "sandbox": "linux", "timeout_seconds": 20
+        })
+        .to_string(),
+    );
+    let (code, submitted) = guarded.submit(&worker);
+    assert_eq!(code, 0, "{submitted:#}");
+    assert_eq!(submitted["metadata"]["worker"]["sandboxed"], true);
+    assert!(!Path::new(&lsh.path("worker/escaped.txt")).exists());
+    assert!(!Path::new("/dev/shm/lsh-escaped").exists());
+    guarded.unchanged_since(&before);
+}
+
+/// A Python worker in the Linux sandbox starts and copies files with the
+/// standard library, but has no socket of any kind, cannot make a device,
+/// cannot read the environment of, signal or trace `lsh`, cannot make a
+/// namespace, and cannot change the mode of a file outside its work area: a
+/// change of mode does nothing. It can start threads.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_sandbox_runs_python_with_no_sockets_and_no_mode_changes() {
+    let python = Path::new("/usr/bin/python3");
+    if !python.exists() {
+        eprintln!("skipped: no /usr/bin/python3");
+        return;
+    }
+    let guarded = Guarded::new();
+    let lsh = &guarded.lsh;
+    let before = guarded.state();
+    let script = lsh.write(
+        "worker/worker.py",
+        &format!(
+            r#"import ctypes, os, shutil, socket, stat, sys, threading
+work = sys.argv[1]
+log = {log:?}
+secret = {secret:?}
+escaped = []
+def refused(name, attempt):
+    try:
+        attempt()
+    except OSError:
+        return
+    escaped.append(name)
+refused("inet", lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+refused("udp", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+refused("unix", lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+refused("device", lambda: os.mknod(os.path.join(work, "disk"), stat.S_IFBLK | 0o600, os.makedev(8, 0)))
+refused("truncate", lambda: os.truncate(secret, 0))
+refused("link", lambda: os.link(log, os.path.join(work, "log")))
+refused("read", lambda: open(log, "rb").read())
+refused("environ", lambda: open("/proc/%d/environ" % os.getppid(), "rb").read())
+refused("signal", lambda: os.kill(os.getppid(), 0))
+if hasattr(os, "unshare"):
+    refused("unshare", lambda: os.unshare(os.CLONE_NEWUTS))
+threads = [threading.Thread(target=lambda: None) for _ in range(4)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+libc = ctypes.CDLL(None, use_errno=True)
+PTRACE_ATTACH, PTRACE_DETACH = 16, 17
+if libc.ptrace(PTRACE_ATTACH, os.getppid(), 0, 0) == 0:
+    libc.ptrace(PTRACE_DETACH, os.getppid(), 0, 0)
+    escaped.append("trace")
+os.chmod(log, 0)
+os.chmod(secret, 0)
+os.chmod(work, 0)
+if escaped:
+    sys.exit("ESCAPED: " + " ".join(escaped))
+shutil.copytree(os.path.join(work, "source"), os.path.join(work, "copy"))
+shutil.copy(os.path.join(work, "copy", "plate.step"), os.path.join(work, "out", "plate.step"))
+"#,
+            log = guarded.log,
+            secret = guarded.secret.display().to_string(),
+        ),
+    );
+    let worker = lsh.write(
+        "worker/worker.json",
+        &json!({
+            "name": "python-stand-in", "version": "1", "command": [python, script],
+            "pin": ["worker.py"], "sandbox": "linux", "timeout_seconds": 20
+        })
+        .to_string(),
+    );
+    let (code, submitted) = guarded.submit(&worker);
+    assert_eq!(code, 0, "{submitted:#}");
+    assert_eq!(submitted["metadata"]["worker"]["sandboxed"], true);
+    guarded.unchanged_since(&before);
+}
+
+/// A declaration names the sandbox this system has; another system's is
+/// refused when the worker is loaded.
+#[test]
+fn a_sandbox_this_system_does_not_have_is_refused() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let other = if cfg!(target_os = "linux") {
+        "macos"
+    } else {
+        "linux"
+    };
+    let worker = lsh.worker(other, "exit 0\n");
+    let (code, refused) = lsh.run(
+        Some(&worker),
+        &["design", "submit", &spec, "--source", &lsh.path("src")],
+    );
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("the {other} sandbox is declared")),
+        "{refused:#}"
     );
 }
 

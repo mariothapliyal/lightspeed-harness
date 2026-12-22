@@ -1,7 +1,7 @@
 ---
 title: "Harness: 3-turn preflight, zero-friction onboarding and physics-grounded quotes"
 status: Current
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # 3-turn preflight, zero-friction onboarding and physics-grounded quotes
@@ -73,7 +73,7 @@ Security boundaries:
 - **Sign-ups limited per client address**: one client address may sign up `--trial-registrations-per-address-per-hour` times an hour (default 5). An IPv6 client is counted by its /64. The address is checked first, so one caller cannot use up the shared per-minute limit. That limit stays as a ceiling on all sign-ups together. Behind a reverse proxy, name it with `--trusted-proxy`: the client address is then the last entry of the proxy's `X-Forwarded-For`. Without it, every client has the proxy's address and shares one limit.
 - **Limits on each trial token**: a trial token may make `--trial-rate-limit-per-minute` calls a minute (default 60), whatever `--rate-limit-per-minute` says. A trial tenant may store `--trial-storage-quota-mib` (default 16 MiB), counting its log and its artifacts. Once it has stored that much, a tool that writes is refused and nothing is changed; tools that only read still work. The check runs before a call, so one call can take a tenant past the limit by at most one request body. A trial request body may be no larger than the quota.
 - **Idle trial state let go of**: a trial tenant's state is dropped from memory 10 minutes after its last call. It is read again from its log on the next call. The token records stay in the shop log, as every event does, and an expired trial's records are not removed.
-- **Optional `--credentials`**: `lsh serve-http` can now run purely on hub-backed credentials (and/or `--allow-trial-registration`) without a static credentials file, and enforces multi-tenant sandboxing guards whenever `--shop`, trial registration, or multi-tenant credentials are active.
+- **Optional `--credentials`**: `lsh serve-http` can now run purely on hub-backed credentials (and/or `--allow-trial-registration`) without a static credentials file, and enforces multi-tenant sandboxing guards whenever `--shop`, trial registration, or multi-tenant credentials are active. It also refuses any worker declared `"sandbox": "none"` unless given `--allow-unsandboxed-workers`, which is for local development only.
 
 ## 3. Quote-to-spindle physics and auto-drafted shop CAM jobs
 

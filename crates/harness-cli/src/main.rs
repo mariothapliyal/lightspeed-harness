@@ -5,6 +5,8 @@ mod job;
 mod job_check;
 mod order;
 mod run_ledger;
+#[cfg(target_os = "linux")]
+mod sandbox_linux;
 mod tooling;
 mod worker;
 
@@ -318,6 +320,11 @@ enum Action {
         /// Lifetime in hours for self-registered trial tokens.
         #[arg(long, default_value_t = 24)]
         trial_ttl_hours: u64,
+        /// For local development only: run a design or assembly worker
+        /// declared "sandbox": "none", which runs with this account's files
+        /// and network. Still refused for more than one tenant.
+        #[arg(long)]
+        allow_unsandboxed_workers: bool,
     },
     /// Show the tenant's current state.
     State,
@@ -2565,6 +2572,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         trial_rate_limit_per_minute,
         trial_storage_quota_mib,
         trial_ttl_hours,
+        allow_unsandboxed_workers,
     } = &cli.action
     {
         let credentials = match credentials {
@@ -2605,6 +2613,11 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         };
         check_shared_design_worker(tenants, unsandboxed_design)?;
         check_shared_assembly_worker(tenants, unsandboxed_assembly)?;
+        check_sandboxed_workers(
+            *allow_unsandboxed_workers,
+            unsandboxed_design,
+            unsandboxed_assembly,
+        )?;
         let trial_ttl_ms = (*trial_ttl_hours)
             .max(1)
             .checked_mul(3_600_000)
@@ -2906,9 +2919,36 @@ fn check_shared_assembly_worker(tenants: usize, unsandboxed: bool) -> Result<(),
     Ok(())
 }
 
+/// `serve-http` answers callers over the network, so it runs a worker only
+/// in a sandbox, unless it is told otherwise for local development.
+fn check_sandboxed_workers(allowed: bool, design: bool, assembly: bool) -> Result<(), Error> {
+    let unsandboxed = [("design worker", design), ("assembly worker", assembly)]
+        .into_iter()
+        .find(|(_, unsandboxed)| *unsandboxed);
+    match unsandboxed {
+        Some((what, _)) if !allowed => Err(Error::invalid(
+            what,
+            "it is declared with \"sandbox\": \"none\", and serve-http runs a worker only in a sandbox; declare the sandbox this system has (\"linux\" or \"macos\"), or, for local development only, pass --allow-unsandboxed-workers",
+        )),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_http_runs_an_unsandboxed_worker_only_when_told_to() {
+        assert!(check_sandboxed_workers(false, false, false).is_ok());
+        assert!(check_sandboxed_workers(true, true, true).is_ok());
+        for (design, assembly) in [(true, false), (false, true), (true, true)] {
+            assert!(matches!(
+                check_sandboxed_workers(false, design, assembly),
+                Err(Error::Invalid { .. })
+            ));
+        }
+    }
 
     #[test]
     fn only_a_shared_gateway_refuses_an_unsandboxed_design_worker() {

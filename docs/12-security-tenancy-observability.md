@@ -1,7 +1,7 @@
 ---
 title: "Harness: security, tenancy and observability"
 status: Current
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # Security, tenancy and observability
@@ -47,7 +47,7 @@ The gateway refuses every call by a staff token whose actor is a declared approv
 |---|---|
 | Instructions hidden in a file, drawing or email | Content is data; tools are authorised by caller identity, not by what text says; a checker reviews outputs |
 | A customer agent probing for others' data | Tenant scoping at gateway and store; red-team tests |
-| Malicious CAD or script input | Parsers and scripted CAD run in sandboxed workers: no network, limited files, a time limit and a file-size and work-area limit; memory is not limited ([limits of design submissions](19-product-development.md#limits-of-design-submissions)) |
+| Malicious CAD or script input | Parsers and scripted CAD run in sandboxed workers on macOS and Linux: no network, limited files, a time limit and a file-size and work-area limit; memory is not limited. `lsh serve-http` refuses a worker with no sandbox unless given `--allow-unsandboxed-workers`, which is for local development only ([limits of design submissions](19-product-development.md#limits-of-design-submissions)) |
 | Data sent to a model vendor | Routing policy per data class; local models for sensitive work; vendor terms checked |
 | Leaked credentials | Secrets held in a vault, passed by reference, removed from logs and model context |
 | A compromised worker | Workers have no device access and no store write access except through the hub |

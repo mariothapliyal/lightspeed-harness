@@ -1,7 +1,7 @@
 ---
 title: "Harness: live ordering, lead times and agent conversion"
 status: Current
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # Live ordering, lead times and agent conversion
@@ -131,6 +131,8 @@ lsh --root /var/lib/lightspeed/hub --shop shop serve-http \
 ```
 
 Configure the reverse proxy to forward `Host`, `Authorization`, `Idempotency-Key`, `X-Request-Id`, and `Connection: keep-alive` to `http://127.0.0.1:8080`, and to append the client's address to `X-Forwarded-For`. Without `--trusted-proxy`, every connection from the proxy counts against one address, so at most 8 run at once. Let the proxy read each request in full before it forwards it (nginx does by default), so slow clients hold the proxy's connections, not the server's.
+
+`lsh serve-http` runs a design or assembly worker only in a sandbox. It refuses to start when a worker is declared `"sandbox": "none"`. `--allow-unsandboxed-workers` lets such a worker run, for local development only. With more than one tenant it is refused even then.
 
 ## Agent discoverability and conversion suite
 

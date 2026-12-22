@@ -48,6 +48,12 @@ enum Sandbox {
     /// pin the worker, the folders it declares, and the system's libraries,
     /// and only its own program and a few named system tools may run.
     Macos,
+    /// The Linux sandbox (`crate::sandbox_linux`): Landlock lets the worker
+    /// write only inside its work area, read only what the macOS profile
+    /// lets it read (with the Linux system folders in place of the macOS
+    /// ones) and run only the same programs; a seccomp filter takes away its
+    /// sockets, so it has no network.
+    Linux,
     /// No sandbox. Recorded on everything the worker produces.
     None,
 }
@@ -195,6 +201,41 @@ const SYSTEM_FILES: [&str; 5] = [
 /// folder (`/var/folders/..`) or a file under `/tmp`.
 const SYSTEM_LINKS: [&str; 3] = ["/var", "/tmp", "/etc"];
 
+/// System folders a worker in the Linux sandbox may read: the system's
+/// libraries (with an interpreter's standard library and packages kept under
+/// `/usr/lib`), the time zones, and what the kernel says about the
+/// processors. Not `/proc`: through it a worker could read the environment
+/// of `lsh` and of every other process of the same user (seen on Linux 6.18,
+/// where Landlock refused tracing them but not that read).
+#[cfg(target_os = "linux")]
+const LINUX_FOLDERS: [&str; 8] = [
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib32",
+    "/usr/lib64",
+    "/usr/share/zoneinfo",
+    "/sys/devices/system/cpu",
+];
+
+/// Single system files a worker in the Linux sandbox may read: what the
+/// program loader, the time and the user's name need, and the random and
+/// zero devices. `/dev/null` may be written too. The rest of `/etc` is shut,
+/// except its `python*` folders.
+#[cfg(target_os = "linux")]
+const LINUX_FILES: [&str; 9] = [
+    "/etc/ld.so.cache",
+    "/etc/ld.so.preload",
+    "/etc/localtime",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/nsswitch.conf",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/zero",
+];
+
 /// True when reading everything under `path` would open far more than one
 /// worker's own files: `/`, `/usr`, the home folder or any folder above it,
 /// or the temporary folder (which holds other work areas) or any above it.
@@ -327,6 +368,17 @@ impl Reads {
         reads
             .programs
             .extend(SYSTEM_RUNNABLE.iter().map(PathBuf::from));
+        // The kernel runs each program's loader with it, so the loader must
+        // be runnable too.
+        #[cfg(target_os = "linux")]
+        {
+            let loaders: Vec<PathBuf> = reads
+                .programs
+                .iter()
+                .filter_map(|program| crate::sandbox_linux::interpreter(program))
+                .collect();
+            reads.programs.extend(loaders);
+        }
         reads.programs.sort();
         reads.programs.dedup();
         // Files the command names (its script) and the files that pin the
@@ -341,6 +393,46 @@ impl Reads {
         reads.files.sort();
         reads.files.dedup();
         Ok(reads)
+    }
+
+    /// What the Linux sandbox lets the worker do with each path: the same as
+    /// the macOS profile, with the Linux system folders. Paths the system
+    /// does not have are left out when it is applied.
+    #[cfg(target_os = "linux")]
+    fn linux_grants(&self, work: &Path) -> Vec<(PathBuf, crate::sandbox_linux::Grant)> {
+        use crate::sandbox_linux::Grant;
+        let mut grants: Vec<(PathBuf, Grant)> = LINUX_FOLDERS
+            .iter()
+            .chain(&LINUX_FILES)
+            .map(|path| (PathBuf::from(path), Grant::Read))
+            .collect();
+        grants.push((PathBuf::from("/dev/null"), Grant::Null));
+        // The interpreter's settings, as Debian keeps them (`/etc/python3.12`).
+        if let Ok(listing) = fs::read_dir("/etc") {
+            grants.extend(
+                listing
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with("python"))
+                    .map(|entry| (entry.path(), Grant::Read)),
+            );
+        }
+        for folder in self.installs.iter().chain(&self.folders) {
+            grants.push((folder.clone(), Grant::Read));
+        }
+        // A pinned or named file is read; its folder is listed, not read.
+        for file in &self.files {
+            let grant = if file.is_dir() {
+                Grant::List
+            } else {
+                Grant::Read
+            };
+            grants.push((file.clone(), grant));
+        }
+        for program in &self.programs {
+            grants.push((program.clone(), Grant::Run));
+        }
+        grants.push((work.to_path_buf(), Grant::Work));
+        grants
     }
 
     /// The sandbox profile: deny everything, then allow what is listed.
@@ -436,7 +528,17 @@ impl ProcessWorker {
         }
         if config.sandbox == Sandbox::Macos && !cfg!(target_os = "macos") {
             return Err(bad(
-                "the macos sandbox is declared, but this is not macOS; no other sandbox is built"
+                "the macos sandbox is declared, but this is not macOS; declare the sandbox this system has (\"linux\" on Linux)"
+                    .to_owned(),
+            ));
+        }
+        if config.sandbox == Sandbox::Linux {
+            #[cfg(target_os = "linux")]
+            crate::sandbox_linux::check()
+                .map_err(|why| bad(format!("the linux sandbox cannot be applied here: {why}")))?;
+            #[cfg(not(target_os = "linux"))]
+            return Err(bad(
+                "the linux sandbox is declared, but this is not Linux; declare the sandbox this system has (\"macos\" on macOS)"
                     .to_owned(),
             ));
         }
@@ -444,7 +546,7 @@ impl ProcessWorker {
         let pins: Vec<PathBuf> = config.pin.iter().map(|pin| base.join(pin)).collect();
         let named: Vec<PathBuf> =
             named_files(config.command.get(1..).unwrap_or_default()).collect();
-        let reads = if config.sandbox == Sandbox::Macos {
+        let reads = if config.sandbox != Sandbox::None {
             Reads::of(&config, base, &pins, &named, what)?
         } else {
             Reads::default()
@@ -571,6 +673,25 @@ impl ProcessWorker {
         Ok((command, stderr))
     }
 
+    /// Starts the command, in the Linux sandbox when it is declared.
+    fn spawn(&self, command: Command, work: &Path) -> Result<Child, Error> {
+        #[cfg(target_os = "linux")]
+        if self.sandbox == Sandbox::Linux {
+            return crate::sandbox_linux::spawn(command, &self.reads.linux_grants(work)).map_err(
+                |why| {
+                    self.bad(format!(
+                        "its command could not be started in the linux sandbox: {why}"
+                    ))
+                },
+            );
+        }
+        let _ = work;
+        let mut command = command;
+        command
+            .spawn()
+            .map_err(|error| self.bad(format!("its command could not be started: {error}")))
+    }
+
     /// Runs the worker once: `prepare` fills the work area, the command
     /// runs, and `collect` reads what it left in `out` (given the folder `out`
     /// was moved to). The work area is then removed.
@@ -643,13 +764,11 @@ impl ProcessWorker {
                 bytes.saturating_add(self.area_growth.0),
                 entries.saturating_add(self.area_growth.1),
             );
-            let (mut command, mut stderr) = self.command_in(&work)?;
+            let (command, mut stderr) = self.command_in(&work)?;
             let deadline = Instant::now().checked_add(self.timeout).ok_or_else(|| {
                 self.bad("its timeout is too long; give timeout_seconds a number of seconds the clock can count, such as 600")
             })?;
-            let mut child = command
-                .spawn()
-                .map_err(|error| self.bad(format!("its command could not be started: {error}")))?;
+            let mut child = self.spawn(command, &work)?;
             sentinel.watch(&child);
             // The sentinel knows the group: the program may start.
             if let Some(mut gate) = child.stdin.take() {

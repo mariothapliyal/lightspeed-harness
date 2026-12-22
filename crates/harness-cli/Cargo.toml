@@ -26,6 +26,13 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 # Only its constants: the flags that open a worker's output without following a link or waiting on a pipe.
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The Linux worker sandbox: Landlock limits the files a worker may read, write and run.
+landlock = "0.4"
+# The Linux worker sandbox: a seccomp filter takes sockets away from a worker. Only `apply_filter`
+# is used; the filter itself is written in `sandbox_linux.rs`.
+seccompiler = "0.5"
+
 [dev-dependencies]
 tempfile = "3"
 

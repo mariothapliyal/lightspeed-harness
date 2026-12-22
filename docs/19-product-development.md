@@ -1,7 +1,7 @@
 ---
 title: "Harness: product development"
 status: Steps 1 to 10, 3b and step 11 (gateway tools and Mac app Products screens) built and tested; steps 12 and 13 not started
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # Product development: spec and plan
@@ -800,7 +800,7 @@ What a declaration holds, and how the recorded version is formed:
 - `name`, `version` and `command` are required, and `timeout_seconds` must not be zero. A sandboxed worker's program must be an absolute path.
 - `pin` is optional: files whose contents go into the version, such as the worker's script. Paths in the declaration are relative to the declaration file.
 - `read` is optional: further folders a sandboxed worker may read. An entry that is `/`, `/usr`, the home folder or above it, or the temporary folder or above it, is refused.
-- `sandbox` is `macos` or `none`. `macos` is refused on any other system.
+- `sandbox` is `macos`, `linux` or `none`. `macos` is refused on any other system, and `linux` on any system but Linux. `linux` is also refused when the kernel has no Landlock of version 3 or later (Linux 6.2) enabled, or the processor is not x86_64 or aarch64. The refusal says why.
 - The recorded version is the declared `version`, or `<version>+<short digest>` when there is anything to hash. The digest covers the pinned files, the program (unless it is under `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/libexec` or `/System`) and every argument that is an absolute path to an existing file.
 - The digest is worked out again before each run, and the hub records the version it worked out for that run. A pinned file that changed since the declaration was loaded is refused, with the advice to start `lsh` again. A pinned or named file that cannot be read is refused with its path.
 - A file named by its full path in the command but not pinned is no longer refused. It goes into the version instead.
@@ -827,6 +827,19 @@ Where a sandboxed worker may write:
 - Inside the work area, `<temporary folder>/lsh-worker-<process id>-<time>-<run number>/work`, created with mode 0700. The work folder itself is the exception: the profile denies writes to that path, so a worker cannot remove, rename or change the mode of `work`, or put a link in its place. Creating, writing and renaming inside it work.
 - `/dev/null`.
 - Nowhere else, and it has no network.
+
+The Linux sandbox (`"sandbox": "linux"`, in `crates/harness-cli/src/sandbox_linux.rs`) gives the same rules with Landlock and a seccomp filter. `lsh` applies both to a thread of its own made for the purpose, and that thread starts the worker, so the rest of `lsh` is not restricted and no `unsafe` code is needed. Where it differs from the macOS profile:
+
+- It reads `/lib`, `/lib32`, `/lib64`, `/usr/lib`, `/usr/lib32`, `/usr/lib64`, `/usr/share/zoneinfo` and `/sys/devices/system/cpu` in place of the macOS system folders. Of `/etc` it reads only `ld.so.cache`, `ld.so.preload`, `localtime`, `passwd`, `group`, `nsswitch.conf` and the `python*` folders. Of `/dev` it reads `random`, `urandom` and `zero`, and reads and writes `null`.
+- It does not read `/proc`. On Linux 6.18 a worker in the sandbox could read the environment of `lsh` and of every process of the same user there, although Landlock refused to let it trace them.
+- A listing of a pinned or named file's folder also lists the folders below it. Their files stay shut.
+- Each program it may run, and the program loader that program names, may run. Nothing in the work area may run.
+- In the work area it may make files, folders, links and pipes, but not devices.
+- It has no sockets at all, so no network. `socket` and io_uring fail.
+- The filter also refuses the calls that matter most when a worker runs as root: loading or removing a kernel module, rebooting, `kexec`, mounting, `chroot` and `pivot_root`, swap, BPF, perf events, keyrings, the kernel log, quotas, setting the clock or host name, and the x86 I/O ports. It refuses tracing or reading another process's memory, opening a file by its handle, and making a namespace (`unshare`, `setns`, and `clone` with a namespace flag). `clone3` fails as if the kernel had none, so the C library uses `clone`, whose flags the filter reads. A unit test runs the filter on each of these calls; only `unshare`, `ptrace` and threads were tried in a worker.
+- When `lsh` loads a declaration that says `linux`, it applies the sandbox to a thread made for the purpose, which then ends. A kernel that cannot apply it is found then, not when the worker runs.
+- Changing a file's mode does nothing: the call reports success and nothing changes. Copying tools change modes as they copy, and a mode changed outside the work area could lock `lsh` out of its own files. Changing an owner or an extended attribute is refused. A file's times can still be changed.
+- It cannot trace or signal a process outside the sandbox: on Linux 6.18 both were refused for `lsh`. Signals are kept in only where the kernel has Landlock of version 6 (Linux 6.12); on an older kernel a worker can signal any process of the same user.
 
 How its outputs are taken:
 
@@ -863,7 +876,7 @@ SolidCraft is the default design worker ([docs/05](05-geometry-and-cad.md)). Its
 - runs SolidCraft in a fresh copy of the submission's `source/` folder for each pass, so a relative file name in a command script is a submitted file and a file one pass saves is never read by the next. A command script that names an absolute path, a home folder, a parent folder (`..`), a URL or a backslash outside a comment, description, label, note or title, or that calls a command outside the design (`plugin.*`, `storage.*`, `settings.*`, `config.*`, the app's windows and panels, by `command` or `id`, in any case), is refused before SolidCraft runs;
 - refuses a `count` or `ratio` for a parameter the design gives a unit, which SolidCraft would otherwise read in that unit.
 
-These checks cover command scripts only; a design, `.sc` or JSON, is evaluated as it is. The worker is not a sandbox, so it is for one tenant or for source someone has read: `lsh serve-http` refuses to start when its credentials name more than one tenant and the design worker is declared `"sandbox": "none"`, until a Linux sandbox exists. A one-tenant server with that worker runs source with its account's permissions, so that account and its `--root` should hold only that tenant's files; the check cannot see this.
+These checks cover command scripts only; a design, `.sc` or JSON, is evaluated as it is. The worker is not a sandbox, so it is for one tenant or for source someone has read: `lsh serve-http` refuses to start when its credentials name more than one tenant and the design worker is declared `"sandbox": "none"`. It also refuses a worker declared `"sandbox": "none"` for one tenant, unless it is given `--allow-unsandboxed-workers`, which is for local development only. A one-tenant server with that worker runs source with its account's permissions, so that account and its `--root` should hold only that tenant's files; the check cannot see this.
 
 SolidCraft's measurements are not used: the hub's own STEP reader measures each output against the submission's predictions, as for any worker. The shipped declaration has `"sandbox": "none"`, so its submissions carry the unsandboxed finding. `python/tests/test_solidcraft_design_worker.py` runs the real engine where `LSH_SOLIDCRAFT_TEST_BIN` is set, which CI does: a two-body design rebuilt at 1 in and at 25.4 mm gives the same bytes, a command script rebuilds, an angle for a length is refused, and `lsh design submit` and `design rebuild` with the declaration measure both bodies and hold their predictions.
 
@@ -1168,7 +1181,7 @@ This is the one current list of what the built steps do not do. It replaces the 
 ### Limits of design submissions
 
 - **Source kinds built are `script` and `exact`.** `recipe`, `mesh` and `template` are not.
-- **Only macOS has a sandbox.** A worker declared `"sandbox": "none"`, and every worker on Linux, runs with no sandbox at all. The macOS profile was tried and has not been audited. The sandbox tests and the process-group tests run only on macOS; in CI they run in the `test-macos` job, which runs the whole workspace on macOS (it took the place of the earlier `cli-macos` job when main was merged in).
+- **Only macOS and Linux have a sandbox.** A worker declared `"sandbox": "none"` runs with no sandbox at all, and `lsh serve-http` refuses one unless given `--allow-unsandboxed-workers`. Neither the macOS profile nor the Linux sandbox has been audited. The Linux sandbox was run only in the tests, as root, on Linux 6.18 on x86_64, with `/bin/sh` and the system Python 3.13; no build123d or SolidCraft worker has run in it. The shipped declarations still say `"sandbox": "none"`. The macOS sandbox tests and the process-group tests run in CI in the `test-macos` job, which runs the whole workspace on macOS (it took the place of the earlier `cli-macos` job when main was merged in). The shared sandbox tests run on Linux too.
 - **A child process that leaves the worker's process group survives the kill.** A worker that starts a process with `setsid` or `set -m` escapes the group kill and the sentinel, and the child outlives `lsh` with no time limit (shown with no sandbox). Under the sandbox it can still write inside the work area, but it cannot remove, rename or change the mode of the work folder itself. It keeps the files it has open and its per-file size limit, gets no area-size check once the worker has exited, and has no time limit. A file it opened before `out` was moved can still change an output's bytes while `lsh` reads it; the test of this accepts the refusals the hub writes for it: "is not STEP", "is not a valid solid", "not a regular file" and "do not match". A file swapped between the look and the open is a refusal, not a read or a hang. A work area that cannot be removed is retried after its folders are made the owner's again; a removal that still fails is ignored and the area stays behind.
 - **What a sandboxed worker can still read:** the whole virtual environment, every package and every script in its `bin`; the whole install of the interpreter (the uv CPython folder, for the build123d declaration); all of `/bin`, `/usr/lib` and the three `/System` folders; a listing of `/` and of the folder of each pinned or named file; a look at each folder above those; and kernel settings through `sysctl`.
 - **A program in `<folder>/bin` opens all of `<folder>`** when the folder holds no `etc` or `var` and is not straight under the home folder, `/usr/local` or `/opt/homebrew` (for example a repository that has a `bin` folder). A `read` entry can still open `/opt/homebrew` and the like: only the rule against too wide an entry applies to it.
