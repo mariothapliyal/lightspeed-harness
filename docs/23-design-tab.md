@@ -103,6 +103,8 @@ For Claude Desktop, choose **Connect Claude Desktop** once per workspace and res
 
 On this connection, `design.changes` can infer the part for an initial read at `after_seq: 0` when only one part is open. To continue, explicitly pass that same part with `next_seq`. For a different part, start again at `0`.
 
+Design agents receive the [autonomous design skill](../.claude/skills/design-autonomous/SKILL.md) in MCP initialization and through the `design.autonomous` MCP prompt. The app uses that same prompt for copied instructions and configured runners. Agents are directed to choose reasonable defaults without asking clarifying questions, iterate with preflight, record assumptions and open choices in the proposal rationale, and recover from a stale base where their scope permits.
+
 Enter a JSON array with the runner's absolute executable path and its arguments. The app substitutes `{mcpConfig}` (the path to the generated MCP registration JSON) and either `{promptFile}` or `{prompt}`, without invoking a shell. For example, a runner that accepts a registration file and prompt file can use:
 
 ```json

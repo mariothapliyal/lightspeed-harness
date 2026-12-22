@@ -708,6 +708,9 @@ struct HarnessSmokeTest {
         let setup = try client.prepareDesignAgent(.init(part: part, revision: base, goal: goal, target: target),
                                                   worker: worker)
         precondition(setup.copyText.contains("lsh-design") && setup.copyText.contains(goal))
+        precondition(setup.copyText.contains("Never ask the user clarifying questions.")
+                     && setup.prompt.contains("the assumptions you made and the choices left open"),
+                     "Both copied and runner prompts must carry the autonomous MCP guidance")
         let preCancelled = ProcessCancelToken()
         preCancelled.cancel()
         do {

@@ -615,6 +615,8 @@ struct HarnessClient: Sendable {
             args["target"] = try JSON.parse(data)
             targetText = "Saved geometry hint: \(String(decoding: data, as: UTF8.self))"
         }
+        let guidance = try designMCPRequest("prompts/get", ["name": .string("design.autonomous")])
+        guard let instructions = guidance["messages"]?.array?.first?["content"]?["text"]?.string else { throw incomplete }
         let reply = try designMCP("design.request", args)
         guard let id = reply.metadata["request_id"]?.string else { throw incomplete }
         let agent = with(tenant: tenant, actor: "design-agent")
@@ -627,10 +629,10 @@ struct HarnessClient: Sendable {
         ], options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         let prompt = """
         Work on the existing Design request \(id) for part \(request.part), saved revision \(request.revision).
-        Use only the \(claude ? claudeServerName : "lsh-design") MCP server. \(claude ? "Call design.active first to confirm the part and revision are open. " : "")Call design.context with this part and revision. Stop if the revision is no longer current.
-        Preserve SolidCraft feature history; edit a copy of its design JSON, not the open editor or a STEP export.
-        Check the edited JSON with design.preflight (base: \(request.revision)), then call design.propose with the same source and base, part \(request.part), request_id \(id), and a rationale. Do not file a second request, save, adopt or decline. Report any check that prevents submitting a proposal.
+        Use only the \(claude ? claudeServerName : "lsh-design") MCP server. This request is pinned; do not file a second request or change the pinned base.
         \(targetText)
+
+        \(instructions)
 
         User's design goal:
         \(request.goal)
@@ -682,13 +684,22 @@ struct HarnessClient: Sendable {
     }
 
     private func designMCP(_ name: String, _ args: [String: JSON]) throws -> Reply {
+        let result = try designMCPRequest("tools/call", ["name": .string(name), "arguments": .object(args)])
+        guard let structured = result["structuredContent"] else { throw incomplete }
+        let reply = try Reply(json: structured, exitCode: 0)
+        guard reply.ok else {
+            throw HarnessError.refused(summary: reply.summary, hint: reply.recoveryHint, findings: reply.findings)
+        }
+        return reply
+    }
+
+    private func designMCPRequest(_ method: String, _ params: [String: JSON]) throws -> JSON {
         let calls: [JSON] = [
             .object(["jsonrpc": .string("2.0"), "id": .number(1), "method": .string("initialize"),
                      "params": .object(["protocolVersion": .string("2025-06-18"), "capabilities": .object([:]),
                                         "clientInfo": .object(["name": .string("Lightspeed Harness"), "version": .string("1")])])]),
             .object(["jsonrpc": .string("2.0"), "method": .string("notifications/initialized")]),
-            .object(["jsonrpc": .string("2.0"), "id": .number(2), "method": .string("tools/call"),
-                     "params": .object(["name": .string(name), "arguments": .object(args)])])
+            .object(["jsonrpc": .string("2.0"), "id": .number(2), "method": .string(method), "params": .object(params)])
         ]
         var input = Data()
         for call in calls {
@@ -706,12 +717,8 @@ struct HarnessClient: Sendable {
         guard responses.first(where: { $0["id"]?.int == 1 })?["result"]?["protocolVersion"]?.string == "2025-06-18",
               let response = responses.first(where: { $0["id"]?.int == 2 }) else { throw incomplete }
         if let error = response["error"]?["message"]?.string { throw HarnessError.message(error) }
-        guard let structured = response["result"]?["structuredContent"] else { throw incomplete }
-        let reply = try Reply(json: structured, exitCode: 0)
-        guard reply.ok else {
-            throw HarnessError.refused(summary: reply.summary, hint: reply.recoveryHint, findings: reply.findings)
-        }
-        return reply
+        guard let result = response["result"] else { throw incomplete }
+        return result
     }
 
     // MARK: Parts, files and revisions

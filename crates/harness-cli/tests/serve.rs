@@ -266,6 +266,26 @@ fn workspace_design_mcp_follows_open_revisions_without_restarting() {
         serde_json::from_str::<Value>(&reply).unwrap()
     };
     let call = |name, arguments| json!({"name": name, "arguments": arguments});
+    let init = request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}
+        }),
+    );
+    let prompts = request("prompts/list", json!({}));
+    assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 1);
+    assert_eq!(prompts["result"]["prompts"][0]["name"], "design.autonomous");
+    let guidance = request("prompts/get", json!({"name": "design.autonomous"}));
+    let instructions = guidance["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(init["result"]["instructions"], instructions);
+    assert!(instructions.contains("Never ask the user clarifying questions."));
+    assert!(instructions.contains("the assumptions you made and the choices left open"));
+    assert_eq!(
+        request("prompts/get", json!({"name": "fix_dfm_blockers"}))["error"]["code"],
+        -32602
+    );
     let tools = request("tools/list", json!({}));
     let names: Vec<_> = tools["result"]["tools"]
         .as_array()

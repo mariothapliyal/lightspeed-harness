@@ -11,6 +11,21 @@ use crate::discovery::{workflow_steps, AGENT_INSTRUCTIONS};
 use crate::{call, tools_for, CallError, Identity, MAX_REQUEST_BYTES};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
+const DESIGN_SKILL: &str = include_str!("../../../.claude/skills/design-autonomous/SKILL.md");
+const DESIGN_PROMPT: &str = "design.autonomous";
+
+fn design_instructions() -> &'static str {
+    DESIGN_SKILL
+        .split_once("\n---\n")
+        .map_or(DESIGN_SKILL, |(_, instructions)| instructions.trim())
+}
+
+fn design_prompt() -> Value {
+    json!({
+        "description": "Develop a checked Design proposal autonomously.",
+        "messages": [{"role": "user", "content": {"type": "text", "text": design_instructions()}}]
+    })
+}
 
 pub struct DesignScope {
     pub part: PartId,
@@ -300,6 +315,7 @@ fn read_resource(hub: &Hub, identity: &Identity, uri: &str) -> Result<Value, (i3
 fn prompts_list() -> Value {
     json!({
         "prompts": [
+            {"name": DESIGN_PROMPT, "description": "Develop a checked Design proposal autonomously.", "arguments": []},
             {
                 "name": "design_quote_and_order",
                 "description": "Take a mechanical part requirement from CAD upload through DFM verification, self-healing remediation, binding NZD quote, and mandate-checked ordering.",
@@ -323,6 +339,8 @@ fn prompts_list() -> Value {
 
 fn get_prompt(name: &str, args: &Map<String, Value>, role: Role) -> Result<Value, (i32, String)> {
     match name {
+        DESIGN_PROMPT if args.is_empty() => Ok(design_prompt()),
+        DESIGN_PROMPT => Err((-32602, "design.autonomous takes no arguments".to_owned())),
         "design_quote_and_order" => {
             let desc = args
                 .get("part_description")
@@ -415,7 +433,12 @@ fn handle_scoped_request(
         // Notifications (including notifications/initialized) produce no response.
         return Ok(None);
     };
-    if scope.is_some() && !matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") {
+    if scope.is_some()
+        && !matches!(
+            method,
+            "initialize" | "ping" | "tools/list" | "tools/call" | "prompts/list" | "prompts/get"
+        )
+    {
         return Ok(Some(error(id, -32601, "Method not found")));
     }
     let empty = Map::new();
@@ -446,7 +469,7 @@ fn handle_scoped_request(
             }
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": if scope.is_some() { json!({"tools": {}}) } else { json!({
+                "capabilities": if scope.is_some() { json!({"tools": {}, "prompts": {}}) } else { json!({
                     "tools": {},
                     "resources": {},
                     "prompts": {}
@@ -456,9 +479,9 @@ fn handle_scoped_request(
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "instructions": match scope {
-                    Some(Scope::Workspace(_)) => "Call design.active to discover the saved parts and revisions open in Lightspeed Harness. Read design.context and check that your revision is current, preserve SolidCraft feature history, preflight your edit and submit a checked proposal for a person to review. Rediscover the saved revision before starting another edit; do not silently change the base of an edit already in progress.",
-                    Some(Scope::Request(_)) => "Work only on the pinned Design request. Preflight edits and submit a checked proposal for a person to review.",
-                    None => AGENT_INSTRUCTIONS,
+                    Some(Scope::Workspace(_)) => design_instructions().to_owned(),
+                    Some(Scope::Request(_)) => format!("Work only on the pinned Design request.\n\n{}", design_instructions()),
+                    None => format!("{AGENT_INSTRUCTIONS}\n\nFor Design proposal tasks:\n{}", design_instructions()),
                 },
             })
         }
@@ -560,11 +583,17 @@ fn handle_scoped_request(
                 Err((code, msg)) => return Ok(Some(error(id, code, &msg))),
             }
         }
+        "prompts/list" if scope.is_some() => json!({
+            "prompts": [{"name": DESIGN_PROMPT, "description": "Develop a checked Design proposal autonomously.", "arguments": []}]
+        }),
         "prompts/list" => prompts_list(),
         "prompts/get" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Ok(Some(error(id, -32602, "Prompt name must be a string")));
             };
+            if scope.is_some() && name != DESIGN_PROMPT {
+                return Ok(Some(error(id, -32602, "Unknown prompt")));
+            }
             let empty_args = Map::new();
             let args = match params.get("arguments") {
                 None | Some(Value::Null) => &empty_args,
