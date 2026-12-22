@@ -12,6 +12,7 @@ use harness_core::design::{
     RebuildInput, SourceInput, SubmitInput, WorkerId,
 };
 use harness_core::event::{EventKind, FsEventLog};
+use harness_core::gate::{GateCommand, Level};
 use harness_core::geometry::{GeometryInput, GeometryReport, GeometryWorker, Measurements};
 use harness_core::order::{HandoffContent, OrderCommand};
 use harness_core::product::{Line, ProductCommand};
@@ -1995,4 +1996,137 @@ fn design_context_includes_nested_and_inherited_product_assumptions() {
         questions.contains(&"Is top assembly outdoor-rated?"),
         "nested parent assembly assumption must appear in design.context: {questions:?}"
     );
+}
+
+/// A product with one confirmed requirement and one line for `plate`.
+fn product_of(hub: &Hub, plate: &Digest, route: &str) -> Digest {
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Create {
+            product: box_id(),
+            name: "Box".into(),
+        },
+    ));
+    require(
+        hub,
+        json!({ "product": "box", "statement": "At most 10 items.", "source": "Brief",
+                "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 10 } }),
+    );
+    digest(
+        &ok(product(
+            hub,
+            "agent",
+            ProductCommand::Revise {
+                product: box_id(),
+                parent: None,
+                change: None,
+                lines: serde_json::from_value(json!([{
+                    "designator": "P1", "item": { "part_revision": plate }, "route": route,
+                    "quantity": { "value": 1, "unit": "each" }, "placements": [{ "at": [0, 0, 0] }]
+                }]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    )
+}
+
+/// The keys of one gate's missing conditions.
+fn missing(hub: &Hub, revision: &Digest, level: Level) -> Vec<String> {
+    ok(product(
+        hub,
+        "agent",
+        ProductCommand::Gate(GateCommand::Check {
+            revision: revision.clone(),
+            level,
+        }),
+    ))
+    .metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|condition| condition["key"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn production_does_not_count_a_requirements_check_older_than_the_requirements() {
+    let (_root, hub, _) = setup_hub();
+    let plate = proposal_base(&hub);
+    let staff = actor("mario");
+    let run = |command| ok(hub.execute(&staff, command));
+    let need = |spec: &str| {
+        let added = run(Command::AddRequirement {
+            content: serde_json::from_value(json!({
+                "part": "plate", "requirement": { "kind": "material", "spec": spec },
+                "source": { "from": "stated", "by": "mario", "text": "brief" }
+            }))
+            .unwrap(),
+        });
+        run(Command::ConfirmRequirement {
+            requirement: digest(&added, "requirement"),
+            feature: None,
+        });
+    };
+    let recheck = || {
+        run(Command::CheckRequirements {
+            revision: plate.clone(),
+        })
+    };
+    need("6061-T6");
+    run(Command::InspectGeometry {
+        revision: plate.clone(),
+        role: "geometry".into(),
+        cross_check: None,
+    });
+    run(Command::CheckDfm {
+        revision: plate.clone(),
+    });
+    recheck();
+    run(Command::RequestQuote {
+        revision: plate.clone(),
+        quantity: Some(1),
+        service_tier: None,
+    });
+    let revision = product_of(&hub, &plate, "make");
+    let not_yet = "level:pilot:not_passed".to_owned();
+    assert_eq!(
+        missing(&hub, &revision, Level::Production),
+        std::slice::from_ref(&not_yet)
+    );
+
+    // A question raised since: the check no longer counts, and answering it
+    // and checking again does.
+    let outdated = format!("part:{plate}:requirements.check:out_of_date");
+    let raised = run(Command::RaiseQuestion {
+        content: QuestionContent {
+            part: PartId::parse("plate").unwrap(),
+            text: "Is a food-safe finish needed?".into(),
+            source: Source::Stated {
+                by: ActorId::parse("mario").unwrap(),
+                text: "review".into(),
+            },
+        },
+    });
+    assert!(missing(&hub, &revision, Level::Production).contains(&outdated));
+    run(Command::AnswerQuestion {
+        question: digest(&raised, "question"),
+        answer: "No.".into(),
+    });
+    assert_eq!(
+        missing(&hub, &revision, Level::Production),
+        [not_yet],
+        "the open questions are again what the check judged"
+    );
+
+    // A requirement confirmed since, which the part does not meet.
+    need("7075-T6");
+    assert!(missing(&hub, &revision, Level::Production).contains(&outdated));
+    recheck();
+    assert!(missing(&hub, &revision, Level::Production)
+        .contains(&format!("part:{plate}:requirements.check:failed")));
+    // What a check was judged against is worked out again when the log is read.
+    let live = hub.state(&staff.tenant).unwrap();
+    assert_eq!(hub.verify(&staff.tenant).unwrap(), live);
 }

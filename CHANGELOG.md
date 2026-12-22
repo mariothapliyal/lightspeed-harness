@@ -83,6 +83,13 @@ What changed for people and agents that use the harness. Each pull request adds 
 - Customer agents can read a design's context, dry-run an edit and propose it, through the gateway. A source rebuild there needs a sandboxed worker, and only a named person on the hub adopts a proposal.
 - The Mac app's Design tab can hand a goal to an agent of your choice over MCP, scoped to one part, revision and request.
 
+### Products
+
+- Evidence counts only while nothing it rests on has changed, failed or been answered against it since, by one rule for every gate, matrix, study and hint. A level that would not pass now says so in `lsh gate show` and stops the next gate; before, a product could reach `production` after its assembly check had failed. A pass already on record still reads.
+- An open or rejected assumption on a sub-assembly stops the gates of every product that holds it. So does an open assumption that a result names.
+- `production` no longer counts a part requirements check made before the part's requirements or questions last changed.
+- `pilot` reports a substituted part in any unit that was measured, and a unit that failed what another passed. A measurement stops counting once its unit is changed.
+
 ### Signed acts
 
 - An approver can register a signing key (`lsh person new-key`, then `lsh person register-key`). From then on nothing is written in an approver's name without their signature over exactly what is written: sign with `lsh --sign-key`, or `--sign-with-caller` for a program that holds the key. The log stores each signature, and reading the log checks it again.

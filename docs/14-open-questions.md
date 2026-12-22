@@ -1,7 +1,7 @@
 ---
 title: "Harness: open questions"
 status: Current
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # Open questions
@@ -37,8 +37,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 3f | Who may declare a tenant's first sourcing policy, which names the first approvers? ([limits of sourcing](19-product-development.md#limits-of-sourcing-and-cost)) | Today any staff actor may. After that only a current approver may declare a new policy. Fixer's recommendation: refuse a first policy whose approvers include its signer, unless a start-up flag allows it, so a single-person tenant can still start |
 | 3g | Is a stored FieldCraft report taken as the engine's word, or must a named person accept it, or must the allowed engine hashes be pinned in a policy? ([limits of verification](19-product-development.md#limits-of-verification)) | Today it is recorded as written. A report with no known-answer case is refused |
 | 3h | May a non-approver record a measured result (inspection or test) for a revision that has no finished build? | Today yes. The hub needs a named build of that revision and a stored file, not a finished build. Fixer's recommendation: require the named build to be finished, in the hub's check so replay agrees |
-| 3i | Should the `production` gate run the `pilot` conditions again? ([limits of gates](19-product-development.md#limits-of-gates)) | Today no. A requirement that fails after the `pilot` pass does not block `production` |
-| 3j | Should gate rules carry a version, so a later change to a rule cannot break replay of an older pass? | Today they carry none, so rules should not change once real data exists |
+| 3i | Should a price that has aged take back a gate level a revision passed? ([limits of gates](19-product-development.md#limits-of-gates)) | Today no. Every other condition of a passed level is judged again and stops the next gate when it no longer holds; each gate judges prices when it is passed |
 | 3k | Who may record a product task suite run? ([limits of autonomy](19-product-development.md#limits-of-autonomy)) | Today any staff actor, including the agent the suite measures. A later failing run with the same versions caps a class at D1, so whoever may record a run can lower a class. Fixer's recommendation: a declared runner identity that is neither the agent measured nor an approver, and until it exists require an approver |
 | 3l | How are prices in currencies without 100 minor units, such as JPY, to be costed? | Today a rate is refused for any currency outside NZD, AUD, USD, EUR, GBP, CAD, SGD, CNY, HKD and CHF, and such an offer is left out of a cost with a reason that says no rate can be declared for it yet |
 | 3m | Who may declare the design worker, and should a named person declare the allowed worker and its pinned version? ([limits of design submissions](19-product-development.md#limits-of-design-submissions)) | Today whoever starts `lsh` with a declaration chooses it. Each submission records its name and its version, which includes a digest of the pinned and named files |

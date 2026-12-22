@@ -79,6 +79,7 @@ pub mod auth;
 pub mod autonomy;
 pub mod build;
 pub mod canonical;
+mod currency;
 pub mod design;
 pub mod error;
 pub mod event;

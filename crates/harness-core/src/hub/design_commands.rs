@@ -929,7 +929,7 @@ impl Hub {
             if !referencing_product_revs.is_empty() {
                 let mut seen_assumptions: BTreeSet<&Digest> = BTreeSet::new();
                 for pr_id in &referencing_product_revs {
-                    for (assumption_id, assumption) in state.products.assumptions_under(pr_id) {
+                    for (assumption_id, assumption) in state.products.own_assumptions(pr_id) {
                         if assumption.is_open() && seen_assumptions.insert(assumption_id) {
                             outstanding_requests.push(json!({
                                 "kind": "assumption",

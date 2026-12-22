@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use crate::assembly::CheckResult;
 use crate::build::BuildRecord;
 use crate::canonical;
+use crate::currency::{Against, Stale};
 use crate::design::{SourceKind, SubmissionRecord};
 use crate::error::{Error, Result};
 use crate::evidence::EvidenceContent;
@@ -28,8 +29,25 @@ use crate::shop::DFM_CHECK;
 use crate::sourcing::{dollars_text, Env};
 use crate::state::{statement, TenantState, MAX_FIELD_LEN};
 use crate::verification::{
-    AssumptionRecord, Check, Method, Outcome, RequirementRecord, Signed, Stale, Truth,
+    AssumptionRecord, Check, Method, Outcome, RequirementRecord, ResultContent, Signed, Truth,
 };
+
+/// The number of the rules gates are judged by now. A pass records it, and
+/// replay judges the pass by the rules it records, so a new rule never makes
+/// an older pass unreadable. A pass with none was judged by the first rules
+/// (0). Whether a pass still stands is always judged by the rules of now.
+///
+/// Rules 1 judge the evidence of the levels below again, look into
+/// sub-assemblies, count the assumptions a result names, report every
+/// substitution in a unit that was measured, and hold a part requirements
+/// check to the requirements of now.
+pub const GATE_RULES: u32 = 1;
+
+/// Whether a gate rules number is that of the first rules, left out of a record.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_first_rules(rules: &u32) -> bool {
+    *rules == 0
+}
 
 /// Most findings one change may name as closed.
 pub const MAX_CLOSES: usize = 64;
@@ -146,6 +164,57 @@ pub struct Basis {
     pub evidence: Vec<Digest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acceptances: Vec<Digest>,
+    /// The units the measured results relied on were measured on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measured_builds: Vec<BuildId>,
+    /// The number of the gate rules it was judged by; left out for the first.
+    #[serde(default, skip_serializing_if = "is_first_rules")]
+    pub rules: u32,
+}
+
+/// How a gate is judged.
+#[derive(Clone, Copy)]
+pub(crate) struct Judge<'a> {
+    /// `GATE_RULES`, or on replay the rules a pass records.
+    rules: u32,
+    /// The clock and quotes that prices are judged by. `None` asks whether
+    /// a level that was passed still stands: each gate judges prices itself,
+    /// so prices take no level back.
+    prices: Option<&'a Env<'a>>,
+}
+
+impl<'a> Judge<'a> {
+    pub(crate) fn now(env: &'a Env<'a>) -> Self {
+        Self {
+            rules: GATE_RULES,
+            prices: Some(env),
+        }
+    }
+
+    /// Whether a level passed earlier still stands.
+    const STANDING: Judge<'static> = Judge {
+        rules: GATE_RULES,
+        prices: None,
+    };
+
+    /// An acceptance, which has no clock and names no rules: judged as far
+    /// as every rule set agrees. Planning judged the rest, and a pass does again.
+    const ACCEPTANCE: Judge<'static> = Judge {
+        rules: 0,
+        prices: None,
+    };
+
+    fn first_rules(&self) -> bool {
+        self.rules == 0
+    }
+
+    fn against(&self) -> Against<'a> {
+        match self.prices {
+            env if self.first_rules() => Against::First(env),
+            Some(env) => Against::Now(env),
+            None => Against::Records,
+        }
+    }
 }
 
 /// A named person accepts one missing finding of one gate of one revision.
@@ -358,10 +427,21 @@ struct Collect {
     submissions: BTreeSet<Digest>,
     assembly_check: Option<Digest>,
     build: Option<BuildId>,
+    measured_builds: BTreeSet<BuildId>,
     sourcing_policy: Option<Digest>,
     offers: BTreeSet<Digest>,
     quotes: BTreeSet<Digest>,
     evidence: BTreeSet<Digest>,
+}
+
+/// One confirmed requirement as `pilot` judges it.
+struct AtPilot<'a> {
+    condition: Condition,
+    met: bool,
+    /// The digest of the latest result for the revision, and the result.
+    result: Option<(Digest, &'a ResultContent)>,
+    /// Quotes a current hub result used.
+    quotes: Vec<Digest>,
 }
 
 impl Collect {
@@ -404,6 +484,22 @@ fn part_unchecked(
         acceptable: true,
         about: Some(evidence.id()?),
     }))
+}
+
+/// The findings that keep a passed level from standing, on one line, cut to
+/// a length a reader takes in.
+fn lapsed_text(causes: &[Condition]) -> String {
+    const SHOWN: usize = 3;
+    let mut text = causes
+        .iter()
+        .take(SHOWN)
+        .map(|cause| cause.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if causes.len() > SHOWN {
+        text.push_str(&format!(" And {} more.", causes.len() - SHOWN));
+    }
+    text
 }
 
 fn outcome_word(outcome: Outcome) -> &'static str {
@@ -456,21 +552,16 @@ impl ProductState {
     }
 
     /// One confirmed requirement at `pilot`: met by a measured pass on this
-    /// exact revision, or missing with the reason. Returns the condition,
-    /// whether it is met, the result relied on, and the quotes a hub result
-    /// relied on.
-    ///
-    /// With `env`, a hub result whose offers, quotes, policy or records are
-    /// no longer current is stale, judged as `verification.matrix` judges it.
-    /// Without it (an acceptance on replay, which has no clock), that test is
-    /// skipped: planning made it, and a pass judges it again.
+    /// exact revision, or missing with the reason. A result that no longer
+    /// counts is stale, judged as `verification.matrix` judges it (see
+    /// [`crate::currency`]).
     fn requirement_at_pilot(
         &self,
         revision: &Digest,
         requirement: &Digest,
         record: &RequirementRecord,
-        env: Option<&Env<'_>>,
-    ) -> Result<(Condition, bool, Option<Digest>, Vec<Digest>)> {
+        judge: Judge<'_>,
+    ) -> Result<AtPilot<'_>> {
         let statement = &record.content.statement;
         let latest = self.verification.latest_result(requirement, revision);
         let not_measured = |why: String, about: &Digest| {
@@ -482,16 +573,16 @@ impl ProductState {
         }
         };
         let Some(result) = latest else {
-            return Ok((
-                not_measured("has no result for this revision".to_owned(), requirement),
-                false,
-                None,
-                Vec::new(),
-            ));
+            return Ok(AtPilot {
+                condition: not_measured("has no result for this revision".to_owned(), requirement),
+                met: false,
+                result: None,
+                quotes: Vec::new(),
+            });
         };
         let digest = canonical::digest(&result.content)?;
         let content = &result.content;
-        let stale = self.result_stale(record.content.check.as_ref(), revision, content, env)?;
+        let stale = self.result_stale(record.content.check.as_ref(), result, judge.against())?;
         let condition = |key: &str, text: String| Condition {
             key: format!("requirement:{requirement}:{key}"),
             text,
@@ -503,7 +594,7 @@ impl ProductState {
                 condition("stale", format!("Requirement \"{statement}\": its latest result rests on an assumption that was answered differently. Verify it again.")),
                 false,
             ),
-            Some(superseded @ Stale::Superseded(_)) => (
+            Some(superseded @ Stale::Superseded { .. }) => (
                 condition("stale", {
                     let reason = superseded.reason(content);
                     let stop = if reason.ends_with('.') { "" } else { "." };
@@ -542,27 +633,60 @@ impl ProductState {
         } else {
             Vec::new()
         };
-        Ok((condition, met, Some(digest), quotes))
+        Ok(AtPilot {
+            condition,
+            met,
+            result: Some((digest, content)),
+            quotes,
+        })
     }
 
-    fn gate_assumptions(&self, revision: &Digest, out: &mut Collect) {
-        for (digest, record) in self.assumptions_under(revision) {
-            match &record.answer {
-                None => out.missing(
-                    format!("assumption:{digest}:open"),
-                    format!("The revision rests on an open assumption: {} (assumed: {}). No gate passes with an open assumption; a named person answers it with assumption.answer.", record.content.question, record.content.assumed),
-                ),
-                Some(answer) if !answer.confirmed => out.missing(
-                    format!("assumption:{digest}:answered_differently"),
-                    format!("The revision rests on an assumption that was answered differently: {} Revise the product for the real answer.", record.content.question),
-                ),
-                Some(_) => {
-                    out.assumptions.insert(digest.clone());
-                    out.met(
-                        format!("assumption:{digest}"),
-                        format!("Assumption confirmed by a named person: {}", record.content.question),
-                    );
-                }
+    /// One condition per assumption the revision rests on, itself or, except
+    /// under the first rules, through a sub-assembly.
+    fn gate_assumptions(
+        &self,
+        content: &ProductRevisionContent,
+        revision: &Digest,
+        judge: Judge<'_>,
+        out: &mut Collect,
+    ) {
+        let under = if judge.first_rules() {
+            self.own_assumptions(revision)
+        } else {
+            self.assumptions_under(revision)
+        };
+        for (digest, record) in under {
+            let who = if record.content.product == content.product {
+                "The revision".to_owned()
+            } else {
+                format!("Its sub-assembly {}", record.content.product)
+            };
+            Self::assumption_condition(&who, digest, record, out);
+        }
+    }
+
+    /// The condition of one assumption that `who` rests on.
+    fn assumption_condition(
+        who: &str,
+        digest: &Digest,
+        record: &AssumptionRecord,
+        out: &mut Collect,
+    ) {
+        match &record.answer {
+            None => out.missing(
+                format!("assumption:{digest}:open"),
+                format!("{who} rests on an open assumption: {} (assumed: {}). No gate passes with an open assumption; a named person answers it with assumption.answer.", record.content.question, record.content.assumed),
+            ),
+            Some(answer) if !answer.confirmed => out.missing(
+                format!("assumption:{digest}:answered_differently"),
+                format!("{who} rests on an assumption that was answered differently: {} Revise the product for the real answer.", record.content.question),
+            ),
+            Some(_) => {
+                out.assumptions.insert(digest.clone());
+                out.met(
+                    format!("assumption:{digest}"),
+                    format!("Assumption confirmed by a named person: {}", record.content.question),
+                );
             }
         }
     }
@@ -802,11 +926,13 @@ impl ProductState {
         content: &ProductRevisionContent,
         revision: &Digest,
         tenant: &TenantState,
-        env: &Env<'_>,
+        judge: Judge<'_>,
         out: &mut Collect,
     ) {
         self.gate_assembly(content, revision, out);
-        self.gate_cost(revision, true, tenant, env, out);
+        if let Some(env) = judge.prices {
+            self.gate_cost(revision, true, tenant, env, out);
+        }
         let confirmed = self.confirmed_requirements(&content.product);
         out.requirements
             .extend(confirmed.iter().map(|(digest, _)| (*digest).clone()));
@@ -840,18 +966,20 @@ impl ProductState {
         content: &ProductRevisionContent,
         revision: &Digest,
         tenant: &TenantState,
-        env: &Env<'_>,
+        judge: Judge<'_>,
         out: &mut Collect,
     ) -> Result<()> {
-        match self.pilot_build(revision) {
+        // The units whose substitutions are reported: the finished build,
+        // and every unit a result relied on was measured on.
+        let mut units: BTreeMap<&BuildId, &BuildRecord> = BTreeMap::new();
+        match self.pilot_build(revision, judge) {
             Some((id, build)) => {
                 out.build = Some(id.clone());
                 out.met(
                     "build:finished",
                     format!("Build {id} of this exact revision is finished."),
                 );
-                out.missing
-                    .extend(self.substitutions_at_pilot(id, build, tenant));
+                units.insert(id, build);
             }
             None => out.missing(
                 "build:none_finished",
@@ -861,34 +989,102 @@ impl ProductState {
         let confirmed = self.confirmed_requirements(&content.product);
         out.requirements
             .extend(confirmed.iter().map(|(digest, _)| (*digest).clone()));
+        let mut relied: Vec<&ResultContent> = Vec::new();
         for (digest, record) in confirmed {
-            let (condition, met, result, quotes) =
-                self.requirement_at_pilot(revision, digest, record, Some(env))?;
-            if let Some(result) = result {
+            let found = self.requirement_at_pilot(revision, digest, record, judge)?;
+            if let Some((result, content)) = found.result {
                 out.results.insert(result);
+                relied.push(content);
             }
             // A pass is checked again on replay with only the quotes in its
             // basis, so the quotes a current hub result used go in it too.
-            out.quotes.extend(quotes);
-            if met {
-                out.met.push(condition);
+            out.quotes.extend(found.quotes);
+            if found.met {
+                out.met.push(found.condition);
+                if !judge.first_rules() {
+                    out.missing
+                        .extend(self.failed_on_another_unit(revision, digest, record)?);
+                }
             } else {
-                out.missing.push(condition);
+                out.missing.push(found.condition);
             }
         }
-        self.gate_cost(revision, false, tenant, env, out);
+        if !judge.first_rules() {
+            for (id, build) in relied
+                .iter()
+                .filter_map(|result| self.builds.builds.get_key_value(result.build.as_ref()?))
+            {
+                out.measured_builds.insert(id.clone());
+                units.insert(id, build);
+            }
+            let under = self.assumptions_under(revision);
+            for (digest, record) in self.open_in_results(relied, &under) {
+                Self::assumption_condition("A result it relies on", digest, record, out);
+            }
+        }
+        for (id, build) in units {
+            out.missing
+                .extend(self.substitutions_at_pilot(id, build, tenant));
+        }
+        if let Some(env) = judge.prices {
+            self.gate_cost(revision, false, tenant, env, out);
+        }
         Ok(())
     }
 
-    /// The finished build of `revision` that `pilot` names.
-    fn pilot_build(&self, revision: &Digest) -> Option<(&BuildId, &BuildRecord)> {
-        self.builds
-            .builds
-            .iter()
-            .find(|(_, build)| &build.product_revision == revision && build.finished.is_some())
+    /// Units of `revision` on which a requirement measured as passed on
+    /// another was last measured as failed. A pass on the same unit replaces
+    /// its failure; one on another unit does not say the first is sound.
+    fn failed_on_another_unit(
+        &self,
+        revision: &Digest,
+        requirement: &Digest,
+        record: &RequirementRecord,
+    ) -> Result<Vec<Condition>> {
+        let mut last: BTreeMap<&BuildId, &ResultContent> = BTreeMap::new();
+        for result in &self.verification.results {
+            let content = &result.content;
+            if &content.requirement == requirement && &content.product_revision == revision {
+                if let Some(build) = &content.build {
+                    last.insert(build, content);
+                }
+            }
+        }
+        last.into_iter()
+            .filter(|(_, content)| content.outcome == Outcome::Failed)
+            .map(|(build, content)| {
+                Ok(Condition {
+                    key: format!("requirement:{requirement}:failed_on:{build}"),
+                    text: format!(
+                        "Requirement \"{}\" passed on another unit, but build {build} last failed it: {} Measure that unit again, or a named person accepts it with gate.accept.",
+                        record.content.statement, content.finding
+                    ),
+                    acceptable: true,
+                    about: Some(canonical::digest(content)?),
+                })
+            })
+            .collect()
     }
 
-    /// Each substituted line of the build `pilot` names: what was built is
+    /// The finished build of `revision` that `pilot` names: one built as
+    /// designed where there is one, the first by id under the first rules.
+    fn pilot_build(&self, revision: &Digest, judge: Judge<'_>) -> Option<(&BuildId, &BuildRecord)> {
+        let finished = || {
+            self.builds.builds.iter().filter(|(_, build)| {
+                &build.product_revision == revision && build.finished.is_some()
+            })
+        };
+        let as_designed =
+            |build: &BuildRecord| build.lines.iter().all(|line| line.substitution.is_none());
+        if judge.first_rules() {
+            return finished().next();
+        }
+        finished()
+            .find(|(_, build)| as_designed(build))
+            .or_else(|| finished().next())
+    }
+
+    /// Each substituted line of a unit `pilot` rests on: what was built is
     /// not the revision as designed, which a named person may accept.
     fn substitutions_at_pilot(
         &self,
@@ -922,7 +1118,7 @@ impl ProductState {
         &self,
         revision: &Digest,
         tenant: &TenantState,
-        env: &Env<'_>,
+        judge: Judge<'_>,
         out: &mut Collect,
     ) -> Result<()> {
         for (item, route, quantity) in self.flatten(revision)? {
@@ -930,6 +1126,7 @@ impl ProductState {
             let label = Self::label(&self.describe(&item, tenant), &item);
             match route {
                 Route::Buy | Route::BuyCustom => {
+                    let Some(env) = judge.prices else { continue };
                     // The offer the cost roll-up would price this line from,
                     // when it is current: the same filter, rate and overflow
                     // checks, not a second copy of them.
@@ -983,7 +1180,17 @@ impl ProductState {
                     ] {
                         match tenant.latest_check(part, check) {
                             Some(evidence) if check == REQUIREMENTS_CHECK => {
-                                if let Some(unchecked) = part_unchecked(part, &label, evidence)? {
+                                let changes = if judge.first_rules() {
+                                    Vec::new()
+                                } else {
+                                    tenant.requirements_check_changes(&evidence.id()?, evidence)
+                                };
+                                if !changes.is_empty() {
+                                    out.missing(
+                                        format!("part:{part}:{check}:out_of_date"),
+                                        format!("Made part {label}: its latest {name} no longer counts: {}. Run {command} again.", changes.join("; ")),
+                                    );
+                                } else if let Some(unchecked) = part_unchecked(part, &label, evidence)? {
                                     out.evidence.insert(evidence.id()?);
                                     out.missing.push(unchecked);
                                 } else if evidence.passed {
@@ -1016,6 +1223,7 @@ impl ProductState {
                             ),
                         }
                     }
+                    let Some(env) = judge.prices else { continue };
                     let quote = env
                         .valid_quotes
                         .iter()
@@ -1045,35 +1253,81 @@ impl ProductState {
         Ok(())
     }
 
+    /// Why `revision`, which passed `level`, would not pass it now: every
+    /// condition that is missing, prices aside. Empty while it still stands.
+    pub(crate) fn lapsed(
+        &self,
+        revision: &Digest,
+        level: Level,
+        tenant: &TenantState,
+    ) -> Result<Vec<Condition>> {
+        Ok(self
+            .evaluate_gate(revision, level, tenant, Judge::STANDING)?
+            .missing)
+    }
+
+    /// The condition that the level before is held, and still stands.
+    fn gate_previous(
+        &self,
+        revision: &Digest,
+        previous: Level,
+        tenant: &TenantState,
+        judge: Judge<'_>,
+        out: &mut Collect,
+    ) -> Result<()> {
+        let name = previous.as_str();
+        if !self.gates.holds(revision, previous) {
+            out.missing(
+                format!("level:{name}:not_passed"),
+                format!("This revision does not hold {name}. Pass {name} for this exact revision first; a level never carries over from another revision."),
+            );
+            return Ok(());
+        }
+        let mut causes = if judge.first_rules() {
+            Vec::new()
+        } else {
+            self.lapsed(revision, previous, tenant)?
+        };
+        // What this gate reports itself is not told twice.
+        let whole = causes.is_empty();
+        causes.retain(|cause| out.missing.iter().all(|own| own.key != cause.key));
+        if whole {
+            out.met(
+                format!("level:{name}"),
+                format!("This exact revision holds {name}."),
+            );
+        } else if judge.prices.is_none() {
+            // Asked of a level above: its reader is told the causes
+            // themselves, not each level they pass through.
+            out.missing.extend(causes);
+        } else if !causes.is_empty() {
+            out.missing(
+                format!("level:{name}:lapsed"),
+                format!("This revision passed {name} but would not pass it now: {} Put that right and it holds again; run gate.check for {name} to see each finding.", lapsed_text(&causes)),
+            );
+        }
+        Ok(())
+    }
+
     /// Computes every condition of one gate for one exact revision.
     pub(crate) fn evaluate_gate(
         &self,
         revision: &Digest,
         level: Level,
         tenant: &TenantState,
-        env: &Env<'_>,
+        judge: Judge<'_>,
     ) -> Result<GateEvaluation> {
         let content = self.revision(revision)?;
         let mut out = Collect::default();
-        if let Some(previous) = level.previous() {
-            if self.gates.holds(revision, previous) {
-                out.met(
-                    format!("level:{}", previous.as_str()),
-                    format!("This exact revision holds {}.", previous.as_str()),
-                );
-            } else {
-                out.missing(
-                    format!("level:{}:not_passed", previous.as_str()),
-                    format!("This revision does not hold {0}. Pass {0} for this exact revision first; a level never carries over from another revision.", previous.as_str()),
-                );
-            }
-        }
-        self.gate_assumptions(revision, &mut out);
+        self.gate_assumptions(content, revision, judge, &mut out);
         match level {
             Level::Concept => self.gate_concept(content, revision, &mut out)?,
-            Level::Prototype => self.gate_prototype(content, revision, tenant, env, &mut out),
-            Level::Pilot => self.gate_pilot(content, revision, tenant, env, &mut out)?,
-            Level::Production => self.gate_production(revision, tenant, env, &mut out)?,
+            Level::Prototype => self.gate_prototype(content, revision, tenant, judge, &mut out),
+            Level::Pilot => self.gate_pilot(content, revision, tenant, judge, &mut out)?,
+            Level::Production => self.gate_production(revision, tenant, judge, &mut out)?,
+        }
+        if let Some(previous) = level.previous() {
+            self.gate_previous(revision, previous, tenant, judge, &mut out)?;
         }
         // An acceptance counts only for a finding about what it accepted;
         // one recorded without `about` counts for nothing.
@@ -1118,7 +1372,7 @@ impl ProductState {
             met: out.met,
             missing,
             basis: Basis {
-                as_of_ms: env.now_ms,
+                as_of_ms: judge.prices.map_or(0, |env| env.now_ms),
                 requirements: sorted(out.requirements),
                 results: sorted(out.results),
                 assumptions: sorted(out.assumptions),
@@ -1130,6 +1384,8 @@ impl ProductState {
                 quotes: sorted(out.quotes),
                 evidence: sorted(out.evidence),
                 acceptances: sorted(acceptances),
+                measured_builds: out.measured_builds.into_iter().collect(),
+                rules: judge.rules,
             },
         })
     }
@@ -1212,7 +1468,10 @@ impl ProductState {
     ) -> Result<BTreeSet<String>> {
         let mut keys = BTreeSet::new();
         for level in Level::ALL {
-            for condition in self.evaluate_gate(revision, level, tenant, env)?.missing {
+            for condition in self
+                .evaluate_gate(revision, level, tenant, Judge::now(env))?
+                .missing
+            {
                 keys.insert(condition.key);
             }
         }
@@ -1414,7 +1673,13 @@ impl ProductState {
                 }
                 statement("reason", &content.reason)?;
                 let revision = self.revision(&content.product_revision)?;
-                if self.gates.holds(&content.product_revision, content.level) {
+                // A level that no longer stands may need a finding accepted
+                // again before it does.
+                if self.gates.holds(&content.product_revision, content.level)
+                    && self
+                        .lapsed(&content.product_revision, content.level, tenant)?
+                        .is_empty()
+                {
                     return Err(Error::invalid(
                         "acceptance",
                         format!("the revision already holds {}", content.level.as_str()),
@@ -1458,13 +1723,25 @@ impl ProductState {
                         }
                     }
                     Level::Pilot if content.key.starts_with("build:") => {
-                        // A substitution in the build the pilot gate names.
-                        self.pilot_build(&content.product_revision)
-                            .and_then(|(id, build)| {
-                                self.substitutions_at_pilot(id, build, tenant)
-                                    .into_iter()
-                                    .find(|condition| condition.key == content.key)
-                            })
+                        // A substitution in a unit of this revision. Whether
+                        // the pilot gate rests on that unit is judged when
+                        // the acceptance is planned and when it is used.
+                        self.builds
+                            .builds
+                            .iter()
+                            .filter(|(_, build)| build.product_revision == content.product_revision)
+                            .flat_map(|(id, build)| self.substitutions_at_pilot(id, build, tenant))
+                            .find(|condition| condition.key == content.key)
+                    }
+                    Level::Pilot if content.key.contains(":failed_on:") => {
+                        let mut found = None;
+                        for (digest, record) in self.confirmed_requirements(&revision.product) {
+                            found = found.or(self
+                                .failed_on_another_unit(&content.product_revision, digest, record)?
+                                .into_iter()
+                                .find(|condition| condition.key == content.key));
+                        }
+                        found
                     }
                     Level::Pilot => {
                         let requirement = content
@@ -1479,13 +1756,13 @@ impl ProductState {
                             .find(|(digest, _)| **digest == requirement)
                             .map(|(_, record)| record)
                             .ok_or_else(refuse)?;
-                        let (condition, met, _, _) = self.requirement_at_pilot(
+                        let found = self.requirement_at_pilot(
                             &content.product_revision,
                             &requirement,
                             record,
-                            None,
+                            Judge::ACCEPTANCE,
                         )?;
-                        (!met).then_some(condition)
+                        (!found.met).then_some(found.condition)
                     }
                 };
                 // An acceptance an earlier build recorded without `about`
@@ -1522,6 +1799,14 @@ impl ProductState {
                 // that `approver` is the event's actor are checked in
                 // `check_actor`, which runs before this on replay and when
                 // planned.
+                if basis.rules > GATE_RULES
+                    || (crate::rules::admitting() && basis.rules != GATE_RULES)
+                {
+                    return Err(Error::invalid(
+                        "gate",
+                        format!("the pass was judged by gate rules {}, and this hub knows rules up to {GATE_RULES}; use the hub that wrote it or a newer one", basis.rules),
+                    ));
+                }
                 let mut valid_quotes = Vec::new();
                 for quote in &basis.quotes {
                     let (digest, content) = tenant
@@ -1542,7 +1827,11 @@ impl ProductState {
                     run: None,
                     valid_quotes,
                 };
-                let evaluation = self.evaluate_gate(product_revision, *level, tenant, &env)?;
+                let judge = Judge {
+                    rules: basis.rules,
+                    prices: Some(&env),
+                };
+                let evaluation = self.evaluate_gate(product_revision, *level, tenant, judge)?;
                 if !evaluation.missing.is_empty() {
                     let keys: Vec<&str> =
                         evaluation.missing.iter().map(|c| c.key.as_str()).collect();
@@ -1574,12 +1863,11 @@ impl ProductState {
             "Gate {} for revision {}: {}; {} condition(s) met, {} missing.",
             level.as_str(),
             revision.short(),
-            if held {
-                "already passed"
-            } else if passed {
-                "nothing is missing"
-            } else {
-                "not met"
+            match (held, passed) {
+                (true, true) => "already passed",
+                (true, false) => "passed earlier, and would not pass now",
+                (false, true) => "nothing is missing",
+                (false, false) => "not met",
             },
             evaluation.met.len(),
             evaluation.missing.len()
@@ -1622,7 +1910,7 @@ impl ProductState {
         let event = |record| ProductEvent::Gate { record };
         match command {
             GateCommand::Check { revision, level } => {
-                let evaluation = self.evaluate_gate(&revision, level, tenant, env)?;
+                let evaluation = self.evaluate_gate(&revision, level, tenant, Judge::now(env))?;
                 Ok((Vec::new(), self.gate_result(&revision, level, &evaluation)))
             }
             GateCommand::Accept {
@@ -1633,7 +1921,7 @@ impl ProductState {
             } => {
                 self.sourcing
                     .require_approver(env.actor, "accept a gate finding")?;
-                let evaluation = self.evaluate_gate(&revision, level, tenant, env)?;
+                let evaluation = self.evaluate_gate(&revision, level, tenant, Judge::now(env))?;
                 let reported = evaluation
                     .missing
                     .iter()
@@ -1685,7 +1973,7 @@ impl ProductState {
                         format!("revision {revision} already holds {}", level.as_str()),
                     ));
                 }
-                let evaluation = self.evaluate_gate(&revision, level, tenant, env)?;
+                let evaluation = self.evaluate_gate(&revision, level, tenant, Judge::now(env))?;
                 if !evaluation.missing.is_empty() {
                     let keys: Vec<&str> = evaluation
                         .missing
@@ -1721,11 +2009,13 @@ impl ProductState {
                     result,
                 ))
             }
-            GateCommand::Show { target } => Ok((Vec::new(), self.show_gates(&target)?)),
+            GateCommand::Show { target } => Ok((Vec::new(), self.show_gates(&target, tenant)?)),
         }
     }
 
-    fn show_gates(&self, target: &GateTarget) -> Result<ToolResult> {
+    /// The levels each revision passed, whether each still stands and why
+    /// not, the acceptances and the change that made the revision.
+    fn show_gates(&self, target: &GateTarget, tenant: &TenantState) -> Result<ToolResult> {
         let (product, revisions): (ProductId, Vec<Digest>) = match target {
             GateTarget::Product(product) => {
                 (product.clone(), self.product(product)?.revisions.clone())
@@ -1735,42 +2025,64 @@ impl ProductState {
                 vec![revision.clone()],
             ),
         };
-        let rows: Vec<Value> = revisions
-            .iter()
-            .map(|revision| {
-                let levels: Vec<Value> = self
-                    .gates
-                    .passes
-                    .iter()
-                    .filter(|pass| &pass.product_revision == revision)
-                    .map(|pass| json!({ "level": pass.level, "by": pass.passed.by, "at_ms": pass.passed.at_ms, "basis": pass.basis }))
-                    .collect();
-                let acceptances: Vec<Value> = self
-                    .gates
-                    .acceptances
-                    .iter()
-                    .filter(|(_, record)| &record.content.product_revision == revision)
-                    .map(|(digest, record)| json!({ "acceptance": digest, "level": record.content.level, "key": record.content.key, "reason": record.content.reason, "by": record.accepted.by, "at_ms": record.accepted.at_ms }))
-                    .collect();
-                json!({
-                    "product_revision": revision,
-                    "holds": self.gates.top(revision),
-                    "levels": levels,
-                    "acceptances": acceptances,
-                    "change": self.gates.changes.get(revision),
-                })
-            })
-            .collect();
-        let baselined = revisions
-            .iter()
-            .filter(|revision| self.gates.top(revision).is_some())
-            .count();
-        Ok(ToolResult::success(format!(
+        let mut rows = Vec::new();
+        let mut findings = Vec::new();
+        let mut baselined = 0;
+        for revision in &revisions {
+            let mut levels = Vec::new();
+            let mut standing = None;
+            for pass in self
+                .gates
+                .passes
+                .iter()
+                .filter(|pass| &pass.product_revision == revision)
+            {
+                let causes = self.lapsed(revision, pass.level, tenant)?;
+                if causes.is_empty() {
+                    standing = standing.max(Some(pass.level));
+                } else {
+                    findings.push(format!(
+                        "Revision {} passed {} but would not pass it now: {}",
+                        revision.short(),
+                        pass.level.as_str(),
+                        lapsed_text(&causes)
+                    ));
+                }
+                levels.push(json!({
+                    "level": pass.level, "by": pass.passed.by, "at_ms": pass.passed.at_ms, "basis": pass.basis,
+                    "stands": causes.is_empty(), "lapsed_because": causes,
+                }));
+            }
+            let acceptances: Vec<Value> = self
+                .gates
+                .acceptances
+                .iter()
+                .filter(|(_, record)| &record.content.product_revision == revision)
+                .map(|(digest, record)| json!({ "acceptance": digest, "level": record.content.level, "key": record.content.key, "reason": record.content.reason, "by": record.accepted.by, "at_ms": record.accepted.at_ms }))
+                .collect();
+            let holds = self.gates.top(revision);
+            baselined += usize::from(holds.is_some());
+            rows.push(json!({
+                "product_revision": revision,
+                "holds": holds,
+                "stands_at": standing,
+                "levels": levels,
+                "acceptances": acceptances,
+                "change": self.gates.changes.get(revision),
+            }));
+        }
+        let mut result = ToolResult::success(format!(
             "Product {product}: {} revision(s), {baselined} holding a gate level.",
             revisions.len()
         ))
         .meta("product", product.as_str())
-        .meta("revisions", rows))
+        .meta("revisions", rows);
+        if !findings.is_empty() {
+            result = result
+                .next("Run gate.check on a level that no longer stands to see what to put right.");
+        }
+        result.findings = findings;
+        Ok(result)
     }
 
     /// What a change from one revision to another makes stale. Computed from

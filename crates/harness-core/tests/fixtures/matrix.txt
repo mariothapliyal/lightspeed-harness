@@ -401,7 +401,7 @@
   "summary": "Product stand revision ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c: 5 confirmed requirement(s), not all verified.",
   "artifacts": [],
   "findings": [
-    "1 assumption(s) are open. No gate passes with an open assumption.",
+    "2 assumption(s) are open. No gate passes with an open assumption.",
     "1 requirement(s) are proposals and count for nothing until confirmed."
   ],
   "next_actions": [],
@@ -419,6 +419,11 @@
         "assumed": "Timber studs.",
         "assumption": "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f",
         "question": "What is the wall made of?"
+      },
+      {
+        "assumed": "No.",
+        "assumption": "1af0730c651abfcdf55ace5aaf0b7265102d9aece41b4f36ae29876d8e76fdfd",
+        "question": "Does the colour matter?"
       }
     ],
     "product": "stand",
@@ -854,7 +859,7 @@ Best first, by the measures in their declared order.
   "summary": "Product stand revision ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c: 5 confirmed requirement(s), not all verified.",
   "artifacts": [],
   "findings": [
-    "1 assumption(s) are open. No gate passes with an open assumption.",
+    "2 assumption(s) are open. No gate passes with an open assumption.",
     "1 requirement(s) are proposals and count for nothing until confirmed."
   ],
   "next_actions": [],
@@ -872,6 +877,11 @@ Best first, by the measures in their declared order.
         "assumed": "Timber studs.",
         "assumption": "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f",
         "question": "What is the wall made of?"
+      },
+      {
+        "assumed": "No.",
+        "assumption": "1af0730c651abfcdf55ace5aaf0b7265102d9aece41b4f36ae29876d8e76fdfd",
+        "question": "Does the colour matter?"
       }
     ],
     "product": "stand",

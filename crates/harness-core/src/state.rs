@@ -174,15 +174,10 @@ pub struct TenantState {
     pub(crate) heads: VecDeque<LogPoint>,
     /// Number of events applied.
     pub seq: u64,
-    /// The log entry of the newest requirement, confirmation, question or
-    /// answer about each part. Worked out as the log is read, never stored:
-    /// it tells a check made before a fact from one made after it, which
-    /// times cannot, since a clock may be set back.
+    /// What each part requirements check was judged against, by evidence.
+    /// Worked out while the log is read, never stored or shown.
     #[serde(skip)]
-    facts_at: BTreeMap<PartId, u64>,
-    /// The log entry that last recorded each piece of evidence.
-    #[serde(skip)]
-    evidence_at: BTreeMap<Digest, u64>,
+    pub(crate) requirements_judged: BTreeMap<Digest, crate::currency::PartDemands>,
 }
 
 impl TenantState {
@@ -753,12 +748,6 @@ impl TenantState {
             .find(|(_, e)| &e.revision == revision && e.check == check)
     }
 
-    /// Whether `evidence` was last recorded before the newest requirement,
-    /// confirmation, question or answer about `part`.
-    pub(crate) fn older_than_the_facts(&self, evidence: &Digest, part: &PartId) -> bool {
-        self.evidence_at.get(evidence) < self.facts_at.get(part)
-    }
-
     /// The geometry inspection that counts for a revision, with its
     /// identifier: the latest of its file in the role [`GEOMETRY_ROLE`].
     /// An inspection of another file of the revision says nothing about the
@@ -1242,7 +1231,6 @@ impl TenantState {
                 requirement,
                 content,
             } => {
-                self.facts_at.insert(content.part.clone(), seq);
                 self.requirements.insert(
                     requirement.clone(),
                     RequirementRecord {
@@ -1273,7 +1261,6 @@ impl TenantState {
                 feature,
             } => {
                 if let Some(record) = self.requirements.get_mut(requirement) {
-                    self.facts_at.insert(record.content.part.clone(), seq);
                     record.confirmed_by = Some(actor.clone());
                     if feature.is_some() {
                         record.feature.clone_from(feature);
@@ -1281,7 +1268,6 @@ impl TenantState {
                 }
             }
             EventKind::QuestionRaised { question, content } => {
-                self.facts_at.insert(content.part.clone(), seq);
                 self.questions.insert(
                     question.clone(),
                     QuestionRecord {
@@ -1292,7 +1278,6 @@ impl TenantState {
             }
             EventKind::QuestionAnswered { question, answer } => {
                 if let Some(record) = self.questions.get_mut(question) {
-                    self.facts_at.insert(record.content.part.clone(), seq);
                     record.answer = Some(Answer {
                         by: actor.clone(),
                         text: answer.clone(),
@@ -1311,7 +1296,7 @@ impl TenantState {
                     }
                 }
                 self.evidence_order.push(evidence.clone());
-                self.evidence_at.insert(evidence.clone(), seq);
+                self.note_requirements_check(evidence, content);
             }
             EventKind::Research { record } => self.research.apply(record, actor, at_ms)?,
             EventKind::Ledger { record } => self.ledger.apply(record, actor, run, seq)?,

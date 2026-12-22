@@ -63,15 +63,12 @@ pub fn read(
             "Not checked: a requirement is not confirmed or a question is not answered. Condition 1 says so; put that right, then check the requirements.",
         );
     }
-    let inspection = match state.counted_inspection(revision) {
-        Some((_, inspection)) if inspection.passed => inspection,
-        _ => {
-            return PartRequirements::new(
-                NotChecked,
-                "Not checked: requirements are checked against a geometry inspection that passed, and there is none. Condition 2 says why.",
-            )
-        }
-    };
+    if state.passed_inspection(revision).is_err() {
+        return PartRequirements::new(
+            NotChecked,
+            "Not checked: requirements are checked against a geometry inspection that passed, and there is none. Condition 2 says why.",
+        );
+    }
     let again = format!("Run it with lsh check-requirements {revision}.");
     let Some((id, check)) = state.latest_check_with_id(revision, REQUIREMENTS_CHECK) else {
         return PartRequirements::new(
@@ -79,16 +76,14 @@ pub fn read(
             format!("Part {part} has {recorded} requirement(s), and none was checked against this revision. {again}"),
         );
     };
-    if state.older_than_the_facts(id, part) {
+    let changes = state.requirements_check_changes(id, check);
+    if !changes.is_empty() {
         return PartRequirements::new(
             Failed,
-            format!("The latest requirements check is older than the newest requirement, confirmation or answer about part {part}, so it does not count. {again}"),
-        );
-    }
-    if check.inputs.first() != Some(&inspection.report) {
-        return PartRequirements::new(
-            Failed,
-            format!("The latest requirements check rests on another geometry inspection than the one that counts now. {again}"),
+            format!(
+                "The latest requirements check no longer counts, because since it was made {}. {again}",
+                changes.join("; ")
+            ),
         );
     }
     let report: Value = match artifact(&check.report)

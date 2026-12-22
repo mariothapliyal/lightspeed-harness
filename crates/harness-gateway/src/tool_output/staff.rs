@@ -490,7 +490,8 @@ fn basis() -> Value {
     object(
         json!({"as_of_ms": unsigned(), "requirements": digests(), "results": digests(), "assumptions": digests(),
         "submissions": digests(), "assembly_check": digest(), "build": name(), "sourcing_policy": digest(),
-        "offers": digests(), "quotes": digests(), "evidence": digests(), "acceptances": digests()}),
+        "offers": digests(), "quotes": digests(), "evidence": digests(), "acceptances": digests(),
+        "measured_builds": array(name()), "rules": unsigned()}),
     )
 }
 
@@ -515,7 +516,7 @@ fn impact() -> Value {
             "changed": rows(json!({"designator": text(), "fields": strings(), "from": line, "to": line}))})),
         "requirements": rows(json!({"requirement": digest(), "statement": text(), "check": nullable(check()),
             "old_result": nullable(object(json!({"outcome": outcome(), "truth": truth(), "finding": text()}))),
-            "can_rely_on": {"const": false}, "class": enumeration(&["no_result", "basis_unchanged", "basis_changed"]),
+            "can_rely_on": {"const": false}, "class": enumeration(&["no_result", "basis_unknown", "basis_unchanged", "basis_changed"]),
             "causes": strings(), "reason": text()})),
         "requirement_counts": map(unsigned()), "costs_void": strings(),
         "builds_of_old_revision": rows(json!({"build": name(), "quantity": count(), "finished": flag()})),
@@ -695,7 +696,9 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         }
         "gate.show" => json!({"product": name(), "revisions": rows(json!({
             "product_revision": digest(), "holds": nullable(level()), "change": nullable(change_record()),
-            "levels": rows(json!({"level": level(), "by": name(), "at_ms": unsigned(), "basis": basis()})),
+            "stands_at": nullable(level()),
+            "levels": rows(json!({"level": level(), "by": name(), "at_ms": unsigned(), "basis": basis(),
+                "stands": flag(), "lapsed_because": conditions()})),
             "acceptances": rows(json!({"acceptance": digest(), "level": level(), "key": text(), "reason": text(),
                 "by": name(), "at_ms": unsigned()}))}))}),
         "autonomy.show" => autonomy(),

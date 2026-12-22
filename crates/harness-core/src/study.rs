@@ -812,16 +812,16 @@ impl ProductState {
                     }
                 })
             }
-            MeasureKind::Mass => {
-                self.assembly
-                    .latest(revision)
-                    .ok_or_else(|| "no assembly check is recorded for this revision".to_owned())
-                    .and_then(|record| {
-                        record.content.mass_mg.ok_or_else(|| {
-                            "the assembly check could not weigh every line".to_owned()
-                        })
-                    })
-            }
+            MeasureKind::Mass => match self.assembly.latest(revision) {
+                None => Err("no assembly check is recorded for this revision".to_owned()),
+                // As the mass check decides: an out-of-date check decides nothing.
+                Some(_) if !self.assembly.is_current(revision, &self.revision(revision)?.product) => {
+                    Err("the product's interfaces changed after the latest assembly check of this revision; run assembly.check again".to_owned())
+                }
+                Some(record) => record.content.mass_mg.ok_or_else(|| {
+                    "the assembly check could not weigh every line".to_owned()
+                }),
+            },
             MeasureKind::DistinctItems => {
                 let items: BTreeSet<_> = self
                     .flatten(revision)?

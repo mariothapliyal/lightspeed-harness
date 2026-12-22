@@ -4759,7 +4759,11 @@ fn a_part_that_does_not_meet_its_requirements_is_not_released() {
     requires(&case.hub, json!({"kind": "quantity", "count": 1}));
     let (state, text) = requirements_met(&case);
     assert_eq!(state, "failed");
-    assert!(text.contains("older than the newest requirement"), "{text}");
+    assert!(
+        text.contains("no longer counts, because since it was made requirement")
+            && text.contains("was added"),
+        "{text}"
+    );
     check_requirements(&case);
     assert_eq!(requirements_met(&case).0, "passed");
     requires(&case.hub, json!({"kind": "material", "spec": "Ti-6Al-4V"}));
@@ -4942,9 +4946,8 @@ fn an_answer_after_the_requirements_check_means_checking_again() {
             answer: "The top".into(),
         },
     ));
-    assert!(requirements_met(&case)
-        .1
-        .contains("older than the newest requirement"));
+    let (_, text) = requirements_met(&case);
+    assert!(text.contains("question") && text.contains("was "), "{text}");
     // The order is the log's, so another hub reading it says the same.
     let hub = hub_with(case._dir.path(), &case.engine);
     assert_eq!(

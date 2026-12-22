@@ -532,7 +532,7 @@ fn revision_adds_inherited_request(
 ) -> bool {
     let mut open = state
         .products
-        .assumptions_under(revision)
+        .own_assumptions(revision)
         .into_iter()
         .filter(|(_, assumption)| assumption.is_open())
         .peekable();
