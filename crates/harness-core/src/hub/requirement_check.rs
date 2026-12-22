@@ -77,37 +77,9 @@ pub(super) struct RequirementsCheck {
 }
 
 impl RequirementsCheck {
-    /// Why this revision cannot be quoted, one line each: a requirement that
-    /// is not met, not confirmed or could be checked but is not, or an open
-    /// question. Empty when it can be.
+    /// Why this revision cannot be quoted, one line each. Empty when it can be.
     pub fn blockers(&self) -> Vec<String> {
-        let mut blockers: Vec<String> = self
-            .outcomes
-            .iter()
-            .filter_map(|outcome| {
-                let why = if outcome.met == Verdict::NotMet {
-                    format!("is not met: {}", outcome.detail)
-                } else if !outcome.confirmed() {
-                    "is not confirmed; a person confirms it with confirm_requirement".to_owned()
-                } else if outcome.untied_diameter() {
-                    "names no hole or boss, so it was not checked; a person ties it to one with confirm_requirement".to_owned()
-                } else {
-                    return None;
-                };
-                Some(format!(
-                    "Requirement {} ({}) {why}.",
-                    outcome.requirement,
-                    outcome.what()
-                ))
-            })
-            .collect();
-        if !self.open_questions.is_empty() {
-            blockers.push(format!(
-                "{} question(s) about the part are still open.",
-                self.open_questions.len()
-            ));
-        }
-        blockers
+        blockers(&self.outcomes, &self.open_questions)
     }
 
     /// The requirements a quote must name as neither checked nor priced. A
@@ -137,6 +109,37 @@ impl RequirementsCheck {
         });
         Ok(evidence)
     }
+}
+
+/// What stops a quote, one line each: a requirement that is not met, not
+/// confirmed or could be checked but is not, or an open question.
+fn blockers(outcomes: &[Outcome], open_questions: &[Digest]) -> Vec<String> {
+    let mut blockers: Vec<String> = outcomes
+        .iter()
+        .filter_map(|outcome| {
+            let why = if outcome.met == Verdict::NotMet {
+                format!("is not met: {}", outcome.detail)
+            } else if !outcome.confirmed() {
+                "is not confirmed; a person confirms it with confirm_requirement".to_owned()
+            } else if outcome.untied_diameter() {
+                "names no hole or boss, so it was not checked; a person ties it to one with confirm_requirement".to_owned()
+            } else {
+                return None;
+            };
+            Some(format!(
+                "Requirement {} ({}) {why}.",
+                outcome.requirement,
+                outcome.what()
+            ))
+        })
+        .collect();
+    if !open_questions.is_empty() {
+        blockers.push(format!(
+            "{} question(s) about the part are still open.",
+            open_questions.len()
+        ));
+    }
+    blockers
 }
 
 /// Checks the requirements of `content`'s part against `revision`, as
@@ -219,6 +222,7 @@ pub(super) fn check(
         "inspection_evidence": inspection.id()?,
         "outcomes": outcome_rows(&outcomes),
         "counts": counts(&outcomes),
+        "blockers": blockers(&outcomes, &open_questions),
         "open_questions": open_questions,
     }))?;
     let evidence = EvidenceContent {

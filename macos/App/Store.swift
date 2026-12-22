@@ -742,6 +742,13 @@ final class WorkspaceStore: ObservableObject {
         report(state.latestEvidence("requirements.check", for: revision)?.report)
     }
 
+    /// What the latest requirements check says about quoting the revision; nil when none has run.
+    func requirementsVerdict(for revision: String) -> RequirementsVerdict? {
+        state.latestEvidence("requirements.check", for: revision).map {
+            RequirementsVerdict(passed: $0.passed, report: requirementsReport(for: revision))
+        }
+    }
+
     func requirementOutcomes(for revision: String) -> [JSON] {
         requirementsReport(for: revision)?["outcomes"]?.array ?? []
     }

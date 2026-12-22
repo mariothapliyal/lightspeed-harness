@@ -133,6 +133,10 @@ struct PartPage: View {
             if stale != nil { return .stale }
             return evidence.passed ? .passed : .failed
         }
+        var requirements = evidenceState("requirements.check", busyKey: "requirements-check:\(revision.id)",
+                                         stale: store.staleRequirements(revision))
+        // What the hub cannot check stops nothing.
+        if requirements == .failed, store.requirementsVerdict(for: revision.id)?.allowsQuote == true { requirements = .passed }
         var quote: StepState = .pending
         if store.isBusy("quote:\(revision.id)") {
             quote = .running
@@ -141,8 +145,7 @@ struct PartPage: View {
         }
         return [
             .inspect: evidenceState("geometry.inspect", busyKey: "inspect:\(revision.id)"),
-            .requirements: evidenceState("requirements.check", busyKey: "requirements-check:\(revision.id)",
-                                         stale: store.staleRequirements(revision)),
+            .requirements: requirements,
             .manufacture: evidenceState("dfm.check", busyKey: "dfm:\(revision.id)", stale: store.staleManufacturability(revision)),
             .quote: quote
         ]
@@ -161,7 +164,9 @@ struct PartPage: View {
         }
         return [
             .inspect: line("geometry.inspect", pass: "Passed", fail: "Did not pass"),
-            .requirements: line("requirements.check", pass: "Met", fail: "Not met", stale: store.staleRequirements(revision)),
+            .requirements: line("requirements.check", pass: "Met",
+                                fail: store.requirementsVerdict(for: revision.id)?.allowsQuote == true ? "Not all checked" : "Not met",
+                                stale: store.staleRequirements(revision)),
             .manufacture: line("dfm.check", pass: "Capable", fail: "Blocked", stale: store.staleManufacturability(revision)),
             .quote: quote
         ]

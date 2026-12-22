@@ -1549,6 +1549,23 @@ struct HarnessSmokeTest {
         )
         let inspected = try workspace.inspect(revision)
         precondition(inspected.checkPassed, "The sample should inspect cleanly")
+        // The inspection that counts, as the hub picks it: a later one of another file does not hide the part's own,
+        // and measuring by one method again does not undo a cross-check that failed.
+        let counted = { (order: [String]) -> String? in
+            let record = { (inputs: [String], passed: Bool) -> JSON in
+                .object(["revision": .string("r"), "check": .string("geometry.inspect"), "passed": .bool(passed),
+                         "inputs": .array(inputs.map(JSON.string))])
+            }
+            return WorkspaceState(json: .object([
+                "revisions": .object(["r": .object(["part": .string("p"), "artifacts": .object(["geometry": .string("g")])])]),
+                "evidence": .object(["own": record(["g"], true), "fixture": record(["f"], true),
+                                     "clash": record(["g", "f"], false), "agreed": record(["g", "f"], true)]),
+                "evidence_order": .array(order.map(JSON.string))
+            ])).latestEvidence("geometry.inspect", for: "r")?.id
+        }
+        precondition(counted(["own", "fixture"]) == "own" && counted(["fixture"]) == "fixture"
+                     && counted(["clash", "own"]) == "clash" && counted(["clash", "agreed", "own"]) == "own",
+                     "The inspection that counts is the hub's")
         let render = try workspace.render(revision)
         precondition(render.count == 64, "A render should be stored by digest")
         // The app's parser puts each of render.rs's four quadrants in its own view.
@@ -1562,10 +1579,18 @@ struct HarnessSmokeTest {
 
         let unchecked = try workspace.checkRequirements(revision)
         precondition(!unchecked.checkPassed, "A part with no requirements cannot pass its check")
-        let quoteRefusal = try refusal("A quote needs passing requirement and DFM checks") {
+        let verdict = { () throws -> RequirementsVerdict? in
+            let now = WorkspaceState(json: try workspace.state())
+            guard let check = now.latestEvidence("requirements.check", for: revision), let report = check.report else { return nil }
+            let bytes = try Data(contentsOf: HarnessClient.artifactURL(root: data, tenant: "workspace", digest: report))
+            return RequirementsVerdict(passed: check.passed, report: try JSON.parse(bytes))
+        }
+        let noRequirements = try verdict()
+        precondition(noRequirements == .notChecked(0), "No requirement at all stops no quote, and the app says so")
+        let quoteRefusal = try refusal("A quote needs a passing DFM check") {
             try workspace.requestQuote(revision, quantity: 4)
         }
-        precondition(quoteRefusal.contains("requirements check"), "The quote refusal should say why: \(quoteRefusal)")
+        precondition(quoteRefusal.contains("DFM"), "The quote refusal should say why: \(quoteRefusal)")
 
         var state = WorkspaceState(json: try workspace.state())
         guard let inspection = state.latestEvidence("geometry.inspect", for: revision),
@@ -1582,9 +1607,14 @@ struct HarnessSmokeTest {
         state = WorkspaceState(json: try workspace.state())
         precondition(state.requirements(for: "plate").contains { $0.id == requirement && !$0.isConfirmed },
                      "A stated dimension stays unconfirmed until a person confirms it")
+        _ = try workspace.checkRequirements(revision)
+        let unconfirmed = try verdict()
+        precondition(unconfirmed == .notMet, "An unconfirmed requirement stops a quote")
         _ = try workspace.confirmRequirement(requirement, feature: hole)
         let checked = try workspace.checkRequirements(revision)
         precondition(checked.checkPassed, "The bore is within tolerance")
+        let met = try verdict()
+        precondition(met == .met, "A passing check is met")
 
         let dfm = try workspace.checkDFM(revision)
         precondition(dfm.checkPassed && DFMReport(json: dfm.metadata).capableProfiles == ["example-mill"],

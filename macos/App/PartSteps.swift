@@ -175,7 +175,7 @@ struct RequirementsStep: View {
                 }
             }) {
                 if requirements.isEmpty {
-                    Text("No requirements yet. Add a dimension below, or read a customer's request. A part needs at least one confirmed requirement before it can be quoted.")
+                    Text("No requirements yet. Add a dimension below, or read a customer's request. Without any, a quote assumes standard shop tolerances and says so.")
                         .font(Typeface.caption).foregroundStyle(Palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
@@ -186,15 +186,14 @@ struct RequirementsStep: View {
                         }
                     }
                 }
-                if let check {
+                if let check, let verdict = store.requirementsVerdict(for: revision.id) {
                     Divided()
                     HStack(spacing: 10) {
-                        CheckPill(passed: check.passed, stale: stale, pass: "MET", fail: "NOT MET")
-                        Text(stale ?? (check.passed ? "This revision meets every confirmed requirement."
-                             : (check.findings.first ?? "Confirm or correct the requirements, then check again.")))
+                        CheckPill(passed: check.passed, stale: stale, pass: "MET", fail: verdict.allowsQuote ? "NOT ALL CHECKED" : "NOT MET")
+                        Text(stale ?? verdict.text ?? check.findings.first ?? "Confirm or correct the requirements, then check again.")
                             .font(Typeface.caption).foregroundStyle(Palette.secondary)
                         Spacer()
-                        if check.passed, stale == nil {
+                        if verdict.allowsQuote, stale == nil {
                             Button("Continue to manufacturability", action: next).buttonStyle(GhostButtonStyle())
                         }
                     }
@@ -690,8 +689,9 @@ struct QuoteStep: View {
         let state = store.state
         return [
             ("Latest revision of the part", part.revisions.last == revision.id, nil),
-            ("Latest requirements check passed", state.latestEvidence("requirements.check", for: revision.id)?.passed == true
-                && store.staleRequirements(revision) == nil, .requirements),
+            ("No requirement stops a quote", state.requirements(for: part.id).isEmpty
+                || (store.requirementsVerdict(for: revision.id)?.allowsQuote == true && store.staleRequirements(revision) == nil),
+             .requirements),
             ("Latest manufacturability check passed", state.latestEvidence("dfm.check", for: revision.id)?.passed == true
                 && store.staleManufacturability(revision) == nil, .manufacture),
             ("No open questions", state.questions(for: part.id).allSatisfy { $0.answer != nil }, .requirements),

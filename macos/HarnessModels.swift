@@ -960,6 +960,9 @@ struct WorkspaceState: Sendable, Equatable {
         for id in order {
             if let record = evidenceMap[id] { latest["\(record.revision)\n\(record.check)"] = id }
         }
+        for (revision, id) in Self.countedInspections(json, order: order, evidence: evidenceMap, revisions: revisions) {
+            latest["\(revision)\ngeometry.inspect"] = id
+        }
         latestByCheck = latest
         var evByRev: [String: [EvidenceRecord]] = [:]
         for id in order.reversed() {
@@ -1103,7 +1106,27 @@ struct WorkspaceState: Sendable, Equatable {
     /// True when the revision is its part's newest. New revisions are made from the latest one only.
     func isLatest(_ revision: RevisionRecord) -> Bool { part(revision.part)?.revisions.last == revision.id }
 
-    /// The most recent evidence of one kind for a revision.
+    /// The inspection that counts for each revision, as the hub picks it (`TenantState::counted_inspection`): the
+    /// latest of the part's own file, while a cross-check that failed stands until one passes. A revision whose own
+    /// file was never inspected has none.
+    private static func countedInspections(_ json: JSON, order: [String], evidence: [String: EvidenceRecord],
+                                           revisions: [String: RevisionRecord]) -> [String: String] {
+        var counted: [String: String] = [:]
+        var settled = Set<String>()
+        for id in order.reversed() {
+            guard let record = evidence[id], record.check == "geometry.inspect", !settled.contains(record.revision),
+                  let geometry = revisions[record.revision]?.artifacts["geometry"] else { continue }
+            let inputs = json["evidence"]?[id]?["inputs"]?.strings ?? []
+            if counted[record.revision] == nil, inputs.first == geometry { counted[record.revision] = id }
+            if inputs.count > 1, inputs.contains(geometry) {
+                if !record.passed { counted[record.revision] = id }
+                settled.insert(record.revision)
+            }
+        }
+        return counted
+    }
+
+    /// The most recent evidence of one kind for a revision; of its inspections, the one that counts.
     func latestEvidence(_ check: String, for revision: String) -> EvidenceRecord? {
         latestByCheck["\(revision)\n\(check)"].flatMap { evidence[$0] }
     }
@@ -1299,6 +1322,39 @@ struct InspectionNotice: Sendable, Equatable {
 }
 
 /// Why a stored check no longer says how things stand, or nil while nothing it rested on has moved.
+/// What a requirements check says about quoting the part. The hub cannot check a thread, a finish or a note: that
+/// stops no quote, and the quote names each one.
+enum RequirementsVerdict: Sendable, Equatable {
+    case met
+    /// Nothing stops a quote, and the hub could not check this many requirements.
+    case notChecked(Int)
+    case notMet
+
+    /// `report` is the check's stored report. One from before it listed what stops a quote says only met or not met.
+    init(passed: Bool, report: JSON?) {
+        if passed {
+            self = .met
+        } else if report?["blockers"]?.array?.isEmpty == true {
+            self = .notChecked(report?["counts"]?["not_checked"]?.int ?? 0)
+        } else {
+            self = .notMet
+        }
+    }
+
+    var allowsQuote: Bool { self != .notMet }
+
+    /// One sentence for people; nil when the check's own findings say it better.
+    var text: String? {
+        switch self {
+        case .met: "This revision meets every confirmed requirement."
+        case .notChecked(0): "The part has no requirements. A quote assumes standard shop tolerances and says so."
+        case .notChecked(1): "Nothing stops a quote. The hub cannot check one requirement: the quote names it and does not price it."
+        case .notChecked(let count): "Nothing stops a quote. The hub cannot check \(count) requirements: the quote names each and does not price it."
+        case .notMet: nil
+        }
+    }
+}
+
 /// Evidence is never changed, so a check that passed still says so after a requirement, the shop or the
 /// inspection has. The hub looks at the same things before it prices a part (`plan_quote` and
 /// `current_dfm` in crates/harness-core/src/hub/shop_commands.rs).
