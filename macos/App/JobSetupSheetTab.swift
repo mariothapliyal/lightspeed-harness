@@ -15,7 +15,7 @@ struct JobSetupSheetTab: View {
             HubAnswer(answer: answer) { metadata in
                 let sheet = JobSetupSheet(metadata: metadata, findings: answer?["findings"]?.strings ?? [])
                 VStack(alignment: .leading, spacing: Metric.gutter) {
-                    strip(sheet)
+                    strip(sheet, resultID)
                     SetupSheetPaper(sheet: sheet)
                 }
             }
@@ -27,28 +27,19 @@ struct JobSetupSheetTab: View {
         }
     }
 
-    private func strip(_ sheet: JobSetupSheet) -> some View {
+    private func strip(_ sheet: JobSetupSheet, _ resultID: String) -> some View {
         Panel("Setup sheet", subtitle: sheet.released ? "The released sheet for the person at the machine, as the hub stored it. It prints on A4 as shown." : "The sheet for the person at the machine, built by the hub from this result. It prints on A4 as shown.") {
             HStack(spacing: 8) {
-                Button {
-                    SetupSheetPrinter.print(sheet)
-                } label: { Label("Print…", systemImage: "printer") }
+                CommandButton("Print…", systemImage: "printer", key: WorkspaceStore.paperKey(resultID)) {
+                    Task { if let paper = await store.setupSheetForPaper(resultID) { SetupSheetPrinter.print(paper) } }
+                }
                 .buttonStyle(GhostButtonStyle())
-                .help("Print the setup sheet on A4, black on white")
-                Button {
-                    switch SetupSheetPrinter.askAndSavePDF(sheet) {
-                    case .written(let url):
-                        store.banner = Banner(kind: .success, title: "Saved the setup sheet as \(url.lastPathComponent).",
-                                              detail: "\(url.path). Its sheet digest is \(Format.short(sheet.sheetDigest)).")
-                    case .failed(let url):
-                        store.banner = Banner(kind: .failure, title: "The setup sheet was not saved.",
-                                              detail: "The macOS print system did not write \(url.path). Check that the folder can be written to, then save again.")
-                    case .cancelled:
-                        break
-                    }
-                } label: { Label("Save as PDF…", systemImage: "arrow.down.doc") }
+                .help("Read the setup sheet from the hub again, then print it on A4, black on white")
+                CommandButton("Save as PDF…", systemImage: "arrow.down.doc", key: WorkspaceStore.paperKey(resultID)) {
+                    Task { if let paper = await store.setupSheetForPaper(resultID) { save(paper) } }
+                }
                 .buttonStyle(GhostButtonStyle())
-                .help("Save the setup sheet as a PDF through the macOS print system")
+                .help("Read the setup sheet from the hub again, then save it as a PDF through the macOS print system")
             }
         } content: {
             VStack(alignment: .leading, spacing: 8) {
@@ -75,6 +66,19 @@ struct JobSetupSheetTab: View {
                     AlertRow(text: finding, tone: .warning)
                 }
             }
+        }
+    }
+
+    private func save(_ paper: PaperSheet) {
+        switch SetupSheetPrinter.askAndSavePDF(paper) {
+        case .written(let url):
+            store.banner = Banner(kind: .success, title: "Saved the setup sheet as \(url.lastPathComponent).",
+                                  detail: "\(url.path). Its sheet digest is \(Format.short(paper.sheet.sheetDigest)).")
+        case .failed(let url):
+            store.banner = Banner(kind: .failure, title: "The setup sheet was not saved.",
+                                  detail: "The macOS print system did not write \(url.path). Check that the folder can be written to, then save again.")
+        case .cancelled:
+            break
         }
     }
 }

@@ -42,6 +42,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Mac app
 
+- Print and Save as PDF read the setup sheet from the hub again first, and every page says when it was read. Before, a sheet could go to the machine from an answer read before a tool was measured again.
 - The setup sheet names the frame a fixture's converted corners are in, such as machine coordinates. Before, their column was headed as the work offset's frame, which they are not.
 - The app shows what others write to the workspace or the shop within a second or so, on every page. Before, it followed only design changes, so an inspection, a job run or a new price made elsewhere stayed hidden until you ran a command.
 - Revising a machine or the price book keeps every declared field the form does not show, such as wall limits, lead times and physics pricing, and lists them. Before, a revision deleted them.

@@ -214,12 +214,21 @@ struct SetupSheetDocument {
     }
 }
 
-/// The sheet's text view: fixed A4 text width, black on white, with the release state and the
-/// digests drawn on every printed page.
+/// The sheet's text view: fixed A4 text width, black on white, with the release state, the time it
+/// was read and the digests drawn on every printed page.
 final class SetupSheetTextView: NSTextView {
     private var headLine = ""
+    /// When the sheet was read, on paper only: the one on screen is kept up to date.
+    private var readLine = ""
     private var footRows: [SheetRow] = []
     private var renderedSheet: JobSetupSheet?
+
+    @MainActor
+    static func make(_ paper: PaperSheet) -> SetupSheetTextView {
+        let view = make(paper.sheet)
+        view.readLine = paper.readLine
+        return view
+    }
 
     @MainActor
     static func make(_ sheet: JobSetupSheet) -> SetupSheetTextView {
@@ -316,6 +325,11 @@ final class SetupSheetTextView: NSTextView {
         pageText.draw(at: NSPoint(x: right - pageSize.width, y: y(24, headHeight)), withAttributes: head)
         SetupSheetLayout.rule.setFill()
         NSRect(x: left, y: y(38, 0.5), width: right - left, height: 0.5).fill()
+        if !readLine.isEmpty {
+            let read: [NSAttributedString.Key: Any] = [.font: SetupSheetLayout.font(8), .foregroundColor: SetupSheetLayout.ink]
+            let line = readLine as NSString
+            line.draw(at: NSPoint(x: left, y: y(43, line.size(withAttributes: read).height)), withAttributes: read)
+        }
         let foot: [NSAttributedString.Key: Any] = [.font: SetupSheetLayout.mono(6.3), .foregroundColor: SetupSheetLayout.ink]
         var top = borderSize.height - SetupSheetLayout.bottomMargin + 12
         NSRect(x: left, y: y(top - 4, 0.5), width: right - left, height: 0.5).fill()
@@ -346,9 +360,9 @@ enum SetupSheetPrinter {
     }
 
     /// Opens the print panel for the sheet.
-    static func print(_ sheet: JobSetupSheet) {
-        let operation = NSPrintOperation(view: SetupSheetTextView.make(sheet), printInfo: printInfo())
-        operation.jobTitle = "Setup sheet \(sheet.job)"
+    static func print(_ paper: PaperSheet) {
+        let operation = NSPrintOperation(view: SetupSheetTextView.make(paper), printInfo: printInfo())
+        operation.jobTitle = "Setup sheet \(paper.sheet.job)"
         operation.showsPrintPanel = true
         operation.showsProgressPanel = true
         operation.run()
@@ -357,14 +371,14 @@ enum SetupSheetPrinter {
     /// Writes the sheet as a PDF at `url` through the print system. True when the print system says
     /// it ran and the file is there, newly written: a file it replaced must have changed.
     @discardableResult
-    static func savePDF(_ sheet: JobSetupSheet, to url: URL) -> Bool {
+    static func savePDF(_ paper: PaperSheet, to url: URL) -> Bool {
         let written = { try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date }
         let before = written()
         let info = printInfo()
         info.jobDisposition = .save
         info.dictionary().setValue(url, forKey: NSPrintInfo.AttributeKey.jobSavingURL.rawValue)
-        let operation = NSPrintOperation(view: SetupSheetTextView.make(sheet), printInfo: info)
-        operation.jobTitle = "Setup sheet \(sheet.job)"
+        let operation = NSPrintOperation(view: SetupSheetTextView.make(paper), printInfo: info)
+        operation.jobTitle = "Setup sheet \(paper.sheet.job)"
         operation.showsPrintPanel = false
         operation.showsProgressPanel = false
         guard operation.run(), let after = written() else { return false }
@@ -380,12 +394,12 @@ enum SetupSheetPrinter {
     }
 
     /// Asks where to save, then writes the PDF.
-    static func askAndSavePDF(_ sheet: JobSetupSheet) -> Saved {
+    static func askAndSavePDF(_ paper: PaperSheet) -> Saved {
         let panel = NSSavePanel()
         panel.message = "Save the setup sheet as a PDF. The macOS print system writes it."
         panel.allowedContentTypes = [.pdf]
-        panel.nameFieldStringValue = "\(sheet.job)-setup-sheet.pdf"
+        panel.nameFieldStringValue = "\(paper.sheet.job)-setup-sheet.pdf"
         guard panel.runModal() == .OK, let url = panel.url else { return .cancelled }
-        return savePDF(sheet, to: url) ? .written(url) : .failed(url)
+        return savePDF(paper, to: url) ? .written(url) : .failed(url)
     }
 }

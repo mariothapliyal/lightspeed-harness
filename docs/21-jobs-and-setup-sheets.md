@@ -1,7 +1,7 @@
 ---
 title: "Harness: jobs and setup sheets"
 status: Proposed
-last_updated_utc: "2026-12-19"
+last_updated_utc: "2026-12-22"
 ---
 
 # Jobs and setup sheets: spec and plan
@@ -514,7 +514,7 @@ Built on 2026-12-12 on branch `feat/jobs-mac-app`, in the commits after step B's
 - **The engine revision.** `sheet.rs` is engine source, so `ENGINE_REVISIONS` has revision 2. Results run under revision 1 read as an older engine, as A1 designed.
 - **The hub.** `job.setup_sheet` (`JobCommand::SetupSheet`, `crates/harness-core/src/job/sheet.rs`), staff-only, reading a shop snapshot. It refuses a result that stopped before the plan, with the stage named. It adds the header rows, the stock and fixture record fields (null, with the reason: the hub holds no stock or fixture records yet), each library tool's values at the run beside its values now (from `job::library_entry`, also used by the run), the "changed since the run" flag and its reason, the five checks from [safety and release](09-safety-and-release.md#at-the-machine), and the footer: job version, resolved manifest, program, result, engine revision and "Not released". `sheet_digest` is the canonical digest of the sheet. A tool changed since the run adds a finding. A result with a blocking finding still has a sheet: it is not released either way.
 - **`lsh job setup-sheet <result>`.** Exits 0, with the sheet in `metadata.sheet`, its digest in `metadata.sheet_digest`, and `released` false.
-- **The app.** A Setup sheet tab on the job page, between Tools and History (`macos/App/JobSetupSheetTab.swift`). A strip has Print… and Save as PDF…, a "NOT RELEASED" pill with the hub's text, the sheet digest and the hub's findings. Below it is the sheet as white paper. `macos/App/SetupSheetPrint.swift` lays it out once as text tables in an `NSTextView`, black on white whatever the theme; the screen shows that view and Print uses it, so they match. Print and Save as PDF use `NSPrintOperation` on A4. Every page has the job and "NOT RELEASED: DO NOT RUN" with "Page n of m" at the top, and the footer digests and the sheet digest at the foot. Pages break between lines, so no line is cut. Save as PDF uses a save panel and the save job disposition; the print system writes the file. The client call is `jobSetupSheet` in `macos/Harness.swift`, and the model is `JobSetupSheet` in `macos/HarnessModels.swift`.
+- **The app.** A Setup sheet tab on the job page, between Tools and History (`macos/App/JobSetupSheetTab.swift`). A strip has Print… and Save as PDF…, a "NOT RELEASED" pill with the hub's text, the sheet digest and the hub's findings. Below it is the sheet as white paper. `macos/App/SetupSheetPrint.swift` lays it out once as text tables in an `NSTextView`, black on white whatever the theme; the screen shows that view and Print uses it, so they match. Print and Save as PDF ask the hub for the sheet again first, print nothing if it refuses, and put the time it was read at the head of every page. Print and Save as PDF use `NSPrintOperation` on A4. Every page has the job and "NOT RELEASED: DO NOT RUN" with "Page n of m" at the top, and the footer digests and the sheet digest at the foot. Pages break between lines, so no line is cut. Save as PDF uses a save panel and the save job disposition; the print system writes the file. The client call is `jobSetupSheet` in `macos/Harness.swift`, and the model is `JobSetupSheet` in `macos/HarnessModels.swift`.
 
 What was checked, on 2026-12-12:
 

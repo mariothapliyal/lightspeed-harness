@@ -154,7 +154,8 @@ struct HarnessSmokeTest {
         try workspaceFlow(app: app, root: root, step: step)
         try storeFlow(app: app, root: root, step: step)
         try signingFlow(app: app, root: root)
-        try jobFlow(app: app, root: root, fixtures: jobFixtures)
+        let job = try jobFlow(app: app, root: root, fixtures: jobFixtures)
+        try paperFlow(workspace: job.workspace, result: job.result)
         try releaseFlow(app: app, root: root, fixtures: jobFixtures)
         try jobEditorModelRules()
         try jobEditorFlow(app: app, root: root, fixtures: jobFixtures)
@@ -1485,7 +1486,29 @@ struct HarnessSmokeTest {
         return true
     }
 
-    /// The store the windows read, over a real workspace that somebody else writes to while it is open.
+    /// What `work` gives, run on the main actor while the main loop turns; nil when it did not end in 20 seconds.
+    @MainActor static func finishes<T: Sendable>(_ work: @escaping @MainActor () async -> T) -> T? {
+        let box = MainBox<T>()
+        Task { box.value = await work() }
+        return settles { box.value != nil } ? box.value : nil
+    }
+
+    /// The store the windows read, opened on the client's workspace as `tester`. The settings hold for
+    /// this process only: nothing is written to the Mac's preferences.
+    @MainActor static func openStore(_ client: HarnessClient) throws -> WorkspaceStore {
+        UserDefaults.standard.register(defaults: [
+            SettingsKey.dataRoot: client.root.path, SettingsKey.tenant: client.tenant, SettingsKey.shop: client.shop ?? Defaults.shop,
+            SettingsKey.actor: "tester"
+        ])
+        let store = WorkspaceStore(executable: client.executable)
+        Task { await store.start() }
+        guard settles({ store.loaded && store.readError == nil && store.shopReadError == nil }) else {
+            throw HarnessError.message("The store did not open: \(store.readError ?? store.shopReadError ?? "it did not finish loading")")
+        }
+        return store
+    }
+
+    /// The store over a real workspace that somebody else writes to while it is open.
     @MainActor static func storeFlow(app: URL, root: URL, step: URL) throws {
         let data = root.appendingPathComponent("Store data")
         let lsh = app.appendingPathComponent("Contents/MacOS/lsh")
@@ -1499,14 +1522,8 @@ struct HarnessSmokeTest {
         precondition(created.workspace?.seq == first.seq && first.seq > 0 && created.shop == nil,
                      "A log's head names the newest entry the hub committed")
 
-        // For this process only: nothing is written to the Mac's preferences.
-        UserDefaults.standard.register(defaults: [
-            SettingsKey.dataRoot: data.path, SettingsKey.tenant: "workspace", SettingsKey.shop: "shop", SettingsKey.actor: "tester"
-        ])
-        let store = WorkspaceStore(executable: lsh)
-        Task { await store.start() }
-        let opened = settles { store.loaded && store.state.part("plate") != nil }
-        precondition(opened, "The store reads the workspace it is opened on")
+        let store = try openStore(other)
+        precondition(store.state.part("plate") != nil, "The store reads the workspace it is opened on")
 
         let file = try other.addArtifact(step, mediaType: "model/step")
         let revision = try other.createRevision(part: "plate", artifacts: ["geometry": file], material: "6061-T6", quantity: 4)
@@ -2490,7 +2507,8 @@ struct HarnessSmokeTest {
     /// revision as the job fixtures name them, then import, list, show, run, result, recheck and the
     /// setup sheet, a refused import, a re-measure the sheet flags, and a run stopped by its own
     /// cancel token while a read on another client goes on.
-    static func jobFlow(app: URL, root: URL, fixtures: URL) throws {
+    /// Gives the workspace's client and the result that passed.
+    static func jobFlow(app: URL, root: URL, fixtures: URL) throws -> (workspace: HarnessClient, result: String) {
         let workspace = HarnessClient(
             executable: app.appendingPathComponent("Contents/MacOS/lsh"),
             root: root.appendingPathComponent("Job data"), tenant: "acme", actor: "mario", shop: "shop"
@@ -2727,6 +2745,27 @@ struct HarnessSmokeTest {
         let replayed = try workspace.verify()
         let shopReplayed = try shop.verify()
         precondition(replayed.ok && shopReplayed.ok, "Both logs replay with the job records")
+        return (workspace, passedID)
+    }
+
+    /// A setup sheet goes to paper from an answer asked for then, with the time on it.
+    @MainActor static func paperFlow(workspace: HarnessClient, result: String) throws {
+        let store = try openStore(workspace)
+        let shown = settles { store.jobSetupSheetAnswer(result)?["ok"]?.bool == true }
+        precondition(shown, "The Setup sheet tab shows the hub's sheet")
+        _ = try workspace.with(tenant: "shop").measureTool(
+            "em10-a", ToolMeasureDraft(gauge: "75.05", diameter: "9.995", method: "presetter", instrument: "presetter PS-1"))
+        let started = Date()
+        guard let paper = finishes({ await store.setupSheetForPaper(result) }) ?? nil else {
+            preconditionFailure("The sheet to print was not read")
+        }
+        precondition(paper.sheet.tools.first?.measuredNow.hasPrefix("75.05 mm") == true && paper.sheet.toolsChanged,
+                     "A tool measured a moment ago is on the sheet that prints: \(paper.sheet.tools)")
+        precondition(paper.readAt >= started && paper.readLine.contains(JobText.localTime(paper.readAt)),
+                     "Each page says when the sheet was read: \(paper.readLine)")
+        let missing = finishes { await store.setupSheetForPaper(String(repeating: "0", count: 64)) }
+        precondition(missing == .some(nil) && store.failureBanner?.kind == .failure, "A sheet the hub refuses is not printed")
+        print("The setup sheet to print is read from the hub then, and says when.")
     }
 
     /// The shop machine, the em10-a tool loaded and measured, and part plate with the revision the
@@ -3824,6 +3863,11 @@ struct HarnessSmokeTest {
         let sameValues = JobEditorItem(values: ["id": "drill-1"], rows: [["10", "20"], ["50", "99"], ["70", "80"]])
         precondition(item == sameValues, "JobEditorItem equality stays value-based and ignores rowIDs")
     }
+}
+
+/// A value a main actor task hands back to the test.
+@MainActor private final class MainBox<T> {
+    var value: T?
 }
 
 /// The design change feed, as an agent reads it. The app itself compares the logs' heads (`LogHeads`).

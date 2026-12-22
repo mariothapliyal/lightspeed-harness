@@ -4305,6 +4305,17 @@ struct JobSetupSheet: Sendable, Equatable {
     }
 }
 
+/// A setup sheet to print or save, with the time the hub was asked for it.
+struct PaperSheet: Sendable, Equatable {
+    let sheet: JobSetupSheet
+    let readAt: Date
+
+    /// At the head of every page. Paper does not change when the shop does, so it says how old it is.
+    var readLine: String {
+        "Read from the hub \(JobText.localTime(readAt)). A tool, work offset or release changed since then is not on this page."
+    }
+}
+
 // MARK: - Release gate
 
 /// One of the hub's checks before the gate: passed, failed or not_checked, with the hub's text.

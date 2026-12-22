@@ -89,6 +89,19 @@ extension WorkspaceStore {
         return hubInfo("job-sheet:\(tenant):\(result)") { try $0.jobSetupSheet(result) }
     }
 
+    /// The setup sheet to print or save, asked for now and never taken from the answer on screen: paper
+    /// keeps what it said, and a tool may have been measured again since the screen was read. Nil when
+    /// the hub refused or could not be asked; nothing is then printed, and the banner says why.
+    func setupSheetForPaper(_ result: String) async -> PaperSheet? {
+        let asked = Date()
+        let reply: Reply? = await perform(Self.paperKey(result), "Reading the setup sheet…", changesState: false) {
+            try $0.jobSetupSheet(result)
+        }
+        return reply.map { PaperSheet(sheet: JobSetupSheet(metadata: $0.metadata, findings: $0.findings), readAt: asked) }
+    }
+
+    nonisolated static func paperKey(_ result: String) -> String { "job-sheet:\(result)" }
+
     /// The planned toolpath of one result, as the hub reads it from the stored plan and manifest.
     func jobToolpathAnswer(_ result: String) -> JSON? {
         let tenant = tenant
