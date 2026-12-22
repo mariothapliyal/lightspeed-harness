@@ -10,6 +10,7 @@
 
 use serde_json::{json, Map, Value};
 
+use super::approval;
 use super::engine::{
     CamEngine, GateEvidence, GateInput, GateOutcome, ManifestSummary, Program, Stage,
 };
@@ -382,13 +383,13 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         let qualified = machine
             .map(|_| qualified::qualified(&steps, content, &manifest))
             .transpose()?;
-        Ok(build_evidence(
+        build_evidence(
             env,
             &facts,
             &version.library_tools,
             identity,
             qualified.as_ref(),
-        ))
+        )
     });
     let mut outcome = None;
     let not_run = match (&evidence, &posted) {
@@ -825,7 +826,7 @@ fn build_evidence(
     tools: &[super::LibraryToolRef],
     identity: super::ProfileIdentity,
     qualified: Option<&Qualified>,
-) -> GateEvidence {
+) -> Result<GateEvidence> {
     let read = env.read;
     let state = read.state;
     let content = facts.content;
@@ -913,21 +914,19 @@ fn build_evidence(
             accepted_at_utc: rfc3339(found.at_ms),
         })
         .collect();
-    let approvals = match &content.digests.program {
-        Some(program) => state
-            .jobs
-            .approvals_of(&content.manifest, program)
-            .map(|found| ReleaseApproval {
-                tenant: tenant.clone(),
-                manifest_digest: found.manifest.clone(),
-                program_digest: found.program.clone(),
-                approver: found.by.clone(),
-                approved_at_utc: rfc3339(found.at_ms),
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-    GateEvidence {
+    // Only those that count now: what each rests on is as it was, and its
+    // maker is still an approver.
+    let approvals = approval::counted(state, content)?
+        .into_iter()
+        .map(|found| ReleaseApproval {
+            tenant: tenant.clone(),
+            manifest_digest: found.manifest.clone(),
+            program_digest: found.program.clone(),
+            approver: found.by.clone(),
+            approved_at_utc: rfc3339(found.at_ms),
+        })
+        .collect();
+    Ok(GateEvidence {
         tenant: tenant.clone(),
         revision_clearance: RevisionClearanceEvidence {
             tenant,
@@ -943,7 +942,7 @@ fn build_evidence(
         acceptances,
         approvals,
         autonomy: AutonomyPolicy::default(),
-    }
+    })
 }
 
 /// A failure in the hub's words. Where the hub knows more than the gate's
@@ -960,7 +959,7 @@ fn failure_text(
         GateFailure::RevisionNotClear { .. } => {
             let clearance = &evidence.revision_clearance;
             format!(
-                "The part has {} requirement(s) no named person has confirmed and {} unanswered question(s). Confirm or answer each, then read the gate again.",
+                "The part has {} requirement(s) nobody has confirmed and {} unanswered question(s). Confirm or answer each, then read the gate again.",
                 clearance.open_blocking_requirements, clearance.open_questions
             )
         }
@@ -1021,7 +1020,19 @@ fn failure_text(
             _ => failure.text(),
         },
         GateFailure::MissingApproval { .. } if evidence.approvals.is_empty() => {
-            "No named person has approved this manifest and program. A person named in the sourcing policy approves it.".to_owned()
+            let lapsed: Vec<String> = approval::judged(env.read.state, content)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|found| found.why_not)
+                .collect();
+            if lapsed.is_empty() {
+                "No named person has approved this manifest and program. A person named in the sourcing policy approves it.".to_owned()
+            } else {
+                format!(
+                    "No approval of this manifest and program counts now: {}. A person named in the sourcing policy approves it again.",
+                    lapsed.join(". Also, ")
+                )
+            }
         }
         GateFailure::UnqualifiedMachineOrPost { .. }
             if evidence.qualification.check_order_and_completeness() == Ok(false) =>
@@ -1066,6 +1077,20 @@ fn geometry_file<'a>(
     state.revisions.get(revision)?.artifacts.get(GEOMETRY_ROLE)
 }
 
+/// Each confirmed requirement of a revision's part, and who confirmed it.
+fn confirmed_by(state: &crate::state::TenantState, revision: &Digest) -> Vec<Value> {
+    let Some(revision) = state.revisions.get(revision) else {
+        return Vec::new();
+    };
+    state
+        .requirements_of(&revision.part)
+        .filter_map(|(id, record)| {
+            let by = record.confirmed_by.as_ref()?;
+            Some(json!({"requirement": id, "by": by}))
+        })
+        .collect()
+}
+
 /// Whether an inspection compared the file with a second one.
 fn cross_checked(state: &crate::state::TenantState, inspection: &Digest) -> bool {
     state
@@ -1095,7 +1120,9 @@ fn condition_inputs(
                 "open_blocking_requirements": clearance.open_blocking_requirements,
                 "open_questions": clearance.open_questions,
                 "conflicting_requirements": clearance.conflicting_requirements,
-                "text": "A requirement no named person has confirmed counts as open. The hub records no conflicts between requirements, so they count as 0.",
+                // Anyone on staff may confirm; the approver may want to know who did.
+                "confirmed_by": confirmed_by(env.read.state, &content.revision),
+                "text": "A requirement nobody has confirmed counts as open. The hub records no conflicts between requirements, so they count as 0.",
             })
         }
         2 => {
@@ -1307,7 +1334,7 @@ pub fn answer(
         .meta("before_gate", checks)
         .meta("conditions", conditions)
         .meta("not_run", evaluation.not_run.clone())
-        .meta("approvals", reads::approvals_value(read, content))
+        .meta("approvals", reads::approvals_value(read, content)?)
         .meta("acceptances", acceptances)
         // The part's requirements no check covers, so an approval does.
         .meta("requirements_not_checked", evaluation.not_checked.clone())

@@ -21,6 +21,7 @@ use crate::research::Number;
 use crate::state::TenantState;
 use crate::tooling::JobTool;
 
+pub mod approval;
 pub mod editor;
 pub mod engine;
 pub mod export;

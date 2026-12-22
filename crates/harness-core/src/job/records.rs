@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::approval::ApprovalBasis;
 use super::engine::{ProfileIdentity, Stage, Stopped};
 use super::forces::{self, MaterialForcesRecord, MaterialForcesSpec};
 use super::qualified;
@@ -525,6 +526,10 @@ pub struct Approval {
     pub program: Digest,
     pub by: ActorId,
     pub at_ms: u64,
+    /// What it rests on beside the two it names, worked out as the log is
+    /// read; [`super::approval`] says when it still counts.
+    #[serde(skip)]
+    pub basis: ApprovalBasis,
 }
 
 /// One export of a result whose gate passed.
@@ -634,6 +639,8 @@ pub struct JobEnv<'a> {
     pub artifacts: &'a BTreeMap<Digest, ArtifactInfo>,
     /// The tenant's declared machines: each name and the digest of its record in force.
     pub machine_profiles: &'a BTreeMap<String, Digest>,
+    /// For an approval being applied: what it rests on in this state.
+    pub basis: ApprovalBasis,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -812,12 +819,15 @@ impl JobState {
 
     /// Checks who made a record, for the records only a named person may
     /// make. Used before a record is written and again when it is replayed,
-    /// against the sourcing policy in force at that point.
+    /// against the sourcing policy in force at that point. `basis` is what an
+    /// approval would rest on: the same person may approve again only when
+    /// that has changed.
     pub fn check_actor(
         &self,
         record: &JobEvent,
         actor: &ActorId,
         sourcing: &SourcingState,
+        basis: &ApprovalBasis,
     ) -> Result<()> {
         let Some(action) = record.named_action() else {
             return Ok(());
@@ -831,7 +841,7 @@ impl JobState {
         {
             if self
                 .approvals_of(manifest, program)
-                .any(|found| &found.by == actor)
+                .any(|found| &found.by == actor && &found.basis == basis)
             {
                 return Err(Error::invalid(
                     "approval",
@@ -1478,6 +1488,7 @@ impl JobState {
                 program: program.clone(),
                 by: actor.clone(),
                 at_ms,
+                basis: env.basis.clone(),
             }),
             JobEvent::JobQualificationRecorded {
                 result,

@@ -15,6 +15,7 @@ use super::{Command, Context, Hub, Plan};
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::ids::{ActorId, Digest, TenantId};
+use crate::job::approval;
 use crate::job::export;
 use crate::job::reads::ReadEnv;
 use crate::job::release_gate::{self, GateEnv};
@@ -182,9 +183,8 @@ impl Hub {
                 "The engine's release record does not hash to its release digest.",
             )));
         }
-        let approvers: Vec<_> = state
-            .jobs
-            .approvals_of(&content.manifest, program.digest())
+        let approvers: Vec<_> = approval::counted(state, content)?
+            .into_iter()
             .map(|found| (found.by.clone(), found.at_ms))
             .collect();
         if approvers.is_empty() {

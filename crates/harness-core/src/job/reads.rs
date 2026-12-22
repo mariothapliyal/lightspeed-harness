@@ -5,6 +5,7 @@
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
+use super::approval;
 use super::engine::{CamEngine, ManifestSummary, Stage};
 use super::qualified::{self, QualifiedEnv};
 use super::records::{
@@ -502,7 +503,7 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
         .meta("engine_current", engine_current)
         .meta("rechecks", rechecks)
         .meta("recordings", serde_json::to_value(&record.recordings)?)
-        .meta("approvals", approvals_value(env, content))
+        .meta("approvals", approvals_value(env, content)?)
         .meta("qualification", qualification)
         .meta("releases", super::release_gate::releases_value(env, id))
         .meta("allowed", allowed);
@@ -514,18 +515,17 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
     Ok(result)
 }
 
-/// Every approval of a result's manifest and program, oldest first.
-pub(crate) fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Value {
-    let Some(program) = &content.digests.program else {
-        return json!([]);
-    };
-    Value::Array(
-        env.state
-            .jobs
-            .approvals_of(&content.manifest, program)
-            .map(|found| json!({"by": found.by, "at_ms": found.at_ms, "result": found.result}))
-            .collect(),
-    )
+/// Every approval of a result's manifest and program, oldest first, each
+/// with whether it counts now and why not.
+pub(crate) fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Result<Value> {
+    Ok(approval::judged(env.state, content)?
+        .into_iter()
+        .map(|found| {
+            let given = found.approval;
+            json!({"by": given.by, "at_ms": given.at_ms, "result": given.result,
+                   "counts": found.why_not.is_none(), "why_not": found.why_not})
+        })
+        .collect())
 }
 
 /// The qualification steps recorded for a result's shop machine, machine
@@ -623,12 +623,8 @@ pub(crate) fn allowed_actions(
         }
     });
     // Done already, so the app hides it: this reader approved, or every step is recorded.
-    let approved = content.digests.program.as_ref().is_some_and(|program| {
-        env.state
-            .jobs
-            .approvals_of(&content.manifest, program)
-            .any(|found| &found.by == env.actor)
-    });
+    let approved = approval::counted(env.state, content)
+        .is_ok_and(|given| given.iter().any(|found| &found.by == env.actor));
     let qualified = qualification["status"].as_str() == Some("qualified");
     let approve =
         person(APPROVE_RELEASE).or_else(|| match (&content.stopped, &content.digests.program) {

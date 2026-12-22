@@ -151,7 +151,7 @@ impl Hub {
                 .meta("manifest", content.manifest.as_str())
                 .meta("program", program.as_str())
                 .meta("by", actor.as_str())
-                .next("The approval holds for this manifest and program only. A new run with a changed manifest needs approving again.");
+                .next("The approval holds for this manifest and program only, and stops counting when something it rests on changes: a requirement or answer about the part, its geometry inspection or requirements check, or an accepted finding.");
                 reply.findings = still_open(open_counts(state, content));
                 // What the approval covers that no check does.
                 let artifact = |digest: &Digest| self.stored_report(context, state, digest);

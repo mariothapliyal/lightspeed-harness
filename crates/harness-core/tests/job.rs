@@ -18,6 +18,7 @@ use common::{ok, refused};
 use harness_core::canonical;
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::hub::Clock;
+use harness_core::job::approval::ApprovalBasis;
 use harness_core::job::release::GateFailure;
 use harness_core::job::reports;
 use harness_core::job::{
@@ -2749,7 +2750,12 @@ fn a_hand_written_acceptance_or_approval_is_refused_on_replay_by_each_rule() {
     ] {
         let message = state
             .jobs
-            .check_actor(&record, &bob, &state.products.sourcing)
+            .check_actor(
+                &record,
+                &bob,
+                &state.products.sourcing,
+                &ApprovalBasis::default(),
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -3148,6 +3154,7 @@ fn a_hand_written_qualification_step_is_refused_on_replay_by_each_rule() {
             &step(&key, 1, &evidence, None),
             &ActorId::parse("bob").unwrap(),
             &state.products.sourcing,
+            &ApprovalBasis::default(),
         )
         .unwrap_err()
         .to_string();
@@ -3787,6 +3794,16 @@ impl Case {
     fn export_refused(&self, needle: &str) -> ToolResult {
         export_refused(&self.hub, &self.id, needle)
     }
+
+    /// Only condition 8 fails, for want of an approval that counts.
+    fn gate_says_no_approval_counts(&self) {
+        let read = self.gate();
+        assert_eq!(read.metadata["passed"], false);
+        for number in 1..=8 {
+            let state = if number == 8 { "failed" } else { "passed" };
+            assert_eq!(condition(&read, number)["state"], state, "{read:#?}");
+        }
+    }
 }
 
 /// Sets `key` of the job file's manifest.
@@ -4343,8 +4360,10 @@ fn before_the_part_is_inspected_its_size_is_not_checked_and_the_check_says_why()
     // As for the other checks, a check not made is not listed in the
     // refusal: the condition that names the missing inspection is.
     export_refused(&hub, &id, "Condition 2 (Geometry checks passed)");
-    // Inspected, the same result passes.
+    // Inspected, and approved with the inspection to read, it passes.
     inspect(&hub, &revision);
+    assert_eq!(failed_conditions(&gate(&hub, &id)), [8]);
+    ok(approve(&hub, &staff("acme"), &id));
     let read = gate(&hub, &id);
     assert_eq!(read.metadata["passed"], true, "{read:#?}");
     assert_eq!(check(&read, "part_size")["state"], "passed");
@@ -4450,10 +4469,11 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
         },
     ));
     let read = case.gate();
-    assert_eq!(failed_conditions(&read), [1]);
+    // The question is newer than the approval, so that lapses too.
+    assert_eq!(failed_conditions(&read), [1, 8]);
     assert_eq!(
         failure_texts(&read, 1),
-        ["The part has 0 requirement(s) no named person has confirmed and 1 unanswered question(s). Confirm or answer each, then read the gate again."]
+        ["The part has 0 requirement(s) nobody has confirmed and 1 unanswered question(s). Confirm or answer each, then read the gate again."]
     );
     assert_eq!(condition(&read, 1)["inputs"]["open_questions"], 1);
     case.export_refused("Condition 1 (The revision has no open blocking requirement or question): The part has 0 requirement(s)");
@@ -4465,6 +4485,7 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
             answer: "The bottom face.".into(),
         },
     ));
+    ok(approve_again(&case));
     assert!(failed_conditions(&case.gate()).is_empty());
 
     // No inspection recorded, then one that did not pass.
@@ -4626,10 +4647,113 @@ fn a_part_that_does_not_meet_its_requirements_is_not_released() {
     case.export_refused("Requirements met: The part does not meet 1 of its requirements. material Ti-6Al-4V: the revision's material is 6061-T6, not Ti-6Al-4V.");
 }
 
-/// Another named person approves the case's result as it is now.
+/// The same person approves the case's result again, as it is now.
 fn approve_again(case: &Case) -> ToolResult {
-    policy(&case.hub, &["mario", "ana"]);
-    approve(&case.hub, &as_actor("ana", "acme"), &case.id)
+    approve(&case.hub, &staff("acme"), &case.id)
+}
+
+/// Why each approval of the case's result does not count now, oldest first;
+/// null for one that does.
+fn approvals_lapsed(case: &Case) -> Vec<Value> {
+    let read = case.gate();
+    read.metadata["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .inspect(|found| assert_eq!(found["counts"], json!(found["why_not"].is_null())))
+        .map(|found| found["why_not"].clone())
+        .collect()
+}
+
+#[test]
+fn an_approval_counts_only_while_nothing_it_rests_on_has_changed() {
+    let case = Case::sample();
+    requires(&case.hub, json!({"kind": "material", "spec": "6061-T6"}));
+    check_requirements(&case);
+    // The part gained a requirement after mario approved. It is met, but he
+    // never saw it.
+    let since = "since mario gave it, a requirement of the part was recorded or confirmed; the part's requirements were checked with another outcome";
+    assert_eq!(approvals_lapsed(&case), [json!(since)]);
+    let read = case.gate();
+    assert_eq!(condition(&read, 8)["state"], "failed");
+    assert_eq!(
+        condition(&read, 8)["failures"][0]["text"],
+        format!("No approval of this manifest and program counts now: {since}. A person named in the sourcing policy approves it again.")
+    );
+    case.export_refused("No approval of this manifest and program counts now");
+    // He may approve it again, and that one counts.
+    let again = allowed(&read, "approve");
+    assert_eq!(
+        (&again["allowed"], &again["done"]),
+        (&json!(true), &json!(false))
+    );
+    ok(approve_again(&case));
+    assert_eq!(approvals_lapsed(&case), [json!(since), Value::Null]);
+    refused(&approve_again(&case), "mario has already approved");
+    // Repeating the same inspection or check changes nothing it rests on.
+    inspect(&case.hub, &case.revision);
+    check_requirements(&case);
+    assert_eq!(approvals_lapsed(&case), [json!(since), Value::Null]);
+    // A question about the part does, and so does its answer.
+    let raised = ok(case.hub.execute(
+        &staff("acme"),
+        Command::RaiseQuestion {
+            content: serde_json::from_value(json!({"part": "bracket", "text": "Which face is A?",
+                "source": {"from": "stated", "by": "mario", "text": "the drawing"}}))
+            .unwrap(),
+        },
+    ));
+    let asked = json!("since mario gave it, a question about the part was raised or answered");
+    assert_eq!(approvals_lapsed(&case)[1], asked);
+    ok(case.hub.execute(
+        &staff("acme"),
+        Command::AnswerQuestion {
+            question: Digest::parse(raised.metadata["question"].as_str().unwrap()).unwrap(),
+            answer: "The top".into(),
+        },
+    ));
+    check_requirements(&case);
+    assert_eq!(approvals_lapsed(&case)[1], asked);
+    ok(approve_again(&case));
+    // Another hub reading the log judges each one the same.
+    let hub = hub_with(case._dir.path(), &case.engine);
+    let read = gate(&hub, &case.id);
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    assert_eq!(read.metadata["approvals"][1]["why_not"], asked);
+    ok(export(&hub, &case.id));
+    // What was released stays released when the part changes later.
+    requires(&hub, json!({"kind": "quantity", "count": 1}));
+    assert_eq!(
+        approvals_lapsed(&case)
+            .iter()
+            .filter(|w| w.is_null())
+            .count(),
+        0
+    );
+    hub.verify(&tenant("acme")).unwrap();
+}
+
+#[test]
+fn an_approval_counts_only_while_its_maker_is_an_approver() {
+    let case = Case::sample();
+    ok(export(&case.hub, &case.id));
+    policy(&case.hub, &["ana"]);
+    assert_eq!(
+        approvals_lapsed(&case),
+        [json!(
+            "mario is no longer an approver in the sourcing policy"
+        )]
+    );
+    case.gate_says_no_approval_counts();
+    // The release he approved while he was one still verifies.
+    case.hub.verify(&tenant("acme")).unwrap();
+    // The release record names only the approvers that count.
+    ok(approve(&case.hub, &as_actor("ana", "acme"), &case.id));
+    let released = ok(export(&case.hub, &case.id));
+    let approvers = &sheet(&case.hub, &case.id).metadata["sheet"]["release"]["approvers"];
+    assert_eq!(approvers.as_array().unwrap().len(), 1, "{released:#?}");
+    assert_eq!(approvers[0]["by"], "ana", "{approvers:#}");
+    case.hub.verify(&tenant("acme")).unwrap();
 }
 
 #[test]
@@ -4771,6 +4895,9 @@ fn a_blocking_finding_passes_condition_4_only_once_accepted_and_an_uncertain_one
         &finding,
         "Light passes; checked by hand.",
     ));
+    // Whoever approved had not seen it accepted, so they approve again.
+    assert_eq!(failed_conditions(&case.gate()), [8]);
+    ok(approve_again(&case));
     let read = case.gate();
     assert_eq!(read.metadata["passed"], true, "{read:#?}");
     assert_eq!(read.metadata["acceptances"][0]["finding"], json!(finding));

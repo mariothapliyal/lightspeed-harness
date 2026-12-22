@@ -286,7 +286,14 @@ struct JobGateTab: View {
                     Text("No approval yet.").font(Typeface.caption).foregroundStyle(Palette.secondary)
                 }
                 ForEach(Array(gate.approvals.enumerated()), id: \.offset) { _, approval in
-                    KeyValueRow(key: "Approved by \(approval["by"]?.string ?? "—")", value: ToolText.date(approval["at_ms"]))
+                    VStack(alignment: .leading, spacing: 2) {
+                        KeyValueRow(key: "Approved by \(approval["by"]?.string ?? "—")", value: ToolText.date(approval["at_ms"]))
+                        // Why it does not count now, in the hub's words.
+                        if let why = approval["why_not"]?.string {
+                            Text("Does not count now: \(why).").font(Typeface.caption).foregroundStyle(Palette.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
                 Divided()
                 if gate.acceptances.isEmpty {

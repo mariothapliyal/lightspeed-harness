@@ -11,7 +11,8 @@ use crate::error::{Error, Result};
 use crate::event::{Event, EventKind, RunLink};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId};
-use crate::job::{JobEnv, JobState};
+use crate::job::approval::ApprovalBasis;
+use crate::job::{JobEnv, JobEvent, JobState};
 use crate::ledger::{LedgerEvent, LedgerState};
 use crate::order::OrderState;
 use crate::person_key::{LogPoint, SignedEntry, MAX_ENTRIES_WHILE_SIGNING};
@@ -223,7 +224,23 @@ impl TenantState {
             revisions: &self.revisions,
             artifacts: &self.artifacts,
             machine_profiles: &self.machine_profiles,
+            basis: ApprovalBasis::default(),
         }
+    }
+
+    /// What an approval that `record` makes would rest on in this state.
+    /// Empty for any other record, and for a result that is not recorded,
+    /// which the record's own check refuses.
+    fn approval_basis(&self, record: &JobEvent) -> Result<ApprovalBasis> {
+        let JobEvent::JobApproved { result, .. } = record else {
+            return Ok(ApprovalBasis::default());
+        };
+        self.jobs
+            .results
+            .get(result)
+            .map_or(Ok(ApprovalBasis::default()), |found| {
+                ApprovalBasis::of(self, &found.content)
+            })
     }
 
     /// The state the events leave, read back from the log: held to the
@@ -980,8 +997,12 @@ impl TenantState {
         }
         if let EventKind::Job { record } = kind {
             // Accept, approve and qualify are a named person's acts.
-            self.jobs
-                .check_actor(record, actor, &self.products.sourcing)?;
+            self.jobs.check_actor(
+                record,
+                actor,
+                &self.products.sourcing,
+                &self.approval_basis(record)?,
+            )?;
         }
         self.check(kind)?;
         if let EventKind::Product { record } = kind {
@@ -1206,7 +1227,9 @@ impl TenantState {
             EventKind::Product { record } => self.products.apply(record, actor, at_ms),
             EventKind::Tooling { record } => self.tooling.apply(record, actor, at_ms)?,
             EventKind::Job { record } => {
+                let basis = self.approval_basis(record)?;
                 let env = JobEnv {
+                    basis,
                     revisions: &self.revisions,
                     artifacts: &self.artifacts,
                     machine_profiles: &self.machine_profiles,
