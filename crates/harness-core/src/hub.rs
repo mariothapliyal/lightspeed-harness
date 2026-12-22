@@ -2566,19 +2566,7 @@ impl Hub {
             .revisions
             .get(&revision)
             .ok_or_else(|| Error::not_found("revision", &revision))?;
-        let inspection = state
-            .counted_inspection(&revision)
-            .map(|(_, inspection)| inspection)
-            .filter(|inspection| inspection.passed)
-            .ok_or_else(|| {
-                Error::invalid(
-                    "revision",
-                    format!(
-                        "the latest geometry inspection of {revision} did not pass, or there is none; run inspect_geometry on its file in the role {} first",
-                        crate::state::GEOMETRY_ROLE
-                    ),
-                )
-            })?;
+        let inspection = state.passed_inspection(&revision)?;
         let report: InspectionReport =
             serde_json::from_slice(&self.artifacts.get(&context.tenant, &inspection.report)?)?;
         let mut outcomes = Vec::new();

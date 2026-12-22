@@ -510,23 +510,21 @@ fn a_later_failed_cross_check_withdraws_an_earlier_pass() {
         },
     ));
     assert_eq!(inspect(Some("mesh")).metadata["passed"], Value::Bool(false));
-    assert!(
-        !hub.execute(
+    let refused = |why: &str| {
+        let reply = hub.execute(
             &cx,
             Command::CheckRequirements {
-                revision: revision.clone()
-            }
-        )
-        .ok
-    );
-    // Inspecting again by one method makes that pass the latest result again.
+                revision: revision.clone(),
+            },
+        );
+        assert!(!reply.ok);
+        assert!(reply.summary.contains(why), "{}", reply.summary);
+    };
+    refused("disagree about the part");
+    // Inspecting again by one method settles no disagreement between two
+    // files, and the refusal does not send anyone to do it.
     assert_eq!(inspect(None).metadata["passed"], Value::Bool(true));
-    ok(hub.execute(
-        &cx,
-        Command::CheckRequirements {
-            revision: revision.clone(),
-        },
-    ));
+    refused("inspecting one of them again does not settle it");
     // A file is not a cross-check of itself.
     let itself = hub.execute(
         &cx,

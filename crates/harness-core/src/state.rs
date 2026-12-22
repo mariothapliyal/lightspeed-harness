@@ -768,6 +768,24 @@ impl TenantState {
         latest
     }
 
+    /// The geometry inspection that counts for a revision, refused with what
+    /// to do next when there is none or it did not pass.
+    pub fn passed_inspection(&self, revision: &Digest) -> Result<&EvidenceContent> {
+        let why = match self.counted_inspection(revision) {
+            Some((_, found)) if found.passed => return Ok(found),
+            Some((id, found)) if found.inputs.len() > 1 => format!(
+                "two files of {revision} disagree about the part (cross-check {id}), and inspecting one of them again does not settle it; record a revision with the right files and units, or cross-check it against another file"
+            ),
+            Some((id, _)) => format!(
+                "the geometry inspection of {revision} did not pass ({id}); read its findings, then record a revision with a corrected file"
+            ),
+            None => format!(
+                "{revision} has no geometry inspection of its file in the role {GEOMETRY_ROLE}; run inspect_geometry on that role first"
+            ),
+        };
+        Err(Error::invalid("revision", why))
+    }
+
     /// Requirements of a part, in identifier order.
     pub fn requirements_of<'a>(
         &'a self,
