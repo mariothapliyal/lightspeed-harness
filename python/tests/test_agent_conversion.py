@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from lightspeed_agent.agent_conversion import (
     CONVERSION_TASKS,
@@ -17,6 +19,32 @@ from lightspeed_agent.agent_conversion import (
     run_live_agent_task,
 )
 from lightspeed_agent.step_builder import BoxPartSpec, HoleSpec, build_box_with_holes_step
+
+
+class DefaultLshBinaryTests(unittest.TestCase):
+    def test_the_newest_build_is_used_so_a_stale_release_build_does_not_hide_a_change(self) -> None:
+        import lightspeed_agent.agent_conversion as conversion
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            package = root / "python" / "lightspeed_agent"
+            package.mkdir(parents=True)
+            fake_module = package / "agent_conversion.py"
+            fake_module.write_text("")
+            release = root / "target" / "release" / "lsh"
+            debug = root / "target" / "debug" / "lsh"
+            for binary in (release, debug):
+                binary.parent.mkdir(parents=True)
+                binary.write_text("")
+            os.utime(release, (1_000, 1_000))
+            os.utime(debug, (2_000, 2_000))
+            with mock.patch.object(conversion, "__file__", str(fake_module)), mock.patch.dict(
+                os.environ, {}, clear=False
+            ):
+                os.environ.pop("LSH_BIN", None)
+                self.assertEqual(conversion.default_lsh_binary(), debug)
+                os.utime(release, (3_000, 3_000))
+                self.assertEqual(conversion.default_lsh_binary(), release)
 
 
 class StepBuilderTests(unittest.TestCase):

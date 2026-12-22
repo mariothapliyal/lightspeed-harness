@@ -1241,9 +1241,17 @@ printf 'ISO-10303-21;\nEND-ISO-10303-21;\n' > "$1/out/p.step"
     }
 
     /// A worker that makes a folder `lsh` cannot list, to hide what it
-    /// writes there from the size check, is stopped.
+    /// writes there from the size check, is stopped. A process that can list
+    /// any folder (root, as most cloud agents run) sees inside the hidden
+    /// folder, so there the worker is stopped by the size check instead.
     #[test]
     fn a_worker_that_hides_a_folder_from_the_size_check_is_stopped() {
+        let probe = tempfile::tempdir().unwrap();
+        let shut = probe.path().join("shut");
+        fs::create_dir(&shut).unwrap();
+        fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0o300)).unwrap();
+        let lists_any_folder = fs::read_dir(&shut).is_ok();
+
         let folder = tempfile::tempdir().unwrap();
         let script = folder.path().join("worker.sh");
         fs::write(
@@ -1263,7 +1271,15 @@ printf 'ISO-10303-21;\nEND-ISO-10303-21;\n' > "$1/out/p.step"
         let refused = worker
             .run("design source", |_| Ok(()), |_| Ok(()))
             .unwrap_err();
-        assert!(refused.to_string().contains("cannot read"), "{refused}");
+        let text = refused.to_string();
+        if lists_any_folder {
+            assert!(
+                text.contains("cannot read") || text.contains("grew past"),
+                "{refused}"
+            );
+        } else {
+            assert!(text.contains("cannot read"), "{refused}");
+        }
         assert!(started.elapsed() < Duration::from_secs(10), "{refused}");
     }
 

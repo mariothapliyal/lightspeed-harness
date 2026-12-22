@@ -191,10 +191,15 @@ def default_lsh_binary() -> Path:
     if env_bin:
         return Path(env_bin)
     repo_root = Path(__file__).resolve().parents[2]
-    for profile in ("release", "debug"):
-        candidate = repo_root / "target" / profile / "lsh"
-        if candidate.exists():
-            return candidate
+    built = [
+        candidate
+        for candidate in (repo_root / "target" / profile / "lsh" for profile in ("release", "debug"))
+        if candidate.exists()
+    ]
+    if built:
+        # The newest build: an older release build left beside a fresh debug
+        # build would otherwise run code from before the change under test.
+        return max(built, key=lambda candidate: candidate.stat().st_mtime)
     return repo_root / "target" / "debug" / "lsh"
 
 
