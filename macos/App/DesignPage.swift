@@ -189,15 +189,11 @@ private struct DesignWorkspace: View {
     }
 
     private var agentTargets: [DesignAgentTarget] {
-        editor.agentDesignResults?.bodies.compactMap { body in
-            guard let revision = store.state.revisions[body.revision],
-                  store.state.part(revision.part)?.revisions.last == body.revision else { return nil }
-            return DesignAgentTarget(part: revision.part, revision: body.revision)
-        } ?? []
+        store.state.designAgentTargets(savedRevisions: editor.openSavedRevisions)
     }
 
     private var automaticPreview: DesignProposal? {
-        guard store.route == .design, editor.ready, !editor.busy, editor.documentVisible,
+        guard store.route == .design, editor.ready, !editor.busy,
               replacement == nil, draftToSave == nil, declining == nil, requestDraft == nil else { return nil }
         return store.state.liveDesignProposal(in: agentTargets, excluding: editor.autoPreviewed)
     }
@@ -293,7 +289,6 @@ private struct DesignWorkspace: View {
 
     private func preview(_ proposal: DesignProposal, automatically: Bool = false) {
         run { session in
-            let origin = editor.agentDocumentID
             guard let client = store.client else { throw HarnessError.message(Banner.missingHarnessText) }
             let name = store.state.part(proposal.part)?.name ?? proposal.part
             let worker = try bundledWorker()
@@ -302,11 +297,11 @@ private struct DesignWorkspace: View {
             guard editor.session == session else { return }
             if automatically {
                 try await editor.refreshDocument()
-                guard store.route == .design, editor.session == session, editor.agentDocumentID == origin,
+                guard store.route == .design, editor.session == session,
                       agentTargets.contains(.init(part: proposal.part, revision: proposal.base)),
                       store.designProposals.contains(where: { $0.id == proposal.id }) else { return }
             }
-            try await editor.preview(opened.text, name: "Proposal preview · \(name)", proposal: proposal.id, origin: origin)
+            try await editor.preview(opened.text, name: "Proposal preview · \(name)", proposal: proposal.id)
         }
     }
 
@@ -560,23 +555,17 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     @Published var busy = false
     @Published private(set) var active: SolidCraftDocuments?
     @Published private var records = SolidCraftRecords<Record>()
-    private struct Preview {
-        let proposal: String
-        let origin: String?
-    }
-    @Published private var previews: [String: Preview] = [:]
+    @Published private var previews: [String: String] = [:]
     private(set) var autoPreviewed: Set<String> = []
     private var view: WKWebView?
     private var downloads: [ObjectIdentifier: (file: URL, name: String)] = [:]
 
     var documentVisible: Bool { ready && active?.startPage == false }
     var results: DesignResults? { active.flatMap { record(for: $0.activeID)?.results } }
-    var agentDocumentID: String? {
-        guard documentVisible, let id = active?.activeID else { return nil }
-        if let preview = previews[id] { return preview.origin }
-        return id
+    var openSavedRevisions: [String] {
+        guard ready else { return [] }
+        return records.openRecords.flatMap { $0.results.bodies.map(\.revision) }
     }
-    var agentDesignResults: DesignResults? { agentDocumentID.flatMap { record(for: $0)?.results } }
     var isPreview: Bool { active.map { isPreview($0.activeID) } ?? false }
 
     func isPreview(_ document: String) -> Bool { previews[document] != nil }
@@ -619,7 +608,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
 
     func showPreview(_ proposal: String) async throws -> Bool {
         let state = try await documents()
-        guard let id = previews.first(where: { $0.value.proposal == proposal && state.ids.contains($0.key) })?.key else {
+        guard let id = previews.first(where: { $0.value == proposal && state.ids.contains($0.key) })?.key else {
             return false
         }
         try await activateDocument(id)
@@ -627,9 +616,9 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         return true
     }
 
-    func preview(_ text: String, name: String, proposal: String, origin: String?) async throws {
+    func preview(_ text: String, name: String, proposal: String) async throws {
         guard let imported = try await importInSeparateTab(text, name: name) else { return }
-        previews[imported.id] = Preview(proposal: proposal, origin: origin)
+        previews[imported.id] = proposal
         markAutoPreviewed(proposal)
     }
 

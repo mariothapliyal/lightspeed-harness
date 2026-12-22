@@ -539,6 +539,8 @@ struct SolidCraftRecords<Record> {
     private var openIDs: Set<String> = []
     private var records: [String: Record] = [:]
 
+    var openRecords: Dictionary<String, Record>.Values { records.values }
+
     mutating func update(_ documents: SolidCraftDocuments) {
         openIDs.removeAll()
         for id in documents.ids where !openIDs.insert(id).inserted {
@@ -959,6 +961,14 @@ struct WorkspaceState: Sendable, Equatable {
     }
 
     func part(_ id: String) -> PartRecord? { partsByID[id] }
+
+    func designAgentTargets(savedRevisions: [String]) -> [DesignAgentTarget] {
+        Set(savedRevisions).sorted().compactMap { id in
+            guard let revision = revisions[id],
+                  part(revision.part)?.revisions.last == id else { return nil }
+            return DesignAgentTarget(part: revision.part, revision: id)
+        }
+    }
 
     func liveDesignProposal(in targets: [DesignAgentTarget], excluding previewed: Set<String>) -> DesignProposal? {
         openDesignProposals.first { proposal in

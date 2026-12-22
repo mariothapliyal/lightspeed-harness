@@ -277,6 +277,8 @@ struct HarnessSmokeTest {
         records.update(start)
         records["sample"] = "part-one"
         records["new-design"] = "part-two"
+        precondition(Set(records.openRecords) == ["part-one", "part-two"],
+                     "Both open saved designs are visible even from Start")
         precondition(records["sample"] == "part-one", "An unambiguous design keeps its part")
         records.update(documents(["sample", "sample", "new-design"], active: "sample"))
         precondition(records["sample"] == nil && records["new-design"] == "part-two",
@@ -287,6 +289,7 @@ struct HarnessSmokeTest {
         precondition(records["sample"] == nil, "Saving a survivor must not reattach links to a duplicated ID")
         records.update(documents(["sample"], active: "sample"))
         precondition(records["new-design"] == nil, "A closed design loses its links")
+        precondition(records.openRecords.isEmpty, "Closed and ambiguous designs cannot become agent targets")
         records.update(documents(["new-design"], active: "new-design"))
         records.update(documents(["sample", "new-design"], active: "sample"))
         records["sample"] = "part-four"
@@ -439,6 +442,10 @@ struct HarnessSmokeTest {
         }
         precondition(proposal.author == "review-agent" && proposal.rationale == "Review longer" && proposal.base == base)
         let liveTarget = DesignAgentTarget(part: proposal.part, revision: base)
+        let savedIDs = saved.metadata["outputs"]?.object?.values.compactMap { $0["revision"]?.string } ?? []
+        let allTargets = pending.designAgentTargets(savedRevisions: savedIDs + [base])
+        precondition(allTargets.map(\.part).sorted() == ["mate", "plate"] && allTargets.contains(liveTarget))
+        precondition(pending.liveDesignProposal(in: allTargets, excluding: [declined])?.id == id)
         precondition(pending.liveDesignProposal(in: [liveTarget], excluding: [declined])?.id == id)
         precondition(pending.liveDesignProposal(in: [liveTarget], excluding: [id, declined]) == nil)
         precondition(pending.liveDesignProposal(in: [.init(part: "unrelated", revision: base)], excluding: []) == nil)
