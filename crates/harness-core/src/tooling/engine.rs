@@ -161,6 +161,8 @@ pub struct EngineTool {
     pub flutes: u32,
     /// The [inward, outward] radial tolerance given to the engine.
     pub cutter_radial_tolerance_mm: [f64; 2],
+    /// Whether the cutter's record says it cuts at its centre.
+    pub centre_cutting: Option<bool>,
 }
 
 fn engine_error(error: harness_kinematics::ToolError) -> Error {
@@ -249,6 +251,7 @@ impl ToolingState {
             nominal_diameter_mm: cutter.diameter_mm.get(),
             flutes: cutter.flutes,
             cutter_radial_tolerance_mm: tolerance,
+            centre_cutting: cutter.centre_cutting,
         })
     }
 }

@@ -876,6 +876,17 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
         if strategy["kind"] == "drill" {
             op["rows"] = json!([["10", "10"], ["30", "20"]]);
         }
+        // Each goes straight down into metal somewhere, and the library does
+        // not say that em10-a cuts at its centre: a problem on the
+        // operation's tool until the person says it does.
+        has_finding(
+            &lsh.draft(&draft),
+            "operations",
+            Some(0),
+            Some("tool"),
+            "not declared to cut at its centre",
+        );
+        draft["tools"][0]["values"]["centre_cutting"] = json!("true");
         let answer = lsh.draft(&draft);
         assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
         assert_eq!(answer["metadata"]["compiled"], true, "{answer:#}");
@@ -885,6 +896,7 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
             file["manifest"]["operations"][0]["strategy"], strategy,
             "{strategy:#}"
         );
+        assert_eq!(file["library_tools"][0]["centre_cutting"], true);
     }
 
     // A job file over the size limit is a problem on the draft, not a
@@ -1560,4 +1572,71 @@ fn tool_sections_run_from_the_tip_in_the_form_the_file_and_the_import() {
     file["library_tools"][0]["structural_sections_from"] = json!("gauge_line");
     let path = lsh.write("other-end.json", &file);
     assert_eq!(lsh.run("acme", &["job", "import", &path]).0, 1);
+}
+
+/// Whether a cutter cuts at its centre belongs in the tool library. The form
+/// asks only when the library does not say, and a job may not say otherwise.
+#[test]
+fn the_form_asks_whether_a_cutter_cuts_at_its_centre_only_when_the_library_does_not_say() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    let mut records = read_fixture("job-shop-records.json");
+    records["cutter"]["centre_cutting"] = json!(true);
+    records["assembly"]["cutter"] = json!("em10c");
+    records["assembly"]["serial"] = json!("em10c-001");
+    let cutter = lsh.write("em10c.json", &records["cutter"]);
+    let assembly = lsh.write("em10c-a.json", &records["assembly"]);
+    lsh.ok("shop", &["tooling", "define-cutter", "em10c", &cutter]);
+    lsh.ok("shop", &["tooling", "assemble", "em10c-a", &assembly]);
+    let mut file = read_fixture("job-face-plate.json");
+    let path = lsh.write("job.json", &file);
+    lsh.ok("acme", &["job", "import", &path]);
+    let (setup_id, material) = offered(&lsh, &revision);
+
+    let keys = |answer: &Value| -> Vec<String> {
+        section(answer, "tools")["list"]["items"][0]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field["key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut draft = draft_from_nothing("job-centre", &revision, &setup_id, &material);
+    assert_eq!(
+        keys(&lsh.draft(&draft)),
+        ["assembly", "station", "centre_cutting"]
+    );
+    draft["tools"][0]["values"]["centre_cutting"] = json!("true");
+    let (code, recorded) = lsh.record(&draft);
+    assert_eq!(code, 0, "{recorded:#}");
+    // A new version keeps what was said, and the job shows it.
+    let from = lsh.ok("acme", &["job", "draft", "--from", "job-centre"]);
+    assert_eq!(from["metadata"]["draft"]["tools"], draft["tools"]);
+    let shown = lsh.ok("acme", &["job", "show", "job-centre"]);
+    assert!(
+        shown.to_string().contains("\"centre_cutting\":true"),
+        "{shown:#}"
+    );
+
+    // The library says so for em10c, so there is nothing to ask.
+    draft["tools"][0]["values"] = values(&[("assembly", "em10c-a"), ("station", "1")]);
+    draft["operations"][0]["values"]["tool"] = json!("em10c-a");
+    let answer = lsh.draft(&draft);
+    assert_eq!(keys(&answer), ["assembly", "station"]);
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+
+    // A job that contradicts the library is refused.
+    file["manifest"]["job_id"] = json!("job-contradicts");
+    file["manifest"]["operations"][0]["tool_record_id"] = json!("em10c-a");
+    file["library_tools"][0]["assembly"] = json!("em10c-a");
+    file["library_tools"][0]["centre_cutting"] = json!(false);
+    let path = lsh.write("contradicts.json", &file);
+    let (code, refused) = lsh.run("acme", &["job", "import", &path]);
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused
+            .to_string()
+            .contains("leave centre_cutting out of the job"),
+        "{refused:#}"
+    );
 }

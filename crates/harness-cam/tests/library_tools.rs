@@ -101,6 +101,9 @@ fn a_manifest_built_from_a_library_tool_compiles() {
     assert_eq!(tool.gauge_length_mm, 75.0);
     assert_eq!(tool.settings.measured_gauge_mm, Some(75.01));
     assert!(tool.structural_sections.is_empty());
+    // The library's cutter says nothing about its centre, so neither does the
+    // tool, and it will not be plunged.
+    assert_eq!(tool.centre_cutting, None);
     manifest.tools = vec![tool.clone()];
     // The sample operation sets a deflection limit, and the library holds no
     // stiffness, so the manifest is refused until the job states the sections.

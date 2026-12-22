@@ -237,6 +237,11 @@ pub struct ToolDeclaration {
     pub spindle_nose: ToolSegment,
     pub settings: ToolSettings,
     pub cutter_radial_tolerance_mm: [f64; 2],
+    /// Whether the end cuts right across to the centre. Left out, a cutter
+    /// with a flat at its tip is not taken to, and the planner refuses to
+    /// send it straight down into metal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_cutting: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// The tool outside the holder as solid round sections, from the tip up to
     /// the holder face, for the deflection check.
@@ -274,6 +279,7 @@ impl ToolDeclaration {
             spindle_nose,
             settings: tool.assembly.settings(),
             cutter_radial_tolerance_mm: tool.cutter_radial_tolerance_mm,
+            centre_cutting: tool.centre_cutting,
             structural_sections: Vec::new(),
             structural_sections_from: None,
         }
@@ -568,6 +574,17 @@ pub struct CompiledTool {
     pub tip_radius_mm: f64,
     pub max_cutter_radius_mm: f64,
     pub constant_radius_zero_tol: bool,
+}
+
+impl CompiledTool {
+    /// Whether the tool may go straight down into metal: it is declared to
+    /// cut at its centre, or it says nothing and its edges run to a point on
+    /// its axis, as a drill's do.
+    pub fn cuts_at_centre(&self) -> bool {
+        self.declaration
+            .centre_cutting
+            .unwrap_or(self.tip_radius_mm <= 0.0)
+    }
 }
 
 fn positive_finite(v: f64) -> bool {

@@ -125,10 +125,12 @@ fn place(error: &CompileError) -> ProblemPlace {
 /// Where a planning refusal sits: on the operation it names.
 fn plan_place(error: &PlanError) -> ProblemPlace {
     match error {
-        PlanError::MissingTool { op_id, .. } => ProblemPlace::Operation {
-            id: op_id.clone(),
-            field: Some("tool_record_id".to_owned()),
-        },
+        PlanError::MissingTool { op_id, .. } | PlanError::NotCentreCutting { op_id, .. } => {
+            ProblemPlace::Operation {
+                id: op_id.clone(),
+                field: Some("tool_record_id".to_owned()),
+            }
+        }
         PlanError::Motion { op_id, .. }
         | PlanError::CuttingPhysics { op_id, .. }
         | PlanError::EmptyOperation { op_id } => ProblemPlace::Operation {

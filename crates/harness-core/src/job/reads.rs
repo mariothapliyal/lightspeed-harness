@@ -306,6 +306,17 @@ pub fn show(env: &ReadEnv, job: &JobId, version: Option<&Digest>) -> Result<Tool
             "structural_sections".into(),
             json!(spec.structural_sections.len()),
         );
+        let said = spec.centre_cutting.or_else(|| {
+            let (shop, assembly) = library?;
+            shop.tooling
+                .cutter(&assembly.spec.cutter)
+                .ok()?
+                .spec
+                .centre_cutting
+        });
+        if let Some(said) = said {
+            row.insert("centre_cutting".into(), json!(said));
+        }
         tools.push(Value::Object(row));
     }
     let versions: Vec<Value> = record

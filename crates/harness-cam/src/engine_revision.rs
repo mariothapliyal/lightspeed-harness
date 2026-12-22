@@ -153,9 +153,11 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // Structural sections run from the tip up to the holder face and must
     // reach it. A list that does not say which end it starts from is checked
     // in the worse of the two orders.
+    // Planning refuses to send a tool straight down into metal unless it is
+    // declared to cut at its centre or its edges run to a point.
     (
         16,
-        "0021593087169e73f26c9076ca05afae0c3b0c0a2447130bbdd3cfa10e38a9c3",
+        "37aa41498758e68bebcbf11554524b0fbc78f75eeb8610e91cafb4aacdca0a8d",
     ),
 ];
 

@@ -93,6 +93,11 @@ impl CutterKind {
         self == Self::BullNose
     }
 
+    /// Drills, which cut at their centre by what they are.
+    pub fn is_drill(self) -> bool {
+        matches!(self, Self::Drill | Self::SpotDrill)
+    }
+
     /// Kinds that may declare a flat tip diameter at the point.
     pub fn takes_tip_diameter(self) -> bool {
         matches!(self, Self::Chamfer | Self::Engraving)
@@ -112,6 +117,7 @@ pub fn form_facts() -> serde_json::Value {
                 "corner_radius": kind.takes_corner_radius(),
                 "point_angle": kind.is_pointed(),
                 "tip_diameter": kind.takes_tip_diameter(),
+                "centre_cutting": !kind.is_drill(),
             })
         })
         .collect();
@@ -147,6 +153,11 @@ pub struct CutterSpec {
     /// Flat at the tip of a chamfer or engraving cutter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tip_diameter_mm: Option<Number>,
+    /// Whether the end cuts right across to the centre, so the tool can go
+    /// straight down into metal. The maker says. Left out, it is not known,
+    /// and the planner does not plunge the tool. A drill always does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_cutting: Option<bool>,
     /// The cutter's material, such as carbide or HSS.
     pub substrate: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -365,6 +376,15 @@ impl CutterSpec {
                     format!("must be at least the length of the point, {point:.4} mm"),
                 ));
             }
+        }
+        if self.kind.is_drill() && self.centre_cutting == Some(false) {
+            return Err(Error::invalid(
+                "cutter centre_cutting",
+                format!(
+                    "a {} always cuts at its centre; leave it out",
+                    self.kind.as_str()
+                ),
+            ));
         }
         if let Some(mass) = self.mass_g {
             positive("cutter mass_g", mass)?;

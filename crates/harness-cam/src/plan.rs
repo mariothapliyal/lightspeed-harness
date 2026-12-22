@@ -46,6 +46,20 @@ pub enum PlanError {
     },
     #[error("operation {op_id:?} cutting physics error: {source}")]
     CuttingPhysics { op_id: String, source: CuttingError },
+    #[error(
+        "operation {op_id:?} goes straight down through {depth_mm} mm of metal at move \
+         {move_index}, and tool {tool_id:?} is not declared to cut at its centre. An end mill \
+         whose edges stop short of its centre rubs there and breaks. If the maker says it can be \
+         plunged, declare centre_cutting on its cutter, or for this job where the cutter's record \
+         does not say. Otherwise use a tool that can, or first drill a hole at least half as wide \
+         as the cutter where it goes down"
+    )]
+    NotCentreCutting {
+        op_id: String,
+        tool_id: String,
+        move_index: usize,
+        depth_mm: String,
+    },
     #[error("operation {op_id:?} generated zero moves")]
     EmptyOperation { op_id: String },
     #[error(
@@ -1124,6 +1138,18 @@ fn plan_single_operation(
     }
 
     let met = metal.follow(&moves, tool);
+    if let Some(down) = met
+        .down
+        .iter()
+        .find(|down| down.under_centre && !tool.cuts_at_centre())
+    {
+        return Err(PlanError::NotCentreCutting {
+            op_id: op.id.clone(),
+            tool_id: tool.declaration.record_id.clone(),
+            move_index: down.move_index,
+            depth_mm: crate::sheet::num(down.depth_mm),
+        });
+    }
     let summary = compute_cutting_summary(
         op,
         tool,

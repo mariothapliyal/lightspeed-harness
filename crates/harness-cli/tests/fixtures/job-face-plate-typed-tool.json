@@ -243,6 +243,7 @@
     ],
     "tools": [
       {
+        "centre_cutting": true,
         "cutter": {
           "cutting_length_mm": 15.0,
           "segment": {

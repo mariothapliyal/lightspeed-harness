@@ -370,3 +370,91 @@ fn the_engagement_is_never_less_than_a_separate_simulation_finds() {
     println!("{close} of {compared} within two cells above");
     assert!(close * 10 >= compared * 9, "{close} of {compared}");
 }
+
+/// A tool with no edge at its centre breaks when it is sent straight down
+/// into metal, so it is sent only when it is declared to cut there.
+#[test]
+fn a_tool_not_declared_to_cut_at_its_centre_is_not_plunged_into_metal() {
+    let pocket = Strategy3Axis::PocketRect {
+        min_xy_mm: [8.0, 8.0],
+        max_xy_mm: [32.0, 32.0],
+        bottom_z_mm: 8.0,
+        max_stepdown_mm: 4.0,
+        stepover_mm: 4.0,
+        radial_stock_to_leave_mm: 0.0,
+        axial_stock_to_leave_mm: 0.0,
+        direction: MillingDirection::Climb,
+    };
+    let job = |declared: Option<bool>, strategy: &Strategy3Axis| {
+        let mut manifest = open_job(strategy.clone());
+        manifest.target.inner = [Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0)];
+        manifest.tools[0].centre_cutting = declared;
+        manifest
+    };
+    let plan = |manifest: &JobManifest| {
+        plan_job(&manifest.compile().unwrap())
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    plan(&job(Some(true), &pocket)).unwrap();
+    for declared in [None, Some(false)] {
+        let refused = plan(&job(declared, &pocket)).unwrap_err();
+        assert!(
+            refused.contains("goes straight down through 4 mm of metal at move 3"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("not declared to cut at its centre"),
+            "{refused}"
+        );
+        assert!(refused.contains("declare centre_cutting"), "{refused}");
+    }
+
+    // The other ways down that meet no metal under the middle of the cutter
+    // are allowed: beside the stock, and where a hole is drilled first.
+    let face = Strategy3Axis::Face {
+        min_xy_mm: [0.0, 0.0],
+        max_xy_mm: [40.0, 40.0],
+        bottom_z_mm: 10.0,
+        max_stepdown_mm: 2.0,
+        stepover_mm: 5.0,
+        overhang_mm: 3.0,
+    };
+    plan(&job(None, &face)).unwrap();
+    let onto_the_edge = Strategy3Axis::Face {
+        min_xy_mm: [0.0, 0.0],
+        max_xy_mm: [40.0, 40.0],
+        bottom_z_mm: 10.0,
+        max_stepdown_mm: 2.0,
+        stepover_mm: 5.0,
+        overhang_mm: 0.0,
+    };
+    assert!(plan(&job(None, &onto_the_edge)).is_err());
+
+    let mut drilled = job(None, &pocket);
+    let mut drill = flat_endmill("drill-6", 2, 6.0);
+    // A pointed drill needs no word: its edges run to its axis.
+    drill.centre_cutting = None;
+    drill.cutter.segment.profile[0].radius_mm = 0.0;
+    drill.cutter.segment.profile.insert(
+        1,
+        harness_kinematics::ProfilePoint {
+            z_mm: 1.8,
+            radius_mm: 3.0,
+        },
+    );
+    drilled.tools.push(drill);
+    let mut hole = drilled.operations[0].clone();
+    hole.id = "op0-entry".into();
+    hole.tool_record_id = "drill-6".into();
+    hole.cutting.max_deflection_mm = None;
+    hole.strategy = Strategy3Axis::Drill {
+        holes_xy_mm: vec![[20.0, 20.0]],
+        // Its point goes below the pocket's floor, its full width to it.
+        bottom_z_mm: 6.2,
+        peck_depth_mm: Some(2.0),
+        retract: DrillRetract::Feed { feed_mm_min: 600.0 },
+    };
+    drilled.operations.insert(0, hole);
+    plan(&drilled).unwrap();
+}

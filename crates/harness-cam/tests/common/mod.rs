@@ -109,6 +109,7 @@ pub fn flat_endmill(record_id: &str, tool_number: u32, diameter_mm: f64) -> Tool
         spindle_nose: seg(50.0, 24.0, 70.0, 24.0),
         settings: ToolSettings::default(),
         cutter_radial_tolerance_mm: [0.0, 0.0],
+        centre_cutting: Some(true),
         structural_sections: vec![
             MaterialToolSection {
                 length_mm: 16.0,

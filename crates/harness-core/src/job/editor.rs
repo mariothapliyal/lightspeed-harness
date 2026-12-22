@@ -2510,7 +2510,11 @@ struct Tool {
     assembly: String,
     station: u32,
     sections: Vec<[f64; 4]>,
+    /// The person says so, where the tool library does not.
+    centre_cutting: bool,
 }
+
+const CENTRE_LABEL: &str = "Cuts at its centre";
 
 const SECTION_COLUMNS: [(&str, &str, Option<&str>); 4] = [
     ("length", "Length", Some("mm")),
@@ -2620,7 +2624,12 @@ fn tools_section(
                         }
                         None => String::new(),
                     };
-                    (id.as_str().to_owned(), format!("{detail}{loaded}"))
+                    let centre = match cutter.and_then(|c| c.spec.centre_cutting) {
+                        Some(true) => "; cuts at its centre",
+                        Some(false) => "; does not cut at its centre",
+                        None => "",
+                    };
+                    (id.as_str().to_owned(), format!("{detail}{centre}{loaded}"))
                 })
                 .collect()
         })
@@ -2696,6 +2705,19 @@ fn tools_section(
                 }
             }
         }
+        // Asked only when the tool library does not know.
+        let asks_centre = assembly
+            .as_ref()
+            .zip(env.shop)
+            .and_then(|(assembly, shop)| {
+                let id = ToolAssemblyId::parse(assembly).ok()?;
+                let record = shop.tooling.assembly(&id).ok()?;
+                shop.tooling.cutter(&record.spec.cutter).ok()
+            })
+            .is_some_and(|cutter| {
+                !cutter.spec.kind.is_drill() && cutter.spec.centre_cutting.is_none()
+            });
+        let centre_cutting = asks_centre && reader.toggle("centre_cutting", CENTRE_LABEL);
         ok &= reader.ok;
         let rows = read_rows(item, "tools", index, "section", &labels, findings);
         ok &= rows.is_some();
@@ -2704,19 +2726,26 @@ fn tools_section(
                 assembly,
                 station,
                 sections: rows.into_iter().map(|r| [r[0], r[1], r[2], r[3]]).collect(),
+                centre_cutting,
             });
         }
         let title = match (&assembly, station) {
             (Some(assembly), Some(station)) => format!("Tool {}: T{station} {assembly}", index + 1),
             _ => format!("Tool {}", index + 1),
         };
+        let mut fields = vec![
+            Field::choice("assembly", "Tool assembly", assembly_choices.clone()),
+            Field::integer("station", "Station")
+                .help("The tool number the program calls, and the station it must be loaded in"),
+        ];
+        if asks_centre {
+            fields.push(Field::toggle("centre_cutting", CENTRE_LABEL).help(
+                "The tool library does not say. Turn it on only when the maker says this cutter can be plunged: a pocket goes straight down into metal, and a cutter whose edges stop short of its centre breaks there.",
+            ));
+        }
         items.push(Item {
             title,
-            fields: vec![
-                Field::choice("assembly", "Tool assembly", assembly_choices.clone()),
-                Field::integer("station", "Station")
-                    .help("The tool number the program calls, and the station it must be loaded in"),
-            ],
+            fields,
             rows: Some(Rows {
                 key: "sections",
                 title: "Structural sections",
@@ -3682,6 +3711,9 @@ fn compose(
         .iter()
         .map(|tool| {
             let mut value = json!({"assembly": tool.assembly, "station": tool.station});
+            if let (true, Value::Object(object)) = (tool.centre_cutting, &mut value) {
+                object.insert("centre_cutting".to_owned(), json!(true));
+            }
             if !tool.sections.is_empty() {
                 if let Value::Object(object) = &mut value {
                     object.insert(
@@ -4326,6 +4358,9 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
         let mut item = DraftItem::default();
         put(&mut item.values, "assembly", tool.assembly.as_str());
         put(&mut item.values, "station", tool.station.to_string());
+        if tool.centre_cutting == Some(true) {
+            put(&mut item.values, "centre_cutting", TOGGLE_ON);
+        }
         match carried_sections(tool) {
             Ok(rows) => item.rows = rows,
             Err(left_out) => notes.push(format!("In version {}, {left_out}", source.number)),

@@ -228,6 +228,10 @@ pub struct LibraryToolSpec {
     /// sections differ from end to end can no longer be imported without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structural_sections_from: Option<SectionsFrom>,
+    /// Whether the cutter cuts at its centre, for a cutter whose record in the
+    /// tool library does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_cutting: Option<bool>,
 }
 
 /// One point of a spindle nose outline: a height above the gauge line and
@@ -414,7 +418,21 @@ impl JobFile {
         };
         for spec in &self.library_tools {
             let entry = library_entry(shop, &spec.assembly, spec.station)?;
-            let tool = shop.tooling.engine_tool(&spec.assembly, nose)?;
+            let mut tool = shop.tooling.engine_tool(&spec.assembly, nose)?;
+            match (tool.centre_cutting, spec.centre_cutting) {
+                (Some(record), Some(job)) if record != job => {
+                    return Err(Error::invalid(
+                        "library tools",
+                        format!(
+                            "the job says {} {} at its centre, and its cutter's record in the tool library says it {}; leave centre_cutting out of the job",
+                            spec.assembly,
+                            if job { "cuts" } else { "does not cut" },
+                            if record { "does" } else { "does not" },
+                        ),
+                    ))
+                }
+                (record, job) => tool.centre_cutting = record.or(job),
+            }
             resolution.entries.push(entry);
             resolution.tools.push(LibraryTool {
                 record_id: spec.assembly.to_string(),

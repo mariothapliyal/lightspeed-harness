@@ -35,7 +35,8 @@ fn library_cutter() -> ToolDeclaration {
     };
     let cutter: CutterSpec = from_value(json!({
         "kind": "flat", "diameter_mm": 6.0, "shank_diameter_mm": 6.0, "flutes": 3,
-        "cutting_length_mm": 16.0, "overall_length_mm": 75.0, "substrate": "carbide"
+        "cutting_length_mm": 16.0, "overall_length_mm": 75.0, "substrate": "carbide",
+        "centre_cutting": true
     }))
     .unwrap();
     let holder: HolderSpec = from_value(json!({

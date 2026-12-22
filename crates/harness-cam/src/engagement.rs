@@ -60,6 +60,9 @@ pub(crate) struct DownCut {
     pub feed_mm_min: f64,
     /// How far it goes down through metal, at the deepest.
     pub depth_mm: f64,
+    /// Whether any of that metal is under the middle half of the cutter,
+    /// where a cutter that is not centre-cutting has no edge.
+    pub under_centre: bool,
     pub move_index: usize,
 }
 
@@ -422,7 +425,7 @@ impl MetalLeft {
         let at = mv.end_part_tip_mm;
         // Points spread evenly over the disc, none on its rim.
         let turn = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
-        let (mut over, mut depth_mm) = (0usize, 0.0_f64);
+        let (mut over, mut depth_mm, mut under_centre) = (0usize, 0.0_f64, false);
         for i in 0..UNDER_POINTS {
             let r = radius * ((i as f64 + 0.5) / UNDER_POINTS as f64).sqrt();
             let (sin, cos) = (i as f64 * turn).sin_cos();
@@ -430,6 +433,7 @@ impl MetalLeft {
             if height > 0.0 {
                 over += 1;
                 depth_mm = depth_mm.max(height);
+                under_centre |= r <= 0.5 * radius;
             }
         }
         (over > 0).then(|| DownCut {
@@ -438,6 +442,7 @@ impl MetalLeft {
             share: ((over + 1) as f64 / UNDER_POINTS as f64).min(1.0),
             feed_mm_min: mv.feed_mm_min.unwrap_or(0.0),
             depth_mm: depth_mm.min((mv.start_part_tip_mm.2 - at.2).max(0.0)),
+            under_centre,
             move_index: mv.index,
         })
     }

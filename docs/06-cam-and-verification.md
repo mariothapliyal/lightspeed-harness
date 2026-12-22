@@ -103,6 +103,8 @@ The width and depth of each cut come from the metal the tool meets, not from wha
 
 This is geometry on the path rather than a reading of the simulated stock. The verifier's grid is as coarse as the job declares it, often a quarter of the cutter, which is too coarse to measure a width of cut and would refuse good jobs. A width is measured from the side of the cutter it reaches from, so a cut in the middle counts as wider than it is. In 4000 random operations it was never less than a separate simulation on 0.2 mm posts found, to that size, and a short run of the same comparison is among the tests. Strips of metal thinner than those posts were not looked for and could be missed.
 
+Many end mills have no edge at their centre and break if they are sent straight down into metal. A pocket starts that way, and so can a contour, a face or a hole. So the plan refuses a move straight down that meets metal under the middle half of the cutter, unless the tool is declared to cut at its centre (`centre_cutting`) or its edges run to a point on its axis, as a drill's do. The refusal gives the move and the depth, and says what to do: declare it when the maker says so, use another tool, or drill a hole first where the cutter goes down. There is no ramped entry yet.
+
 Deflection needs the tool's structural sections, from the tip up to the holder face. Compile refuses a list that does not add up to the stick-out within 0.5 mm. A stored list that does not say which end it starts from is checked in the worse of the two orders, and the finding says so.
 
 The cutting maths holds no material or tool data, and it has not been checked against a measured cut.
