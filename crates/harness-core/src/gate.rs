@@ -1348,7 +1348,12 @@ impl ProductState {
             Level::Production => self.gate_production(revision, tenant, judge, &mut out)?,
         }
         if let Some(previous) = level.previous() {
+            // Judged last, since it leaves out what is said above; listed
+            // first, since the level below comes before this one.
+            let (met, missing) = (out.met.len(), out.missing.len());
             self.gate_previous(revision, previous, tenant, judge, &mut out)?;
+            out.met.rotate_left(met);
+            out.missing.rotate_left(missing);
         }
         // An acceptance counts only for a finding about what it accepted;
         // one recorded without `about` counts for nothing.
