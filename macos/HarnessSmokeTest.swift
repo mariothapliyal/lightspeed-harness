@@ -376,6 +376,7 @@ struct HarnessSmokeTest {
                                             outputs: ["Plate": "plate", "Mate": "mate"], baseRevisions: [:],
                                             materials: ["Plate": "6061-T6"], worker: worker)
         let base = saved.metadata["outputs"]?["Plate"]?["revision"]?.string ?? ""
+        try claudeDesignSetup(client: client, worker: worker, root: root, base: base)
         let baseline = try client.drainDesignChanges(afterSeq: 0)
         let empty = try client.designChanges(afterSeq: baseline.nextSeq)
         precondition(baseline.hasChanges && !empty.hasChanges && !empty.hasMore && empty.nextSeq == baseline.nextSeq)
@@ -437,6 +438,11 @@ struct HarnessSmokeTest {
             throw HarnessError.message("The proposal is missing from the inbox.")
         }
         precondition(proposal.author == "review-agent" && proposal.rationale == "Review longer" && proposal.base == base)
+        let liveTarget = DesignAgentTarget(part: proposal.part, revision: base)
+        precondition(pending.liveDesignProposal(in: [liveTarget], excluding: [declined])?.id == id)
+        precondition(pending.liveDesignProposal(in: [liveTarget], excluding: [id, declined]) == nil)
+        precondition(pending.liveDesignProposal(in: [.init(part: "unrelated", revision: base)], excluding: []) == nil)
+        precondition(pending.adoptedDesignRevision(id) == nil)
         let openedPreview = try client.openDesign(proposal.input, worker: worker)
         precondition(openedPreview.text == previewText && openedPreview.source != nil)
         let report = try JSON.parse(Data(contentsOf: HarnessClient.artifactURL(
@@ -498,6 +504,9 @@ struct HarnessSmokeTest {
         guard let revision = decided.designRevisions(events: events).first, revision.id == id, revision.number == 2 else {
             throw HarnessError.message("The adopted revision did not appear in the Design revision picker.")
         }
+        precondition(decided.adoptedDesignRevision(id) == revision,
+                     "Immediate adoption must open the same editable revision as the picker")
+        precondition(decided.adoptedDesignRevision(declined) == nil)
         precondition(decided.latestEvidence("geometry.inspect", for: id) == nil
                      && decided.latestEvidence("dfm.check", for: id) == nil)
         let fallbackReport = decided.adoptedDesignVerification(for: revision.id) {
@@ -572,6 +581,40 @@ struct HarnessSmokeTest {
         }
         try designAgentFlow(client: client, worker: worker, root: root, original: baseSource, target: target,
                             source: seed("agent-edit", length: 28), draft: seed("unsaved-draft", length: 37))
+    }
+
+    static func claudeDesignSetup(client: HarnessClient, worker: URL, root: URL, base: String) throws {
+        let config = root.appendingPathComponent("claude_desktop_config.json")
+        let original = Data(#"{"mcpServers":{"other":{"command":"/bin/true"}},"preferences":{"theme":"dark"}}"#.utf8)
+        try original.write(to: config)
+        try client.configureClaudeDesktop(worker: worker, config: config)
+        let configured = try JSON.parse(Data(contentsOf: config))
+        precondition(configured["preferences"]?["theme"]?.string == "dark")
+        let servers = configured["mcpServers"]?.object ?? [:]
+        precondition(servers.count == 2 && servers["other"]?["command"]?.string == "/bin/true")
+        let args = servers.first(where: { $0.key.hasPrefix("lsh-design-") })?.value["args"]?.strings ?? []
+        guard let path = args.first(where: { $0.hasPrefix("--design-active=") })?.dropFirst("--design-active=".count) else {
+            throw HarnessError.message("Claude Desktop did not get a workspace-scoped registration.")
+        }
+        precondition(!args.contains(where: { $0.contains(base) || $0.hasPrefix("--design-request") }))
+        let target = DesignAgentTarget(part: "plate", revision: base)
+        try client.publishDesignTargets([target])
+        let targets = try JSONDecoder().decode([DesignAgentTarget].self,
+                                               from: Data(contentsOf: URL(fileURLWithPath: String(path))))
+        precondition(targets == [target])
+        try client.configureClaudeDesktop(worker: worker, config: config)
+        let repeated = try JSON.parse(Data(contentsOf: config))
+        precondition(repeated == configured, "Connecting again updates the same server without affecting other settings")
+        let malformed = Data(#"{"mcpServers":[]}"#.utf8)
+        try malformed.write(to: config)
+        do {
+            try client.configureClaudeDesktop(worker: worker, config: config)
+            preconditionFailure("Invalid Claude settings must be refused")
+        } catch HarnessError.message(let message) {
+            precondition(message.contains("mcpServers"))
+        }
+        let preserved = try Data(contentsOf: config)
+        precondition(preserved == malformed)
     }
 
     static func designAgentFlow(client: HarnessClient, worker: URL, root: URL, original: URL, target: DesignTarget,

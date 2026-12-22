@@ -387,6 +387,11 @@ struct DesignAgentDraft: Equatable {
     var goalText: String { goal.trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
+struct DesignAgentTarget: Codable, Equatable, Sendable {
+    let part: String
+    let revision: String
+}
+
 struct DesignAgentPrompt: Sendable {
     let part: String
     let revision: String
@@ -954,6 +959,22 @@ struct WorkspaceState: Sendable, Equatable {
     }
 
     func part(_ id: String) -> PartRecord? { partsByID[id] }
+
+    func liveDesignProposal(in targets: [DesignAgentTarget], excluding previewed: Set<String>) -> DesignProposal? {
+        openDesignProposals.first { proposal in
+            !previewed.contains(proposal.id)
+                && targets.contains(.init(part: proposal.part, revision: proposal.base))
+                && part(proposal.part)?.revisions.last == proposal.base
+        }
+    }
+
+    func adoptedDesignRevision(_ id: String) -> DesignRevision? {
+        guard let proposal = designProposals[id], proposal.decision == "adopted",
+              let revision = revisions[id], let part = part(proposal.part),
+              let index = part.revisions.firstIndex(of: id), let source = designSource(for: revision) else { return nil }
+        return DesignRevision(id: id, name: part.name, number: index + 1,
+                              input: .proposal(source, geometry: proposal.geometry))
+    }
 
     func adoptedDesignVerification(for revision: String, report: (String) -> JSON?) -> DesignProposalVerification? {
         guard let proposal = designProposals[revision], proposal.decision == "adopted",

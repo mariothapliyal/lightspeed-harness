@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Dispatch
 import Foundation
@@ -508,7 +509,76 @@ struct HarnessClient: Sendable {
 
     // MARK: Design agent (local MCP stdio)
 
-    func prepareDesignAgent(_ request: DesignAgentPrompt, worker: URL) throws -> DesignAgentSetup {
+    private var claudeServerName: String {
+        let workspace = Data([root.standardizedFileURL.path, tenant, shop ?? ""].joined(separator: "\0").utf8)
+        let suffix = Format.hexString(SHA256.hash(data: workspace).prefix(10))
+        return "lsh-design-\(suffix)"
+    }
+
+    private var designAgentDirectory: URL {
+        root.appendingPathComponent("Design Agent").appendingPathComponent(claudeServerName)
+    }
+
+    private var designActiveURL: URL { designAgentDirectory.appendingPathComponent("active.json") }
+
+    static var claudeConfigURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Claude/claude_desktop_config.json")
+    }
+
+    func publishDesignTargets(_ targets: [DesignAgentTarget]) throws {
+        // A workspace without a Claude connection does not need a target file.
+        guard FileManager.default.fileExists(atPath: designAgentDirectory.path) else { return }
+        try JSONEncoder().encode(targets).write(to: designActiveURL, options: .atomic)
+    }
+
+    func configureClaudeDesktop(worker: URL, config: URL = HarnessClient.claudeConfigURL) throws {
+        let files = FileManager.default
+        guard files.fileExists(atPath: config.deletingLastPathComponent().path) else {
+            throw HarnessError.message("Open Claude Desktop once, then try connecting again.")
+        }
+        var settings: [String: Any] = [:]
+        do {
+            let data = try Data(contentsOf: config)
+            guard let existing = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw HarnessError.message("Claude Desktop settings must be a JSON object. The file was not changed.")
+            }
+            settings = existing
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+        }
+        var servers: [String: Any] = [:]
+        if let existing = settings["mcpServers"] {
+            guard let dictionary = existing as? [String: Any] else {
+                throw HarnessError.message("Claude Desktop's mcpServers setting must be a JSON object. The file was not changed.")
+            }
+            servers = dictionary
+        }
+        let declaration = try writeDesignAgentWorker(worker, to: designAgentDirectory)
+        let agent = with(tenant: tenant, actor: "design-agent")
+        let args = Lsh.arguments(identity: agent.identity, ["serve-mcp"], options: [
+            .flag("staff"), .value("design-worker", declaration.path), .value("design-active", designActiveURL.path)
+        ])
+        servers[claudeServerName] = ["command": executable.path, "args": args]
+        settings["mcpServers"] = servers
+        try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            .write(to: config, options: .atomic)
+    }
+
+    private func writeDesignAgentWorker(_ worker: URL, to directory: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let declaration = directory.appendingPathComponent("worker.json")
+        let lookup = try Lsh.run(URL(fileURLWithPath: "/usr/bin/xcrun"), ["--find", "python3"], timeoutSeconds: 10)
+        let python = String(decoding: lookup.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard lookup.exited, lookup.status == 0, python.hasPrefix("/"),
+              FileManager.default.isExecutableFile(atPath: python) else {
+            throw HarnessError.message("Could not find Python 3 for the sandboxed Design worker. Install Apple's command line tools.")
+        }
+        try designWorkerDeclaration(worker, python: python, sandbox: "macos").write(to: declaration, options: .atomic)
+        return declaration
+    }
+
+    func prepareDesignAgent(_ request: DesignAgentPrompt, worker: URL, claude: Bool = false) throws -> DesignAgentSetup {
         let pin: [String: JSON] = ["part": .string(request.part), "revision": .string(request.revision)]
         let context = try designMCP("design.context", pin).metadata
         guard context["is_current"]?.bool == true else {
@@ -526,17 +596,17 @@ struct HarnessClient: Sendable {
                                        hint: "Open it and save the editable SolidCraft design before asking an agent.",
                                        findings: [])
         }
-        let directory = root.appendingPathComponent("Design Agent")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let declaration = directory.appendingPathComponent("worker.json")
-        let lookup = try Lsh.run(URL(fileURLWithPath: "/usr/bin/xcrun"), ["--find", "python3"], timeoutSeconds: 10)
-        let python = String(decoding: lookup.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard lookup.exited, lookup.status == 0, python.hasPrefix("/"),
-              FileManager.default.isExecutableFile(atPath: python) else {
-            throw HarnessError.message("Could not find Python 3 for the sandboxed Design worker. Install Apple's command line tools.")
+        let declaration: URL
+        if claude {
+            let data = try? Data(contentsOf: Self.claudeConfigURL)
+            let config = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            guard (config?["mcpServers"] as? [String: Any])?[claudeServerName] != nil else {
+                throw HarnessError.message("Connect this workspace to Claude Desktop before copying a Claude prompt.")
+            }
+            declaration = designAgentDirectory.appendingPathComponent("worker.json")
+        } else {
+            declaration = try writeDesignAgentWorker(worker, to: designAgentDirectory)
         }
-        try designWorkerDeclaration(worker, python: python, sandbox: "macos").write(to: declaration, options: .atomic)
         var args = pin
         args["goal"] = .string(request.goal)
         var targetText = "No geometry target was recorded."
@@ -557,7 +627,7 @@ struct HarnessClient: Sendable {
         ], options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         let prompt = """
         Work on the existing Design request \(id) for part \(request.part), saved revision \(request.revision).
-        Use only the lsh-design MCP server. Call design.context with this part and revision. Stop if the revision is no longer current.
+        Use only the \(claude ? claudeServerName : "lsh-design") MCP server. \(claude ? "Call design.active first to confirm the part and revision are open. " : "")Call design.context with this part and revision. Stop if the revision is no longer current.
         Preserve SolidCraft feature history; edit a copy of its design JSON, not the open editor or a STEP export.
         Check the edited JSON with design.preflight (base: \(request.revision)), then call design.propose with the same source and base, part \(request.part), request_id \(id), and a rationale. Do not file a second request, save, adopt or decline. Report any check that prevents submitting a proposal.
         \(targetText)

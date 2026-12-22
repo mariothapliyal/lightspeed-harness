@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -239,6 +239,90 @@ fn scoped_design_mcp_lists_only_design_tools_and_rejects_out_of_scope_calls() {
         );
     }
     assert_eq!(responses[13]["result"]["structuredContent"]["ok"], true);
+}
+
+#[test]
+fn workspace_design_mcp_follows_open_revisions_without_restarting() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("active.json");
+    let mut child = lsh(dir.path(), "review")
+        .args(["serve-mcp", "--staff", "--design-active"])
+        .arg(&active)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |method, params| {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        )
+        .unwrap();
+        let mut reply = String::new();
+        output.read_line(&mut reply).unwrap();
+        serde_json::from_str::<Value>(&reply).unwrap()
+    };
+    let call = |name, arguments| json!({"name": name, "arguments": arguments});
+    let tools = request("tools/list", json!({}));
+    let names: Vec<_> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    for name in [
+        "design.active",
+        "design.context",
+        "design.preflight",
+        "design.propose",
+        "design.changes",
+    ] {
+        assert!(names.contains(&name));
+    }
+    assert_eq!(names.len(), 5);
+    assert_eq!(
+        request("tools/call", call("design.active", json!({})))["result"]["structuredContent"]
+            ["targets"],
+        json!([])
+    );
+    let old = "a".repeat(64);
+    let new = "b".repeat(64);
+    let context = |revision: &str| {
+        call(
+            "design.context",
+            json!({"part": "plate", "revision": revision}),
+        )
+    };
+    for revision in [&old, &new] {
+        let targets = json!([{"part": "plate", "revision": revision}]);
+        std::fs::write(&active, targets.to_string()).unwrap();
+        let discovered = request("tools/call", call("design.active", json!({})));
+        assert_eq!(
+            discovered["result"]["structuredContent"]["targets"],
+            targets
+        );
+        let read = request("tools/call", context(revision));
+        // The scope lets the call reach the hub; the empty workspace has no such part.
+        assert_eq!(read["result"]["isError"], true, "{read}");
+    }
+    for restricted in [
+        context(&old),
+        call("design.submit", json!({})),
+        call("design.adopt", json!({"proposal": new})),
+        call("design.decline", json!({"proposal": new})),
+    ] {
+        assert_eq!(request("tools/call", restricted)["error"]["code"], -32602);
+    }
+    std::fs::write(&active, "not JSON").unwrap();
+    assert_eq!(
+        request("tools/call", context(&new))["error"]["code"],
+        -32602
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]

@@ -152,6 +152,7 @@ final class WorkspaceStore: ObservableObject {
     @Published var route: Route = .overview {
         didSet {
             if route != .design, designFullScreen { designFullScreen = false }
+            if oldValue == .design, route != .design { try? client?.publishDesignTargets([]) }
         }
     }
     @Published private(set) var designFullScreen = false
@@ -388,7 +389,15 @@ final class WorkspaceStore: ObservableObject {
     var designAgentRunning: Bool { designAgentRun != nil }
     var designAgentCanCancel: Bool { designAgentCancel?.isCancelled == false }
 
-    func submitDesignAgent(_ prompt: DesignAgentPrompt, worker: URL, runner: DesignAgentRunner?) {
+    func connectClaudeDesktop(worker: URL) async -> Bool {
+        await perform("design-connect-claude", "Connecting Claude Desktop…",
+                      success: "Claude Desktop configured. Restart Claude once to load this connection.",
+                      changesState: false) {
+            try $0.configureClaudeDesktop(worker: worker)
+        } != nil
+    }
+
+    func submitDesignAgent(_ prompt: DesignAgentPrompt, worker: URL, runner: DesignAgentRunner?, claude: Bool) {
         guard designAgentRun == nil, let client else { return }
         let token = ProcessCancelToken()
         let run = UUID()
@@ -405,7 +414,7 @@ final class WorkspaceStore: ObservableObject {
             }
             do {
                 let setup = try await Task.detached {
-                    try client.prepareDesignAgent(prompt, worker: worker)
+                    try client.prepareDesignAgent(prompt, worker: worker, claude: claude)
                 }.value
                 guard designAgentRun == run else { return }
                 if let runner {
@@ -431,10 +440,11 @@ final class WorkspaceStore: ObservableObject {
                 } else {
                     let clipboard = NSPasteboard.general
                     clipboard.clearContents()
-                    guard clipboard.setString(setup.copyText, forType: .string) else {
+                    guard clipboard.setString(claude ? setup.prompt : setup.copyText, forType: .string) else {
                         throw HarnessError.message("The request was filed, but the MCP prompt could not be copied.")
                     }
-                    designAgentRunStatus = .finished("Request filed. MCP prompt and setup copied.")
+                    designAgentRunStatus = .finished(claude ? "Request filed. Paste the prompt in Claude Desktop."
+                                                     : "Request filed. MCP prompt and setup copied.")
                 }
             } catch {
                 guard designAgentRun == run else { return }

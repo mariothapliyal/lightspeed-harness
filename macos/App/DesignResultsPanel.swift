@@ -8,7 +8,8 @@ struct DesignResultsPanel: View {
     let adopt: (DesignProposal) -> Void
     let decline: (DesignProposal) -> Void
     let agentPins: [DesignRequestDraft.Pin]
-    let sendPrompt: (DesignAgentDraft, DesignAgentRunner?) -> Void
+    let sendPrompt: (DesignAgentDraft, DesignAgentRunner?, Bool) -> Void
+    let connectClaude: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -18,7 +19,8 @@ struct DesignResultsPanel: View {
             }
             .padding(14)
             Divider()
-            DesignAgentPromptBar(pins: agentPins, actionsDisabled: actionsDisabled, send: sendPrompt)
+            DesignAgentPromptBar(pins: agentPins, actionsDisabled: actionsDisabled, send: sendPrompt,
+                                 connectClaude: connectClaude)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -99,7 +101,8 @@ private struct DesignAgentPromptBar: View {
     @AppStorage(SettingsKey.designAgentCommand) private var command = ""
     let pins: [DesignRequestDraft.Pin]
     let actionsDisabled: Bool
-    let send: (DesignAgentDraft, DesignAgentRunner?) -> Void
+    let send: (DesignAgentDraft, DesignAgentRunner?, Bool) -> Void
+    let connectClaude: () -> Void
 
     var body: some View {
         let draft = store.designAgentDraft
@@ -127,11 +130,18 @@ private struct DesignAgentPromptBar: View {
                     .accessibilityLabel("Design agent goal")
                 Toggle("Attach selection from saved geometry", isOn: $store.designAgentDraft.includeTarget)
                     .font(Typeface.caption).controlSize(.small)
+                Button("Connect Claude Desktop", action: connectClaude)
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .disabled(actionsDisabled || store.designAgentRunning)
+                    .help("Configure this workspace once. Restart Claude Desktop only to load the connection.")
                 HStack(spacing: 8) {
-                    Button("Copy MCP prompt & setup") { send(draft, nil) }
+                    Button("Copy Claude prompt") { send(draft, nil, true) }
                     if let runner = try? DesignAgentRunner(command) {
-                        Button("Run agent") { send(draft, runner) }
+                        Button("Run agent") { send(draft, runner, false) }
                             .buttonStyle(.borderedProminent)
+                    }
+                    Menu("More") {
+                        Button("Copy MCP prompt & setup") { send(draft, nil, false) }
                     }
                 }
                 .buttonStyle(.bordered)

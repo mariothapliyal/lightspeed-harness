@@ -1,6 +1,8 @@
 //! MCP's newline-delimited JSON-RPC stdio transport.
 
 use std::io::{self, BufRead, Read, Write};
+use std::path::Path;
+use std::time::Duration;
 
 use harness_core::{Digest, Hub, PartId, Role};
 use serde_json::{json, Map, Value};
@@ -16,7 +18,18 @@ pub struct DesignScope {
     pub request: Digest,
 }
 
-impl DesignScope {
+enum Scope<'a> {
+    Request(&'a DesignScope),
+    Workspace(&'a Path),
+}
+
+#[derive(serde::Deserialize)]
+struct OpenDesign {
+    part: PartId,
+    revision: Digest,
+}
+
+impl OpenDesign {
     fn permits(&self, name: &str, args: &Value) -> bool {
         let part = args["part"].as_str() == Some(self.part.as_str());
         let revision = args["revision"].as_str() == Some(self.revision.as_str());
@@ -25,12 +38,42 @@ impl DesignScope {
             "design.context" => part && revision,
             "design.changes" => part,
             "design.preflight" => base,
-            "design.propose" => {
-                part && base && args["request_id"].as_str() == Some(self.request.as_str())
-            }
+            "design.propose" => part && base,
             _ => false,
         }
     }
+}
+
+impl Scope<'_> {
+    fn open_designs(&self) -> Vec<OpenDesign> {
+        match self {
+            Self::Request(scope) => vec![OpenDesign {
+                part: scope.part.clone(),
+                revision: scope.revision.clone(),
+            }],
+            Self::Workspace(path) => read_open_designs(path).unwrap_or_default(),
+        }
+    }
+
+    fn permits(&self, designs: &[OpenDesign], name: &str, args: &Value) -> bool {
+        if let Self::Request(scope) = self {
+            if name == "design.propose"
+                && args["request_id"].as_str() != Some(scope.request.as_str())
+            {
+                return false;
+            }
+        }
+        designs.iter().any(|design| design.permits(name, args))
+    }
+}
+
+fn read_open_designs(path: &Path) -> Option<Vec<OpenDesign>> {
+    let file = std::fs::File::open(path).ok()?;
+    let age = file.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+    if age > Duration::from_secs(10) {
+        return None;
+    }
+    serde_json::from_reader(file.take(64 * 1024)).ok()
 }
 
 const DESIGN_TOOLS: &[&str] = &[
@@ -69,7 +112,24 @@ pub fn serve_design(
         &mut input,
         &mut output,
         MAX_REQUEST_BYTES,
-        Some(scope),
+        Some(Scope::Request(scope)),
+    )
+}
+
+pub fn serve_design_workspace(
+    hub: &Hub,
+    identity: &Identity,
+    active_design: &Path,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()> {
+    serve_with_limit(
+        hub,
+        identity,
+        &mut input,
+        &mut output,
+        MAX_REQUEST_BYTES,
+        Some(Scope::Workspace(active_design)),
     )
 }
 
@@ -79,7 +139,7 @@ fn serve_with_limit(
     input: &mut impl BufRead,
     output: &mut impl Write,
     max_bytes: u64,
-    scope: Option<&DesignScope>,
+    scope: Option<Scope<'_>>,
 ) -> io::Result<()> {
     let mut line = Vec::new();
     loop {
@@ -99,7 +159,7 @@ fn serve_with_limit(
             continue;
         }
         let response = match serde_json::from_slice(&line) {
-            Ok(value) => handle_scoped_request(hub, identity, &value, scope)?,
+            Ok(value) => handle_scoped_request(hub, identity, &value, scope.as_ref())?,
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response {
@@ -304,7 +364,7 @@ fn handle_scoped_request(
     hub: &Hub,
     identity: &Identity,
     request: &Value,
-    scope: Option<&DesignScope>,
+    scope: Option<&Scope<'_>>,
 ) -> io::Result<Option<Value>> {
     // MCP 2025-06-18 forbids `null` as a request ID; only strings and integers are valid.
     let valid_id = |id: &Value| id.is_string() || id.is_i64() || id.is_u64();
@@ -363,9 +423,11 @@ fn handle_scoped_request(
                     "name": "lightspeed-harness",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": if scope.is_some() {
-                    "Work only on the pinned Design request. Preflight edits and submit a checked proposal for a person to review."
-                } else { AGENT_INSTRUCTIONS },
+                "instructions": match scope {
+                    Some(Scope::Workspace(_)) => "Call design.active to discover the saved parts and revisions open in Lightspeed Harness. Read design.context and check that your revision is current, preserve SolidCraft feature history, preflight your edit and submit a checked proposal for a person to review. Rediscover the saved revision before starting another edit; do not silently change the base of an edit already in progress.",
+                    Some(Scope::Request(_)) => "Work only on the pinned Design request. Preflight edits and submit a checked proposal for a person to review.",
+                    None => AGENT_INSTRUCTIONS,
+                },
             })
         }
         "ping" => json!({}),
@@ -377,6 +439,13 @@ fn handle_scoped_request(
                         .as_str()
                         .is_some_and(|name| DESIGN_TOOLS.contains(&name))
                 });
+                if matches!(scope, Some(Scope::Workspace(_))) {
+                    tools.push(json!({
+                        "name": "design.active",
+                        "description": "Discover the saved parts and revisions currently open for agent edits in the Mac Design tab.",
+                        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+                    }));
+                }
             }
             json!({"tools": tools})
         }
@@ -389,12 +458,32 @@ fn handle_scoped_request(
                 None | Some(Value::Null) => &empty,
                 Some(value) => value,
             };
-            if scope.is_some_and(|scope| !scope.permits(name, arguments)) {
-                return Ok(Some(error(
-                    id,
-                    -32602,
-                    "Tool or arguments are outside the pinned Design request",
-                )));
+            if let Some(scope) = scope {
+                let designs = scope.open_designs();
+                if name == "design.active" && matches!(scope, Scope::Workspace(_)) {
+                    if arguments.as_object().is_none_or(|args| !args.is_empty()) {
+                        return Ok(Some(error(id, -32602, "design.active takes no arguments")));
+                    }
+                    let targets: Vec<_> = designs
+                        .iter()
+                        .map(|design| json!({"part": design.part, "revision": design.revision}))
+                        .collect();
+                    let structured = json!({"targets": targets});
+                    return Ok(Some(json!({"jsonrpc": "2.0", "id": id, "result": {
+                        "content": [{"type": "text", "text": structured.to_string()}],
+                        "structuredContent": structured
+                    }})));
+                }
+                if !scope.permits(&designs, name, arguments) {
+                    return Ok(Some(error(
+                        id,
+                        -32602,
+                        match scope {
+                            Scope::Request(_) => "Tool or arguments are outside the pinned Design request",
+                            Scope::Workspace(_) => "Tool or arguments are outside the open Design revisions. Call design.active to discover targets.",
+                        },
+                    )));
+                }
             }
             let tool_result = match call(hub, identity, name, arguments) {
                 Ok(result) => result,
