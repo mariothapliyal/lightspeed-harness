@@ -147,13 +147,13 @@ Implemented in `python/lightspeed_agent/step_builder.py` and `python/lightspeed_
 
 - **Parametric STEP B-rep generator (`step_builder.py`)**: zero-dependency pure-Python ISO 10303-21 AP214 writer emitting exact solid B-rep prismatic parts with through and blind cylindrical holes, verified directly against `harness-geometry` (`lsh inspect-geometry`).
 - **Five real mechanical tasks (`CONVERSION_TASKS`)**:
-  1. `bracket-undersized-bore` — 4 mm through-hole blocked by 6 mm minimum cutter diameter; agent widens to 6 mm and confirms under mandate.
-  2. `manifold-deep-blind-bore` — 25 mm deep 6 mm blind bore exceeding 18 mm reach; agent converts to a through-hole (or widens/shortens) and confirms an `expedite` order under mandate.
-  3. `oversized-plate-material-mismatch` — 260 mm X dimension exceeding 240 mm travel plus unsupported `Ti-6Al-4V`; agent shrinks X within travel and switches to a supported material (`316L` / `6061-T6`) and confirms under mandate.
+  1. `bracket-undersized-bore` — 3 mm through-hole blocked by 6 mm minimum cutter diameter; agent widens to 6 mm and confirms under mandate.
+  2. `manifold-deep-blind-bore` — 24 mm deep 6 mm blind bore exceeding 18 mm reach; agent converts to a through-hole (or widens/shortens) and confirms an `expedite` order under mandate.
+  3. `oversized-plate-material-mismatch` — 280 mm X dimension exceeding 240 mm travel plus unsupported `Ti-6Al-4V`; agent shrinks X within travel and switches to a supported material (`316L` / `6061-T6`) and confirms under mandate.
   4. `hobbyist-manual-approval-gate` — same contract, tenant has default `$0` mandate; agent quotes, records `order.intent`, verifies autonomous `order.confirm` is refused, and escalates via `handoff.request`.
   5. `multi-hole-production-batch` — 4-hole `7075-T6` cover with two blocked 4 mm bores and two passing 8 mm bores; agent uses 3D `axis_origin_mm` coordinates to widen only the blocked bores, quotes 25 units with `inspection_report` evidence, and confirms under mandate.
 - **Deterministic zero-knowledge reference agents (CI-safe)** across all three live transports (`http`, `mcp-http`, `mcp-stdio`) starting only from public discovery or MCP `initialize`.
-- **Pluggable live-model runners**: `--mode openai`, `--mode anthropic`, `--mode gemini`, and `--mode cli` (external coding/engineering agent CLI) strictly gated behind `--i-understand-this-calls-a-live-model` so tests never call a paid API accidentally.
+- **Pluggable live-model runners**: `--provider openai`, `--provider anthropic`, `--provider gemini`, and `--provider cli` (external coding/engineering agent CLI) strictly gated behind `--i-understand-this-calls-a-live-model` so tests never call a paid API accidentally.
 
 ### Observed deterministic benchmark results
 
@@ -171,6 +171,6 @@ Run locally against the compiled `target/debug/lsh` binary (`PYTHONPATH=python p
 
 ## Limits of proof
 
-- All automated runs above used the deterministic zero-knowledge reference agents (`--mode deterministic`) against a local `lsh serve-http` and `lsh serve-mcp` process. **No live external LLM API (`openai`, `anthropic`, `gemini`) or external third-party coding-agent CLI has been executed in this repository.** Running live models requires supplying provider credentials and explicitly passing `--i-understand-this-calls-a-live-model`.
+- All automated runs above used the deterministic zero-knowledge reference agents (`--provider deterministic`, the default) against a local `lsh serve-http` and `lsh serve-mcp` process. **No live external LLM API (`openai`, `anthropic`, `gemini`) or external third-party coding-agent CLI has been executed in this repository.** Running live models requires supplying provider credentials and explicitly passing `--i-understand-this-calls-a-live-model`.
 - `lsh serve-http` was tested on loopback (`127.0.0.1`) and has not yet been tested behind a public internet-facing TLS reverse proxy.
 - Expiring/delegated OAuth customer credentials and real payment-processor settlement are not part of this milestone; ordering is governed by hub-recorded spending mandates and append-only order records.

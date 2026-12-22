@@ -15,6 +15,7 @@
   docs/status.toml) name no branch: status is on `main` or it is not built.
 - AGENTS.md is a map of at most AGENTS_MAX_LINES lines.
 """
+import argparse
 import datetime
 import pathlib
 import re
@@ -240,7 +241,8 @@ def check_map_pages(root, texts):
     return problems
 
 
-def main() -> int:
+def main(argv=()) -> int:
+    argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False).parse_args(argv)
     files, problems = check_repo(ROOT)
     for line in problems:
         print(line)
@@ -249,4 +251,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

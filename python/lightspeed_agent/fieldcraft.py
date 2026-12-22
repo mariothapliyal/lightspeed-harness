@@ -1377,8 +1377,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--fieldcraft", type=Path, required=True, help="official Linux x86_64 fieldcraft-cli")
     actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("oracle", help="run the known-answer checks")
-    trial = actions.add_parser("simulate", help="record a simulated trial of a declared block")
+    actions.add_parser("oracle", help="run the known-answer checks", allow_abbrev=False)
+    trial = actions.add_parser("simulate", help="record a simulated trial of a declared block", allow_abbrev=False)
     trial.add_argument("--root", required=True)
     trial.add_argument("--tenant", required=True)
     trial.add_argument("--actor", required=True)
@@ -1386,7 +1386,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     trial.add_argument("--arm", required=True)
     trial.add_argument("experiment")
     trial.add_argument("spec", type=Path)
-    check = actions.add_parser("dfm", help="advisory: how far each thin section of a STEP part moves under the cut")
+    check = actions.add_parser("dfm", help="advisory: how far each thin section of a STEP part moves under the cut",
+                               allow_abbrev=False)
     check.add_argument("--step", type=Path, required=True, help="the part as STEP")
     check.add_argument("--report", type=Path, required=True, help="its geometry report, with thin_sections")
     check.add_argument("--force-n", type=float, required=True, help="the tool's peak cutting force (N)")
@@ -1396,7 +1397,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     check.add_argument("--contact-mm", type=float, default=CONTACT_MM,
                        help="side of the square patch the force acts on, about the tool's diameter (mm)")
     structure = actions.add_parser(
-        "structure", help="store a simulated report on a part of a product revision for the hub's structural checks")
+        "structure", help="store a simulated report on a part of a product revision for the hub's structural checks",
+        allow_abbrev=False)
     structure.add_argument("--root", required=True)
     structure.add_argument("--tenant", required=True)
     structure.add_argument("--actor", required=True)

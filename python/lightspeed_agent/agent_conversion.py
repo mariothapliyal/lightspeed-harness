@@ -1819,7 +1819,10 @@ def _run_live_api_loop(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the Lightspeed agent discoverability & conversion benchmark suite."
+        prog="python -m lightspeed_agent.agent_conversion",
+        description="Run the Lightspeed agent discoverability & conversion benchmark suite.",
+        # An abbreviation would read `--mode openai` as `--model openai` and run the stand-in.
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--transports",

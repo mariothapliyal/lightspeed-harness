@@ -550,6 +550,9 @@ def write_lean(part, path):
 
 def main(names):
     """Writes the parts named, or every part."""
+    unknown = sorted(set(names) - set(PARTS))
+    if unknown:
+        sys.exit(f"no part named {', '.join(unknown)}; name parts of PARTS, or none to write every part")
     OUT.mkdir(parents=True, exist_ok=True)
     for name, part in PARTS.items():
         if names and name not in names:

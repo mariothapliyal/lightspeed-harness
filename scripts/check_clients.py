@@ -14,6 +14,7 @@ reads the calls as written in the source, without running anything:
 A call whose words cannot be read from the source (built at run time) is
 skipped. Exits 1 on any problem.
 """
+import argparse
 import ast
 import json
 import pathlib
@@ -223,7 +224,8 @@ def check(root=ROOT):
     return problems
 
 
-def main():
+def main(argv=()):
+    argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False).parse_args(argv)
     problems = check(ROOT)
     for line in problems:
         print(line)
@@ -232,4 +234,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

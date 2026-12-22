@@ -70,6 +70,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Agents and contributors
 
+- No Python command guesses at a shortened or misspelt option any more; it stops and says so. Before, the documented `agent_conversion --mode openai` ran the scripted stand-in and printed a perfect score. The flag is `--provider`.
 - `AGENTS.md` is a map; build status lives in `docs/status.toml`.
 - `bash scripts/check_swift.sh` checks the Mac app's Swift on Linux and runs its client's smoke test against `lsh`, with no Mac.
 - `bash scripts/check.sh` runs what CI runs, also on the Python 3.9 of Apple's Command Line Tools.

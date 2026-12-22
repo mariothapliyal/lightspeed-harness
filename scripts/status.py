@@ -7,6 +7,7 @@
 Each table sits between `<!-- status:begin -->` and `<!-- status:end -->`.
 The file is the only place status is written; the tables are copies.
 """
+import argparse
 import pathlib
 import posixpath
 import re
@@ -153,7 +154,9 @@ def run(root=ROOT, check=False):
 
 
 def main(argv):
-    check = "--check" in argv[1:]
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
+    parser.add_argument("--check", action="store_true", help="exit 1 if a table differs from the file; write nothing")
+    check = parser.parse_args(argv[1:]).check
     problems = run(ROOT, check=check)
     for line in problems:
         print(line)
