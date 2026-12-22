@@ -631,3 +631,171 @@ fn a_call_through_the_gateway_cannot_use_a_name_that_signs() {
     let reply: ToolResult = hub.execute_via_gateway(&customer, part("plate"));
     refused(&reply, "must be signed");
 }
+
+/// A disk that fails is told at once. The entries may already be written, so
+/// trying again would write the act twice and ask for it again.
+#[test]
+fn a_failure_that_is_not_about_the_act_is_told_at_once_and_written_once() {
+    let (dir, mario) = keyed();
+    let root = dir.path().to_owned();
+    let in_the_way = root.join("lightspeed/events.head.tmp");
+    let (hub, asked) = signs_after(&root, &mario, move |_| {
+        std::fs::create_dir_all(&in_the_way).unwrap();
+    });
+    let failed = hub.execute(&actor("mario"), part("plate"));
+    assert!(!failed.ok);
+    assert!(failed.summary.contains("torage failed"), "{failed:#?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// What would be refused whoever writes is refused before the person is
+/// asked: a stored file that is damaged, and an entry too long for the log.
+#[test]
+fn an_act_that_names_a_damaged_file_or_is_too_long_is_refused_unasked() {
+    let (dir, mario) = keyed();
+    let root = dir.path();
+    let claude = actor("claude");
+    ok(plain(root).execute(&claude, part("plate")));
+    let file = ok(plain(root).execute(
+        &claude,
+        Command::AddArtifact {
+            bytes: b"a drawing".to_vec(),
+            media_type: "text/plain".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let stored = std::fs::read_dir(root.join("lightspeed"))
+        .unwrap()
+        .flat_map(|entry| walk(&entry.unwrap().path()))
+        .find(|path| std::fs::read(path).is_ok_and(|bytes| bytes == b"a drawing"))
+        .unwrap();
+    std::fs::remove_file(&stored).unwrap();
+    std::fs::write(&stored, b"a drawinG").unwrap();
+    let (hub, asked) = signs_after(root, &mario, |_| ());
+    let refusal = hub.execute(
+        &actor("mario"),
+        Command::CreateRevision {
+            part: PartId::parse("plate").unwrap(),
+            parent: None,
+            artifacts: [("drawing".to_owned(), file)].into(),
+            material: None,
+            quantity: None,
+            units: [].into(),
+        },
+    );
+    assert!(refusal.summary.contains("is damaged"), "{refusal:#?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}
+
+fn walk(path: &Path) -> Vec<std::path::PathBuf> {
+    if !path.is_dir() {
+        return vec![path.to_owned()];
+    }
+    std::fs::read_dir(path)
+        .unwrap()
+        .flat_map(|entry| walk(&entry.unwrap().path()))
+        .collect()
+}
+
+/// An approver admits another who has no key. A person who signs adds their
+/// own keys, or whoever added one could act as them.
+#[test]
+fn a_person_who_signs_is_given_no_key_by_anyone_else() {
+    let (dir, mario) = keyed();
+    let root = dir.path();
+    let (bob, second, third) = (key(8), key(9), key(10));
+    ok(signs(root, &mario).execute(&actor("mario"), admit("bob", &bob)));
+    let refusal = signs(root, &bob).execute(&actor("bob"), admit("mario", &second));
+    refused(&refusal, "only mario registers another key of theirs");
+    ok(signs(root, &mario).execute(&actor("mario"), admit("mario", &second)));
+    // One who lost their keys is admitted again once those are revoked.
+    ok(signs(root, &mario).execute(&actor("mario"), revoke("bob", &bob)));
+    ok(signs(root, &mario).execute(&actor("mario"), admit("bob", &third)));
+    let keys = ok(plain(root).execute(&actor("claude"), Command::PersonKeys));
+    let listed = serde_json::to_string(&keys.metadata).unwrap();
+    assert!(listed.contains("\"registered_by\":\"mario\""), "{listed}");
+    verify(root).unwrap();
+}
+
+/// `events.head` put back one act must not lose what a person signed: here
+/// the revocation of a stolen key.
+#[test]
+fn a_signed_act_after_an_old_head_is_kept_and_an_unsigned_one_is_set_aside() {
+    let (dir, mario) = keyed();
+    let root = dir.path();
+    let bob = key(8);
+    ok(signs(root, &mario).execute(&actor("mario"), admit("bob", &bob)));
+    let head = root.join("lightspeed/events.head");
+    let old = std::fs::read(&head).unwrap();
+    ok(signs(root, &mario).execute(&actor("mario"), revoke("bob", &bob)));
+    std::fs::write(&head, &old).unwrap();
+
+    is_damaged(root, "a whole act that mario signed follows it");
+    let written = plain(root).execute(&actor("claude"), part("plate"));
+    assert!(!written.ok && written.summary.contains("--restore-head"));
+    plain(root).restore_head(&actor("mario").tenant).unwrap();
+    let state = verify(root).unwrap();
+    assert!(!state.person_keys.current.contains_key(&actor("bob").actor));
+    refused(
+        &signs(root, &bob).execute(&actor("bob"), part("plate")),
+        "has no key there",
+    );
+
+    // What an agent's command left when it stopped was never answered.
+    let old = std::fs::read(&head).unwrap();
+    ok(plain(root).execute(&actor("claude"), part("lid")));
+    std::fs::write(&head, &old).unwrap();
+    ok(plain(root).execute(&actor("claude"), part("plate")));
+    assert!(!verify(root)
+        .unwrap()
+        .parts
+        .contains_key(&PartId::parse("lid").unwrap()));
+}
+
+/// An old head and a signed act whose writer stopped part-way, together: the
+/// whole entries come back and the rest is set aside by the next write.
+#[test]
+fn restoring_the_head_leaves_out_a_signed_act_that_is_not_all_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(plain(root).execute(&actor("mario"), policy(&["mario"], 30)));
+    let head = root.join("lightspeed/events.head");
+    let old = std::fs::read(&head).unwrap();
+    ok(plain(root).execute(&actor("claude"), part("plate")));
+    ok(plain(root).execute(&actor("claude"), part("lid")));
+    ok(signs(root, &key(7)).execute(
+        &actor("mario"),
+        Command::RegisterPersonKey {
+            public_key: public(&key(7)),
+            person: None,
+            recovery_key: Some(public(&key(9))),
+            no_recovery: false,
+        },
+    ));
+    let file = root.join("lightspeed/events.jsonl");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let kept: Vec<&str> = text.lines().take(4).collect();
+    std::fs::write(&file, format!("{}\n", kept.join("\n"))).unwrap();
+    std::fs::write(&head, old).unwrap();
+
+    let tenant = &actor("mario").tenant;
+    assert_eq!(plain(root).restore_head(tenant).unwrap(), 3);
+    ok(plain(root).execute(&actor("claude"), part("cover")));
+    let state = verify(root).unwrap();
+    assert_eq!(state.parts.len(), 3);
+    assert!(state.person_keys.current.is_empty());
+}
+
+/// Who a policy makes an approver is what its signer most needs to know.
+#[test]
+fn a_person_who_signs_a_policy_is_told_whom_it_names() {
+    let (dir, mario) = keyed();
+    let result =
+        ok(signs(dir.path(), &mario).execute(&actor("mario"), policy(&["mario", "claude"], 30)));
+    assert_eq!(
+        result.summary,
+        "Declared the sourcing policy. Its approvers are claude, mario. New: claude. No longer: bob."
+    );
+}

@@ -123,8 +123,12 @@ What changed for people and agents that use the harness. Each pull request adds 
 ### Signed acts
 
 - An approver can register a signing key (`lsh person new-key`, then `lsh person register-key`). From then on nothing is written in an approver's name without their signature over exactly what is written: sign with `lsh --sign-key`, or `--sign-with-caller` for a program that holds the key. The log stores each signature, and reading the log checks it again.
-- Later keys are admitted by someone who already signs, so nobody can register a key in another approver's name. A first key comes with a recovery key, or an explicit `--no-recovery`.
+- Later keys are admitted by someone who already signs. A person who holds a key adds their own further keys; nobody else can. A first key comes with a recovery key, or an explicit `--no-recovery`.
 - Agents may go on writing while a person signs, and a job run is not done again.
+- An approval is for the shop machine its job names. Before, the same job for another machine could be exported on it.
+- An approval says in the log what it rested on, and a delivery which item arrived. If an agent changes that while a person signs, the person is asked again. Once approvers sign, an approval recorded before the first key no longer counts.
+- A disk error while signing is told at once. Before, the act could be written up to four times and the person told that nothing was written.
+- An `events.head` put back by one act no longer drops an act that a person signed, such as the revocation of a stolen key.
 - The Mac app can make a signing key in the Secure Enclave (Settings, General), save a recovery key, add and revoke keys, and signs with Touch ID. Activity shows which key signed an entry.
 
 ### Mac app

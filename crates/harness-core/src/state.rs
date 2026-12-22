@@ -233,6 +233,7 @@ impl TenantState {
             artifacts: &self.artifacts,
             machine_profiles: &self.machine_profiles,
             basis: ApprovalBasis::default(),
+            signed: false,
         }
     }
 
@@ -1332,8 +1333,10 @@ impl TenantState {
             EventKind::Tooling { record } => self.tooling.apply(record, actor, at_ms)?,
             EventKind::Job { record } => {
                 let basis = self.approval_basis(record)?;
+                let signed = self.person_keys.must_sign(actor, &self.products.sourcing);
                 let env = JobEnv {
                     basis,
+                    signed,
                     revisions: &self.revisions,
                     artifacts: &self.artifacts,
                     machine_profiles: &self.machine_profiles,
@@ -1343,7 +1346,7 @@ impl TenantState {
             EventKind::Order { record } => self.orders.apply(record, actor, at_ms, seq)?,
             EventKind::Auth { record } => self.auth.apply(record, actor, at_ms)?,
             EventKind::PersonKey { record } => {
-                self.person_keys.apply(record, seq);
+                self.person_keys.apply(record, actor, seq);
                 self.products.sourcing.signing = self.person_keys.signing();
                 self.products.sourcing.keyed = self.person_keys.current.keys().cloned().collect();
             }

@@ -99,6 +99,8 @@ pub struct PersonKey {
     pub public_key: String,
     /// The entry that registered it.
     pub registered_seq: u64,
+    /// Who registered it: its person, or the approver who admitted them.
+    pub registered_by: ActorId,
 }
 
 /// An act whose first entries have been read and whose others must follow.
@@ -450,6 +452,12 @@ impl PersonKeys {
                         format!("{person} is not a declared approver; only a person named in the sourcing policy has a signing key"),
                     ));
                 }
+                if person != actor && !self.of(person).is_empty() {
+                    return Err(Error::invalid(
+                        "person",
+                        format!("{person} signs here, so only {person} registers another key of theirs; if their keys are lost, revoke each one first, then admit the new one"),
+                    ));
+                }
                 if person != actor && !(self.signing() && sourcing.is_declared(actor)) {
                     return Err(Error::invalid(
                         "person",
@@ -480,7 +488,7 @@ impl PersonKeys {
         }
     }
 
-    pub(crate) fn apply(&mut self, record: &PersonKeyEvent, seq: u64) {
+    pub(crate) fn apply(&mut self, record: &PersonKeyEvent, actor: &ActorId, seq: u64) {
         match record {
             PersonKeyEvent::Registered {
                 person,
@@ -495,6 +503,7 @@ impl PersonKeys {
                         key: key.clone(),
                         public_key: public_key.clone(),
                         registered_seq: seq,
+                        registered_by: actor.clone(),
                     });
             }
             PersonKeyEvent::Revoked { person, key } => {

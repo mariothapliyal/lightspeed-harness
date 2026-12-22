@@ -24,7 +24,7 @@ use crate::state::TenantState;
 /// How often a person is asked again because what they would sign changed.
 pub(super) const ASKS: usize = 4;
 
-/// How long after it was planned a signed act may still be written. A
+/// How long after its person was asked a signed act may still be written. A
 /// signature that was made and not used cannot be kept for later.
 const MAX_SIGNING_MS: u64 = 15 * 60 * 1000;
 
@@ -57,10 +57,12 @@ pub trait PersonSigner: Send + Sync {
     fn sign(&self, request: &SigningRequest) -> Result<KeySignature>;
 }
 
-/// A signature the person gave, and the time their act was planned at.
+/// A signature the person gave, the time their act was planned at, and the
+/// time they were asked.
 #[derive(Clone, Debug)]
 pub(super) struct Given {
     pub(super) at_ms: u64,
+    asked_at_ms: u64,
     batch: BatchSignature,
 }
 
@@ -94,33 +96,42 @@ impl Hub {
     /// returns.
     ///
     /// An attempt with a signature works at the time the person signed at.
-    /// If it then does not write, others may have written something later
-    /// than that, so it is tried afresh, at the time it is now, before the
-    /// person is asked again or told that it is refused.
+    /// If others wrote meanwhile it may be refused for that alone, so it is
+    /// planned afresh, at the time it is now. The person is asked again only
+    /// when that act is another one, or their signature came too late. A
+    /// failure that is not about the act, such as a disk that is full, is
+    /// theirs to know at once: the act may even have been written.
     pub(super) fn signing(
         &self,
         mut attempt: impl FnMut(Option<&Given>) -> Result<Try>,
     ) -> Result<ToolResult> {
-        let mut answer = attempt(None);
+        let mut answer = attempt(None)?;
         for _ in 0..ASKS {
             let unsigned = match answer {
-                Ok(Try::Ask(unsigned)) => unsigned,
-                Ok(Try::Done(result)) => return Ok(result),
-                Err(error) => return Err(error),
+                Try::Ask(unsigned) => unsigned,
+                Try::Done(result) => return Ok(result),
             };
             let given = self.ask(*unsigned)?;
-            match attempt(Some(&given)) {
+            let refused = match attempt(Some(&given)) {
                 Ok(Try::Done(result)) if result.ok => return Ok(result),
-                _ => answer = attempt(None),
+                Ok(Try::Done(result)) => Some(Ok(result)),
+                Ok(Try::Ask(_)) => None,
+                Err(error @ Error::Invalid { .. }) => Some(Err(error)),
+                Err(error) => return Err(error),
+            };
+            answer = attempt(None)?;
+            if let (Some(refused), Try::Ask(again)) = (refused, &answer) {
+                if again.entries == given.batch.entries {
+                    return refused;
+                }
             }
         }
         match answer {
-            Ok(Try::Ask(_)) => Ok(ToolResult::refusal(
+            Try::Ask(_) => Ok(ToolResult::refusal(
                 "What you were signing kept changing while you signed, because others were writing in this tenant. Nothing was written.",
                 "Run it again. If agents are working on the same records, let them finish first.",
             )),
-            Ok(Try::Done(result)) => Ok(result),
-            Err(error) => Err(error),
+            Try::Done(result) => Ok(result),
         }
     }
 
@@ -158,6 +169,7 @@ impl Hub {
             .collect::<Result<Vec<_>>>()?;
         if given.is_some_and(|given| {
             given.at_ms == at_ms
+                && self.clock.now_ms().saturating_sub(given.asked_at_ms) <= MAX_SIGNING_MS
                 && given.batch.entries == entries
                 && keys.usable(&context.actor, &given.batch.after, &state.heads)
         }) {
@@ -171,6 +183,8 @@ impl Hub {
             let seq = trial.seq + 1;
             trial.apply_entry(kind, &context.actor, at_ms, context.run.as_ref(), seq)?;
         }
+        self.log.check_size(&plan.kinds)?;
+        self.check_named_files(&context.tenant, &plan.kinds, &plan.brings())?;
         let after = LogPoint {
             seq: state.seq,
             digest: head.clone(),
@@ -215,6 +229,7 @@ impl Hub {
         let signer = self.signer.as_deref().ok_or_else(|| {
             person_key::unsigned(&request.actor, &request.tenant, !signers.is_empty())
         })?;
+        let asked_at_ms = self.clock.now_ms();
         let KeySignature {
             public_key,
             signature,
@@ -234,6 +249,7 @@ impl Hub {
         person_key::verify(&public_key, &request.message, &signature)?;
         Ok(Given {
             at_ms,
+            asked_at_ms,
             batch: BatchSignature {
                 key,
                 after,
@@ -323,16 +339,7 @@ impl Hub {
             .person_keys
             .signers(&context.actor, plan.kinds.first(), &state.products.sourcing)
             .is_some();
-        let Some(given) = given.filter(|_| signs) else {
-            return Ok(None);
-        };
-        if self.clock.now_ms().saturating_sub(given.at_ms) > MAX_SIGNING_MS {
-            return Err(Error::invalid(
-                "signature",
-                "was given more than 15 minutes after the act was worked out; run it again",
-            ));
-        }
-        Ok(Some(&given.batch))
+        Ok(given.filter(|_| signs).map(|given| &given.batch))
     }
 }
 
@@ -479,6 +486,7 @@ pub(super) fn plan_list(state: &TenantState) -> Plan {
                 "key": key.key,
                 "public_key": key.public_key,
                 "registered_seq": key.registered_seq,
+                "registered_by": key.registered_by,
             })
         })
         .collect();

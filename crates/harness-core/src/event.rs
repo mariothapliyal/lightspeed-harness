@@ -868,12 +868,33 @@ impl FsEventLog {
             .0)
     }
 
+    /// Refuses entries too long for one line of the log, before anybody is
+    /// asked to sign them. What stands round an entry's content is allowed
+    /// for, so a few that would only just fit are refused too.
+    pub(crate) fn check_size(&self, kinds: &[EventKind]) -> Result<()> {
+        let around = 2048 + 80 * kinds.len();
+        for kind in kinds {
+            if serde_json::to_vec(kind)?.len() + around > self.limits.max_line_bytes {
+                return Err(Error::invalid(
+                    "event",
+                    format!(
+                        "entry exceeds maximum line size of {} bytes",
+                        self.limits.max_line_bytes
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses a log whose entries go on past `head` by more than one
-    /// command. A writer that stops part-way leaves at most the one it was
-    /// writing, so a head with more after it is an old one: a file restored
-    /// from a backup, or put back by a sync tool. The entries after it
-    /// happened. `head` is read again last: a second command can only have
-    /// begun once it had moved on.
+    /// command, or by a whole act that a person signed. A writer that stops
+    /// part-way leaves at most the one it was writing, so a head with more
+    /// after it is an old one: a file restored from a backup, or put back by
+    /// a sync tool. The entries after it happened. So did a signed act that
+    /// is all there: its person gave it, whether the head is old or the
+    /// writer stopped just before it recorded the head. `head` is read again
+    /// last: a second command can only have begun once it had moved on.
     pub(crate) fn check_tail(
         &self,
         tenant: &TenantId,
@@ -884,13 +905,23 @@ impl FsEventLog {
         let before = self.head_bytes(tenant)?;
         let (mut at, mut last, mut prev) = (end, seq, digest.clone());
         let mut first: Option<EventBody> = None;
-        loop {
+        let mut read = 0;
+        let what = loop {
             // A line that does not read or follow is what a stopped writer left.
-            let Ok((mut found, next)) = self.scan(tenant, at, last, &prev, 1)? else {
-                return Ok(());
-            };
-            let Some(event) = found.pop() else {
-                return Ok(());
+            let next = self.scan(tenant, at, last, &prev, 1)?.ok();
+            let Some((event, next)) =
+                next.and_then(|(mut found, next)| found.pop().map(|event| (event, next)))
+            else {
+                let signed = first.as_ref().and_then(|first| match &first.signed {
+                    Some(ActSignature::Batch(batch)) => Some((&first.actor, batch)),
+                    _ => None,
+                });
+                match signed {
+                    Some((actor, batch)) if batch.entries.len() == read => {
+                        break format!("a whole act that {actor} signed follows it");
+                    }
+                    _ => return Ok(()),
+                }
             };
             let one_command = first.as_ref().is_none_or(|first| {
                 first.at_ms == event.body.at_ms
@@ -899,18 +930,19 @@ impl FsEventLog {
                     && !matches!(event.body.signed, Some(ActSignature::Batch(_)))
             });
             if !one_command {
-                break;
+                break "entries of more than one later command follow it".to_owned();
             }
             (at, last, prev) = (next, event.body.seq, event.digest);
+            read += 1;
             first.get_or_insert(event.body);
-        }
+        };
         if self.head_bytes(tenant)? != before {
             return Ok(());
         }
         Err(Error::DamagedLog {
             seq: seq + 1,
             reason: format!(
-                "events.head names entry {seq} as the newest, but entries of more than one later command follow it, so it is an old copy; nothing is lost: lsh verify --restore-head reads them all and records the newest"
+                "events.head names entry {seq} as the newest, but {what}, so it is an old copy or a program stopped just before it was written; nothing is lost: lsh verify --restore-head reads every entry and records the newest"
             ),
         })
     }
@@ -918,7 +950,9 @@ impl FsEventLog {
     /// Records the newest entry anew, for a log whose head is an old copy
     /// (see [`FsEventLog::check_tail`]). `accept` is given every entry that
     /// reads and follows the one before it, and refuses if they are not a
-    /// sound log. Returns the number of the newest.
+    /// sound log. A last signed act that is not all there is left out: its
+    /// writer stopped part-way, and the next one sets it aside. Returns the
+    /// number of the newest.
     pub(crate) fn restore_head(
         &self,
         lock: &TenantLock,
@@ -939,6 +973,23 @@ impl FsEventLog {
             let Some(event) = found.pop() else { break };
             (at, prev) = (next, event.digest.clone());
             events.push(event);
+        }
+        let committed = parse_seq(&head).and_then(|seq| usize::try_from(seq).ok());
+        let cut =
+            events
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(at, event)| match &event.body.signed {
+                    Some(ActSignature::Batch(batch)) => {
+                        Some((at, at + batch.entries.len() > events.len()))
+                    }
+                    _ => None,
+                });
+        if let Some((at, true)) = cut {
+            if committed.is_none_or(|committed| at >= committed) {
+                events.truncate(at);
+            }
         }
         accept(&events)?;
         let Some(last) = events.last() else {

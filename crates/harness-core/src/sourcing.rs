@@ -916,8 +916,31 @@ impl SourcingState {
                 ))
             }
             SourcingCommand::DeclarePolicy { content } => {
-                let result = ToolResult::success("Declared the sourcing policy.")
-                    .meta("policy", content.id()?.as_str());
+                let had: BTreeSet<&ActorId> = self
+                    .policy
+                    .iter()
+                    .flat_map(|policy| &policy.approvers)
+                    .collect();
+                let has: BTreeSet<&ActorId> = content.approvers.iter().collect();
+                let names = |people: Vec<&&ActorId>| {
+                    let names: Vec<&str> = people.iter().map(|person| person.as_str()).collect();
+                    names.join(", ")
+                };
+                let mut summary = format!(
+                    "Declared the sourcing policy. Its approvers are {}.",
+                    names(has.iter().collect())
+                );
+                let (new, gone) = (
+                    names(has.difference(&had).collect()),
+                    names(had.difference(&has).collect()),
+                );
+                if !new.is_empty() {
+                    summary.push_str(&format!(" New: {new}."));
+                }
+                if !gone.is_empty() {
+                    summary.push_str(&format!(" No longer: {gone}."));
+                }
+                let result = ToolResult::success(summary).meta("policy", content.id()?.as_str());
                 Ok((Some(SourcingEvent::PolicyDeclared { content }), result))
             }
             SourcingCommand::RecordOffer { spec, capture, .. } => {

@@ -681,6 +681,15 @@ impl Plan {
         self
     }
 
+    /// The files the act stores before its entries are written.
+    fn brings(&self) -> HashSet<Digest> {
+        self.store
+            .iter()
+            .map(|bytes| Digest::of(bytes))
+            .chain(self.copy_artifacts.iter().map(|(_, digest)| digest.clone()))
+            .collect()
+    }
+
     /// Adds each product record as an event, in order.
     fn product_events(mut self, records: Vec<ProductEvent>) -> Self {
         self.kinds.extend(
@@ -1618,6 +1627,71 @@ impl Hub {
         })
     }
 
+    /// Refuses entries that name a stored file which can no longer be read
+    /// intact. `brought` are the files the act itself stores.
+    pub(crate) fn check_named_files(
+        &self,
+        tenant: &TenantId,
+        kinds: &[EventKind],
+        brought: &HashSet<Digest>,
+    ) -> Result<()> {
+        let verify_existing = |artifact: &Digest| -> Result<()> {
+            if !brought.contains(artifact) {
+                self.artifacts.verify(tenant, artifact)?;
+            }
+            Ok(())
+        };
+        for kind in kinds {
+            if let EventKind::RevisionCreated { content, .. }
+            | EventKind::DesignProposed {
+                content:
+                    crate::design::ProposalContent {
+                        revision: content, ..
+                    },
+                ..
+            } = kind
+            {
+                // A revision may only name files that can still be read intact.
+                for artifact in content.artifacts.values() {
+                    verify_existing(artifact)?;
+                }
+            }
+            if let EventKind::Research { record } = kind {
+                // Evidence must still be readable intact when a trial relies on it.
+                for artifact in record.evidence() {
+                    verify_existing(artifact)?;
+                }
+            }
+            if let EventKind::Tooling { record } = kind {
+                // A measurement's evidence must still be readable intact.
+                if let Some(artifact) = record.evidence() {
+                    verify_existing(artifact)?;
+                }
+            }
+            if let EventKind::Job { record } = kind {
+                // A job record may only name files that can still be read intact.
+                for artifact in record.artifacts() {
+                    verify_existing(artifact)?;
+                }
+            }
+            if let EventKind::Product { record } = kind {
+                // A line may only name a file that can still be read intact.
+                for artifact in record.artifacts() {
+                    verify_existing(artifact)?;
+                }
+            }
+            if let EventKind::Ledger {
+                record: LedgerEvent::RunStarted { environment, .. },
+            } = kind
+            {
+                for input in environment.inputs.values() {
+                    verify_existing(input)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Writes `plan` under the tenant's lock, or, when the person in whose
     /// name it is written has not signed exactly it, writes nothing and says
     /// what they are to sign.
@@ -1684,60 +1758,7 @@ impl Hub {
             self.artifacts.copy(source, &context.tenant, digest)?;
             just_stored.insert(digest.clone());
         }
-        let verify_existing = |artifact: &Digest| -> Result<()> {
-            if !just_stored.contains(artifact) {
-                self.artifacts.verify(&context.tenant, artifact)?;
-            }
-            Ok(())
-        };
-        for kind in &plan.kinds {
-            if let EventKind::RevisionCreated { content, .. }
-            | EventKind::DesignProposed {
-                content:
-                    crate::design::ProposalContent {
-                        revision: content, ..
-                    },
-                ..
-            } = kind
-            {
-                // A revision may only name files that can still be read intact.
-                for artifact in content.artifacts.values() {
-                    verify_existing(artifact)?;
-                }
-            }
-            if let EventKind::Research { record } = kind {
-                // Evidence must still be readable intact when a trial relies on it.
-                for artifact in record.evidence() {
-                    verify_existing(artifact)?;
-                }
-            }
-            if let EventKind::Tooling { record } = kind {
-                // A measurement's evidence must still be readable intact.
-                if let Some(artifact) = record.evidence() {
-                    verify_existing(artifact)?;
-                }
-            }
-            if let EventKind::Job { record } = kind {
-                // A job record may only name files that can still be read intact.
-                for artifact in record.artifacts() {
-                    verify_existing(artifact)?;
-                }
-            }
-            if let EventKind::Product { record } = kind {
-                // A line may only name a file that can still be read intact.
-                for artifact in record.artifacts() {
-                    verify_existing(artifact)?;
-                }
-            }
-            if let EventKind::Ledger {
-                record: LedgerEvent::RunStarted { environment, .. },
-            } = kind
-            {
-                for input in environment.inputs.values() {
-                    verify_existing(input)?;
-                }
-            }
-        }
+        self.check_named_files(&context.tenant, &plan.kinds, &just_stored)?;
         let mut result = plan.result;
         let appended = self.log.append_all_locked(
             writer,

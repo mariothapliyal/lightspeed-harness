@@ -13,6 +13,7 @@ use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::ids::{ActorId, Digest, TenantId};
+use crate::job::approval::ApprovalBasis;
 use crate::job::qualified::{self, QualifiedEnv};
 use crate::job::records::{not_named, ACCEPT_FINDING, APPROVE_RELEASE, RECORD_QUALIFICATION};
 use crate::job::requirements;
@@ -142,6 +143,7 @@ impl Hub {
                     result: result.clone(),
                     manifest: content.manifest.clone(),
                     program: program.clone(),
+                    basis: Some(Box::new(ApprovalBasis::of(state, content)?)),
                 };
                 let mut reply = ToolResult::success(format!(
                     "Approved job {}: manifest {} and program {}, as {actor}.",
@@ -151,7 +153,7 @@ impl Hub {
                 .meta("manifest", content.manifest.as_str())
                 .meta("program", program.as_str())
                 .meta("by", actor.as_str())
-                .next("The approval holds for this manifest and program only, and stops counting when something it rests on changes: a requirement or answer about the part, its geometry inspection or requirements check, or an accepted finding.");
+                .next("The approval holds for this manifest and program on this shop machine only, and stops counting when something it rests on changes: a requirement or answer about the part, its geometry inspection or requirements check, or an accepted finding.");
                 reply.findings = still_open(open_counts(state, content));
                 // What the approval covers that no check does.
                 let artifact = |digest: &Digest| self.stored_report(context, state, digest);

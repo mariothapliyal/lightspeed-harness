@@ -4,11 +4,15 @@
 //! named person could read about the part when they gave it: the part's
 //! requirements and answered questions, the geometry inspection and the
 //! requirements check that counted, and the findings accepted. It counts
-//! while those are what they were and its maker is still an approver.
+//! while those are what they were and its maker is still an approver. Once
+//! the tenant's approvers sign, only a signed approval counts: the findings
+//! accepted before are among what it rests on, so signing it covers them.
 //!
 //! What it rests on is worked out from the state the log had reached when
 //! the approval was recorded, so an approval made before this rule is held to
-//! it too and nothing more is stored.
+//! it too. The entry says it as well, so that the person signs it: an
+//! approval written behind something they had not seen, or moved there, is
+//! refused.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +30,9 @@ use crate::state::TenantState;
 /// again changes nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalBasis {
+    /// The shop machine the job is for. It is in the job file and not in the
+    /// manifest, so two jobs with one program can differ in it.
+    machine: Option<String>,
     requirements: Option<Digest>,
     questions: Option<Digest>,
     inspection: Option<Digest>,
@@ -37,8 +44,12 @@ impl ApprovalBasis {
     /// What the tenant's records say now about what `content` was run for.
     pub fn of(state: &TenantState, content: &PipelineResult) -> Result<Self> {
         let revision = &content.revision;
+        let machine = state.jobs.machine_of(content)?.map(str::to_owned);
         let Some(part) = state.revisions.get(revision).map(|found| &found.part) else {
-            return Ok(Self::default());
+            return Ok(Self {
+                machine,
+                ..Self::default()
+            });
         };
         // What was measured and found, not which build of a worker did it.
         let evidence = |found: Option<&EvidenceContent>| {
@@ -61,6 +72,7 @@ impl ApprovalBasis {
             .collect();
         findings.sort();
         Ok(Self {
+            machine,
             requirements: Some(canonical::digest(&requirements)?),
             questions: Some(canonical::digest(&questions)?),
             inspection: evidence(state.counted_inspection(revision).map(|(_, found)| found))?,
@@ -72,6 +84,10 @@ impl ApprovalBasis {
     /// What differs between what an approval rested on and `now`, in words.
     fn changes(&self, now: &Self) -> Vec<&'static str> {
         [
+            (
+                self.machine != now.machine,
+                "the job is for another shop machine",
+            ),
             (
                 self.requirements != now.requirements,
                 "a requirement of the part was recorded or confirmed",
@@ -122,7 +138,11 @@ pub fn judged<'a>(state: &'a TenantState, content: &PipelineResult) -> Result<Ve
         .map(|approval| {
             let changes = approval.basis.changes(&now);
             let by = &approval.by;
-            let why_not = if !sourcing.is_declared(by) {
+            let why_not = if sourcing.signing && !approval.signed {
+                Some(format!(
+                    "it was recorded in {by}'s name before approvers signed here, so nothing shows that {by} gave it"
+                ))
+            } else if !sourcing.is_declared(by) {
                 Some(format!(
                     "{by} is no longer an approver in the sourcing policy"
                 ))

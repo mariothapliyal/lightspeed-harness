@@ -301,6 +301,10 @@ pub enum JobEvent {
         result: Digest,
         manifest: Digest,
         program: Digest,
+        /// What the approval rests on beside the two it names, as it was read
+        /// by its maker. Absent in entries from before it was written.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        basis: Option<Box<ApprovalBasis>>,
     },
     /// A named person attests one step of the qualification of a shop
     /// machine with a machine profile and post, with a stored evidence file.
@@ -533,6 +537,9 @@ pub struct Approval {
     /// read; [`super::approval`] says when it still counts.
     #[serde(skip)]
     pub basis: ApprovalBasis,
+    /// Whether its maker had to sign it when it was recorded.
+    #[serde(skip)]
+    pub signed: bool,
 }
 
 /// One export of a result whose gate passed.
@@ -676,6 +683,8 @@ pub struct JobEnv<'a> {
     pub machine_profiles: &'a BTreeMap<String, Digest>,
     /// For an approval being applied: what it rests on in this state.
     pub basis: ApprovalBasis,
+    /// Whether the record's actor has to sign what they write.
+    pub signed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -871,13 +880,21 @@ impl JobState {
             return Err(not_named(actor, action));
         }
         if let JobEvent::JobApproved {
-            manifest, program, ..
+            manifest,
+            program,
+            basis: said,
+            ..
         } = record
         {
-            if self
-                .approvals_of(manifest, program)
-                .any(|found| &found.by == actor && &found.basis == basis)
-            {
+            if said.as_deref().is_some_and(|said| said != basis) {
+                return Err(Error::invalid(
+                    "approval",
+                    "rests on other records of the part than those that stand before it; run the approval again",
+                ));
+            }
+            if self.approvals_of(manifest, program).any(|found| {
+                &found.by == actor && &found.basis == basis && (found.signed || !sourcing.signing)
+            }) {
                 return Err(Error::invalid(
                     "approval",
                     format!("{actor} has already approved this manifest and program"),
@@ -1111,6 +1128,7 @@ impl JobState {
                 result,
                 manifest,
                 program,
+                ..
             } => {
                 let content = &self.result(result)?.content;
                 if &content.manifest != manifest {
@@ -1529,6 +1547,7 @@ impl JobState {
                 result,
                 manifest,
                 program,
+                ..
             } => self.approvals.push(Approval {
                 result: result.clone(),
                 manifest: manifest.clone(),
@@ -1536,6 +1555,7 @@ impl JobState {
                 by: actor.clone(),
                 at_ms,
                 basis: env.basis.clone(),
+                signed: env.signed,
             }),
             JobEvent::JobQualificationRecorded {
                 result,

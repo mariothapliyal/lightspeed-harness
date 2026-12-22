@@ -1141,6 +1141,35 @@ fn a_forged_lot_correction_by_an_agent_fails_replay() {
     assert!(error.contains("correct an install"), "{error}");
 }
 
+/// A delivery names what arrived. A line whose item was substituted while its
+/// person signed, or an entry moved behind the substitution, does not hold.
+#[test]
+fn a_delivery_of_another_item_than_the_line_uses_fails_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    two_stands(&hub);
+    let delivery = |item: &str| ProductEvent::Build {
+        record: BuildEvent::Units {
+            record: UnitEvent::Received {
+                build: id("b1"),
+                line: 1,
+                quantity: amount("1"),
+                lot: lot("lot-z"),
+                source: stock("shelf"),
+                reason: Some("One more.".into()),
+                item: Some(serde_json::from_value(json!({ "catalogue": item })).unwrap()),
+            },
+        },
+    };
+    let error = forge(dir.path(), "mario", delivery("zinc-screw"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("not the item that was recorded as arriving"),
+        "{error}"
+    );
+}
+
 #[test]
 fn finishing_a_build_says_which_units_no_lot_is_traced_to() {
     let dir = tempfile::tempdir().unwrap();

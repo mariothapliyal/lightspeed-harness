@@ -239,12 +239,13 @@ A typed tool (in `manifest.tools`, not from the library) runs, but has no shop r
 
 ### When an approval counts
 
-An approval names one manifest and one program. It also rests on what the person could read about the part when they gave it. It counts only while both of these hold (`crates/harness-core/src/job/approval.rs`):
+An approval names one manifest and one program. It also rests on what the person could read about the part when they gave it. It counts only while all of these hold (`crates/harness-core/src/job/approval.rs`):
 
-- **Nothing it rests on has changed**: the part's requirements and which are confirmed, its questions and answers, the geometry inspection that counts, the outcome of the requirements check, and which of the result's findings are accepted. The same inspection or check recorded again changes nothing.
+- **Nothing it rests on has changed**: the shop machine the job names, the part's requirements and which are confirmed, its questions and answers, the geometry inspection that counts, the outcome of the requirements check, and which of the result's findings are accepted. The same inspection or check recorded again changes nothing.
 - **Its maker is still an approver** in the sourcing policy, with a signing key if another approver has one.
+- **It is signed**, once the tenant's approvers sign ([decision 0004](decisions/0004-named-person-identity.md)). One recorded before the first key stops counting then.
 
-An approval that does not count stays in the log and in `approvals`, with `counts` false and `why_not` in words, and condition 8 gives the reason. The same person may then approve again. What an approval rests on is worked out from the log up to that approval, so nothing more is stored and approvals made before this rule are held to it. A release already made is judged by the approvals recorded by then, so it still verifies.
+An approval that does not count stays in the log and in `approvals`, with `counts` false and `why_not` in words, and condition 8 gives the reason. The same person may then approve again. What an approval rests on is worked out from the log up to that approval, so approvals made before this rule are held to it. The approval's entry names it too, and does not read where the log says otherwise: it cannot be written, or moved, behind something its maker had not seen. An earlier job file imported again brings back the approval it was given, as long as nothing else has changed. A release already made is judged by the approvals recorded by then, so it still verifies.
 
 Acceptances of findings and qualification steps are not held to the second rule: they count when the person who made them is no longer an approver.
 

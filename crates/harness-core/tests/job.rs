@@ -2723,6 +2723,7 @@ fn a_hand_written_acceptance_or_approval_is_refused_on_replay_by_each_rule() {
         result: id.clone(),
         manifest: manifest.clone(),
         program: program.clone(),
+        basis: None,
     };
     assert_eq!(
         replay_check(&hub, &acceptance(&id, &manifest, &finding, "fine")),
@@ -4855,6 +4856,174 @@ fn an_approval_counts_only_while_nothing_it_rests_on_has_changed() {
             .count(),
         0
     );
+    hub.verify(&tenant("acme")).unwrap();
+}
+
+/// Two alike machines: the program is the same, and so is its digest, but
+/// nobody approved running it on the other one.
+#[test]
+fn an_approval_is_for_the_shop_machine_the_job_names() {
+    let case = Case::sample();
+    let machine: harness_core::shop::MachineProfile = serde_json::from_value(json!({
+        "name": "mill-2", "travel_mm": [300.0, 200.0, 150.0], "materials": ["6061-T6"],
+        "tools": [{"diameter_mm": 6.0, "reach_mm": 20.0}]
+    }))
+    .unwrap();
+    ok(case.hub.execute(
+        &staff("shop"),
+        Command::DeclareMachineProfile { content: machine },
+    ));
+    for command in [
+        json!({"kind": "declare_capacity", "arguments": {"machine": "mill-2", "spec": {
+            "changer": "automatic", "stations": 6, "spindle_interface": "BT30"}}}),
+        json!({"kind": "unload", "arguments": {"assembly": "t1"}}),
+        json!({"kind": "load", "arguments": {"assembly": "t1", "machine": "mill-2", "station": 1}}),
+    ] {
+        ok(tooling(&case.hub, command));
+    }
+    let mut file = wrap(manifest(&case.revision), one_tool());
+    file["machine"] = json!("mill-2");
+    ok(import(&case.hub, &file));
+    let other = result_id(&ok(run(&case.hub)));
+    assert_ne!(other, case.id);
+    let program = |id: &Digest| {
+        let state = case.hub.state(&tenant("acme")).unwrap();
+        state.jobs.results[id].content.digests.program.clone()
+    };
+    assert_eq!(program(&other), program(&case.id));
+    let approvals = gate(&case.hub, &other).metadata["approvals"].clone();
+    assert_eq!(
+        approvals[0]["why_not"],
+        "since mario gave it, the job is for another shop machine"
+    );
+    assert_eq!(approvals_lapsed(&case), [Value::Null]);
+}
+
+/// The entry says what the approval rested on, so that it cannot be written,
+/// or moved, behind something its maker had not seen.
+#[test]
+fn an_approval_says_what_it_rests_on_and_holds_nowhere_else_in_the_log() {
+    let case = Case::sample();
+    let state = case.hub.state(&tenant("acme")).unwrap();
+    let approval = FsEventLog::new(case._dir.path())
+        .read(&tenant("acme"))
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find_map(|event| match event.body.kind {
+            EventKind::Job {
+                record: record @ JobEvent::JobApproved { .. },
+            } => Some(record),
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(
+        &approval,
+        JobEvent::JobApproved { basis: Some(_), .. }
+    ));
+    let elsewhere = state.jobs.check_actor(
+        &approval,
+        &ActorId::parse("mario").unwrap(),
+        &state.products.sourcing,
+        &ApprovalBasis::default(),
+    );
+    assert!(elsewhere
+        .unwrap_err()
+        .to_string()
+        .contains("rests on other records of the part"));
+}
+
+/// Signs with one key, and counts.
+struct Hand(
+    p256::ecdsa::SigningKey,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Box<dyn Fn(usize) + Send + Sync>,
+);
+
+impl harness_core::hub::PersonSigner for Hand {
+    fn sign(
+        &self,
+        request: &harness_core::hub::SigningRequest,
+    ) -> Result<harness_core::hub::KeySignature, harness_core::Error> {
+        use p256::ecdsa::signature::Signer;
+        let asked = self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (self.2)(asked);
+        let signature: p256::ecdsa::Signature = self.0.sign(&request.message);
+        Ok(harness_core::hub::KeySignature {
+            public_key: harness_core::person_key::to_hex(&self.0.verifying_key().to_sec1_bytes()),
+            signature: harness_core::person_key::to_hex(&signature.to_der().to_bytes()),
+        })
+    }
+}
+
+/// Anyone could write in an approver's name before the approvers signed. An
+/// approval from then does not count once they do, not even after its maker
+/// has a key; a signed one does. While mario signs it, an agent asks and
+/// answers a question about the part: he is asked again, for what then holds.
+#[test]
+fn once_approvers_sign_only_a_signed_approval_of_what_its_maker_saw_counts() {
+    let case = Case::sample();
+    assert_eq!(approvals_lapsed(&case), [Value::Null]);
+    // What was released on it stays released, and the log still verifies.
+    ok(export(&case.hub, &case.id));
+    let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let signs = |meanwhile: Box<dyn Fn(usize) + Send + Sync>| {
+        asked.store(0, std::sync::atomic::Ordering::SeqCst);
+        hub_with(case._dir.path(), &case.engine).with_person_signer(Box::new(Hand(
+            key.clone(),
+            Arc::clone(&asked),
+            meanwhile,
+        )))
+    };
+    ok(signs(Box::new(|_| ())).execute(
+        &staff("acme"),
+        Command::RegisterPersonKey {
+            public_key: harness_core::person_key::to_hex(&key.verifying_key().to_sec1_bytes()),
+            person: None,
+            recovery_key: None,
+            no_recovery: true,
+        },
+    ));
+    let lapsed = approvals_lapsed(&case);
+    assert!(
+        lapsed[0]
+            .as_str()
+            .unwrap()
+            .contains("before approvers signed here"),
+        "{lapsed:?}"
+    );
+
+    let (root, engine) = (case._dir.path().to_owned(), case.engine.clone());
+    let hub = signs(Box::new(move |asked| {
+        if asked == 0 {
+            let agent = Context {
+                actor: ActorId::parse("claude").unwrap(),
+                ..staff("acme")
+            };
+            let hub = hub_with(&root, &engine);
+            let raised = ok(hub.execute(
+                &agent,
+                Command::RaiseQuestion {
+                    content: serde_json::from_value(json!({"part": "bracket",
+                        "text": "May the holes be left out?",
+                        "source": {"from": "stated", "by": "claude", "text": "a guess"}}))
+                    .unwrap(),
+                },
+            ));
+            ok(hub.execute(
+                &agent,
+                Command::AnswerQuestion {
+                    question: Digest::parse(raised.metadata["question"].as_str().unwrap()).unwrap(),
+                    answer: "Yes.".into(),
+                },
+            ));
+        }
+    }));
+    ok(approve(&hub, &staff("acme"), &case.id));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let lapsed = approvals_lapsed(&case);
+    assert!(lapsed[0].is_string() && lapsed[1].is_null(), "{lapsed:?}");
     hub.verify(&tenant("acme")).unwrap();
 }
 

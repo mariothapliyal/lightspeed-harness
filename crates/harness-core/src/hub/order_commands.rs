@@ -1934,6 +1934,7 @@ impl Hub {
                         None,
                     ));
                 }
+                let left_out = without_evidence.is_some();
                 let event = OrderEvent::FulfillmentAdvanced {
                     order: order.clone(),
                     status,
@@ -1948,9 +1949,14 @@ impl Hub {
                 };
                 crate::order::OrderState::check_limits(&event)?;
                 let mut result = ToolResult::success(format!(
-                    "Advanced order {order} from {} to {}.",
+                    "Advanced order {order} from {} to {}{}.",
                     record.status.as_str(),
-                    status.as_str()
+                    status.as_str(),
+                    if left_out {
+                        ", without the evidence the customer asked for"
+                    } else {
+                        ""
+                    }
                 ))
                 .meta("order", order.as_str())
                 .meta("previous_status", record.status.as_str())

@@ -119,6 +119,10 @@ pub enum UnitEvent {
         /// Why, when the line was already in hand or the build finished.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// What arrived: the item the line used then. Absent in entries from
+        /// before it was written.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<Item>,
     },
     SerialsAssigned {
         build: BuildId,
@@ -480,6 +484,7 @@ impl BuildState {
                 quantity,
                 source,
                 reason,
+                item,
                 ..
             } => {
                 let found = match reason {
@@ -493,6 +498,15 @@ impl BuildState {
                     return Err(Error::invalid(
                         "delivery",
                         format!("the line is already {}; a replacement or a further delivery needs a reason", found.status.as_str()),
+                    ));
+                }
+                if item.as_ref().is_some_and(|item| item != found.used()) {
+                    return Err(Error::invalid(
+                        "delivery",
+                        format!(
+                            "the line uses {} now, not the item that was recorded as arriving",
+                            found.used().reference()
+                        ),
                     ));
                 }
                 check_amount("delivery quantity", *quantity, found.planned.unit)?;
@@ -736,6 +750,7 @@ impl BuildState {
                 lot,
                 source,
                 reason,
+                ..
             } => {
                 let Some(found) = self.line_mut(build, *line) else {
                     return;
@@ -877,8 +892,10 @@ impl ProductState {
                 let found = self.builds.line(&build, index)?.1;
                 let after = found.received_micro() + u128::from(quantity.micro());
                 let need = u128::from(found.planned.need.micro());
+                let item = found.used().clone();
                 let result = ToolResult::success(format!(
-                    "Recorded a delivery of {quantity} from lot {lot} on line {index} of build {build}: {} of {} received{}.",
+                    "Recorded a delivery of {quantity} of {} from lot {lot} on line {index} of build {build}: {} of {} received{}.",
+                    item.reference(),
                     micro_text(after),
                     micro_text(need),
                     if after >= need { "; the line is in hand" } else { "" }
@@ -896,6 +913,7 @@ impl ProductState {
                         lot,
                         source,
                         reason,
+                        item: Some(item),
                     }),
                     result,
                 ))
