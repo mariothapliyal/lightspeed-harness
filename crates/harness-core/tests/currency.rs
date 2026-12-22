@@ -597,3 +597,85 @@ fn a_pass_recorded_under_the_first_gate_rules_still_reads_and_says_it_no_longer_
         format!("assumption:{wall}:open")
     );
 }
+
+#[test]
+fn a_requirement_withdrawn_after_it_failed_does_not_let_pilot_pass_in_silence() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let (first, flat) = at_prototype(hub, &f);
+    let clean = build_one(
+        hub,
+        "unit-1",
+        &first,
+        &[
+            (Item::PartRevision(f.plate.clone()), &f.plate_offer),
+            (screw(), &f.screw_offer),
+        ],
+    );
+    inspect(hub, &flat, &first, &clean, false);
+    ok(verify(
+        hub,
+        "mario",
+        VerificationCommand::WithdrawRequirement {
+            requirement: flat.clone(),
+            reason: "Too hard.".into(),
+        },
+    ));
+    // It was the product's only requirement, so concept no longer stands.
+    let unmet = format!("requirement:{flat}:withdrawn_unmet");
+    let pilot = check(hub, &first, Level::Pilot);
+    assert_eq!(
+        keys(&pilot, "missing"),
+        set(&["level:prototype:lapsed", &unmet])
+    );
+    assert!(text_of(&pilot, "level:prototype:lapsed").contains("no confirmed requirement"));
+    let said = text_of(&pilot, &unmet);
+    assert!(
+        said.contains("withdrawn by mario (Too hard.)") && said.contains("a failure"),
+        "{said}"
+    );
+    assert!(!pass(hub, "mario", &first, Level::Pilot).ok);
+
+    // Another requirement does not hide it; a named person may accept it.
+    require(
+        hub,
+        json!({ "product": "box", "statement": "The plate is painted.", "source": "Brief", "method": "inspection" }),
+    );
+    assert!(keys(&check(hub, &first, Level::Pilot), "missing").contains(&unmet));
+    ok(accept(hub, "mario", &first, Level::Pilot, &unmet));
+    assert!(!keys(&check(hub, &first, Level::Pilot), "missing").contains(&unmet));
+
+    // Added again, the failure it was withdrawn over still counts.
+    let again = ok(verify(
+        hub,
+        "agent-1",
+        VerificationCommand::AddRequirement {
+            content: serde_json::from_value(flat_requirement()).unwrap(),
+        },
+    ));
+    assert!(
+        again.findings[0].contains("withdrawn by mario"),
+        "{again:#?}"
+    );
+    ok(verify(
+        hub,
+        "mario",
+        VerificationCommand::ConfirmRequirement {
+            requirement: flat.clone(),
+        },
+    ));
+    assert!(keys(&check(hub, &first, Level::Pilot), "missing")
+        .contains(&format!("requirement:{flat}:failed")));
+    refused(
+        &verify(
+            hub,
+            "agent-1",
+            VerificationCommand::AddRequirement {
+                content: serde_json::from_value(flat_requirement()).unwrap(),
+            },
+        ),
+        "already exists",
+    );
+    hub.verify(&actor("mario").tenant).unwrap();
+}

@@ -1031,6 +1031,8 @@ impl ProductState {
             }
         }
         if !judge.first_rules() {
+            out.missing
+                .extend(self.withdrawn_unmet(&content.product, revision)?);
             for (id, build) in relied
                 .iter()
                 .filter_map(|result| self.builds.builds.get_key_value(result.build.as_ref()?))
@@ -1062,17 +1064,7 @@ impl ProductState {
         requirement: &Digest,
         record: &RequirementRecord,
     ) -> Result<Vec<Condition>> {
-        let mut last: BTreeMap<&BuildId, &ResultContent> = BTreeMap::new();
-        for result in &self.verification.results {
-            let content = &result.content;
-            if &content.requirement == requirement && &content.product_revision == revision {
-                if let Some(build) = &content.build {
-                    last.insert(build, content);
-                }
-            }
-        }
-        last.into_iter()
-            .filter(|(_, content)| content.outcome == Outcome::Failed)
+        self.units_failing(revision, requirement)
             .map(|(build, content)| {
                 Ok(Condition {
                     key: format!("requirement:{requirement}:failed_on:{build}"),
@@ -1085,6 +1077,69 @@ impl ProductState {
                 })
             })
             .collect()
+    }
+
+    /// Each requirement of the product that was withdrawn when what was last
+    /// known of this revision was that it does not meet it. Withdrawing a
+    /// requirement does not make the design better, so a named person says
+    /// that the revision may go on without it.
+    fn withdrawn_unmet(&self, product: &ProductId, revision: &Digest) -> Result<Vec<Condition>> {
+        let mut out = Vec::new();
+        for (requirement, record) in &self.verification.requirements {
+            let Some((by, reason)) = &record.withdrawn else {
+                continue;
+            };
+            if &record.content.product != product {
+                continue;
+            }
+            let unmet = self
+                .verification
+                .latest_result(requirement, revision)
+                .map(|result| &result.content)
+                .filter(|content| content.outcome != Outcome::Passed)
+                .or_else(|| {
+                    let unit = self.units_failing(revision, requirement).next();
+                    unit.map(|(_, content)| content)
+                });
+            if let Some(content) = unmet {
+                out.push(Condition {
+                    key: format!("requirement:{requirement}:withdrawn_unmet"),
+                    text: format!(
+                        "Requirement \"{}\" was withdrawn by {} ({reason}) after its last result on this revision was {}: {} A named person accepts going on without it with gate.accept, or it is added and confirmed again.",
+                        record.content.statement,
+                        by.by,
+                        if content.outcome == Outcome::Failed {
+                            "a failure"
+                        } else {
+                            "uncertain"
+                        },
+                        content.finding
+                    ),
+                    acceptable: true,
+                    about: Some(canonical::digest(&(content, reason))?),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Units of `revision` whose last result for a requirement is a failure.
+    fn units_failing<'a>(
+        &'a self,
+        revision: &Digest,
+        requirement: &Digest,
+    ) -> impl Iterator<Item = (&'a BuildId, &'a ResultContent)> {
+        let mut last: BTreeMap<&BuildId, &ResultContent> = BTreeMap::new();
+        for result in &self.verification.results {
+            let content = &result.content;
+            if &content.requirement == requirement && &content.product_revision == revision {
+                if let Some(build) = &content.build {
+                    last.insert(build, content);
+                }
+            }
+        }
+        last.into_iter()
+            .filter(|(_, content)| content.outcome == Outcome::Failed)
     }
 
     /// The finished build of `revision` that `pilot` names: one built as
@@ -1714,7 +1769,7 @@ impl ProductState {
                 let refuse = || {
                     Error::invalid(
                         "acceptance",
-                        format!("{} is not a finding a person may accept: only a requirement not verified by measurement or a substituted build line at pilot, an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, or a made part's requirements the hub cannot check at production, can be accepted, and only while the hub reports it", content.key),
+                        format!("{} is not a finding a person may accept: only a requirement not verified by measurement, withdrawn after it was not met or failed on another unit, or a substituted build line at pilot, an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, or a made part's requirements the hub cannot check at production, can be accepted, and only while the hub reports it", content.key),
                     )
                 };
                 // The acceptable finding the gate reports for this key now,
@@ -1764,6 +1819,10 @@ impl ProductState {
                             .flat_map(|(id, build)| self.substitutions_at_pilot(id, build, tenant))
                             .find(|condition| condition.key == content.key)
                     }
+                    Level::Pilot if content.key.ends_with(":withdrawn_unmet") => self
+                        .withdrawn_unmet(&revision.product, &content.product_revision)?
+                        .into_iter()
+                        .find(|condition| condition.key == content.key),
                     Level::Pilot if content.key.contains(":failed_on:") => {
                         let mut found = None;
                         for (digest, record) in self.confirmed_requirements(&revision.product) {
@@ -1966,7 +2025,9 @@ impl ProductState {
                 if !reported.acceptable {
                     return Err(Error::invalid(
                         "acceptance",
-                        format!("{key} is not a finding a person may accept: only a requirement not verified by measurement at pilot, or an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, can be accepted"),
+                        format!(
+                            "{key} is not a finding a person may accept: it has to be put right"
+                        ),
                     ));
                 }
                 let content = AcceptanceContent {

@@ -680,7 +680,13 @@ impl VerificationState {
                         "its identifier is not the hash of its contents",
                     ));
                 }
-                if self.requirements.contains_key(requirement) {
+                // One that was withdrawn may be proposed again, and its
+                // results still count.
+                if self
+                    .requirements
+                    .get(requirement)
+                    .is_some_and(|record| record.withdrawn.is_none())
+                {
                     return Err(Error::invalid(
                         "product requirement",
                         format!("an identical requirement {requirement} already exists"),
@@ -1326,6 +1332,16 @@ impl ProductState {
                     result
                         .findings
                         .push("It names no verification method, so it is an open item.".to_owned());
+                }
+                if let Some((by, reason)) = state
+                    .requirements
+                    .get(&requirement)
+                    .and_then(|earlier| earlier.withdrawn.as_ref())
+                {
+                    result.findings.push(format!(
+                        "It was withdrawn by {} ({reason}). Results recorded for it before still count.",
+                        by.by
+                    ));
                 }
                 Ok((
                     vec![event(VerificationEvent::RequirementAdded {
