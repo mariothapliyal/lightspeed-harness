@@ -168,7 +168,7 @@ struct HarnessSmokeTest {
         try designFlow(app: app, root: root, stlFixture: stlFixture)
         try designProposalFlow(app: app, root: root, fixtures: jobFixtures)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox and design request smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, signing, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox and design request smoke tests.")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.

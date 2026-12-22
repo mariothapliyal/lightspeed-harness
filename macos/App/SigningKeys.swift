@@ -64,14 +64,8 @@ enum SigningKeys {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let data = try JSONEncoder().encode(Stored(blob: signer.blob, publicKey: signer.publicKeyHex))
-        try data.write(to: file(actor: actor), options: [.atomic, .withoutOverwriting])
+        try data.write(to: file(actor: actor), options: .withoutOverwriting)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file(actor: actor).path)
         return signer
-    }
-
-    /// Forgets this Mac's key for `actor`. A key still registered in a
-    /// workspace is revoked there with `lsh person revoke-key`.
-    static func remove(actor: String) throws {
-        try FileManager.default.removeItem(at: file(actor: actor))
     }
 }
