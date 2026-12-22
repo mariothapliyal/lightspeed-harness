@@ -256,20 +256,28 @@ pub fn call(
         ToolAction::Command(build) => {
             let command = build(&args, &identity.actor)?;
             runs_its_command(tool, &command)?;
-            if !command.is_read_only() {
-                if let Some(refused) = over_quota(hub, identity)? {
-                    return Ok(refused);
+            let context = Context {
+                tenant: identity.tenant.clone(),
+                actor: identity.actor.clone(),
+                role: identity.role,
+                run: None,
+            };
+            if identity.storage_quota.is_none() || command.is_read_only() {
+                map_hub_result(hub.try_execute_via_gateway(&context, command))?
+            } else {
+                // One write at a time: each sees what the one before it
+                // stored, so together they pass the limit by at most one
+                // request's body, however many arrive at once.
+                match hub.in_turn(&identity.tenant, || {
+                    if let Some(refused) = over_quota(hub, identity)? {
+                        return Ok(refused);
+                    }
+                    map_hub_result(hub.try_execute_via_gateway(&context, command))
+                }) {
+                    Ok(done) => done?,
+                    Err(error) => return Err(CallError::Fault(error.to_string())),
                 }
             }
-            map_hub_result(hub.try_execute_via_gateway(
-                &Context {
-                    tenant: identity.tenant.clone(),
-                    actor: identity.actor.clone(),
-                    role: identity.role,
-                    run: None,
-                },
-                command,
-            ))?
         }
         ToolAction::Read(read) => map_hub_result(read(hub, identity, &args)?)?,
     };

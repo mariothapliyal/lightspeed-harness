@@ -442,7 +442,6 @@ impl Command {
                 | Self::RequestQuote { .. }
                 | Self::SubmitQuote { .. }
                 | Self::GetCapabilities
-                | Self::PersonKeys
         )
     }
 
@@ -456,6 +455,7 @@ impl Command {
                 | Self::GetQuote { .. }
                 | Self::CompareQuotes { .. }
                 | Self::GetCapabilities
+                | Self::PersonKeys
                 | Self::Tooling(
                     ToolingCommand::CuttingData { .. }
                         | ToolingCommand::Show { .. }
@@ -852,6 +852,9 @@ pub struct Hub {
     states: Mutex<HashMap<TenantId, Arc<Mutex<Option<CachedTenant>>>>>,
     /// Parsed job-file cache keyed by immutable `(tenant, version_digest)`.
     job_versions: Mutex<HashMap<(TenantId, Digest), Arc<StoredVersion>>>,
+    /// One lock for each tenant whose writes are taking turns now (see
+    /// [`Hub::in_turn`]).
+    turns: Mutex<HashMap<TenantId, Arc<Mutex<()>>>>,
 }
 
 impl Hub {
@@ -874,6 +877,7 @@ impl Hub {
             shop: None,
             states: Mutex::new(HashMap::new()),
             job_versions: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1009,6 +1013,29 @@ impl Hub {
         let end = cached.as_ref().map(|entry| entry.end).unwrap_or_default();
         let log = self.log.bytes_to(tenant, end)?;
         Ok(artifacts.saturating_add(log))
+    }
+
+    /// Runs `work` while no other call of this for the same tenant runs, so
+    /// what `work` reads before it writes, such as [`Hub::stored_bytes`]
+    /// against a limit, still holds when it writes. Other commands of the
+    /// tenant, and other tenants, do not wait.
+    pub fn in_turn<T>(&self, tenant: &TenantId, work: impl FnOnce() -> T) -> Result<T> {
+        let turn = Arc::clone(Self::lock(&self.turns)?.entry(tenant.clone()).or_default());
+        let done = {
+            let _held = Self::lock(&turn)?;
+            work()
+        };
+        drop(turn);
+        // The last to leave takes the lock out, so the map holds only the
+        // tenants writing now.
+        let mut turns = Self::lock(&self.turns)?;
+        if turns
+            .get(tenant)
+            .is_some_and(|turn| Arc::strong_count(turn) == 1)
+        {
+            turns.remove(tenant);
+        }
+        Ok(done)
     }
 
     /// Lets go of the tenant's state held in memory, if no command is using

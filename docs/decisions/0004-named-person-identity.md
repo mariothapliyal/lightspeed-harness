@@ -22,10 +22,12 @@ Built and run on Linux (`cargo test`); the Mac signing was checked only in the M
 - **What is signed.** The canonical JSON of the format `lightspeed-act/1`, the tenant, the actor, the command's digest and the newest entry's number. The hub works out the command's digest itself and writes the command only straight after that entry, so a signature cannot be moved to another command or used twice. Each entry stores the signature (`signed` on the entry), so anyone reading the log can check it.
 - **Revoking.** A key is revoked by its person, or, when it is lost, by another approver who signs with a key of their own. A key is registered once per tenant and never taken back.
 - **`lsh`.** `--sign-key PATH` (or `LSH_SIGN_KEY`) signs with a PEM key, PKCS#8 or SEC1, such as `openssl ecparam -name prime256v1 -genkey -out key.pem` writes. `--signing-request` prints what to sign and runs nothing that writes; `--signature HEX --signed-seq N` runs the command with a signature made elsewhere. `lsh person register-key`, `revoke-key` and `keys`.
-- **Mac app.** Settings, General, Signing key: create a Secure Enclave key, then register it in the workspace. While the workspace holds it as the actor's key, every change asks `lsh` what to sign, signs it with Touch ID or the login password, and runs it signed. Activity shows which key signed each entry.
+- **Mac app.** Settings, General, Signing key: create a Secure Enclave key, then register it in the workspace. While the workspace holds it as the actor's key, every change asks `lsh` what to sign, signs it, and runs it signed. The person is asked for Touch ID or the login password once for each thing they ask for, such as an import, which takes several commands. A key signs only for the name it was made for. Drawing a part to show it is nobody's act: it runs as `mac-app`, unsigned. Activity shows which key signed each entry.
 - **Not built.** SSH keys (`ssh-keygen -Y sign` signs its own format, not the plain ECDSA the hub checks) and hardware keys other than the Secure Enclave.
 
 ## Limits
+
+A key in a Secure Enclave cannot be copied. If a tenant has one approver and their Mac is lost, nobody can revoke the key, so nobody can act as a named person there again. The app says so before it registers a sole approver's key. How a sole approver should recover is not decided.
 
 The first registration is trusted as it comes: someone who can run `lsh` as a named person before that person registers can register a key in their name. The person sees it when their own registration is refused, and another approver with a key can revoke it. Signatures bind acts to keys, not keys to people: who holds a key is still a matter of trust outside the hub.
 

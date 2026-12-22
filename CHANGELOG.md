@@ -26,7 +26,8 @@ What changed for people and agents that use the harness. Each pull request adds 
 - A request whose body length is ambiguous is refused, and a body left unread closes the connection.
 - One client address may hold at most 8 connections, and must send its headers within 5 seconds.
 - Trial sign-ups are limited per client address, and each trial token's calls and storage are limited.
-- On Linux, workers can run in a sandbox (`"sandbox": "linux"`); `lsh serve-http` refuses a worker with no sandbox unless given `--allow-unsandboxed-workers`.
+- On Linux, workers can run in a sandbox (`"sandbox": "linux"`); `lsh serve-http` refuses a worker with no sandbox unless given `--allow-unsandboxed-workers`. In it a worker has no socket of any kind, and cannot slow, pin or limit another process.
+- A trial tenant's writes take turns, so uploads sent together no longer pass its storage limit many times over.
 
 ### Design
 
@@ -41,6 +42,10 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Mac app
 
+- Revising a machine or the price book keeps every declared field the form does not show, such as wall limits, lead times and physics pricing, and lists them. Before, a revision deleted them.
+- A signing key belongs to the name it was made for. Settings says when the registered key is on another Mac, warns a sole approver before they register, and can revoke a key.
+- One thing you ask for asks for Touch ID once, however many commands it takes, and drawing a part never asks.
+- The unit picker for an STL file names each unit in words. Before, micrometres showed as "MM" beside "MM".
 - The activity feed and Design tab read every segment of a tenant's log, so they keep seeing new events after the log passes 16 MiB.
 - The Design tab says plainly that it needs Apple's Command Line Tools for Python, and how to install them, instead of failing behind a system dialog.
 

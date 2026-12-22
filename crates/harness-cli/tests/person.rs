@@ -104,6 +104,13 @@ fn a_person_registers_a_key_and_signs_with_it_or_elsewhere() {
     let keys = lsh.ok("mario", &["person", "keys"]);
     assert_eq!(keys["metadata"]["keys"][0]["person"], "mario");
 
+    // Asked what to sign for a read, lsh runs the read: there is nothing to sign.
+    let asked = lsh.ok("mario", &["--signing-request", "person", "keys"]);
+    assert_eq!(
+        asked["metadata"]["keys"], keys["metadata"]["keys"],
+        "{asked:#}"
+    );
+
     // Signed elsewhere: ask what to sign, which runs nothing.
     let request = lsh.ok("mario", &["--signing-request", "create-part", "lid", "Lid"]);
     let seq = request["metadata"]["signed_seq"].as_u64().unwrap();

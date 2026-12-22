@@ -6,7 +6,8 @@
 //! file's mode, owner or extended attributes, which Landlock does not cover.
 //! It also refuses the calls that only matter to a worker run as root, such
 //! as loading a kernel module, mounting, rebooting or setting the clock, and
-//! making namespaces.
+//! making namespaces, and those that would slow, pin or limit a process that
+//! is not the worker's own, or run code that is not a named program.
 //!
 //! Both are applied to one thread made for the purpose, which then starts
 //! the worker: a child inherits the restrictions of the thread that starts
@@ -194,9 +195,13 @@ enum Answer {
     Fails(i32),
     /// Does nothing and reports success.
     DoesNothing,
+    /// Fails with this error number unless its first argument is 0, which
+    /// names the process that makes the call.
+    OwnOnly(i32),
 }
 
-/// The calls the filter answers itself. Sockets: none, so no network, and
+/// The calls the filter answers itself. Sockets: none, not even a pair (one
+/// of a pair can send to any socket whose path it knows), so no network, and
 /// io_uring, which could open one. A file's mode: the call does nothing,
 /// since copying tools change modes as they copy, and a mode changed outside
 /// the work area could lock `lsh` out of its own files. A file's owner and
@@ -205,9 +210,13 @@ enum Answer {
 /// `clone3` fails as if the kernel had none, so the C library falls back to
 /// `clone`, whose flags the filter can read.
 fn answered() -> Vec<(i64, Answer)> {
-    use Answer::{DoesNothing, Fails};
+    use Answer::{DoesNothing, Fails, OwnOnly};
     let mut calls = vec![
         (libc::SYS_socket, Fails(libc::EACCES)),
+        (libc::SYS_socketpair, Fails(libc::EACCES)),
+        // The limits and processors of a process: a worker may set its own.
+        (libc::SYS_prlimit64, OwnOnly(libc::EPERM)),
+        (libc::SYS_sched_setaffinity, OwnOnly(libc::EPERM)),
         (libc::SYS_io_uring_setup, Fails(libc::EPERM)),
         (libc::SYS_io_uring_enter, Fails(libc::EPERM)),
         (libc::SYS_io_uring_register, Fails(libc::EPERM)),
@@ -275,6 +284,25 @@ fn answered() -> Vec<(i64, Answer)> {
             libc::SYS_process_vm_writev,
             libc::SYS_name_to_handle_at,
             libc::SYS_open_by_handle_at,
+            libc::SYS_pidfd_open,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_process_madvise,
+            libc::SYS_process_mrelease,
+            libc::SYS_kcmp,
+            libc::SYS_get_robust_list,
+            libc::SYS_move_pages,
+            libc::SYS_migrate_pages,
+            // The priority of any process of this account, `lsh` included.
+            libc::SYS_setpriority,
+            libc::SYS_ioprio_set,
+            libc::SYS_sched_setscheduler,
+            libc::SYS_sched_setparam,
+            libc::SYS_sched_setattr,
+            // A program that is no file, so that no grant names it.
+            libc::SYS_memfd_create,
+            libc::SYS_memfd_secret,
+            libc::SYS_execveat,
         ]
         .map(|call| (call, Fails(libc::EPERM))),
     );
@@ -330,6 +358,17 @@ fn filter() -> Result<Vec<sock_filter>, String> {
         let answer = match answer {
             Answer::Fails(code) => errno(code),
             Answer::DoesNothing => libc::SECCOMP_RET_ERRNO,
+            Answer::OwnOnly(code) => {
+                program.extend([
+                    // Not this call: on to the next one's comparison.
+                    jump(BPF_JEQ_K, call, 0, 4),
+                    statement(BPF_LD_W_ABS, SECCOMP_ARG0_LOW),
+                    jump(BPF_JEQ_K, 0, 0, 1),
+                    statement(BPF_RET_K, libc::SECCOMP_RET_ALLOW),
+                    statement(BPF_RET_K, errno(code)),
+                ]);
+                continue;
+            }
         };
         program.push(jump(BPF_JEQ_K, call, 0, 1));
         program.push(statement(BPF_RET_K, answer));
@@ -463,17 +502,28 @@ mod tests {
             libc::SYS_open_by_handle_at,
             libc::SYS_fchown,
             libc::SYS_io_uring_setup,
+            libc::SYS_pidfd_open,
+            libc::SYS_setpriority,
+            libc::SYS_ioprio_set,
+            libc::SYS_sched_setscheduler,
+            libc::SYS_sched_setattr,
+            libc::SYS_memfd_create,
+            libc::SYS_execveat,
         ] {
             assert_eq!(run(call, 0), refused, "call {call}");
+        }
+        // Its own limits and processors, but no other process's.
+        for call in [libc::SYS_prlimit64, libc::SYS_sched_setaffinity] {
+            assert_eq!(run(call, 0), libc::SECCOMP_RET_ALLOW, "call {call}");
+            assert_eq!(run(call, 4321), refused, "call {call}");
         }
         #[cfg(target_arch = "x86_64")]
         for call in [libc::SYS_iopl, libc::SYS_ioperm, libc::SYS_chown] {
             assert_eq!(run(call, 0), refused, "call {call}");
         }
-        assert_eq!(
-            run(libc::SYS_socket, 0),
-            libc::SECCOMP_RET_ERRNO | 13 // EACCES
-        );
+        for call in [libc::SYS_socket, libc::SYS_socketpair] {
+            assert_eq!(run(call, 0), libc::SECCOMP_RET_ERRNO | 13); // EACCES
+        }
         assert_eq!(run(libc::SYS_fchmodat, 0), libc::SECCOMP_RET_ERRNO);
         assert_eq!(
             run(libc::SYS_clone3, 0),

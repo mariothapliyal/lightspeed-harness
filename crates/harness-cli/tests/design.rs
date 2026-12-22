@@ -1452,9 +1452,10 @@ fn the_linux_sandbox_keeps_a_worker_from_reading_or_changing_what_is_not_its_own
 
 /// A Python worker in the Linux sandbox starts and copies files with the
 /// standard library, but has no socket of any kind, cannot make a device,
-/// cannot read the environment of, signal or trace `lsh`, cannot make a
-/// namespace, and cannot change the mode of a file outside its work area: a
-/// change of mode does nothing. It can start threads.
+/// cannot read the environment of, signal, trace, slow, pin or limit `lsh`,
+/// cannot make a namespace or a program that is no file, and cannot change
+/// the mode of a file outside its work area: a change of mode does nothing.
+/// It can start threads and lower its own limits.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_linux_sandbox_runs_python_with_no_sockets_and_no_mode_changes() {
@@ -1469,7 +1470,7 @@ fn the_linux_sandbox_runs_python_with_no_sockets_and_no_mode_changes() {
     let script = lsh.write(
         "worker/worker.py",
         &format!(
-            r#"import ctypes, os, shutil, socket, stat, sys, threading
+            r#"import ctypes, os, resource, shutil, socket, stat, sys, threading
 work = sys.argv[1]
 log = {log:?}
 secret = {secret:?}
@@ -1483,6 +1484,13 @@ def refused(name, attempt):
 refused("inet", lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM))
 refused("udp", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
 refused("unix", lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+refused("socket pair", lambda: socket.socketpair())
+refused("priority", lambda: os.setpriority(os.PRIO_PROCESS, os.getppid(), 19))
+refused("processors", lambda: os.sched_setaffinity(os.getppid(), {{0}}))
+refused("limits", lambda: resource.prlimit(os.getppid(), resource.RLIMIT_NOFILE, (16, 16)))
+refused("unnamed program", lambda: os.memfd_create("program"))
+os.sched_setaffinity(0, os.sched_getaffinity(0))
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 refused("device", lambda: os.mknod(os.path.join(work, "disk"), stat.S_IFBLK | 0o600, os.makedev(8, 0)))
 refused("truncate", lambda: os.truncate(secret, 0))
 refused("link", lambda: os.link(log, os.path.join(work, "log")))
