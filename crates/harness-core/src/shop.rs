@@ -549,6 +549,18 @@ pub enum DfmFix {
     OpenCorner {
         note: String,
     },
+    /// Makes the part thinner where a hole runs through it, so that tools
+    /// from both faces, or from the open one, reach along all of it.
+    ThinPart {
+        max_thickness_mm: f64,
+        note: String,
+    },
+    /// Turns the whole model by 90 degrees about each axis named, in order.
+    /// The part does not change.
+    TurnModel {
+        about: Vec<String>,
+        note: String,
+    },
     ShrinkAxis {
         axis: String,
         max_part_mm: f64,
@@ -667,6 +679,76 @@ impl PartShape {
         self.bbox_mm.map(|size| size + 2.0 * allowance)
     }
 
+    /// The first way to turn the model by right angles so that it fits
+    /// `travel` with its stock, as the axes to turn about in order.
+    pub fn turn_to_fit(&self, travel: [f64; 3], allowance: f64) -> Option<&'static Turn> {
+        let stock = self.stock_mm(allowance);
+        TURNS.iter().find(|turn| {
+            turn.axes
+                .iter()
+                .zip(travel)
+                .all(|(&axis, available)| fits(stock[axis], available))
+        })
+    }
+
+    /// The shape turned: sizes, places and directions in the new axes, and
+    /// each thin section a wall or a floor as it now stands.
+    pub fn turned(&self, turn: &Turn) -> Self {
+        let put = |v: [f64; 3]| turn.axes.map(|axis| v[axis]);
+        Self {
+            bbox_mm: put(self.bbox_mm),
+            volume_mm3: self.volume_mm3,
+            area_mm2: self.area_mm2,
+            holes: self
+                .holes
+                .iter()
+                .map(|hole| Feature {
+                    axis_origin_mm: put(hole.axis_origin_mm),
+                    axis_direction: put(hole.axis_direction),
+                    ..hole.clone()
+                })
+                .collect(),
+            thin_sections: self
+                .thin_sections
+                .iter()
+                .map(|section| {
+                    let normal = put(section.normal);
+                    ThinSection {
+                        kind: if normal[2].abs() > 0.5 {
+                            SectionKind::Floor
+                        } else {
+                            SectionKind::Wall
+                        },
+                        normal,
+                        centre_mm: put(section.centre_mm),
+                        span_directions: section.span_directions.map(put),
+                        middle_mm: section.middle_mm.map(put),
+                        ..section.clone()
+                    }
+                })
+                .collect(),
+            corners: self
+                .corners
+                .iter()
+                .map(|corner| InsideCorner {
+                    origin_mm: put(corner.origin_mm),
+                    direction: put(corner.direction),
+                    ..corner.clone()
+                })
+                .collect(),
+        }
+    }
+
+    /// How long a hole along `direction` would be if it ran right through:
+    /// the size of the part that way. A pocket or step on the way makes it shorter.
+    fn thickness_along(&self, direction: [f64; 3]) -> f64 {
+        self.bbox_mm
+            .iter()
+            .zip(direction)
+            .map(|(size, along)| size * along.abs())
+            .sum()
+    }
+
     pub fn with_hole(&self, id: &str, diameter_mm: f64, length_mm: f64) -> Self {
         let mut adjusted = Self {
             bbox_mm: self.bbox_mm,
@@ -698,7 +780,50 @@ impl PartShape {
     }
 }
 
-fn fits(required: f64, available: f64) -> bool {
+/// A turn of the model by right angles.
+pub(crate) struct Turn {
+    /// The axes turned about, in order.
+    pub about: &'static [&'static str],
+    /// Which old axis lies along each new one.
+    axes: [usize; 3],
+}
+
+impl Turn {
+    /// "90 degrees about Z, then 90 degrees about X".
+    pub fn words(&self) -> String {
+        self.about
+            .iter()
+            .map(|axis| format!("90 degrees about {axis}"))
+            .collect::<Vec<_>>()
+            .join(", then ")
+    }
+}
+
+/// Every other way round for a box, the fewest turns first.
+const TURNS: [Turn; 5] = [
+    Turn {
+        about: &["Z"],
+        axes: [1, 0, 2],
+    },
+    Turn {
+        about: &["X"],
+        axes: [0, 2, 1],
+    },
+    Turn {
+        about: &["Y"],
+        axes: [2, 1, 0],
+    },
+    Turn {
+        about: &["Z", "X"],
+        axes: [1, 2, 0],
+    },
+    Turn {
+        about: &["X", "Z"],
+        axes: [2, 0, 1],
+    },
+];
+
+pub(crate) fn fits(required: f64, available: f64) -> bool {
     required.is_finite() && required <= available + 1e-9 * available
 }
 
@@ -833,6 +958,7 @@ pub(crate) fn profile_check(
             remediation: Some(remediation),
         })
     };
+    let turn = shape.turn_to_fit(profile.travel_mm, allowance);
     for (axis, ((required, available), axis_name)) in shape
         .stock_mm(allowance)
         .into_iter()
@@ -842,9 +968,30 @@ pub(crate) fn profile_check(
     {
         if !fits(required, available) {
             let max_part = (available - 2.0 * allowance).max(0.0);
-            let fix_note = format!(
+            let mut fix_note = format!(
                 "Reduce part {axis_name} dimension to at most {max_part:.3} mm (allowing {allowance:.3} mm stock per side)."
             );
+            let mut fixes = vec![DfmFix::ShrinkAxis {
+                axis: axis_name.to_owned(),
+                max_part_mm: max_part,
+                stock_allowance_per_side_mm: allowance,
+                note: fix_note.clone(),
+            }];
+            // Turning the model leaves the part as it is, so it comes first.
+            if let Some(turn) = turn {
+                let note = format!(
+                    "Turn the model {}: the part then fits as it is.",
+                    turn.words()
+                );
+                fix_note = format!("{note} Or: {fix_note}");
+                fixes.insert(
+                    0,
+                    DfmFix::TurnModel {
+                        about: turn.about.iter().map(|axis| (*axis).to_owned()).collect(),
+                        note,
+                    },
+                );
+            }
             block(
                 "part",
                 DfmIssue::Travel { axis },
@@ -858,12 +1005,7 @@ pub(crate) fn profile_check(
                     axis_origin_mm: None,
                     axis_direction: None,
                     through: None,
-                    fixes: vec![DfmFix::ShrinkAxis {
-                        axis: axis_name.to_owned(),
-                        max_part_mm: max_part,
-                        stock_allowance_per_side_mm: allowance,
-                        note: fix_note,
-                    }],
+                    fixes,
                 },
             );
         }
@@ -990,6 +1132,10 @@ pub(crate) fn profile_check(
             Some(best) if !fits(reach, best) => {
                 let mut fixes = Vec::new();
                 let mut option_notes = Vec::new();
+                let stepped = shape
+                    .holes
+                    .iter()
+                    .any(|other| hole.id != other.id && shares_bore(hole, other));
                 if let Some(wider) = profile
                     .tools
                     .iter()
@@ -1013,15 +1159,11 @@ pub(crate) fn profile_check(
                         max_depth_mm: best,
                         note,
                     });
-                    let half_reach = length / 2.0;
-                    if fits(half_reach, best)
-                        && !shape
-                            .holes
-                            .iter()
-                            .any(|other| hole.id != other.id && shares_bore(hole, other))
-                    {
+                    let thickness = shape.thickness_along(direction).max(length);
+                    let half_reach = thickness / 2.0;
+                    if fits(half_reach, best) && !stepped {
                         let note = format!(
-                            "convert {} to a through-hole (two-sided access halves reach to {half_reach:.3} mm <= {best:.3} mm)",
+                            "convert {} to a through-hole (the part is {thickness:.3} mm thick there, and from both faces that needs {half_reach:.3} mm of reach <= {best:.3} mm)",
                             hole.id
                         );
                         option_notes.push(note.clone());
@@ -1032,17 +1174,25 @@ pub(crate) fn profile_check(
                         });
                     }
                 }
-                let suffix = if option_notes.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " Fix at ({:.2}, {:.2}, {:.2}) mm: {}.",
-                        origin[0],
-                        origin[1],
-                        origin[2],
-                        option_notes.join("; OR ")
-                    )
-                };
+                if hole.through == Some(true) {
+                    let max_thickness_mm = if stepped { best } else { 2.0 * best };
+                    let note = format!(
+                        "make the part no more than {max_thickness_mm:.3} mm thick where {} runs through it",
+                        hole.id
+                    );
+                    option_notes.push(note.clone());
+                    fixes.push(DfmFix::ThinPart {
+                        max_thickness_mm,
+                        note,
+                    });
+                }
+                let suffix = format!(
+                    " Fix at ({:.2}, {:.2}, {:.2}) mm: {}.",
+                    origin[0],
+                    origin[1],
+                    origin[2],
+                    option_notes.join("; OR ")
+                );
                 block(
                     &hole.id,
                     DfmIssue::HoleReach,
@@ -2093,10 +2243,168 @@ mod lead_time_and_remediation_tests {
             .fixes
             .iter()
             .any(|f| matches!(f, DfmFix::ShortenHole { max_depth_mm, .. } if (*max_depth_mm - 15.0).abs() < 1e-9)));
+        // Through a 28 mm part the hole is 28 mm long: 14 mm from each face.
         assert!(rem
             .fixes
             .iter()
-            .any(|f| matches!(f, DfmFix::ConvertToThroughHole { required_reach_mm, .. } if (*required_reach_mm - 12.0).abs() < 1e-9)));
+            .any(|f| matches!(f, DfmFix::ConvertToThroughHole { required_reach_mm, .. } if (*required_reach_mm - 14.0).abs() < 1e-9)));
+
+        // Through a 40 mm part it would need 20 mm, which nothing reaches, so
+        // that is not offered.
+        let thick = PartShape {
+            bbox_mm: [70.0, 50.0, 40.0],
+            ..shape
+        };
+        let findings = profile_check(&thick, Some("6061-T6"), &profile, 1.0);
+        let fixes = &findings[0].remediation.as_ref().unwrap().fixes;
+        assert!(!fixes
+            .iter()
+            .any(|f| matches!(f, DfmFix::ConvertToThroughHole { .. })));
+    }
+
+    /// docs/24 names every fix and every number it carries, and no others.
+    #[test]
+    fn the_document_names_the_fixes_as_they_are_sent() {
+        let note = || "n".to_owned();
+        let fixes = [
+            DfmFix::WidenHole {
+                min_diameter_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::ShortenHole {
+                max_depth_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::ConvertToThroughHole {
+                required_reach_mm: 1.0,
+                max_tool_reach_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::ThinPart {
+                max_thickness_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::RoundCorner {
+                min_radius_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::ShortenCorner {
+                max_depth_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::OpenCorner { note: note() },
+            DfmFix::TurnModel {
+                about: Vec::new(),
+                note: note(),
+            },
+            DfmFix::ShrinkAxis {
+                axis: "X".to_owned(),
+                max_part_mm: 1.0,
+                stock_allowance_per_side_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::ChangeMaterial {
+                allowed_materials: Vec::new(),
+                note: note(),
+            },
+            DfmFix::ThickenSection {
+                section_kind: "wall".to_owned(),
+                min_thickness_mm: 1.0,
+                centre_mm: [0.0; 3],
+                note: note(),
+            },
+        ];
+        // A new kind of fix stops this compiling until it is listed above.
+        for fix in &fixes {
+            match fix {
+                DfmFix::WidenHole { .. }
+                | DfmFix::ShortenHole { .. }
+                | DfmFix::ConvertToThroughHole { .. }
+                | DfmFix::ThinPart { .. }
+                | DfmFix::RoundCorner { .. }
+                | DfmFix::ShortenCorner { .. }
+                | DfmFix::OpenCorner { .. }
+                | DfmFix::TurnModel { .. }
+                | DfmFix::ShrinkAxis { .. }
+                | DfmFix::ChangeMaterial { .. }
+                | DfmFix::ThickenSection { .. } => {}
+            }
+        }
+        let sent: BTreeMap<String, BTreeSet<String>> = fixes
+            .iter()
+            .map(|fix| {
+                let value = serde_json::to_value(fix).unwrap();
+                let mut fields: BTreeSet<String> =
+                    value.as_object().unwrap().keys().cloned().collect();
+                assert!(fields.remove("kind") && fields.remove("note"));
+                (value["kind"].as_str().unwrap().to_owned(), fields)
+            })
+            .collect();
+        let doc = include_str!("../../../docs/24-live-ordering-and-agent-conversion.md");
+        let listed: BTreeMap<String, BTreeSet<String>> = doc
+            .lines()
+            .skip_while(|line| !line.starts_with("- `fixes`"))
+            .skip(1)
+            .map_while(|line| line.strip_prefix("  - `"))
+            .map(|line| {
+                let (kind, rest) = line.split_once('`').unwrap();
+                let fields = rest
+                    .strip_prefix(" (")
+                    .and_then(|rest| rest.split_once(')'))
+                    .map_or("", |(fields, _)| fields);
+                let fields = fields.split(", ").filter(|field| !field.is_empty());
+                (
+                    kind.to_owned(),
+                    fields
+                        .map(|field| field.trim_matches('`').to_owned())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(sent, listed);
+    }
+
+    #[test]
+    fn each_turn_puts_its_axes_where_it_says() {
+        let shape = PartShape {
+            bbox_mm: [1.0, 2.0, 3.0],
+            volume_mm3: 6.0,
+            area_mm2: 22.0,
+            holes: Vec::new(),
+            thin_sections: vec![ThinSection {
+                id: "web".to_owned(),
+                kind: SectionKind::Floor,
+                thickness_mm: 1.0,
+                span_mm: [3.0, 2.0],
+                centre_mm: [0.0; 3],
+                normal: [0.0, 0.0, 1.0],
+                span_directions: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                attached: [[true; 2]; 2],
+                middle_mm: None,
+            }],
+            corners: Vec::new(),
+        };
+        // One turn swaps the two other axes; two turns are one after the other.
+        for turn in &TURNS {
+            let mut size = shape.bbox_mm;
+            for axis in turn.about {
+                match *axis {
+                    "X" => size.swap(1, 2),
+                    "Y" => size.swap(0, 2),
+                    _ => size.swap(0, 1),
+                }
+            }
+            let turned = shape.turned(turn);
+            assert_eq!(turned.bbox_mm, size, "{}", turn.words());
+            assert_eq!(
+                turned.thin_sections[0].kind == SectionKind::Floor,
+                turned.thin_sections[0].normal[2] == 1.0
+            );
+        }
+        assert_eq!(
+            TURNS[3].words(),
+            "90 degrees about Z, then 90 degrees about X"
+        );
     }
 
     #[test]

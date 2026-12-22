@@ -60,6 +60,8 @@ fn dfm_finding() -> Value {
         tagged("round_corner", &[("min_radius_mm", number()), ("note", text())]),
         tagged("shorten_corner", &[("max_depth_mm", number()), ("note", text())]),
         tagged("open_corner", &[("note", text())]),
+        tagged("thin_part", &[("max_thickness_mm", number()), ("note", text())]),
+        tagged("turn_model", &[("about", array(enumeration(&["X", "Y", "Z"]))), ("note", text())]),
         tagged("shrink_axis", &[("axis", text()), ("max_part_mm", number()), ("stock_allowance_per_side_mm", number()), ("note", text())]),
         tagged("change_material", &[("allowed_materials", array(text())), ("note", text())]),
         tagged("thicken_section", &[("section_kind", text()), ("min_thickness_mm", number()), ("centre_mm", vector(3, number())), ("note", text())])
@@ -149,6 +151,7 @@ fn option_estimate() -> Value {
         tagged("material", &[("material", text())]),
         tagged("profile", &[("profile", text())]),
         tagged("more_travel", &[("min_travel_mm", vector(3, number()))]),
+        tagged("turn", &[("about", array(enumeration(&["X", "Y", "Z"])))]),
         tagged("scale", &[("factor", number()), ("bbox_mm", vector(3, number()))]),
         tagged("tool", &[("max_diameter_mm", number()), ("min_reach_mm", number())]),
         tagged("thicken_section", &[("min_thickness_mm", number())]),

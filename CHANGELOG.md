@@ -23,6 +23,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - An order carries the part's requirements and answered questions into the shop. The release gate waits until a person in the shop confirms each requirement.
 - `lsh order inbox` lists what waits for a person across every customer: open handoff requests and orders to confirm. A request repeated after it was resolved is asked again; before, it reached nobody.
 - The manufacturability check looks at inside corners: a pocket corner that no declared tool is narrow and long enough to cut stops the quote, with the smallest radius that works. Before, a square pocket was quoted with nothing said. Every check and quote now lists the shapes that are not looked at.
+- Advice on a part the shop cannot make now works when followed: a through-hole is offered only where tools reach through the part, a part that fits once turned is told to turn before it is told to shrink, a through hole nothing reaches along gets a greatest thickness, and a hole too deep is cut back only to the longest tool that fits.
 
 ### Machining
 

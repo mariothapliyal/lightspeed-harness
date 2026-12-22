@@ -27,6 +27,12 @@ const OFFSET_HOLE: &[u8] =
 const UNDERSIDE_HOLE: &[u8] =
     include_bytes!("../../harness-geometry/tests/fixtures/underside_hole.step");
 const SIDE_HOLE: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/side_hole.step");
+const TALL_BLIND_HOLE: &[u8] =
+    include_bytes!("../../harness-geometry/tests/fixtures/tall_blind_hole.step");
+const TALL_THROUGH_HOLE: &[u8] =
+    include_bytes!("../../harness-geometry/tests/fixtures/tall_through_hole.step");
+const PLATE_ALONG_Y: &[u8] =
+    include_bytes!("../../harness-geometry/tests/fixtures/plate_along_y.step");
 const SQUARE_POCKET: &[u8] =
     include_bytes!("../../harness-geometry/tests/fixtures/square_pocket.step");
 const ROUND_POCKET: &[u8] =
@@ -1491,6 +1497,111 @@ fn a_quote_says_which_shapes_were_not_checked() {
     assert!(
         assumptions(&quote).contains("Not checked: slots and pockets narrower than a tool"),
         "{quote:#?}"
+    );
+}
+
+/// A 20 mm hole 30 mm deep in a block 70 mm thick. Drilled through, it would be
+/// 70 mm long and need 35 mm of reach from each face, which 25 mm is not.
+#[test]
+fn a_through_hole_is_not_offered_where_nothing_reaches_through() {
+    let blind = findings(&[(20.0, 25.0)], TALL_BLIND_HOLE);
+    assert_eq!(blind.len(), 1);
+    assert!(
+        fix(&blind[0], "convert_to_through_hole").is_none(),
+        "{blind:#?}"
+    );
+    assert_eq!(
+        fix(&blind[0], "shorten_hole").unwrap()["max_depth_mm"],
+        25.0
+    );
+    let through = findings(&[(20.0, 25.0)], TALL_THROUGH_HOLE);
+    assert_eq!(through.len(), 1);
+    assert_eq!(
+        fix(&through[0], "thin_part").unwrap()["max_thickness_mm"],
+        50.0
+    );
+    assert!(through[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no more than 50.000 mm thick"));
+}
+
+/// What `option.propose` offers for `file` on a mill with these tools.
+fn options(tools: &[(f64, f64)], file: &[u8]) -> Vec<serde_json::Value> {
+    let shop = Shop::with(mill_with(tools), price_book());
+    shop.create_plate();
+    let model = ok(shop.agent(
+        "acme",
+        Command::AddArtifact {
+            bytes: file.to_vec(),
+            media_type: "model/step".to_owned(),
+            name: None,
+        },
+    ));
+    let made = ok(shop.agent(
+        "acme",
+        Command::CreateRevision {
+            part: plate(),
+            parent: None,
+            artifacts: BTreeMap::from([("geometry".to_owned(), model.artifacts[0].clone())]),
+            material: Some(AL.to_owned()),
+            quantity: Some(1),
+            units: BTreeMap::new(),
+        },
+    ));
+    let revision = digest(&made, "revision");
+    ok(shop.agent(
+        "acme",
+        Command::InspectGeometry {
+            revision: revision.clone(),
+            role: "geometry".to_owned(),
+            cross_check: None,
+        },
+    ));
+    ok(shop.agent(
+        "acme",
+        Command::CheckDfm {
+            revision: revision.clone(),
+        },
+    ));
+    ok(shop.agent("acme", Command::ProposeOptions { revision })).metadata["options"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// The 30 mm hole is cut back to what the longest tool that fits reaches, not
+/// to the reach of the narrowest.
+#[test]
+fn a_deep_hole_is_cut_back_no_further_than_the_longest_tool_needs() {
+    let offered = options(&[(10.0, 10.0), (20.0, 25.0)], TALL_BLIND_HOLE);
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0]["change"]["kind"], "hole");
+    assert_eq!(offered[0]["change"]["depth_mm"], 25.0);
+    assert_eq!(offered[0]["change"]["diameter_mm"], 20.0);
+}
+
+/// A 100 x 170 mm plate on a mill that travels 180 x 140 fits once turned.
+#[test]
+fn a_part_that_fits_once_turned_is_told_to_turn_before_shrinking() {
+    let found = findings(&[(20.0, 25.0)], PLATE_ALONG_Y);
+    assert_eq!(found.len(), 1);
+    let fixes = found[0]["remediation"]["fixes"].as_array().unwrap();
+    assert_eq!(fixes[0]["kind"], "turn_model");
+    assert_eq!(fixes[0]["about"], serde_json::json!(["Z"]));
+    assert_eq!(fixes[1]["kind"], "shrink_axis");
+    let offered = options(&[(20.0, 25.0)], PLATE_ALONG_Y);
+    assert_eq!(offered.len(), 1);
+    assert_eq!(
+        offered[0]["change"],
+        serde_json::json!({"kind": "turn", "about": ["Z"]})
+    );
+    assert_eq!(offered[0]["remaining_findings"], serde_json::json!([]));
+    assert!(
+        offered[0]["after"]["total"]["ex_gst_cents"]
+            .as_i64()
+            .unwrap()
+            > 0
     );
 }
 

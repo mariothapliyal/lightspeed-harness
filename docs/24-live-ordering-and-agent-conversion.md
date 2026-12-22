@@ -82,14 +82,20 @@ When `quote.request` runs (with `service_tier: "standard"` or `"expedite"`), the
 
 Every blocking `DfmFinding` emitted by `profile_check` (`crates/harness-core/src/shop.rs`) carries both plain-text guidance and an optional structured `DfmRemediation`:
 
-- `axis_origin_mm` (`[f64; 3]`) and `axis_direction` (`[f64; 3]`) for hole blockers
+- `axis_origin_mm` (`[f64; 3]`) and `axis_direction` (`[f64; 3]`) for holes, thin sections and inside corners
 - `through` (`Option<bool>`), `measured_mm`, `limit_mm`
-- Concrete `fixes: Vec<DfmFix>`:
-  - `widen_hole` (`min_diameter_mm`, `matching_tool_diameter_mm`, `matching_tool_reach_mm`)
-  - `shorten_hole` (`max_depth_mm`, `matching_tool_diameter_mm`, `matching_tool_reach_mm`)
-  - `convert_to_through_hole` (`max_through_depth_mm`, `matching_tool_diameter_mm`, `matching_tool_reach_mm`)
-  - `shrink_axis` (`axis`, `max_part_mm`, `stock_allowance_mm_per_side`, `travel_mm`)
-  - `change_material` (`supported_materials`)
+- `fixes`, each with a `kind`, a `note` in words, and its numbers:
+  - `widen_hole` (`min_diameter_mm`)
+  - `shorten_hole` (`max_depth_mm`)
+  - `convert_to_through_hole` (`required_reach_mm`, `max_tool_reach_mm`): offered only when tools reach half the part's thickness from each face
+  - `thin_part` (`max_thickness_mm`): where a through hole runs, when nothing reaches
+  - `round_corner` (`min_radius_mm`): the smallest radius a declared tool can leave at that depth
+  - `shorten_corner` (`max_depth_mm`)
+  - `open_corner`: for a corner closed at both ends
+  - `turn_model` (`about`): 90 degree turns, in order, after which the part fits the travel as it is
+  - `shrink_axis` (`axis`, `max_part_mm`, `stock_allowance_per_side_mm`)
+  - `change_material` (`allowed_materials`)
+  - `thicken_section` (`section_kind`, `min_thickness_mm`, `centre_mm`)
 
 This allows coding and engineering agents to locate the exact offending bore or bounding-box axis in 3D space, regenerate valid CAD geometry in one iteration, and re-verify via `geometry.inspect` and `dfm.check`, while keeping `option.propose` for cost/time trade-off estimates.
 

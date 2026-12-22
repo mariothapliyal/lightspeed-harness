@@ -1769,6 +1769,10 @@ enum Change<'a> {
     MoreTravel {
         min_travel_mm: [f64; 3],
     },
+    /// Turns the model by 90 degrees about each axis, in order.
+    Turn {
+        about: &'a [&'a str],
+    },
     Scale {
         factor: f64,
         bbox_mm: [f64; 3],
@@ -1911,6 +1915,25 @@ impl Options<'_> {
                             format!("The original geometry fits {} as declared.", alt.name),
                         )
                     }
+                    DfmIssue::Travel { .. }
+                        if self
+                            .shape
+                            .turn_to_fit(profile.travel_mm, allowance)
+                            .is_some() =>
+                    {
+                        let Some(turn) = self.shape.turn_to_fit(profile.travel_mm, allowance)
+                        else {
+                            continue;
+                        };
+                        shape = Some(self.shape.turned(turn));
+                        (
+                            Change::Turn { about: turn.about },
+                            format!(
+                                "Turn the model {}; the part itself does not change.",
+                                turn.words()
+                            ),
+                        )
+                    }
                     DfmIssue::Travel { .. } => {
                         let factor = profile
                             .travel_mm
@@ -2022,10 +2045,19 @@ impl Options<'_> {
                         let (diameter, depth) = if let Some(tool) = reachable {
                             (hole.diameter_mm.max(tool.diameter_mm), hole.length_mm)
                         } else if hole.through != Some(true) {
-                            let Some(tool) = profile.tools.iter().min_by(|a, b| {
-                                a.diameter_mm
-                                    .total_cmp(&b.diameter_mm)
-                                    .then_with(|| b.reach_mm.total_cmp(&a.reach_mm))
+                            // The deepest a tool that fits can go; when none
+                            // fits, the narrowest tool and its longest reach.
+                            let longest = profile
+                                .tools
+                                .iter()
+                                .filter(|t| crate::shop::fits(t.diameter_mm, hole.diameter_mm))
+                                .max_by(|a, b| a.reach_mm.total_cmp(&b.reach_mm));
+                            let Some(tool) = longest.or_else(|| {
+                                profile.tools.iter().min_by(|a, b| {
+                                    a.diameter_mm
+                                        .total_cmp(&b.diameter_mm)
+                                        .then_with(|| b.reach_mm.total_cmp(&a.reach_mm))
+                                })
                             }) else {
                                 continue;
                             };
