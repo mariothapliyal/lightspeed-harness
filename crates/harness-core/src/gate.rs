@@ -141,7 +141,8 @@ pub struct Condition {
     /// For an acceptable finding, the digest of what an acceptance of it
     /// accepts: the assembly check content, the result (or, with no result,
     /// the requirement), the requirements check evidence, or the
-    /// substitution. An acceptance counts only while this is unchanged.
+    /// substitution. An acceptance counts only while this is unchanged, or a
+    /// check run again says the same (`accepted_alike`).
     /// Not part of the reply; the acceptance records it.
     #[serde(skip)]
     pub about: Option<Digest>,
@@ -553,9 +554,18 @@ fn truth_word(truth: Truth) -> &'static str {
     }
 }
 
+/// Whether a requirement's check moves with offers and quotes.
+fn reads_prices(record: &RequirementRecord) -> bool {
+    record
+        .content
+        .check
+        .as_ref()
+        .is_some_and(Check::reads_prices)
+}
+
 /// The key of the only finding a person may accept: a requirement not
 /// verified by measurement at `pilot`.
-fn not_measured_key(requirement: &Digest) -> String {
+pub(crate) fn not_measured_key(requirement: &Digest) -> String {
     format!("requirement:{requirement}:not_measured")
 }
 
@@ -1085,6 +1095,11 @@ impl ProductState {
                 out.results.insert(result);
                 relied.push(content);
             }
+            // Prices take no level back: a limit on cost or lead time that
+            // no longer holds is for the next gate to judge.
+            if judge.prices.is_none() && self.price_limit_judged(revision, digest, record) {
+                continue;
+            }
             // A pass is checked again on replay with only the quotes in its
             // basis, so the quotes a current hub result used go in it too.
             out.quotes.extend(found.quotes);
@@ -1100,7 +1115,7 @@ impl ProductState {
         }
         if !judge.first_rules() {
             out.missing
-                .extend(self.withdrawn_unmet(&content.product, revision)?);
+                .extend(self.withdrawn_unmet(&content.product, revision, judge)?);
             for (id, build) in relied
                 .iter()
                 .filter_map(|result| self.builds.builds.get_key_value(result.build.as_ref()?))
@@ -1128,6 +1143,51 @@ impl ProductState {
         }
         if let Some(env) = judge.prices {
             self.gate_cost(revision, false, tenant, env, out);
+        }
+        Ok(())
+    }
+
+    /// Whether a requirement is a limit on cost or lead time that `pilot` was
+    /// passed over for this revision, or a named person accepted there since.
+    /// One confirmed after the pass and not yet looked at is no such limit.
+    fn price_limit_judged(
+        &self,
+        revision: &Digest,
+        requirement: &Digest,
+        record: &RequirementRecord,
+    ) -> bool {
+        let pilot = |of: &Digest, level: Level| of == revision && level == Level::Pilot;
+        reads_prices(record)
+            && (self.gates.passes.iter().any(|pass| {
+                pilot(&pass.product_revision, pass.level)
+                    && pass.basis.requirements.contains(requirement)
+            }) || self.gates.acceptances.values().any(|given| {
+                pilot(&given.content.product_revision, given.content.level)
+                    && given.content.key == not_measured_key(requirement)
+            }))
+    }
+
+    /// Each limit on cost or lead time whose latest result on the revision is
+    /// not a pass. What moved a price since `pilot` does not take `pilot`
+    /// back, so `production` judges it.
+    fn price_limits_not_held(
+        &self,
+        revision: &Digest,
+        judge: Judge<'_>,
+        out: &mut Collect,
+    ) -> Result<()> {
+        let product = &self.revision(revision)?.product;
+        for (digest, record) in self.confirmed_requirements(product) {
+            if !reads_prices(record) {
+                continue;
+            }
+            let found = self.requirement_at_pilot(revision, digest, record, judge)?;
+            if found
+                .result
+                .is_some_and(|(_, content)| content.outcome != Outcome::Passed)
+            {
+                out.missing.push(found.condition);
+            }
         }
         Ok(())
     }
@@ -1160,13 +1220,24 @@ impl ProductState {
     /// known of this revision was that it does not meet it. Withdrawing a
     /// requirement does not make the design better, so a named person says
     /// that the revision may go on without it.
-    fn withdrawn_unmet(&self, product: &ProductId, revision: &Digest) -> Result<Vec<Condition>> {
+    /// Asked whether a level still stands, limits on prices judged for it are
+    /// left out.
+    fn withdrawn_unmet(
+        &self,
+        product: &ProductId,
+        revision: &Digest,
+        judge: Judge<'_>,
+    ) -> Result<Vec<Condition>> {
         let mut out = Vec::new();
         for (requirement, record) in &self.verification.requirements {
             let Some((by, reason)) = &record.withdrawn else {
                 continue;
             };
-            if &record.content.product != product {
+            if &record.content.product != product
+                || (judge.prices.is_none()
+                    && !judge.first_rules()
+                    && self.price_limit_judged(revision, requirement, record))
+            {
                 continue;
             }
             let unmet = self
@@ -1276,6 +1347,9 @@ impl ProductState {
         judge: Judge<'_>,
         out: &mut Collect,
     ) -> Result<()> {
+        if judge.prices.is_some() && !judge.first_rules() {
+            self.price_limits_not_held(revision, judge, out)?;
+        }
         for (item, route, quantity) in self.flatten(revision)? {
             let reference = item.reference();
             let label = Self::label(&self.describe(&item, tenant), &item);
@@ -1497,28 +1571,56 @@ impl ProductState {
         }
         // An acceptance counts only for a finding about what it accepted;
         // one recorded without `about` counts for nothing.
-        let accepted: BTreeMap<(&str, &Digest), (&Digest, &AcceptanceRecord)> = self
-            .gates
-            .acceptances
-            .iter()
-            .filter(|(_, record)| {
-                &record.content.product_revision == revision && record.content.level == level
-            })
-            .filter_map(|(digest, record)| {
-                let about = record.content.about.as_ref()?;
-                Some(((record.content.key.as_str(), about), (digest, record)))
-            })
-            .collect();
+        let mut accepted: BTreeMap<&str, Vec<(&Digest, &Digest, &AcceptanceRecord)>> =
+            BTreeMap::new();
+        for (digest, record) in &self.gates.acceptances {
+            let content = &record.content;
+            if &content.product_revision != revision || content.level != level {
+                continue;
+            }
+            if let Some(about) = &content.about {
+                accepted
+                    .entry(&content.key)
+                    .or_default()
+                    .push((about, digest, record));
+            }
+        }
+        // The one given for exactly this, else the latest for a finding that
+        // says the same: the first rules knew the first kind only.
+        let acceptance_of =
+            |condition: &Condition| -> Result<Option<(&Digest, &AcceptanceRecord)>> {
+                let (Some(about), Some(given)) =
+                    (&condition.about, accepted.get(condition.key.as_str()))
+                else {
+                    return Ok(None);
+                };
+                let mut best = None;
+                for (what, digest, record) in given {
+                    if *what == about {
+                        return Ok(Some((*digest, *record)));
+                    }
+                    if !judge.first_rules()
+                        && best.is_none_or(|(at_ms, id, _)| {
+                            (at_ms, id) < (record.accepted.at_ms, *digest)
+                        })
+                        && self.accepted_alike(revision, &condition.key, what, about)?
+                    {
+                        best = Some((record.accepted.at_ms, *digest, *record));
+                    }
+                }
+                Ok(best.map(|(_, digest, record)| (digest, record)))
+            };
         let mut acceptances = BTreeSet::new();
         let mut missing = Vec::new();
         for condition in out.missing {
-            let found = condition
-                .about
-                .as_ref()
-                .and_then(|about| accepted.get(&(condition.key.as_str(), about)));
+            let found = if condition.acceptable {
+                acceptance_of(&condition)?
+            } else {
+                None
+            };
             match found {
-                Some((digest, record)) if condition.acceptable => {
-                    acceptances.insert((*digest).clone());
+                Some((digest, record)) => {
+                    acceptances.insert(digest.clone());
                     out.met.push(Condition {
                         text: format!(
                             "Accepted by {} (acceptance {}): {} The finding was: {}",
@@ -1530,7 +1632,7 @@ impl ProductState {
                         ..condition
                     });
                 }
-                _ => missing.push(condition),
+                None => missing.push(condition),
             }
         }
         let sorted = |set: BTreeSet<Digest>| set.into_iter().collect::<Vec<_>>();
@@ -1913,7 +2015,11 @@ impl ProductState {
                             .find(|condition| condition.key == content.key)
                     }
                     Level::Pilot if content.key.ends_with(":withdrawn_unmet") => self
-                        .withdrawn_unmet(&revision.product, &content.product_revision)?
+                        .withdrawn_unmet(
+                            &revision.product,
+                            &content.product_revision,
+                            Judge::ACCEPTANCE,
+                        )?
                         .into_iter()
                         .find(|condition| condition.key == content.key),
                     Level::Pilot if content.key.contains(":failed_on:") => {

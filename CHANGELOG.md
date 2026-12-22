@@ -105,7 +105,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Products
 
-- Evidence counts only while nothing it rests on has changed, failed or been answered against it since, by one rule for every gate, matrix, study and hint. A level that would not pass now says so in `lsh gate show` and stops the next gate; before, a product could reach `production` after its assembly check had failed. A pass already on record still reads.
+- Evidence counts only while nothing it rests on has changed, failed or been answered against it since, by one rule for every gate, matrix, study and hint. A level that would not pass now says so in `lsh gate show` and stops the next gate; before, a product could reach `production` after its assembly check had failed. A pass already on record still reads. Prices take no level back, and an assembly check run again that says the same changes nothing; `production` names a limit on cost or lead time that no longer holds.
 - An open or rejected assumption on a sub-assembly stops the gates of every product that holds it. So does an open assumption that a result names.
 - `production` no longer counts a part requirements check made before the part's requirements or questions last changed.
 - `pilot` reports a substituted part in any unit that was measured, and a unit that failed what another passed. A measurement stops counting once its unit is changed.

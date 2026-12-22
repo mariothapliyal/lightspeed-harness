@@ -247,15 +247,86 @@ impl ProductState {
             .collect()
     }
 
-    /// Whether the assembly check a result read is the latest one of
-    /// `revision`. A result that read no check is current only while there is
+    /// Whether the assembly check a result read still speaks for `revision`:
+    /// it is the latest one or, except under the first rules, the latest says
+    /// the same. A result that read no check is current only while there is
     /// none.
-    fn read_latest_assembly_check(&self, revision: &Digest, bound: &Bound) -> Result<bool> {
-        let latest = self.assembly.latest(revision);
-        Ok(latest
-            .map(|record| canonical::digest(&record.content))
-            .transpose()?
-            == bound.assembly_check)
+    fn read_latest_assembly_check(
+        &self,
+        revision: &Digest,
+        bound: &Bound,
+        judge: Judge<'_>,
+    ) -> Result<bool> {
+        let (Some(latest), Some(read)) = (self.assembly.latest(revision), &bound.assembly_check)
+        else {
+            return Ok(self.assembly.latest(revision).is_none() && bound.assembly_check.is_none());
+        };
+        if &canonical::digest(&latest.content)? == read {
+            return Ok(true);
+        }
+        Ok(!judge.first_rules()
+            && self
+                .assembly
+                .recorded_as(revision, read)?
+                .is_some_and(|read| read.says_the_same(&latest.content)))
+    }
+
+    /// Whether the finding `key` of `revision` is, but for its digest, what
+    /// was accepted: an assembly check run again that words it the same, or
+    /// a hub check run again on an assembly check that says the same.
+    pub(crate) fn accepted_alike(
+        &self,
+        revision: &Digest,
+        key: &str,
+        accepted: &Digest,
+        now: &Digest,
+    ) -> Result<bool> {
+        if let Some(name) = key
+            .strip_prefix("assembly:")
+            .and_then(|rest| rest.strip_suffix(":uncertain"))
+        {
+            let said = |digest| -> Result<_> {
+                let check = self.assembly.recorded_as(revision, digest)?;
+                Ok(check.and_then(|check| check.checks.iter().find(|one| one.check == name)))
+            };
+            let then = said(accepted)?;
+            return Ok(then.is_some() && then == said(now)?);
+        }
+        let mut found = (None, None);
+        for record in &self.verification.results {
+            let content = &record.content;
+            if !content.by_hub
+                || &content.product_revision != revision
+                || key != crate::gate::not_measured_key(&content.requirement)
+            {
+                continue;
+            }
+            let digest = canonical::digest(content)?;
+            if &digest == accepted {
+                found.0 = Some(content);
+            }
+            if &digest == now {
+                found.1 = Some(content);
+            }
+        }
+        let (Some(then), Some(now)) = found else {
+            return Ok(false);
+        };
+        let read_alike = match (&then.bound.assembly_check, &now.bound.assembly_check) {
+            (Some(then), Some(now)) => {
+                let check = |digest| self.assembly.recorded_as(revision, digest);
+                matches!((check(then)?, check(now)?), (Some(then), Some(now)) if then.says_the_same(now))
+            }
+            (then, now) => then == now,
+        };
+        let else_read = |bound: &Bound| Bound {
+            assembly_facts: None,
+            assembly_check: None,
+            ..bound.clone()
+        };
+        Ok(read_alike
+            && else_read(&then.bound) == else_read(&now.bound)
+            && (then.outcome, then.truth) == (now.outcome, now.truth))
     }
 
     /// Why the latest assembly check of `revision` no longer counts, if it
@@ -417,9 +488,9 @@ impl ProductState {
                 }
             }
             Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
-                if !self.read_latest_assembly_check(revision, bound)? {
+                if !self.read_latest_assembly_check(revision, bound, judge)? {
                     causes.push(
-                        "a newer assembly check is recorded than the one the result read"
+                        "a newer assembly check says something else than the one the result read"
                             .to_owned(),
                     );
                 }

@@ -375,6 +375,17 @@ pub struct AssemblyCheckContent {
 }
 
 impl AssemblyCheckContent {
+    /// Whether another check of the same revision came out alike: judged
+    /// against the same interfaces, with the same outcomes in the same words
+    /// and the same mass. Prices in the shop's book, or a worker that writes
+    /// its facts another way, do not make it say something else.
+    pub(crate) fn says_the_same(&self, other: &Self) -> bool {
+        self.product_revision == other.product_revision
+            && self.interfaces == other.interfaces
+            && self.checks == other.checks
+            && self.mass_mg == other.mass_mg
+    }
+
     /// Whether it judged a screwed joint by rules earlier than number `rules`.
     fn judged_joints_before(&self, rules: u32) -> bool {
         self.rules < rules
@@ -450,6 +461,22 @@ impl AssemblyState {
             .iter()
             .rev()
             .find(|record| &record.content.product_revision == revision)
+    }
+
+    /// The check of `revision` whose content has this digest.
+    pub(crate) fn recorded_as(
+        &self,
+        revision: &Digest,
+        digest: &Digest,
+    ) -> Result<Option<&AssemblyCheckContent>> {
+        for record in self.checks.iter().rev() {
+            if &record.content.product_revision == revision
+                && &crate::canonical::digest(&record.content)? == digest
+            {
+                return Ok(Some(&record.content));
+            }
+        }
+        Ok(None)
     }
 
     /// The digest of every interface of `product`, in key order, or `None`

@@ -87,6 +87,11 @@ pub enum Check {
 }
 
 impl Check {
+    /// Whether the outcome moves with offers, quotes and the sourcing policy.
+    pub(crate) fn reads_prices(&self) -> bool {
+        matches!(self, Self::CostAtMost { .. } | Self::LeadTimeAtMost { .. })
+    }
+
     /// The kind of truth a result of this check is.
     pub fn truth(&self) -> Truth {
         match self {

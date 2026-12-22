@@ -13,9 +13,12 @@ use harness_core::gate::{Basis, GateCommand, GateEvent, GateTarget, Level};
 use harness_core::ids::{LotId, SerialId};
 use harness_core::lots::UnitCommand;
 use harness_core::product::{Decimal, Item, ProductCommand, ProductEvent};
+use harness_core::sourcing::SourcingCommand;
 use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
-use harness_core::{BuildId, CatalogueId, Command, Digest, Hub, ProductId, StudyId, ToolResult};
+use harness_core::{
+    BuildId, CatalogueId, Command, Context, Digest, Hub, ProductId, StudyId, TenantId, ToolResult,
+};
 use serde_json::{json, Value};
 
 mod common;
@@ -631,6 +634,146 @@ fn a_measurement_does_not_count_once_a_part_was_taken_out_of_its_unit() {
     assert!(text_of(&short, "build:none_finished").contains("in build unit-1, line"));
     receive(&screw(), "s2", Some("They came later."));
     ok(pass(hub, "mario", &first, Level::Pilot));
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+/// The shop declares its price book again, with this density for 6061-T6 and
+/// this price of a set-up.
+fn price_book(hub: &Hub, density: f64, setup_cents: u64) {
+    ok(hub.execute(
+        &Context {
+            tenant: TenantId::parse("shop").unwrap(),
+            ..actor("mario")
+        },
+        Command::DeclarePriceBook {
+            content: serde_json::from_value(json!({
+                "materials": { "6061-T6": { "density_kg_m3": density, "price_per_kg_cents": 1000, "removal_rate_mm3_min": 5000.0 } },
+                "machine_rate_cents_per_hour": { "mill": 6000 }, "setup_cents": setup_cents, "per_hole_minutes": 0.25,
+                "stock_allowance_mm_per_side": 1.0, "gst_basis_points": 1500, "validity_days": 2
+            }))
+            .unwrap(),
+        },
+    ));
+}
+
+/// The level the revision still stands at, by `gate.show`.
+fn stands_at(hub: &Hub, revision: &Digest) -> Value {
+    show(hub, revision).metadata["revisions"][0]["stands_at"].clone()
+}
+
+#[test]
+fn a_price_takes_no_level_back_and_production_judges_a_limit_that_no_longer_holds() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let (first, cost) = ready_for_pilot(hub, &f);
+    ok(pass(hub, "mario", &first, Level::Pilot));
+    let failed = format!("requirement:{cost}:failed");
+    let production = || keys(&check(hub, &first, Level::Production), "missing");
+    let before = production();
+    assert!(!before.contains(&failed));
+    let plate_at = |cents: u64| {
+        offer(
+            hub,
+            json!({
+                "item": { "part_revision": f.plate }, "supplier": "cnc-co", "url": "https://example.com/plate",
+                "price": { "minor_units": cents, "currency": "NZD", "gst": "excluded" },
+                "pack": { "value": 1, "unit": "each" }, "lead_time_days": 10
+            }),
+            &format!("<html>plate at {cents}</html>"),
+        )
+    };
+    let reject = |offer: &Digest| {
+        ok(product(
+            hub,
+            "mario",
+            ProductCommand::Sourcing(SourcingCommand::RejectOffer {
+                offer: offer.clone(),
+                reason: "Withdrawn by the supplier.".into(),
+            }),
+        ))
+    };
+
+    // A cheaper plate, and the check run again as the matrix says: another
+    // result than the one a person accepted, and pilot still stands.
+    let cheaper = plate_at(4000);
+    assert_eq!(matrix_state(hub, &first, &cost), "stale");
+    run_checks(hub, &first);
+    assert_eq!(stands_at(hub, &first), "pilot");
+    assert_eq!(production(), before);
+
+    // Dearer than the limit: pilot stands, and production says so.
+    plate_at(20_000);
+    reject(&cheaper);
+    reject(&f.plate_offer);
+    assert_eq!(run_checks(hub, &first).metadata["passed"], false);
+    assert_eq!(stands_at(hub, &first), "pilot");
+    let missing = production();
+    assert!(
+        missing.contains(&failed) && !missing.contains("level:pilot:lapsed"),
+        "{missing:?}"
+    );
+    refused(&pass(hub, "mario", &first, Level::Production), &failed);
+
+    // A limit agreed since the pass is not a price that moved: pilot waits
+    // for its result, and for a person to take an analysis for it.
+    let soon = require(
+        hub,
+        json!({ "product": "box", "statement": "It is here in thirty days.", "source": "Brief",
+                "method": "analysis", "check": { "check": "lead_time_at_most", "build_quantity": 1, "days": 30 } }),
+    );
+    assert_eq!(stands_at(hub, &first), "prototype");
+    run_checks(hub, &first);
+    assert_eq!(stands_at(hub, &first), "prototype");
+    let not_measured = format!("requirement:{soon}:not_measured");
+    ok(accept(hub, "mario", &first, Level::Pilot, &not_measured));
+    assert_eq!(stands_at(hub, &first), "pilot");
+    plate_at(19_000);
+    run_checks(hub, &first);
+    assert_eq!(stands_at(hub, &first), "pilot");
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
+fn an_assembly_check_run_again_that_says_the_same_changes_nothing() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let (first, _) = ready_for_pilot(hub, &f);
+    let light = require(
+        hub,
+        json!({ "product": "box", "statement": "Weighs at most 200 g.", "source": "Brief",
+                "method": "analysis", "check": { "check": "mass_at_most", "grams": 200 } }),
+    );
+    run_checks(hub, &first);
+    let not_measured = format!("requirement:{light}:not_measured");
+    ok(accept(hub, "mario", &first, Level::Pilot, &not_measured));
+    ok(pass(hub, "mario", &first, Level::Pilot));
+
+    // Another set-up price: the check is recorded anew, in the same words.
+    price_book(hub, 2700.0, 999);
+    ok(assembly_check(hub, &first));
+    let checks = |hub: &Hub| {
+        let state = hub.state(&actor("mario").tenant).unwrap();
+        state.products.assembly.checks.clone()
+    };
+    let recorded = checks(hub);
+    assert_ne!(recorded[0].content, recorded[1].content);
+    assert_eq!(matrix_state(hub, &first, &light), "verified_by_analysis");
+    assert_eq!(stands_at(hub, &first), "pilot");
+    // So does the hub check that reads it.
+    run_checks(hub, &first);
+    assert_eq!(stands_at(hub, &first), "pilot");
+    assert_eq!(check(hub, &first, Level::Pilot).metadata["passed"], true);
+
+    // Another density gives another mass: it says something else.
+    price_book(hub, 2800.0, 999);
+    ok(assembly_check(hub, &first));
+    assert_eq!(matrix_state(hub, &first, &light), "stale");
+    assert_eq!(stands_at(hub, &first), "prototype");
+    run_checks(hub, &first);
+    let pilot = check(hub, &first, Level::Pilot);
+    assert_eq!(keys(&pilot, "missing"), set(&[&not_measured]));
     hub.verify(&actor("mario").tenant).unwrap();
 }
 
