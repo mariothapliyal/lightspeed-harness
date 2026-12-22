@@ -42,6 +42,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Mac app
 
+- A refusal shows everything the hub said, in every sheet and page: each finding, and what to do next. Before, most of them cut "what to do next" to one line of capitals, about 37 letters on the quote panel.
 - Quote statuses are read by one `lsh` process for all quotes, and only when the workspace or shop has changed or a quote has run out. Before, bringing the app forward started one process for every quote.
 - A quote says which service it is for, standard or expedite, how many business days it takes and the estimated ship date: on its card, in the lists and in Copy summary. Before, an expedite quote looked like a dearer copy of the standard one.
 - The Measured column says mm, and gives the figure in the requirement's own unit too, such as inches. It has enough decimals to show why a dimension is not met: 20.0214 against a limit of 20.021 no longer reads as 20.021.

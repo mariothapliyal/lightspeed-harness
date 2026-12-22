@@ -55,14 +55,15 @@ struct JobSheetView: View {
 /// The hub's refusal in full: its summary, each finding on its own line and what it says to do next.
 struct JobRefusal: View {
     let banner: Banner
+    var tone: Tone = .critical
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "xmark.octagon")
+            Image(systemName: tone == .critical ? "xmark.octagon" : "exclamationmark.triangle")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Palette.critical)
+                .foregroundStyle(tone.color)
                 .frame(width: 22, height: 22)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.critical.opacity(0.12)))
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tone.color.opacity(0.12)))
             VStack(alignment: .leading, spacing: 4) {
                 Text(banner.title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
                 ForEach(banner.findings, id: \.self) { finding in
@@ -134,7 +135,7 @@ private struct AcceptFindingSheet: View {
                     .lineLimit(2...5).textFieldStyle(.plain).fieldStyle()
             }
             SheetActions(title: "Accept finding", systemImage: "checkmark",
-                         enabled: !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, showsFindings: true) {
+                         enabled: !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                 await store.acceptJobFinding(result: result, finding: finding.id,
                                              reason: reason.trimmingCharacters(in: .whitespacesAndNewlines))
             }
@@ -161,7 +162,7 @@ private struct ApproveSheet: View {
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
-            SheetActions(title: "Approve", systemImage: "checkmark.seal", showsFindings: true) {
+            SheetActions(title: "Approve", systemImage: "checkmark.seal") {
                 await store.approveJob(result: result)
             }
         }
@@ -209,7 +210,7 @@ private struct QualifySheet: View {
             FormField(label: "Note · optional", example: noteExample, text: $note, mono: false)
             Text("The evidence file is stored in this workspace first, then the step names its digest. If the hub refuses the step, the stored file stays and nothing else changes.")
                 .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
-            SheetActions(title: "Record step \(step)", systemImage: "checkmark", enabled: evidence != nil, showsFindings: true) {
+            SheetActions(title: "Record step \(step)", systemImage: "checkmark", enabled: evidence != nil) {
                 guard let evidence else { return false }
                 return await store.qualifyJob(result: result, step: step, evidence: evidence, note: note)
             }
@@ -281,7 +282,7 @@ private struct DeclareStockSheet: View {
                 FormField(label: "Note · optional", example: "Sawn to length", text: $draft.note, mono: false)
             }
             if touched { Problems(problems: shown.problems) }
-            SheetActions(title: "Declare stock", systemImage: "shippingbox", enabled: shown.spec != nil, showsFindings: true) {
+            SheetActions(title: "Declare stock", systemImage: "shippingbox", enabled: shown.spec != nil) {
                 await store.declareStock(shown)
             }
         }
@@ -324,7 +325,7 @@ private struct DeclareFixtureSheet: View {
             FormField(label: "Description", example: "Vise jaw, 100 mm machine vise", text: $draft.description, mono: false)
             FormField(label: "Note · optional", example: "Soft jaws", text: $draft.note, mono: false)
             if touched { Problems(problems: shown.problems) }
-            SheetActions(title: "Declare fixture", systemImage: "square.stack.3d.up", enabled: shown.spec != nil, showsFindings: true) {
+            SheetActions(title: "Declare fixture", systemImage: "square.stack.3d.up", enabled: shown.spec != nil) {
                 await store.declareFixture(shown)
             }
         }

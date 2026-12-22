@@ -1,6 +1,7 @@
 import CryptoKit
 import Dispatch
 import Foundation
+import SwiftUI
 
 @main
 struct HarnessSmokeTest {
@@ -25,6 +26,7 @@ struct HarnessSmokeTest {
         solidCraftRecordRules()
         designAgentDraftRules()
         try openWorkRules()
+        refusalRules()
 
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()
@@ -175,6 +177,21 @@ struct HarnessSmokeTest {
         try designProposalFlow(app: app, root: root, fixtures: jobFixtures)
 
         print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, signing, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox, design request and Design agent MCP smoke tests.")
+    }
+
+    /// A refusal is drawn in full: each finding, and as many lines as "what to do next" needs.
+    @MainActor static func refusalRules() {
+        let hint = "Run inspect_geometry with the exact model as the primary file, and fix any inspection failures."
+        let refused = Banner(refused: .object(["ok": .bool(false), "summary": .string("Refused."), "hint": .string(hint),
+                                               "findings": .array([.string("The first condition."), .string("The second.")])]))
+        precondition(refused.title == "Refused." && refused.detail == hint && refused.findings == ["The first condition.", "The second."],
+                     "A refused answer keeps everything the hub said")
+        precondition(Banner(refused: .object(["summary": .string("Refused."), "hint": .string("")])).detail == nil, "No hint is no line")
+        func height(_ view: some View) -> CGFloat { NSHostingView(rootView: view.frame(width: 240)).fittingSize.height }
+        let short = height(AlertRow(text: "Refused.", detail: "Try again.")), long = height(AlertRow(text: "Refused.", detail: hint))
+        precondition(long > short + 20, "A long hint wraps rather than being cut: \(short) and \(long) points")
+        let sheet = height(SheetFailure(banner: refused))
+        precondition(sheet > long + 20, "A sheet shows each finding too: \(sheet) and \(long) points")
     }
 
     /// What leaving would lose, step by step: the app asks exactly when there is a line.

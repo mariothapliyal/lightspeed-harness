@@ -7,26 +7,24 @@ extension WorkspaceStore {
     var failureBanner: Banner? { commandFailure }
 }
 
-/// The refusal that kept a sheet open, shown inside the sheet.
+/// The refusal that kept a sheet open, shown inside the sheet in full, each of the hub's findings on its own line.
 struct SheetFailure: View {
     let banner: Banner?
 
     var body: some View {
         if let banner {
-            AlertRow(text: banner.title, tone: .critical, detail: banner.detail)
+            JobRefusal(banner: banner)
         }
     }
 }
 
 /// The foot of a sheet that runs a command: the refusal that kept it open, Cancel, and the action. The action is
 /// off while the command runs; the sheet closes only when the command succeeds, else the refusal is shown here.
-/// `enabled` is the sheet's own condition, without the running state. `showsFindings` shows the refusal in full,
-/// each of the hub's findings on its own line, as the job sheets do.
+/// `enabled` is the sheet's own condition, without the running state.
 struct SheetActions: View {
     let title: String
     let systemImage: String
     var enabled = true
-    var showsFindings = false
     let submit: () async -> Bool
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
@@ -34,11 +32,7 @@ struct SheetActions: View {
     @State private var failure: Banner?
 
     var body: some View {
-        if showsFindings {
-            if let failure { JobRefusal(banner: failure) }
-        } else {
-            SheetFailure(banner: failure)
-        }
+        SheetFailure(banner: failure)
         HStack {
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)

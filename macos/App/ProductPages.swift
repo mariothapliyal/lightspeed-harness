@@ -435,8 +435,7 @@ struct HubAnswer<Content: View>: View {
                 }
             } else {
                 Panel("The hub refused") {
-                    AlertRow(text: answer["summary"]?.string ?? "No answer", tone: .warning,
-                             detail: answer["hint"]?.string.flatMap { $0.isEmpty ? nil : $0 })
+                    JobRefusal(banner: Banner(refused: answer), tone: .warning)
                 }
             }
         } else {

@@ -564,8 +564,13 @@ struct AlertRow: View {
                     .foregroundStyle(Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+                // In full: it is often the hub's "what to do next", which one line of capitals cut short.
                 if let detail {
-                    MonoLabel(detail)
+                    Text(detail)
+                        .font(Typeface.caption)
+                        .foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
             }
             Spacer(minLength: 0)

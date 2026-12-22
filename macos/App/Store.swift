@@ -56,6 +56,13 @@ extension Banner {
                   findings: (error as? HarnessError)?.refusalFindings ?? [])
     }
 
+    /// A hub query's answer that is a refusal, with everything the hub said: what to do next and each finding.
+    init(refused answer: JSON) {
+        let hint = answer["hint"]?.string ?? ""
+        self.init(kind: .failure, title: answer["summary"]?.string ?? "No answer", detail: hint.isEmpty ? nil : hint,
+                  findings: answer["findings"]?.strings ?? [])
+    }
+
     static let missingHarnessText = "This copy of the app is missing its bundled harness."
 
     /// A new banner each time, so two showings are two banners.
