@@ -1228,6 +1228,120 @@ fn tilted_axial_retracts_pass_for_both_rapid_and_feed_modes() {
     }
 }
 
+/// A 6 mm cylinder on a head that tilts about Y, with the tip at the part
+/// origin when every joint is at `at(b, 0, 0)`.
+fn tilting_mill() -> (Machine, ToolAssembly) {
+    let machine = Machine::new(
+        serde_json::from_str(
+            r#"{
+              "linear": [
+                {"name":"X","direction":[1,0,0],"travel_mm":{"min":-500,"max":500},"max_rate":60000},
+                {"name":"Y","direction":[0,1,0],"travel_mm":{"min":-500,"max":500},"max_rate":60000},
+                {"name":"Z","direction":[0,0,1],"travel_mm":{"min":-500,"max":500},"max_rate":60000}
+              ],
+              "rotary": [
+                {"name":"B","side":"head","direction":[0,1,0],"pivot_mm":[0,0,0],
+                 "travel_deg":{"min":-95,"max":95},"max_rate":6000}
+              ],
+              "spindle_nose_mm":[0,0,40],
+              "tool_axis":[0,0,1]
+            }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    (machine, mill(3.0, 3.0))
+}
+
+/// A cutter 12 mm long, all of it cutting, `tip` in radius at the tip and
+/// `top` where it meets a thinner shank.
+fn mill(tip: f64, top: f64) -> ToolAssembly {
+    let segment = |points: [(f64, f64); 2]| ToolSegment {
+        profile: points
+            .into_iter()
+            .map(|(z_mm, radius_mm)| ProfilePoint { z_mm, radius_mm })
+            .collect(),
+    };
+    ToolAssembly::new(
+        40.0,
+        Cutter {
+            segment: segment([(0.0, tip), (12.0, top)]),
+            cutting_length_mm: 12.0,
+        },
+        segment([(12.0, 1.5), (25.0, 1.5)]),
+        segment([(25.0, 8.0), (40.0, 8.0)]),
+        segment([(40.0, 12.0), (50.0, 12.0)]),
+    )
+    .unwrap()
+}
+
+/// Cuts at `from`, then lifts to `to` in a rapid, and returns the lift's report.
+fn cut_then_lift(
+    machine: &Machine,
+    tool: &ToolAssembly,
+    stock: &Stock,
+    [from, to]: [&JointPose; 2],
+    whole_box: bool,
+) -> InPlaceMoveReport {
+    let far = solid(Vec3(900.0, 900.0, 900.0), Vec3(901.0, 901.0, 901.0));
+    let mut setup = setup(machine, tool, &far);
+    setup.rotary_workpieces = &[None];
+    let mut session = setup.prepare().unwrap();
+    let mut live = stock.clone();
+    let cut = JointMove {
+        start: from,
+        end: from,
+        duration_s: 100.0,
+        kind: MoveKind::Cut,
+        mode: MotionMode::Feed,
+    };
+    assert!(
+        session
+            .verify_move_in_place(cut, &mut live)
+            .unwrap()
+            .applied
+    );
+    let lift = JointMove {
+        end: to,
+        kind: MoveKind::Traverse,
+        mode: MotionMode::Rapid,
+        ..cut
+    };
+    if whole_box {
+        session.verify_box_move_in_place(lift, &mut live)
+    } else {
+        session.verify_move_in_place(lift, &mut live)
+    }
+    .unwrap()
+}
+
+/// Joint positions are rounded, so a lift along a tilted tool is never
+/// exactly axial. Rounding alone must not refuse it; a real drift must.
+#[test]
+fn a_lift_along_a_tilted_tool_survives_rounding_but_not_a_sideways_drift() {
+    let (machine, tool) = tilting_mill();
+    // 1 mm into a 2 mm plate, tilted by each angle.
+    let plate = Stock::new(Vec3(-10.0, -10.0, -1.0), Vec3(10.0, 10.0, 1.0), [40, 40, 8]).unwrap();
+    for b in [0.0, 30.0, 37.0, 90.0] {
+        let bottom = JointPose {
+            linear_mm: [0.1, 0.2, 0.3],
+            rotary_deg: vec![b],
+        };
+        let axis = machine.forward(&bottom, &tool, &HOME).unwrap().axis;
+        let along = |lift: f64, drift: f64| JointPose {
+            linear_mm: [0.1 + lift * axis.0, 0.2 + drift, 0.3 + lift * axis.2],
+            rotary_deg: vec![b],
+        };
+        for lift in [1.0, 20.0, 33.3] {
+            let clear = cut_then_lift(&machine, &tool, &plate, [&bottom, &along(lift, 0.0)], false);
+            assert!(clear.applied, "B {b} lift {lift}: {clear:?}");
+            let drifting = along(lift, lift * 1e-6);
+            let blocked = cut_then_lift(&machine, &tool, &plate, [&bottom, &drifting], false);
+            assert!(!blocked.applied, "B {b} lift {lift} drifts sideways");
+        }
+    }
+}
+
 #[test]
 fn shared_head_rotation_cancels_without_inflating_head_mounted_body() {
     let machine = Machine::new(declared_profile()).unwrap();

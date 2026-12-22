@@ -70,6 +70,10 @@ impl JointMotion<'_> {
         self.tool_at(BodyFrame::Part, t)
     }
 
+    /// Whether the move is a straight line along the tool axis, away from the
+    /// tip, with no rotary motion. Joint positions are rounded to binary64, so
+    /// a true axial line still has a sideways part near 1e-16 of its position;
+    /// up to 1e-10 of the length counts as none.
     pub(super) fn is_axial_retract(&self) -> bool {
         if self.start.rotary_deg != self.end.rotary_deg {
             return false;
@@ -81,11 +85,9 @@ impl JointMotion<'_> {
             return false;
         }
         let cross = [y * c - z * b, z * a - x * c, x * b - y * a];
-        cross.into_iter().all(|component| {
-            component.lo <= 0.0
-                && component.hi >= 0.0
-                && component.lo.abs().max(component.hi.abs()) <= 1e-10 * len_hi
-        })
+        cross
+            .into_iter()
+            .all(|component| component.lo.abs().max(component.hi.abs()) <= 1e-10 * len_hi)
     }
 
     fn with_linear_velocity(&self, mut velocity: Vector) -> Vector {

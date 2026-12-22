@@ -110,10 +110,11 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         "a3b8316cbaa072c53ab959e9fe9452e42b9288eecb20efd632d6c0a9b2c50f90",
     ),
     // The verifier has one check loop for cuts and traverses, with or without a
-    // session. No output of a run changed.
+    // session. A rapid lift along a tilted tool out of its cut is no longer
+    // refused for binary64 rounding of the joint positions.
     (
         14,
-        "810cfe3800e5e0374b5d7518d53b0a42dbb765e28e9ad2040e49c0e1ef38e4c3",
+        "c668c1b1e798e35474a7d0399b6e512e3c1a7e7b9a3c796e12cf8913efcb5f7d",
     ),
 ];
 
