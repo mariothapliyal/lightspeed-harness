@@ -4761,6 +4761,8 @@ struct JobGate: Sendable, Equatable {
     /// What is still needed before export, one line each in the hub's words.
     let needed: [String]
     let approvals: [JSON]
+    /// The part's requirements the hub could not check, in its words: an approval covers them.
+    let requirementsNotChecked: [String]
     let acceptances: [JSON]
     let qualification: JobQualification
     let allowed: [JobAllowed]
@@ -4787,6 +4789,7 @@ struct JobGate: Sendable, Equatable {
         conditions = (metadata["conditions"]?.array ?? []).map(JobGateCondition.init(json:))
         needed = metadata["needed"]?.strings ?? []
         approvals = metadata["approvals"]?.array ?? []
+        requirementsNotChecked = metadata["requirements_not_checked"]?.array?.compactMap(\.string) ?? []
         acceptances = metadata["acceptances"]?.array ?? []
         qualification = JobQualification(json: metadata["qualification"] ?? .null)
         allowed = (metadata["allowed"]?.array ?? []).map(JobAllowed.init(json:))

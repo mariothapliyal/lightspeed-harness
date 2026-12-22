@@ -2330,6 +2330,7 @@ struct HarnessSmokeTest {
                                            "failures": .array([.object(["kind": .string("missing_shop_record"),
                                                                         "text": .string("There is no stock record s1 in the shop. Declare it there.")])])])]),
             "needed": .array([.string("Condition 7 (Tool, stock and fixture records exist): There is no stock record s1 in the shop. Declare it there.")]),
+            "requirements_not_checked": .array([.string("thread M6: the geometry does not carry this")]),
             "qualification": .object(["status": .string("incomplete"), "status_text": .string("0 of 4 steps recorded; step 1 is next"),
                                       "key": .object(["machine": .string("mill-1"), "machine_profile_id": .string("p"),
                                                       "machine_profile_version": .string("1"), "machine_profile_digest": .string("d"),
@@ -2343,6 +2344,7 @@ struct HarnessSmokeTest {
         ]), summary: "The release gate did not pass.")
         precondition(gate.conditions.first?.failures.first?.text == "There is no stock record s1 in the shop. Declare it there."
                      && gate.beforeGate.first?.state == "passed" && gate.needed.count == 1 && gate.manifest == "m1"
+                     && gate.requirementsNotChecked == ["thread M6: the geometry does not carry this"]
                      && gate.allows("qualify")?.step == 1 && gate.declarations.map(\.recordID) == ["s1"]
                      && gate.declarations.first?.tenant == "shop" && gate.allows("export")?.allowed == false
                      && gate.allows("export")?.reason == "The gate did not pass." && gate.allows("approve") == nil

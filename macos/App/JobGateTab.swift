@@ -204,7 +204,8 @@ struct JobGateTab: View {
     private func open(_ entry: JobAllowed, _ gate: JobGate) {
         switch entry.action {
         case "accept_finding": tab = .run
-        case "approve": sheet = .approve(result: gate.result, manifest: gate.manifest, program: gate.program)
+        case "approve": sheet = .approve(result: gate.result, manifest: gate.manifest, program: gate.program,
+                                                 notChecked: gate.requirementsNotChecked)
         case "qualify":
             if let step = entry.step { sheet = .qualify(result: gate.result, step: step, qualification: gate.qualification) }
         case "declare_stock": if let id = entry.recordID { sheet = .declareStock(id: id) }

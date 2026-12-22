@@ -9,7 +9,8 @@ import SwiftUI
 /// One sheet of a job page, with what it acts on. Each opens only from an entry of the hub's `allowed`.
 enum JobSheet: Identifiable {
     case accept(result: String, finding: JobFinding)
-    case approve(result: String, manifest: String, program: String?)
+    /// `notChecked` are the part's requirements the hub could not check, which the approval covers.
+    case approve(result: String, manifest: String, program: String?, notChecked: [String])
     case qualify(result: String, step: Int, qualification: JobQualification)
     case declareStock(id: String)
     case declareFixture(id: String)
@@ -23,7 +24,7 @@ enum JobSheet: Identifiable {
     var id: String {
         switch self {
         case .accept(let result, let finding): "accept:\(result):\(finding.id)"
-        case .approve(let result, _, _): "approve:\(result)"
+        case .approve(let result, _, _, _): "approve:\(result)"
         case .qualify(let result, let step, _): "qualify:\(result):\(step)"
         case .declareStock(let id): "stock:\(id)"
         case .declareFixture(let id): "fixture:\(id)"
@@ -41,7 +42,8 @@ struct JobSheetView: View {
     var body: some View {
         switch sheet {
         case .accept(let result, let finding): AcceptFindingSheet(result: result, finding: finding)
-        case .approve(let result, let manifest, let program): ApproveSheet(result: result, manifest: manifest, program: program)
+        case .approve(let result, let manifest, let program, let notChecked):
+            ApproveSheet(result: result, manifest: manifest, program: program, notChecked: notChecked)
         case .qualify(let result, let step, let qualification): QualifySheet(result: result, step: step, qualification: qualification)
         case .declareStock(let id): DeclareStockSheet(draft: StockDraft(id: id, facts: store.jobRecordFormFacts))
         case .declareFixture(let id): DeclareFixtureSheet(draft: FixtureDraft(id: id, facts: store.jobRecordFormFacts))
@@ -149,11 +151,12 @@ private struct ApproveSheet: View {
     let result: String
     let manifest: String
     let program: String?
+    let notChecked: [String]
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
         ToolSheetFrame(title: "Approve this result for release",
-                       message: "A named person approves this manifest and its program. The approval names both digests: a run on a changed manifest needs approving again. Approving releases nothing; the gate still decides at export.", width: 540) {
+                       message: "A named person approves this manifest and its program. The approval names both digests: a run on a changed manifest needs approving again, and so does a change to the part's requirements, answers or inspection. Approving releases nothing; the gate still decides at export.", width: 540) {
             VStack(spacing: 8) {
                 DigestRow(label: "Result", digest: result)
                 DigestRow(label: "Manifest", digest: manifest)
@@ -162,6 +165,17 @@ private struct ApproveSheet: View {
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+            if !notChecked.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("The hub cannot check these requirements of the part, so your approval covers them:")
+                        .font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                    ForEach(Array(notChecked.enumerated()), id: \.offset) { _, requirement in
+                        Text(requirement).font(Typeface.caption).foregroundStyle(Palette.text)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
             SheetActions(title: "Approve", systemImage: "checkmark.seal") {
                 await store.approveJob(result: result)
             }
