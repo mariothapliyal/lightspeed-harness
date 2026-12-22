@@ -10,6 +10,7 @@
 //! vector area of each loop, and on a cylinder by Green's theorem in the
 //! (angle, height) coordinates of the surface.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 
@@ -107,6 +108,7 @@ pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Model> {
     let reader = Reader {
         entities: &entities,
         mm: unit.mm_per_unit(),
+        uses_left: Cell::new(entities.len().saturating_mul(USES_PER_ENTITY)),
     };
     let mut ids: Vec<u64> = entities
         .iter()
@@ -325,12 +327,33 @@ fn as_ref(value: &Value) -> Result<u64> {
     }
 }
 
+/// How many faces, bounds and edges the reader follows, for each entity of
+/// the file. In a solid each of them is used once, so a real file needs less
+/// than one. Without a limit, a shell that lists one face a hundred times,
+/// whose face lists one loop a hundred times, whose loop lists one edge a
+/// hundred times, makes a million edges out of a few kilobytes.
+const USES_PER_ENTITY: usize = 4;
+
 struct Reader<'a> {
     entities: &'a Entities,
     mm: f64,
+    /// How many more faces, bounds and edges may be followed.
+    uses_left: Cell<usize>,
 }
 
 impl Reader<'_> {
+    /// Counts one more face, bound or edge followed from a list.
+    fn follow(&self) -> Result<()> {
+        let left = self.uses_left.get().checked_sub(1).ok_or_else(|| {
+            Error::invalid(
+                "STEP file",
+                "its solids use the same faces, loops or edges over and over, which no real solid does; export the model again",
+            )
+        })?;
+        self.uses_left.set(left);
+        Ok(())
+    }
+
     fn entity(&self, id: u64) -> Result<&Entity> {
         self.entities
             .get(&id)
@@ -492,6 +515,7 @@ impl Reader<'_> {
     }
 
     fn face(&self, id: u64) -> Result<Face> {
+        self.follow()?;
         let entity = self.entity(id)?;
         let name = match entity.name() {
             "ADVANCED_FACE" | "FACE_SURFACE" => entity.name(),
@@ -507,6 +531,7 @@ impl Reader<'_> {
         let same_sense = self.flag(args, 3)?;
         let mut loops = Vec::new();
         for bound in self.list(args, 1)? {
+            self.follow()?;
             let bound = as_ref(bound)?;
             let bound_entity = self.entity(bound)?;
             let bound_args = match bound_entity.name() {
@@ -522,6 +547,7 @@ impl Reader<'_> {
             let edge_loop = self.reference(bound_args, 1)?;
             let mut steps = Vec::new();
             for oriented in self.list(self.args(edge_loop, "EDGE_LOOP")?, 1)? {
+                self.follow()?;
                 let oriented = self.args(as_ref(oriented)?, "ORIENTED_EDGE")?;
                 let edge = self.reference(oriented, 3)?;
                 let orientation = self.flag(oriented, 4)?;
