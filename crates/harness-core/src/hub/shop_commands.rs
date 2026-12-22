@@ -126,7 +126,7 @@ fn not_priced(check: &RequirementsCheck) -> Vec<String> {
 fn dfm_assumptions(allowance: Option<f64>) -> Vec<String> {
     vec![
         "Uses the inspected X/Y/Z orientation; workholding, setup access and toolpaths are not verified.".to_owned(),
-        "Checked against the declared tools: size, material, holes, and inside corners that only a tool along them can cut. Not checked: slots and pockets narrower than a tool, walls taller than a tool reaches, fillets along a floor, and sharp corners where a flat wall meets a round one.".to_owned(),
+        "Checked against the declared tools: size, material, holes, and inside corners that only a tool along them can cut. Not checked: slots and pockets narrower than a tool, walls taller than a tool reaches, fillets along a floor or an open side, and sharp corners where a flat wall meets a round one.".to_owned(),
         "Adjacent coaxial sections of the same diameter are measured as one bore. Straight through bores assume access from both faces; stepped and blind bores require full reach.".to_owned(),
         match allowance {
             Some(mm) => format!("The price book specifies {mm} mm of stock allowance per side."),

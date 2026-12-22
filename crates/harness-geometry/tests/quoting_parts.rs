@@ -130,6 +130,17 @@ fn a_pockets_corners_are_found_with_their_radius_depth_and_open_ends() {
     }));
 }
 
+/// The fillets along the floor of a slot are open upward, however deep it is: a
+/// tool with a rounded end cuts them from above, not one running along the slot.
+#[test]
+fn the_fillets_along_a_deep_slots_floor_are_not_corners() {
+    let report = inspect("filleted_slot");
+    // The block less the slot, and two fillets of (1 - pi/4) 2^2 left in it.
+    let drawn = (40.0 * 30.0 - 10.0 * 20.0 + 2.0 * (4.0 - PI)) * 80.0;
+    assert!((volume(&report) - drawn).abs() < 1e-6 * drawn);
+    assert_eq!(report.corners, []);
+}
+
 /// A step, a rib and a groove open to the side can be cut square by standing the
 /// tool on one wall, and a drilled hole has no corners.
 #[test]

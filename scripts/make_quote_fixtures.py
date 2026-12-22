@@ -51,6 +51,11 @@ def upside_down(x, y, z):
     return x, -y, -z
 
 
+def upright(x, y, z):
+    """Turned 90 degrees about X: what pointed along Y points up."""
+    return x, -z, y
+
+
 def on_its_side(x, y, z):
     """Turned 90 degrees about Y: what pointed up points along X."""
     return z, y, -x
@@ -89,6 +94,27 @@ class Pocketed(_StepWriter):
         """The edge already made from `a` to `b`, walked the other way."""
         return self.oriented(self._edges[(a, b)], False)
 
+    def context(self):
+        """The part's axes, and its units: millimetres."""
+        world = self.axis2((0.0, 0.0, 0.0), Z, X)
+        length = self.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )")
+        angle = self.add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )")
+        solid_angle = self.add("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )")
+        uncertainty = self.add(
+            f"UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#{length},'distance_accuracy_value','confusion accuracy')"
+        )
+        context = self.add(
+            f"( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{uncertainty})) "
+            f"GLOBAL_UNIT_ASSIGNED_CONTEXT((#{length},#{angle},#{solid_angle})) "
+            "REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY') )"
+        )
+        return world, context
+
+    def solid(self, name, faces, world, context):
+        shell = self.add("CLOSED_SHELL('',(" + ",".join(f"#{face}" for face in faces) + "))")
+        solid = self.add(f"MANIFOLD_SOLID_BREP('',#{shell})")
+        return self.render(name, solid, context, world)
+
 
 def outline(width, depth, radius):
     """A rectangle's corners, counter-clockwise: (from, to, centre of the arc or None)."""
@@ -115,18 +141,7 @@ def pocketed_block(size, pocket, radius, sunk):
     """A block of `size` with a `pocket` (X by Y) `sunk` deep, or right through when `sunk`
     is the block's height, whose inside corners have `radius`, or none when it is 0."""
     s = Pocketed()
-    world = s.axis2((0.0, 0.0, 0.0), Z, X)
-    length = s.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )")
-    angle = s.add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )")
-    solid_angle = s.add("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )")
-    uncertainty = s.add(
-        f"UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#{length},'distance_accuracy_value','confusion accuracy')"
-    )
-    context = s.add(
-        f"( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{uncertainty})) "
-        f"GLOBAL_UNIT_ASSIGNED_CONTEXT((#{length},#{angle},#{solid_angle})) "
-        "REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY') )"
-    )
+    world, context = s.context()
     top, bottom = size[2] / 2, -size[2] / 2
     floor = top - sunk
     through = sunk >= size[2]
@@ -182,9 +197,52 @@ def pocketed_block(size, pocket, radius, sunk):
                     f"CYLINDRICAL_SURFACE('',#{axis},{_fmt(math.dist(a, centre))})"
                 )
                 faces.append(s.add(f"ADVANCED_FACE('',(#{bound}),#{cylinder},.F.)"))
-    shell = s.add("CLOSED_SHELL('',(" + ",".join(f"#{face}" for face in faces) + "))")
-    solid = s.add(f"MANIFOLD_SOLID_BREP('',#{shell})")
-    return s.render("pocketed_block", solid, context, world)
+    return s.solid("pocketed_block", faces, world, context)
+
+
+def slotted_block(size, width, depth, fillet):
+    """A block of `size` with a slot along Y, open at both ends and `width` wide, sunk `depth`
+    from its top, with a `fillet` along each side of its floor."""
+    s = Pocketed()
+    world, context = s.context()
+    # The cross-section, X and Z, counter-clockwise: (from, to, centre of the fillet or None).
+    x, z, w, r = size[0] / 2, size[2] / 2, width / 2, fillet
+    floor = z - depth
+    points = [(-x, z), (-x, -z), (x, -z), (x, z), (w, z), (w, floor + r), (w - r, floor)]
+    points += [(r - w, floor), (-w, floor + r), (-w, z)]
+    centres = {5: (w - r, floor + r), 7: (r - w, floor + r)}
+    profile = [(points[i], points[(i + 1) % 10], centres.get(i)) for i in range(10)]
+    half = size[1] / 2
+
+    def at(point, along):
+        return (*point, along)
+
+    for along in (-half, half):
+        for a, b, centre in profile:
+            if centre:
+                # A fillet is walked clockwise, and its circle runs the other way.
+                s.step(at(b, along), at(a, along), at(centre, along))
+    ends = [
+        s.loop_bound([s.step(at(a, half), at(b, half)) for a, b, _ in profile]),
+        s.loop_bound([s.step(at(b, -half), at(a, -half)) for a, b, _ in reversed(profile)]),
+    ]
+    faces = [
+        s.plane_face((0.0, 0.0, half), Z, X, [ends[0]]),
+        s.plane_face((0.0, 0.0, -half), (0.0, 0.0, -1.0), X, [ends[1]]),
+    ]
+    for a, b, centre in profile:
+        corners = [at(a, -half), at(b, -half), at(b, half), at(a, half)]
+        bound = s.loop_bound([s.step(corners[i], corners[(i + 1) % 4]) for i in range(4)])
+        if centre is None:
+            long = math.dist(a, b)
+            normal = ((b[1] - a[1]) / long, (a[0] - b[0]) / long, 0.0)
+            faces.append(s.plane_face(corners[0], normal, Z, [bound]))
+        else:
+            axis = s.axis2(at(centre, -half), Z, X)
+            cylinder = s.add(f"CYLINDRICAL_SURFACE('',#{axis},{_fmt(fillet)})")
+            faces.append(s.add(f"ADVANCED_FACE('',(#{bound}),#{cylinder},.F.)"))
+    # Drawn with the slot's length along Z; stood up so that it opens at the top.
+    return turned(s.solid("slotted_block", faces, world, context), upright)
 
 
 PARTS = {
@@ -204,6 +262,9 @@ PARTS = {
     "square_pocket": pocketed_block((60, 60, 40), (30, 24), 0, 20),
     "round_pocket": pocketed_block((60, 60, 40), (30, 24), 5, 20),
     "round_window": pocketed_block((60, 60, 20), (30, 24), 5, 20),
+    # A 40 x 80 x 30 mm block with an open slot 10 mm wide and 20 mm deep, with 2 mm fillets
+    # along its floor.
+    "filleted_slot": slotted_block((40, 80, 30), 10, 20, 2),
 }
 
 

@@ -39,6 +39,8 @@ const ROUND_POCKET: &[u8] =
     include_bytes!("../../harness-geometry/tests/fixtures/round_pocket.step");
 const ROUND_WINDOW: &[u8] =
     include_bytes!("../../harness-geometry/tests/fixtures/round_window.step");
+const FILLETED_SLOT: &[u8] =
+    include_bytes!("../../harness-geometry/tests/fixtures/filleted_slot.step");
 const BLOCK: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/block.step");
 const PLATE: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/plate_with_hole.step");
 /// Monday 22 December 2025, 00:00 UTC.
@@ -1735,6 +1737,8 @@ fn a_pocket_corner_no_declared_tool_can_cut_is_not_quoted() {
     for (tools, file) in [
         (&[(20.0, 25.0), (10.0, 20.0)][..], ROUND_POCKET),
         (&[(10.0, 10.0)][..], ROUND_WINDOW),
+        // An 80 mm slot with 2 mm fillets along its floor, cut from above.
+        (&[(10.0, 25.0)][..], FILLETED_SLOT),
     ] {
         assert_eq!(findings(tools, file), Vec::<serde_json::Value>::new());
     }

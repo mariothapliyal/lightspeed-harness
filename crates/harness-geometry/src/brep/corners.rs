@@ -1,11 +1,13 @@
 //! Inside corners that only a tool running along them can cut.
 //!
 //! Where two walls meet with air between them, a round tool that runs along
-//! the corner leaves its own radius there. A sharp corner can still be cut
-//! from the side, by standing the tool on one wall and letting its edge run
-//! against the other, as long as nothing faces that wall. The corners of a
-//! closed pocket have no such side. They are what is found here: sharp ones,
-//! between two flat walls, and rounded ones, which are part of a cylinder.
+//! the corner leaves its own radius there. The corner can still be cut from
+//! the side, by standing the tool on one wall and letting its edge run
+//! against the other, as long as nothing faces that wall: a sharp one with a
+//! square-ended tool, a fillet with one whose end has its radius. The corners
+//! of a closed pocket have no such side. They are what is found here: sharp
+//! ones, between two flat walls, and rounded ones, which are part of a
+//! cylinder. The fillet along a pocket's floor is open upward, so it is not.
 //!
 //! Rays decide what is in the way, as if a tool had no width. So a corner is
 //! left out when a thin tool could just reach it from the side, and the reader
@@ -127,9 +129,12 @@ struct Candidate {
     direction: Vec3,
     low: f64,
     high: f64,
-    /// For a sharp corner, its two walls' normals; for a rounded one, the way
-    /// out from the middle of its arc.
+    /// The ways a tool standing on a wall could come in: the normals of a
+    /// sharp corner's two walls; for a rounded one, those of its arc at each
+    /// end, where it meets a wall, and in the middle.
     sides: Vec<Vec3>,
+    /// The way out of the corner, between its walls.
+    out: Vec3,
     /// How far round a rounded one goes.
     swept: f64,
 }
@@ -159,14 +164,9 @@ impl Candidate {
     fn absorb(&mut self, other: Self) {
         if self.radius > 0.0 && self.beside(&other) {
             // The way out of an arc in two pieces is between theirs.
-            let sum = |a: &[Vec3]| a.iter().copied().fold([0.0; 3], add);
-            let out = add(
-                scale(sum(&self.sides), self.swept),
-                scale(sum(&other.sides), other.swept),
-            );
-            if let Some(out) = unit(out) {
-                self.sides = vec![out];
-            }
+            let out = add(scale(self.out, self.swept), scale(other.out, other.swept));
+            self.out = unit(out).unwrap_or(self.out);
+            self.sides.extend(other.sides);
             self.swept += other.swept;
         }
         self.low = self.low.min(other.low);
@@ -257,6 +257,9 @@ fn candidates(faces: &[Face], edges: &HashMap<u64, Vec<usize>>, near: f64) -> Ve
                     if dot(ta, b) <= 1e-9 || dot(ta, tb) <= WIDEST_CORNER.cos() {
                         continue;
                     }
+                    let Some(out) = unit(add(a, b)) else {
+                        continue;
+                    };
                     let direction = canonical_direction(along);
                     let point = closest_to_origin(step.from, direction);
                     let height = |p: Vec3| dot(sub(p, point), direction);
@@ -269,6 +272,7 @@ fn candidates(faces: &[Face], edges: &HashMap<u64, Vec<usize>>, near: f64) -> Ve
                             low: height(step.from).min(height(step.to)),
                             high: height(step.from).max(height(step.to)),
                             sides: vec![a, b],
+                            out,
                             swept: 0.0,
                         },
                     );
@@ -278,7 +282,7 @@ fn candidates(faces: &[Face], edges: &HashMap<u64, Vec<usize>>, near: f64) -> Ve
                 let Some(patch) = Patch::of(face) else {
                     continue;
                 };
-                // The arc at one end, and the way from its middle to the axis.
+                // The arc at one end, and the way from a part of it to the axis.
                 let Some((circle, start, swept)) = patch
                     .arcs
                     .iter()
@@ -287,7 +291,7 @@ fn candidates(faces: &[Face], edges: &HashMap<u64, Vec<usize>>, near: f64) -> Ve
                 else {
                     continue;
                 };
-                let middle = sub(circle.at(start + swept / 2.0, 1.0), circle.origin);
+                let inward = |part: f64| sub(circle.origin, circle.at(start + swept * part, 1.0));
                 let direction = canonical_direction(frame.axis);
                 let point = closest_to_origin(frame.origin, direction);
                 let heights = [patch.low, patch.high].map(|height| {
@@ -307,7 +311,8 @@ fn candidates(faces: &[Face], edges: &HashMap<u64, Vec<usize>>, near: f64) -> Ve
                         direction,
                         low: heights[0].min(heights[1]),
                         high: heights[0].max(heights[1]),
-                        sides: vec![scale(middle, -1.0)],
+                        sides: [0.0, 0.5, 1.0].map(inward).into(),
+                        out: inward(0.5),
                         swept,
                     },
                 );
@@ -335,18 +340,23 @@ pub(super) fn inside_corners(
             round: faces.iter().filter_map(Patch::of).collect(),
             tol: near / 10.0,
         };
-        let rays = 2 * SAMPLES.len() + 2;
-        let most = MAX_CORNERS.min(MAX_TESTS / (rays * faces.len()).max(1));
         let mut found = candidates(faces, map, near);
         // A whole bore is a hole, not a corner.
         found.retain(|corner| corner.swept <= TAU - 1e-6);
-        cut_short |= found.len() > most;
-        for corner in found.into_iter().take(most) {
-            let depth = corner.high - corner.low;
-            // The way out of the corner, and a point just off its walls.
-            let Some(out) = unit(corner.sides.iter().copied().fold([0.0; 3], add)) else {
-                continue;
+        let mut tests_left = MAX_TESTS;
+        for (looked_at, corner) in found.into_iter().enumerate() {
+            let rays = SAMPLES.len() * corner.sides.len() + 2;
+            let Some(left) = tests_left
+                .checked_sub(rays * faces.len())
+                .filter(|_| looked_at < MAX_CORNERS)
+            else {
+                cut_short = true;
+                break;
             };
+            tests_left = left;
+            let depth = corner.high - corner.low;
+            // A point just off the corner's walls.
+            let out = corner.out;
             let off_wall = |height: f64| add(corner.at(height), scale(out, near - corner.radius));
             let open_from = |side: Vec3| {
                 SAMPLES
