@@ -3388,6 +3388,18 @@ enum SourcingPolicyForm {
         fields["approvers"] = .array(approvers.map(JSON.string))
         return .object(fields)
     }
+
+    /// The approvers as typed, separated by commas, or why they cannot be sent. Names are checked, never
+    /// rewritten. In a first policy an empty field names the person declaring it, as its placeholder shows.
+    /// A change that clears the field would hand every approval to one person unasked, so it is not sent.
+    static func approvers(typed: String, actor: String, changing: Bool) -> (names: [String]?, problem: String?) {
+        let names = typed.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard names.allSatisfy(Format.isIdentifier) else {
+            return (nil, "A name may use only a to z, 0 to 9, - and _, up to 64 characters. It must be exactly the name the person acts under.")
+        }
+        if names.isEmpty { return changing ? (nil, "Name at least one person who may approve.") : ([actor], nil) }
+        return (names, nil)
+    }
 }
 
 /// Where a build line's items came from, as the person states it.
@@ -3631,6 +3643,12 @@ struct JobToolPick: Sendable, Equatable {
     var station: Int?
 
     var option: LshOption { .value("tool", station.map { "\(assembly)@\($0)" } ?? assembly) }
+}
+
+/// What a job check was asked: its answer is shown only while the same machine, tools and stations are chosen.
+struct JobCheckRequest: Sendable, Equatable {
+    let machine: String
+    let tools: [JobToolPick]
 }
 
 /// The new-assembly form: one physical cutter in one holder at one stick-out.

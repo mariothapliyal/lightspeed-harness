@@ -66,6 +66,7 @@ struct HarnessSmokeTest {
         themeRules()
         jobModelRules()
         try setupSheetPageRules()
+        approverRules()
         toolpathRules()
 
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -326,6 +327,13 @@ struct HarnessSmokeTest {
         precondition(registered.summary.contains("Registered key"), registered.summary)
         let keys = try unsigned.personKeys()
         precondition(keys["mario"] == key.publicKeyHex, "The registered key reads back as mario's: \(keys)")
+        // The Touch ID prompt names what is signed for, as the app names it.
+        let digest = String(repeating: "3fa2b1c4", count: 8)
+        precondition(Lsh.subject(of: Lsh.arguments(["job", "approve"], positionals: [digest])) == "3fa2b1c4"
+                     && Lsh.subject(of: Lsh.arguments(["add-artifact"], options: [.value("media-type", "model/step")],
+                                                      positionals: ["/tmp/a folder/plate.step"])) == "plate.step"
+                     && Lsh.subject(of: Lsh.arguments(["create-part"], positionals: ["plate", "Plate"])) == "plate"
+                     && Lsh.subject(of: ["state"]) == nil, "A prompt says which result, file or part")
         let summary = try refusal("An unsigned change by a person with a key is refused") {
             try unsigned.command(["create-part"], positionals: ["plate", "Plate"])
         }
@@ -2475,6 +2483,22 @@ struct HarnessSmokeTest {
                      "A result with no plan has no moves and says why")
         precondition(JobToolpath.number(-0.0001) == "0" && JobToolpath.number(9.92) == "9.92" && JobToolpath.number(12) == "12",
                      "Numbers read as the hub writes them")
+    }
+
+    /// Who a sourcing policy names, from what was typed.
+    static func approverRules() {
+        func names(_ typed: String, changing: Bool) -> [String]? {
+            SourcingPolicyForm.approvers(typed: typed, actor: "mario", changing: changing).names
+        }
+        precondition(names(" ann, bob ,", changing: true) == ["ann", "bob"] && names("Ann", changing: true) == nil,
+                     "Names are read as typed and checked, never rewritten")
+        precondition(names(" ", changing: false) == ["mario"], "A first policy may name the person declaring it")
+        precondition(names(" ", changing: true) == nil
+                     && SourcingPolicyForm.approvers(typed: "", actor: "mario", changing: true).problem == "Name at least one person who may approve.",
+                     "Clearing the field does not make one person the only approver")
+        precondition(JobCheckRequest(machine: "m", tools: [.init(assembly: "t1")])
+                     != JobCheckRequest(machine: "m", tools: [.init(assembly: "t1", station: 3)]),
+                     "A job check's answer is not shown for another list")
     }
 
     /// The setup sheet as the page prints it, from the hub's fields.

@@ -409,6 +409,16 @@ enum Lsh {
         identity.map(\.argument) + words + options.map(\.argument) + (positionals.isEmpty ? [] : ["--"] + positionals)
     }
 
+    /// What a command acts on, for a prompt a person reads: its first positional value. A digest is cut as
+    /// the app shows it, a file goes by its name, and a long text is cut.
+    static func subject(of arguments: [String]) -> String? {
+        guard let end = arguments.firstIndex(of: "--"), end + 1 < arguments.count else { return nil }
+        let value = arguments[end + 1]
+        if value.hasPrefix("/") { return URL(fileURLWithPath: value).lastPathComponent }
+        if value.count == 64, value.allSatisfy(\.isHexDigit) { return Format.short(value) }
+        return value.count > 40 ? String(value.prefix(40)) + "…" : value
+    }
+
     /// What a process printed on its error stream, cut to a readable length.
     static func errorText(_ data: Data, limit: Int = 600) -> String {
         let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1144,7 +1154,8 @@ struct HarnessClient: Sendable {
                 return asked
             }
             let kind = metadata["command_kind"]?.string ?? "this command"
-            let signature = try signer.sign(message, reason: "sign \(kind) as \(actor)")
+            let subject = Lsh.subject(of: arguments).map { " \($0)" } ?? ""
+            let signature = try signer.sign(message, reason: "sign \(kind)\(subject) as \(actor)")
             let signed = try unsigned([LshOption.value("signature", Format.hexString(signature)).argument,
                                        LshOption.value("signed-seq", String(seq)).argument] + arguments)
             let moved = signed.0["ok"]?.bool == false

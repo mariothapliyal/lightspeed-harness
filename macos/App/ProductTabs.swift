@@ -454,12 +454,11 @@ struct PolicyForm: View {
         "You act as \(actor), who is not named here. The hub will refuse your approvals, receipts, confirmations and finished builds."
     }
 
-    /// The approvers as typed, or nil when one is not a valid actor name. Names are checked, never rewritten.
-    private var people: [String]? {
-        let named = approvers.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        guard named.allSatisfy(Format.isIdentifier) else { return nil }
-        return named.isEmpty ? [store.actor] : named
+    private var named: (names: [String]?, problem: String?) {
+        SourcingPolicyForm.approvers(typed: approvers, actor: store.actor, changing: started != nil)
     }
+
+    private var people: [String]? { named.names }
 
     private var validity: Int? {
         OfferDraft.leadDays(days).flatMap { $0 > 0 ? $0 : nil }
@@ -473,15 +472,15 @@ struct PolicyForm: View {
                 LabeledField(label: "Offers valid · days") { TextField("30", text: $days).textFieldStyle(.plain).fieldStyle().frame(width: 190) }
                 LabeledField(label: "GST · percent") { TextField("15", text: $gst).textFieldStyle(.plain).fieldStyle().frame(width: 110) }
                 LabeledField(label: "People who may approve · comma separated") {
-                    TextField(store.actor, text: $approvers).textFieldStyle(.plain).fieldStyle()
+                    TextField(started == nil ? store.actor : "", text: $approvers).textFieldStyle(.plain).fieldStyle()
                 }
                 if let cancel { Button("Cancel", action: cancel).buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction) }
                 Button { declare() } label: { BusyLabel(title: "Declare", systemImage: "checkmark.seal", busy: sending) }
                     .buttonStyle(AccentButtonStyle())
                     .disabled(validity == nil || gstPoints == nil || people == nil || sending || store.isBusy("sourcing"))
             }
-            if people == nil {
-                Text("A name may use only a to z, 0 to 9, - and _, up to 64 characters. It must be exactly the name the person acts under.")
+            if let problem = named.problem {
+                Text(problem)
                     .font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
             } else if let people, !people.contains(store.actor) {
                 Text(Self.notApproverText(store.actor)).font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)

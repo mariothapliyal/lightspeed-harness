@@ -39,7 +39,9 @@ struct ImportSheet: View {
             if idTaken { return "A part called \(partID) already exists. Add a revision to it instead." }
         }
         if isSTL && stlUnit == nil { return "Choose the unit the STL was exported in." }
-        if !quantity.isEmpty && (Int(quantity) ?? 0) <= 0 { return "Quantity must be a whole number above zero." }
+        if !quantity.isEmpty && (Format.wholeCount(quantity) ?? 0) <= 0 {
+            return "Quantity must be a whole number above zero, in digits only, such as 10."
+        }
         return nil
     }
 
@@ -279,7 +281,7 @@ struct ImportSheet: View {
             name: existing?.name ?? name.trimmingCharacters(in: .whitespaces),
             partID: existing?.id ?? partID,
             material: material.trimmingCharacters(in: .whitespaces).isEmpty ? nil : material.trimmingCharacters(in: .whitespaces),
-            quantity: Int(quantity),
+            quantity: Format.wholeCount(quantity),
             stlUnit: isSTL ? stlUnit : nil,
             existingPart: existing?.id
         )

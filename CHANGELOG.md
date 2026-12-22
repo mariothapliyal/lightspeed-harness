@@ -42,6 +42,9 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Mac app
 
+- The Touch ID prompt names what you are signing for, such as the result or the file.
+- Clearing the approvers field while changing the sourcing policy is refused. Before, it made you the only approver.
+- A job check's answer is shown only for the machine and tools it was asked about, and an import refuses a quantity the hub cannot hold before it creates the part.
 - A refusal shows everything the hub said, in every sheet and page: each finding, and what to do next. Before, most of them cut "what to do next" to one line of capitals, about 37 letters on the quote panel.
 - Quote statuses are read by one `lsh` process for all quotes, and only when the workspace or shop has changed or a quote has run out. Before, bringing the app forward started one process for every quote.
 - A quote says which service it is for, standard or expedite, how many business days it takes and the estimated ship date: on its card, in the lists and in Copy summary. Before, an expedite quote looked like a dearer copy of the standard one.
