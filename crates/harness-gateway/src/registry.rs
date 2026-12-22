@@ -97,41 +97,8 @@ pub fn tools() -> Value {
 }
 
 fn tool_annotations(tool: &Tool) -> Value {
-    let read_only = matches!(tool.action, ToolAction::Read(_))
-        || matches!(
-            tool.name,
-            "capabilities.get"
-                | "part.preflight"
-                | "geometry.summary"
-                | "quote.get"
-                | "quote.compare"
-                | "mandate.get"
-                | "order.get"
-                | "order.list"
-                | "handoff.list"
-                | "autonomy.show"
-                | "product.bom"
-                | "product.where_used"
-                | "product.impact"
-                | "product.export"
-                | "offer.show"
-                | "offer.list"
-                | "cost.roll_up"
-                | "build.as_built"
-                | "build.draft_procedure"
-                | "build.where_lot"
-                | "verification.matrix"
-                | "assumption.list"
-                | "design.show"
-                | "design.context"
-                | "design.preflight"
-                | "design.changes"
-                | "design.requests"
-                | "assembly.show"
-                | "study.show"
-                | "gate.check"
-                | "gate.show"
-        );
+    let read_only =
+        matches!(tool.action, ToolAction::Read(_)) || Command::is_read_only_kind(tool.hub_name);
     let idempotent = read_only
         || matches!(
             tool.name,

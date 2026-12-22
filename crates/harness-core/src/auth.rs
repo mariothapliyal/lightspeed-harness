@@ -173,15 +173,11 @@ command_names! {
     AuthCommand {
         Self::IssueToken { .. } => "auth.issue_token",
         Self::RevokeToken { .. } => "auth.revoke_token",
-        Self::ListTokens { .. } => "auth.list_tokens",
+        Self::ListTokens { .. } => "auth.list_tokens" reads,
     }
 }
 
-impl AuthCommand {
-    pub fn is_read_only(&self) -> bool {
-        matches!(self, Self::ListTokens { .. })
-    }
-}
+impl AuthCommand {}
 
 /// Validates an optional client display name.
 pub fn validate_client_name(name: Option<&str>) -> Result<Option<String>> {

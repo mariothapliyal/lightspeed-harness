@@ -32,8 +32,13 @@
 /// the domain's `COMMAND_KINDS` list both come from the same
 /// `pattern => "name"` list, so a name cannot be added to one and missed in
 /// the other. The hub's router reads `COMMAND_KINDS`.
+///
+/// `reads` after the name says that the command only reads: it commits no
+/// event and stores no artifact. The hub then runs it without the tenant's
+/// lock, a person who signs is asked for nothing, and the gateway's tool list
+/// tells agents so.
 macro_rules! command_names {
-    ($command:ty { $($variant:pat => $name:literal),+ $(,)? }) => {
+    ($command:ty { $($variant:pat => $name:literal $($reads:ident)?),+ $(,)? }) => {
         impl $command {
             /// The command's stable name.
             pub fn kind(&self) -> &'static str {
@@ -41,10 +46,30 @@ macro_rules! command_names {
                     $($variant => $name,)+
                 }
             }
+
+            /// Whether the command only reads.
+            pub fn is_read_only(&self) -> bool {
+                match self {
+                    $($variant => command_reads!($($reads)?),)+
+                }
+            }
         }
 
         /// Every hub command name of this domain, for the router's name list.
         pub const COMMAND_KINDS: &[&str] = &[$($name),+];
+
+        /// The same names, each with whether the command only reads.
+        pub(crate) const READS: &[(&str, bool)] = &[$(($name, command_reads!($($reads)?))),+];
+    };
+}
+
+/// Whether a command's line in its list ends in `reads`.
+macro_rules! command_reads {
+    () => {
+        false
+    };
+    (reads) => {
+        true
     };
 }
 

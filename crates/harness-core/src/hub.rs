@@ -273,7 +273,7 @@ pub enum Command {
 }
 
 macro_rules! command_kinds {
-    ($($variant:pat => $name:literal),+ $(,)?) => {
+    ($($variant:pat => $name:literal $($reads:ident)?),+ $(,)?) => {
         /// The command's stable name in a ledger procedure.
         pub fn kind(&self) -> &'static str {
             match self {
@@ -283,6 +283,29 @@ macro_rules! command_kinds {
                 Self::Auth(command) => command.kind(),
                 $($variant => $name,)+
             }
+        }
+
+        /// Whether the command only reads: it commits no event and stores no
+        /// artifact, so the hub runs it without the tenant lock.
+        pub fn is_read_only(&self) -> bool {
+            match self {
+                Self::Tooling(command) => command.is_read_only(),
+                Self::Job(command) => command.is_read_only(),
+                Self::Order(command) => command.is_read_only(),
+                Self::Auth(command) => command.is_read_only(),
+                $($variant => command_reads!($($reads)?),)+
+            }
+        }
+
+        /// Whether `name` is the name of a hub command that only reads.
+        pub fn is_read_only_kind(name: &str) -> bool {
+            [$(($name, command_reads!($($reads)?))),+]
+                .iter()
+                .chain(crate::tooling::READS)
+                .chain(crate::job::READS)
+                .chain(crate::order::READS)
+                .chain(crate::auth::READS)
+                .any(|(kind, reads)| *reads && *kind == name)
         }
 
         /// Whether `name` is the name of a hub command.
@@ -323,7 +346,7 @@ impl Command {
         Self::AnswerQuestion { .. } => "answer_question",
         Self::ReadIntake { .. } => "read_intake",
         Self::InspectGeometry { .. } => "inspect_geometry",
-        Self::SummarizeGeometry { .. } => "summarize_geometry",
+        Self::SummarizeGeometry { .. } => "summarize_geometry" reads,
         Self::RenderGeometry { .. } => "render_geometry",
         Self::CheckRequirements { .. } => "check_requirements",
         Self::Research(ResearchCommand::OpenExperiment { .. }) => "research.open_experiment",
@@ -342,56 +365,56 @@ impl Command {
         Self::Product(ProductCommand::Create { .. }) => "product.create",
         Self::Product(ProductCommand::Revise { .. }) => "product.revise",
         Self::Product(ProductCommand::Update { .. }) => "product.update",
-        Self::Product(ProductCommand::Bom { .. }) => "product.bom",
-        Self::Product(ProductCommand::WhereUsed { .. }) => "product.where_used",
+        Self::Product(ProductCommand::Bom { .. }) => "product.bom" reads,
+        Self::Product(ProductCommand::WhereUsed { .. }) => "product.where_used" reads,
         Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::Receive { .. }))) => "build.receive",
         Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::AssignSerials { .. }))) => "build.assign_serials",
         Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::Install { .. }))) => "build.install",
-        Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::WhereLot { .. }))) => "build.where_lot",
+        Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::WhereLot { .. }))) => "build.where_lot" reads,
         Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::PlanAssembly { .. }))) => "build.plan_assembly",
         Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::ConfirmAssembly { .. }))) => "build.confirm_assembly",
         Self::Product(ProductCommand::Build(BuildCommand::Start { .. })) => "build.start",
         Self::Product(ProductCommand::Build(BuildCommand::SetStatus { .. })) => "build.set_status",
         Self::Product(ProductCommand::Build(BuildCommand::Substitute { .. })) => "build.substitute",
         Self::Product(ProductCommand::Build(BuildCommand::Finish { .. })) => "build.finish",
-        Self::Product(ProductCommand::Build(BuildCommand::AsBuilt { .. })) => "build.as_built",
-        Self::Product(ProductCommand::Build(BuildCommand::DraftProcedure { .. })) => "build.draft_procedure",
+        Self::Product(ProductCommand::Build(BuildCommand::AsBuilt { .. })) => "build.as_built" reads,
+        Self::Product(ProductCommand::Build(BuildCommand::DraftProcedure { .. })) => "build.draft_procedure" reads,
         Self::Product(ProductCommand::Verify(VerificationCommand::AddRequirement { .. })) => "product.requirement.add",
         Self::Product(ProductCommand::Verify(VerificationCommand::ConfirmRequirement { .. })) => "product.requirement.confirm",
         Self::Product(ProductCommand::Verify(VerificationCommand::WithdrawRequirement { .. })) => "product.requirement.withdraw",
         Self::Product(ProductCommand::Verify(VerificationCommand::RunChecks { .. })) => "verification.check",
         Self::Product(ProductCommand::Verify(VerificationCommand::RecordResult { .. })) => "verification.record",
-        Self::Product(ProductCommand::Verify(VerificationCommand::Matrix { .. })) => "verification.matrix",
+        Self::Product(ProductCommand::Verify(VerificationCommand::Matrix { .. })) => "verification.matrix" reads,
         Self::Product(ProductCommand::Verify(VerificationCommand::RecordAssumption { .. })) => "assumption.record",
         Self::Product(ProductCommand::Verify(VerificationCommand::RestOn { .. })) => "assumption.rest_on",
         Self::Product(ProductCommand::Verify(VerificationCommand::AnswerAssumption { .. })) => "assumption.answer",
-        Self::Product(ProductCommand::Verify(VerificationCommand::ListAssumptions { .. })) => "assumption.list",
+        Self::Product(ProductCommand::Verify(VerificationCommand::ListAssumptions { .. })) => "assumption.list" reads,
         Self::Product(ProductCommand::Verify(VerificationCommand::RecordStructural { .. })) => "verification.record_structural",
         Self::Product(ProductCommand::Design(DesignCommand::Submit(_))) => "design.submit",
         Self::Product(ProductCommand::Design(DesignCommand::Rebuild { .. })) => "design.rebuild",
-        Self::Product(ProductCommand::Design(DesignCommand::Show { .. })) => "design.show",
-        Self::Product(ProductCommand::Design(DesignCommand::Context { .. })) => "design.context",
-        Self::Product(ProductCommand::Design(DesignCommand::Preflight(_))) => "design.preflight",
+        Self::Product(ProductCommand::Design(DesignCommand::Show { .. })) => "design.show" reads,
+        Self::Product(ProductCommand::Design(DesignCommand::Context { .. })) => "design.context" reads,
+        Self::Product(ProductCommand::Design(DesignCommand::Preflight(_))) => "design.preflight" reads,
         Self::Product(ProductCommand::Design(DesignCommand::Propose(_))) => "design.propose",
         Self::Product(ProductCommand::Design(DesignCommand::Adopt { .. })) => "design.adopt",
         Self::Product(ProductCommand::Design(DesignCommand::Decline { .. })) => "design.decline",
-        Self::Product(ProductCommand::Design(DesignCommand::Changes { .. })) => "design.changes",
+        Self::Product(ProductCommand::Design(DesignCommand::Changes { .. })) => "design.changes" reads,
         Self::Product(ProductCommand::Design(DesignCommand::Request(_))) => "design.request",
-        Self::Product(ProductCommand::Design(DesignCommand::Requests { .. })) => "design.requests",
+        Self::Product(ProductCommand::Design(DesignCommand::Requests { .. })) => "design.requests" reads,
         Self::Product(ProductCommand::Design(DesignCommand::ResolveRequest { .. })) => "design.resolve_request",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::DefineInterface { .. })) => "interface.define",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. })) => "assembly.check",
-        Self::Product(ProductCommand::Assembly(AssemblyCommand::Show { .. })) => "assembly.show",
+        Self::Product(ProductCommand::Assembly(AssemblyCommand::Show { .. })) => "assembly.show" reads,
         Self::Product(ProductCommand::Assembly(AssemblyCommand::ImportStep { .. })) => "assembly.import_step",
         Self::Product(ProductCommand::Study(StudyCommand::Open { .. })) => "study.open",
         Self::Product(ProductCommand::Study(StudyCommand::AddCandidate { .. })) => "study.add_candidate",
         Self::Product(ProductCommand::Study(StudyCommand::Conclude { .. })) => "study.conclude",
         Self::Product(ProductCommand::Study(StudyCommand::Choose { .. })) => "study.choose",
-        Self::Product(ProductCommand::Study(StudyCommand::Show { .. })) => "study.show",
-        Self::Product(ProductCommand::Gate(GateCommand::Check { .. })) => "gate.check",
+        Self::Product(ProductCommand::Study(StudyCommand::Show { .. })) => "study.show" reads,
+        Self::Product(ProductCommand::Gate(GateCommand::Check { .. })) => "gate.check" reads,
         Self::Product(ProductCommand::Gate(GateCommand::Accept { .. })) => "gate.accept",
         Self::Product(ProductCommand::Gate(GateCommand::Pass { .. })) => "gate.pass",
-        Self::Product(ProductCommand::Gate(GateCommand::Show { .. })) => "gate.show",
+        Self::Product(ProductCommand::Gate(GateCommand::Show { .. })) => "gate.show" reads,
         Self::Product(ProductCommand::Autonomy(AutonomyCommand::DeclareClass { .. })) => "autonomy.declare_class",
         Self::Product(ProductCommand::Autonomy(AutonomyCommand::Assign { .. })) => "autonomy.assign",
         Self::Product(ProductCommand::Autonomy(AutonomyCommand::DeclareVersions { .. })) => "autonomy.declare_versions",
@@ -399,33 +422,33 @@ impl Command {
         Self::Product(ProductCommand::Autonomy(AutonomyCommand::SetLevel { .. })) => "autonomy.set_level",
         Self::Product(ProductCommand::Autonomy(AutonomyCommand::RecordFinding { .. })) => "autonomy.record_finding",
         Self::Product(ProductCommand::Autonomy(AutonomyCommand::SetCeiling { .. })) => "autonomy.set_ceiling",
-        Self::Product(ProductCommand::Autonomy(AutonomyCommand::Show)) => "autonomy.show",
-        Self::Product(ProductCommand::Impact { .. }) => "product.impact",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::Show)) => "autonomy.show" reads,
+        Self::Product(ProductCommand::Impact { .. }) => "product.impact" reads,
         Self::Product(ProductCommand::Import { .. }) => "product.import",
-        Self::Product(ProductCommand::Export { .. }) => "product.export",
+        Self::Product(ProductCommand::Export { .. }) => "product.export" reads,
         Self::Product(ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem { .. })) => "catalogue.add",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::Prefer { .. })) => "catalogue.prefer",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy { .. })) => "sourcing.declare_policy",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::RecordOffer { .. })) => "offer.record",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::ApproveAlternate { .. })) => "offer.approve_alternate",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::RejectOffer { .. })) => "offer.reject",
-        Self::Product(ProductCommand::Sourcing(SourcingCommand::ShowOffer { .. })) => "offer.show",
-        Self::Product(ProductCommand::Sourcing(SourcingCommand::ListOffers { .. })) => "offer.list",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::ShowOffer { .. })) => "offer.show" reads,
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::ListOffers { .. })) => "offer.list" reads,
         Self::Product(ProductCommand::Sourcing(SourcingCommand::RecordEstimate { .. })) => "cost.estimate",
-        Self::Product(ProductCommand::Sourcing(SourcingCommand::RollUp { .. })) => "cost.roll_up",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::RollUp { .. })) => "cost.roll_up" reads,
         Self::DeclareMachineProfile { .. } => "declare_machine_profile",
         Self::DeclarePriceBook { .. } => "declare_price_book",
         Self::CheckDfm { .. } => "check_dfm",
         Self::ProposeOptions { .. } => "propose_options",
         Self::RequestQuote { .. } => "request_quote",
-        Self::PreflightPart { .. } => "preflight_part",
+        Self::PreflightPart { .. } => "preflight_part" reads,
         Self::SubmitQuote { .. } => "submit_quote",
-        Self::GetQuote { .. } => "get_quote",
-        Self::CompareQuotes { .. } => "compare_quotes",
-        Self::GetCapabilities => "get_capabilities",
+        Self::GetQuote { .. } => "get_quote" reads,
+        Self::CompareQuotes { .. } => "compare_quotes" reads,
+        Self::GetCapabilities => "get_capabilities" reads,
         Self::RegisterPersonKey { .. } => "person.register_key",
         Self::RevokePersonKey { .. } => "person.revoke_key",
-        Self::PersonKeys => "person.keys",
+        Self::PersonKeys => "person.keys" reads,
     }
 
     /// Canonical action digest of this command's kind and arguments.
@@ -455,74 +478,6 @@ impl Command {
                 | Self::SubmitQuote { .. }
                 | Self::GetCapabilities
         )
-    }
-
-    /// Whether the command only reads: it commits no event and stores no
-    /// artifact, so the hub runs it without the tenant lock.
-    pub fn is_read_only(&self) -> bool {
-        matches!(
-            self,
-            Self::SummarizeGeometry { .. }
-                | Self::PreflightPart { .. }
-                | Self::GetQuote { .. }
-                | Self::CompareQuotes { .. }
-                | Self::GetCapabilities
-                | Self::PersonKeys
-                | Self::Tooling(
-                    ToolingCommand::CuttingData { .. }
-                        | ToolingCommand::Show { .. }
-                        | ToolingCommand::Find { .. }
-                        | ToolingCommand::CheckJob { .. }
-                        | ToolingCommand::Overview
-                )
-                | Self::Job(
-                    JobCommand::List
-                        | JobCommand::Show { .. }
-                        | JobCommand::ShowResult { .. }
-                        | JobCommand::SetupSheet { .. }
-                        | JobCommand::Toolpath { .. }
-                        | JobCommand::Gate { .. }
-                        | JobCommand::ShopRecords
-                        | JobCommand::Draft { .. }
-                        | JobCommand::DraftFrom { .. }
-                        | JobCommand::SetupForm { .. }
-                        | JobCommand::MaterialForm { .. }
-                )
-                | Self::Product(
-                    ProductCommand::Bom { .. }
-                        | ProductCommand::WhereUsed { .. }
-                        | ProductCommand::Impact { .. }
-                        | ProductCommand::Export { .. }
-                        | ProductCommand::Build(
-                            BuildCommand::AsBuilt { .. }
-                                | BuildCommand::DraftProcedure { .. }
-                                | BuildCommand::Units(UnitCommand::WhereLot { .. })
-                        )
-                        | ProductCommand::Verify(
-                            VerificationCommand::Matrix { .. }
-                                | VerificationCommand::ListAssumptions { .. }
-                        )
-                        | ProductCommand::Design(
-                            DesignCommand::Show { .. }
-                                | DesignCommand::Context { .. }
-                                | DesignCommand::Preflight(_)
-                                | DesignCommand::Changes { .. }
-                                | DesignCommand::Requests { .. }
-                        )
-                        | ProductCommand::Assembly(AssemblyCommand::Show { .. })
-                        | ProductCommand::Study(StudyCommand::Show { .. })
-                        | ProductCommand::Gate(
-                            GateCommand::Check { .. } | GateCommand::Show { .. }
-                        )
-                        | ProductCommand::Autonomy(AutonomyCommand::Show)
-                        | ProductCommand::Sourcing(
-                            SourcingCommand::ShowOffer { .. }
-                                | SourcingCommand::ListOffers { .. }
-                                | SourcingCommand::RollUp { .. }
-                        )
-                )
-        ) || matches!(self, Self::Order(command) if command.is_read_only())
-            || matches!(self, Self::Auth(command) if command.is_read_only())
     }
 
     fn reads_shop(&self) -> bool {

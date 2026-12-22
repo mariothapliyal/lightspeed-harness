@@ -728,34 +728,22 @@ pub enum OrderCommand {
 command_names! {
     OrderCommand {
         Self::DeclareMandate { .. } => "order.declare_mandate",
-        Self::GetMandate => "order.mandate",
+        Self::GetMandate => "order.mandate" reads,
         Self::RecordIntent { .. } => "order.intent",
         Self::Confirm { .. } => "order.confirm",
         Self::Cancel { .. } => "order.cancel",
-        Self::Get { .. } => "order.get",
-        Self::List { .. } => "order.list",
+        Self::Get { .. } => "order.get" reads,
+        Self::List { .. } => "order.list" reads,
         Self::Advance { .. } => "order.advance",
-        Self::ShopQueue => "order.queue",
-        Self::JobDraft { .. } => "order.job_draft",
+        Self::ShopQueue => "order.queue" reads,
+        Self::JobDraft { .. } => "order.job_draft" reads,
         Self::RequestHandoff { .. } => "handoff.request",
-        Self::ListHandoffs { .. } => "handoff.list",
+        Self::ListHandoffs { .. } => "handoff.list" reads,
         Self::ResolveHandoff { .. } => "handoff.resolve",
     }
 }
 
 impl OrderCommand {
-    pub fn is_read_only(&self) -> bool {
-        matches!(
-            self,
-            Self::GetMandate
-                | Self::Get { .. }
-                | Self::List { .. }
-                | Self::ShopQueue
-                | Self::JobDraft { .. }
-                | Self::ListHandoffs { .. }
-        )
-    }
-
     pub fn reads_shop(&self) -> bool {
         matches!(self, Self::RecordIntent { .. } | Self::Confirm { .. })
     }

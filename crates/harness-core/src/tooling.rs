@@ -629,11 +629,11 @@ command_names! {
         Self::RecordUse { .. } => "tooling.record_use",
         Self::SetStatus { .. } => "tooling.set_status",
         Self::RecordCuttingData { .. } => "tooling.record_cutting_data",
-        Self::CuttingData { .. } => "tooling.cutting_data",
-        Self::Show { .. } => "tooling.show",
-        Self::Find { .. } => "tooling.find",
-        Self::CheckJob { .. } => "tooling.check_job",
-        Self::Overview => "tooling.overview",
+        Self::CuttingData { .. } => "tooling.cutting_data" reads,
+        Self::Show { .. } => "tooling.show" reads,
+        Self::Find { .. } => "tooling.find" reads,
+        Self::CheckJob { .. } => "tooling.check_job" reads,
+        Self::Overview => "tooling.overview" reads,
     }
 }
 

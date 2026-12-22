@@ -140,9 +140,11 @@ On its first run it found two compile errors that until then only a Mac could ha
 - Split the largest test files by behaviour (`crates/harness-cli/tests/job.rs`).
 - Adopt `cargo nextest` in CI once it is installed there.
 
-### 16. Fewer hand-kept lists (not started)
+### 16. Fewer hand-kept lists (started)
 
-Found while writing the recipes. Adding one hub command still touches about six lists kept by hand: `Command::is_read_only` and `reads_shop` in `crates/harness-core/src/hub.rs`, `tool_annotations` in `crates/harness-gateway/src/registry.rs`, a metadata schema in `crates/harness-gateway/src/tool_output.rs`, the ordered tool list in `crates/harness-gateway/tests/exit_proof.rs`, and `STAFF_TOOLS` or `NEVER_TOOLS` in `crates/harness-gateway/tests/product.rs`. A Mac page touches about five: `Route` in `macos/App/Store.swift`, the page switch, sidebar and menu in `macos/App/LightspeedHarness.swift`, `NavItem.all` in `macos/App/Shells.swift` and `LaunchTarget.Page` in `macos/HarnessModels.swift`. Each should come from one list, as command names now do, or have a test that names the one that was missed. The Mac smoke test compiles none of `macos/App/` except `MacUpdate.swift`, so these lists are checked only by building the app.
+Whether a command only reads is now said once, by the word `reads` after its name, where the compiler sees every command. Before, it was in four lists: the hub's, the orders' and the credentials' `is_read_only`, and `tool_annotations` in the gateway.
+
+Adding one hub command still touches about four lists kept by hand: `reads_shop` in `crates/harness-core/src/hub.rs`, a metadata schema in `crates/harness-gateway/src/tool_output.rs`, the ordered tool list in `crates/harness-gateway/tests/exit_proof.rs`, and `STAFF_TOOLS` or `NEVER_TOOLS` in `crates/harness-gateway/tests/product.rs`. A Mac page touches about five: `Route` in `macos/App/Store.swift`, the page switch, sidebar and menu in `macos/App/LightspeedHarness.swift`, `NavItem.all` in `macos/App/Shells.swift` and `LaunchTarget.Page` in `macos/HarnessModels.swift`. Each should come from one list, or have a test that names the one that was missed.
 
 ### 17. One identity per person in git (not started)
 
