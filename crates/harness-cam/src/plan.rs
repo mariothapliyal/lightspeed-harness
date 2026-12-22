@@ -16,9 +16,8 @@
 use harness_core::canonical;
 use harness_core::ids::Digest;
 use harness_cutting::{
-    cutting_power_kw, edge_power_kw, peak_cutting_forces_n, tip_deflection_with_shear_mm,
-    tooth_passing_frequency_hz, torque_at_power_n_m, AxialCut, CutMetrics, CuttingError,
-    MillingCut, PeakCuttingForces, SpecificCuttingForce,
+    peak_edge_forces_n, side_power_kw, tip_deflection_with_shear_mm, tooth_passing_frequency_hz,
+    torque_at_power_n_m, AxialCut, CutMetrics, CuttingError, MillingCut, PeakCuttingForces,
 };
 use harness_kinematics::{
     stock::Stock,
@@ -28,7 +27,8 @@ use harness_kinematics::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::engagement::{MetalLeft, MetalMet};
+use crate::cutter_edge::{under_the_end, up_the_side};
+use crate::engagement::{DownCut, MetalLeft, MetalMet};
 use crate::manifest::{
     CompiledManifest, CompiledTool, DrillRetract, MaterialCuttingDeclaration, MillingDirection,
     OperationDeclaration, StockBlankShape, Strategy3Axis,
@@ -400,18 +400,41 @@ fn equal_z_levels(top_z_mm: f64, bottom_z_mm: f64, max_stepdown_mm: f64) -> (Vec
     (levels, step)
 }
 
-/// The angle between a tool's cutting lips and its axis: half the point
-/// angle of a drill, 90 for a tool with a flat at its tip.
-fn lip_angle_deg(tool: &CompiledTool) -> f64 {
-    let profile = &tool.assembly.segments()[0].profile;
-    match profile.as_slice() {
-        [tip, next, ..] if tip.radius_mm <= 0.0 && next.z_mm > tip.z_mm => next
-            .radius_mm
-            .atan2(next.z_mm - tip.z_mm)
-            .to_degrees()
-            .clamp(1.0, 90.0),
-        _ => 90.0,
+/// The power a move straight down takes. The metal under the cutter is taken
+/// to lie where its edge needs the most power, since `down` says how much of
+/// the end it is under and not which part.
+fn down_power_kw(
+    op: &OperationDeclaration,
+    tool: &CompiledTool,
+    material: &MaterialCuttingDeclaration,
+    down: &DownCut,
+) -> Result<f64, CuttingError> {
+    let mut rings = under_the_end(tool, down.depth_mm)
+        .into_iter()
+        .map(|(share, lip_angle_deg)| {
+            let whole_end_kw = AxialCut {
+                tool_diameter_mm: tool.declaration.nominal_diameter_mm,
+                flutes: tool.declaration.flutes,
+                spindle_rpm: op.cutting.spindle_rpm,
+                feed_mm_min: down.feed_mm_min,
+                lip_angle_deg,
+            }
+            .power_kw(
+                material.kc1_1_n_mm2,
+                material.kienzle_mc,
+                material.edge_force_n_per_mm.unwrap_or(0.0),
+            )?;
+            Ok((share, whole_end_kw))
+        })
+        .collect::<Result<Vec<_>, CuttingError>>()?;
+    rings.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let (mut left, mut power_kw) = (down.share, 0.0);
+    for (share, whole_end_kw) in rings {
+        let met = share.min(left);
+        power_kw += met * whole_end_kw;
+        left -= met;
     }
+    Ok(power_kw)
 }
 
 fn compute_cutting_summary(
@@ -469,29 +492,34 @@ fn compute_cutting_summary(
             }
             continue;
         };
-        let kc_mean = SpecificCuttingForce::kienzle(
+        // Every length of the cutter's edge at its own radius and chip, and the
+        // edge force, when the material declares one, beside the chip force.
+        let edges = up_the_side(tool, side.axial_mm);
+        let edge_force = mat.edge_force_n_per_mm;
+        let power_kw = side_power_kw(
+            &cut,
+            &edges,
             mat.kc1_1_n_mm2,
             mat.kienzle_mc,
-            metrics.mean_chip_thickness_mm,
+            edge_force.unwrap_or(0.0),
         )
         .map_err(map_cut)?;
-        // The edge force, when the material declares one, is spent beside the
-        // chip force on every tooth in the cut.
-        let edge_kw =
-            edge_power_kw(&cut, mat.edge_force_n_per_mm.unwrap_or(0.0)).map_err(map_cut)?;
-        let power_kw = edge_kw
-            + cutting_power_kw(metrics.material_removal_rate_cm3_min, kc_mean).map_err(map_cut)?;
+        // Metal low beside a corner radius need not touch the cutter at all.
+        if power_kw <= 0.0 {
+            continue;
+        }
         if summary.cutting_power_kw.is_none_or(|most| power_kw > most) {
             summary.metrics = Some(metrics);
             summary.cutting_power_kw = Some(power_kw);
             summary.power_cut = Some(here);
         }
-        let peak = peak_cutting_forces_n(
+        let peak = peak_edge_forces_n(
             &cut,
+            &edges,
             mat.kc1_1_n_mm2,
             mat.kienzle_mc,
             mat.radial_to_tangential_ratio,
-            mat.edge_force_n_per_mm,
+            edge_force,
         )
         .map_err(map_cut)?;
         if summary
@@ -504,20 +532,7 @@ fn compute_cutting_summary(
     }
     if let Some(mat) = material {
         for down in &met.down {
-            let power_kw = down.share
-                * AxialCut {
-                    tool_diameter_mm: diameter_mm,
-                    flutes,
-                    spindle_rpm,
-                    feed_mm_min: down.feed_mm_min,
-                    lip_angle_deg: lip_angle_deg(tool),
-                }
-                .power_kw(
-                    mat.kc1_1_n_mm2,
-                    mat.kienzle_mc,
-                    mat.edge_force_n_per_mm.unwrap_or(0.0),
-                )
-                .map_err(map_cut)?;
+            let power_kw = down_power_kw(op, tool, mat, down).map_err(map_cut)?;
             if summary.cutting_power_kw.is_none_or(|most| power_kw > most) {
                 summary.cutting_power_kw = Some(power_kw);
                 summary.power_cut = Some(WorstCut::Down {

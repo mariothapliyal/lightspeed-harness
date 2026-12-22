@@ -3,10 +3,10 @@
 use harness_cutting::{
     chip_load_mm, cutting_power_kw, edge_power_kw, feed_per_tooth_for_chip_thickness_mm,
     feed_rate_mm_min, material_removal_rate_cm3_min, max_chip_thickness_mm, mean_chip_thickness_mm,
-    mean_tangential_force_n, peak_cutting_forces_n, peak_tangential_force_n,
-    second_moment_of_area_mm4, spindle_speed_rpm, spindle_torque_n_m, surface_speed_m_min,
-    tip_deflection_mm, torque_at_power_n_m, AxialCut, CutMetrics, CuttingError, MillingCut,
-    SpecificCuttingForce, ToolSection, MAX_INPUT, MIN_INPUT,
+    mean_tangential_force_n, peak_cutting_forces_n, peak_edge_forces_n, peak_tangential_force_n,
+    second_moment_of_area_mm4, side_power_kw, spindle_speed_rpm, spindle_torque_n_m,
+    surface_speed_m_min, tip_deflection_mm, torque_at_power_n_m, AxialCut, CutMetrics,
+    CuttingError, EdgeLength, MillingCut, SpecificCuttingForce, ToolSection, MAX_INPUT, MIN_INPUT,
 };
 
 fn close(actual: f64, expected: f64) {
@@ -591,6 +591,107 @@ fn edge_power_is_the_mean_edge_force_at_the_surface_speed() {
     assert_eq!(
         edge_power_kw(&slot, -1.0),
         Err(CuttingError::Negative("edge force"))
+    );
+}
+
+/// A 45 degree edge takes a chip `sin 45` as thick on an edge `1 / sin 45` as
+/// long as a straight side of the same height does.
+#[test]
+fn a_leaning_edge_is_priced_at_its_own_chip_and_length() {
+    let cut = MillingCut {
+        tool_diameter_mm: 10.0,
+        flutes: 2,
+        spindle_rpm: 10_000.0,
+        feed_mm_min: 1_000.0,
+        radial_engagement_mm: 5.0,
+        axial_depth_mm: 1.0,
+    };
+    let straight = EdgeLength {
+        radius_mm: 5.0,
+        height_mm: 1.0,
+        length_mm: 1.0,
+    };
+    let leaning = EdgeLength {
+        length_mm: 2.0_f64.sqrt(),
+        ..straight
+    };
+    let sine = 0.5_f64.sqrt();
+    let (kc, mc, ratio) = (1_500.0, 0.25, 0.4);
+    let power = |edges: &[EdgeLength], edge| side_power_kw(&cut, edges, kc, mc, edge).unwrap();
+    let peak = |edges: &[EdgeLength], edge| {
+        peak_edge_forces_n(&cut, edges, kc, mc, ratio, Some(edge)).unwrap()
+    };
+    // The chip and the edge force on their own.
+    close(
+        power(&[leaning], 0.0),
+        power(&[straight], 0.0) * sine.powf(-mc),
+    );
+    let edge_only = |edges: &[EdgeLength]| power(edges, 20.0) - power(edges, 0.0);
+    close(edge_only(&[leaning]), edge_only(&[straight]) / sine);
+    close(edge_only(&[straight]), edge_power_kw(&cut, 20.0).unwrap());
+
+    // One tooth at a time over a quarter turn: the force is greatest at the
+    // end, where the chip is a whole tooth's feed, 0.05 mm, times the sine.
+    let found = peak(&[leaning], 20.0);
+    let chip = 0.05 * sine;
+    let tangential = 2.0_f64.sqrt() * (kc * chip.powf(1.0 - mc) + 20.0);
+    close(found.tangential_n, tangential);
+    // The rest of the force square to the edge pushes along the tool.
+    close(found.radial_n, tangential * ratio * sine);
+    close(
+        found.resultant_n,
+        tangential.hypot(tangential * ratio * sine),
+    );
+    // Two lengths are the sum of each, and one height in two is the same.
+    let halves = [EdgeLength {
+        height_mm: 0.5,
+        length_mm: 0.5,
+        ..straight
+    }; 2];
+    close(power(&halves, 20.0), power(&[straight], 20.0));
+    close(
+        peak(&halves, 20.0).resultant_n,
+        peak(&[straight], 20.0).resultant_n,
+    );
+    close(
+        power(&[straight, leaning], 20.0),
+        power(&[straight], 20.0) + power(&[leaning], 20.0),
+    );
+
+    // A length nearer the axis stands less deep in the same metal: at radius 3
+    // the 5 mm wide cut is 3 mm wide, and a 1.9 mm wide one passes it by.
+    let inner = EdgeLength {
+        radius_mm: 3.0,
+        ..straight
+    };
+    let as_its_own_cutter = MillingCut {
+        tool_diameter_mm: 6.0,
+        radial_engagement_mm: 3.0,
+        ..cut
+    };
+    let own = EdgeLength {
+        radius_mm: 3.0,
+        ..straight
+    };
+    close(
+        power(&[inner], 20.0),
+        side_power_kw(&as_its_own_cutter, &[own], kc, mc, 20.0).unwrap(),
+    );
+    let thin = MillingCut {
+        radial_engagement_mm: 1.9,
+        ..cut
+    };
+    assert_eq!(side_power_kw(&thin, &[inner], kc, mc, 20.0), Ok(0.0));
+    let none = peak_edge_forces_n(&thin, &[inner], kc, mc, ratio, Some(20.0)).unwrap();
+    assert_eq!(none.resultant_n, 0.0);
+
+    let short = EdgeLength {
+        length_mm: 0.9,
+        ..straight
+    };
+    assert_eq!(
+        side_power_kw(&cut, &[short], kc, mc, 0.0),
+        Err(CuttingError::EdgeShorterThanItsHeight)
     );
 }
 

@@ -218,6 +218,135 @@ fn a_drill_is_checked_against_the_spindle() {
     );
 }
 
+/// A cutter of radius 5 with a corner of `corner_mm`, as chords of its arc.
+fn with_corner(manifest: &mut JobManifest, corner_mm: f64) {
+    let profile = &mut manifest.tools[0].cutter.segment.profile;
+    let end = profile.pop().unwrap();
+    *profile = (0..=24)
+        .map(|i| {
+            let turn = std::f64::consts::FRAC_PI_2 * f64::from(i) / 24.0;
+            harness_kinematics::ProfilePoint {
+                z_mm: corner_mm * (1.0 - turn.cos()),
+                radius_mm: 5.0 - corner_mm + corner_mm * turn.sin(),
+            }
+        })
+        .collect();
+    profile[24].radius_mm = 5.0;
+    profile.push(end);
+}
+
+/// In a corner radius the chip is thinner than the feed per tooth, so it
+/// needs more force for its size, and the edge is longer than it is high. The
+/// plan is held to a sum over 400 level slices, each with its own radius and
+/// lead angle, of a pass 4 mm beside the last: never below it.
+#[test]
+fn a_corner_radius_is_priced_at_the_chip_and_edge_it_has() {
+    const CORNER: f64 = 2.0;
+    const STEPOVER: f64 = 4.0;
+    const TURNS: usize = 1800;
+    let (kc, mc, ratio) = (750.0_f64, 0.23, 0.35);
+    // 3 flutes at 1200 mm/min and 10 000 rpm.
+    let (flutes, rpm, tooth) = (3.0, 10_000.0, 0.04_f64);
+    let angle = |i: usize| (i as f64 + 0.5) * std::f64::consts::PI / TURNS as f64;
+    for edge in [0.0, 5.0] {
+        for depth in [0.1, 0.2, 0.5, 1.0, 2.0] {
+            let mut manifest = open_job(Strategy3Axis::Face {
+                min_xy_mm: [0.0, 0.0],
+                max_xy_mm: [40.0, 40.0],
+                bottom_z_mm: 12.0 - depth,
+                max_stepdown_mm: 5.0,
+                stepover_mm: STEPOVER,
+                overhang_mm: 6.0,
+            });
+            with_corner(&mut manifest, CORNER);
+            manifest
+                .material_cutting
+                .as_mut()
+                .unwrap()
+                .edge_force_n_per_mm = Some(edge);
+            let found = summary(&manifest);
+
+            let height = depth / 400.0;
+            let mut torque_nm = 0.0;
+            let (mut along, mut across) = (vec![0.0; TURNS], vec![0.0; TURNS]);
+            for slice in 0..400 {
+                let up = (f64::from(slice) + 0.5) * height;
+                let lean = (CORNER - up) / CORNER;
+                let sine = (1.0 - lean * lean).sqrt();
+                let radius = 5.0 - CORNER + CORNER * sine;
+                for i in 0..TURNS {
+                    // The last pass cleared up to `radius` past its own path.
+                    if radius * angle(i).cos() <= radius - STEPOVER {
+                        continue;
+                    }
+                    let chip = tooth * angle(i).sin() * sine;
+                    let force = (kc * chip.powf(1.0 - mc) + edge) * height / sine;
+                    along[i] += force;
+                    across[i] += ratio * force * sine;
+                    torque_nm += force * radius / 1000.0 * flutes / (2 * TURNS) as f64;
+                }
+            }
+            let power = torque_nm * rpm * 2.0 * std::f64::consts::PI / 60_000.0;
+            let mut force = 0.0_f64;
+            for first in 0..2 * TURNS / 3 {
+                let (mut x, mut y) = (0.0, 0.0);
+                for i in (first..TURNS).step_by(2 * TURNS / 3) {
+                    let (sin, cos) = angle(i).sin_cos();
+                    x -= along[i] * cos + across[i] * sin;
+                    y += along[i] * sin - across[i] * cos;
+                }
+                force = force.max(x.hypot(y));
+            }
+
+            let (planned_kw, planned_n) = (
+                found.cutting_power_kw.unwrap(),
+                found.peak_forces.unwrap().resultant_n,
+            );
+            let name = format!("edge {edge}, {depth} deep");
+            assert!(planned_kw >= power, "{name}: {planned_kw} below {power}");
+            assert!(planned_n >= force, "{name}: {planned_n} below {force}");
+            // The force is close. The width of cut is taken at the cutter's
+            // side, where the pass before left the corner's own shape
+            // standing, so the power comes out higher.
+            assert!(planned_n < 1.03 * force, "{name}: {planned_n}, {force}");
+            assert!(planned_kw < 1.4 * power, "{name}: {planned_kw}, {power}");
+        }
+    }
+}
+
+/// A plunge is priced ring by ring too: over a 2 mm corner on a 10 mm cutter
+/// the lips are `3 * 3 / 2 + the integral of r along the arc` of arm, not
+/// `5 * 5 / 2`.
+#[test]
+fn a_plunge_counts_the_length_of_the_lips_round_a_corner() {
+    let mut manifest = open_job(Strategy3Axis::Drill {
+        holes_xy_mm: vec![[20.0, 20.0]],
+        bottom_z_mm: 7.0,
+        peck_depth_mm: None,
+        retract: DrillRetract::Feed { feed_mm_min: 600.0 },
+    });
+    with_corner(&mut manifest, 2.0);
+    manifest.operations[0].cutting.max_deflection_mm = None;
+    let mut torque = |edge| {
+        manifest
+            .material_cutting
+            .as_mut()
+            .unwrap()
+            .edge_force_n_per_mm = Some(edge);
+        summary(&manifest).spindle_torque_nm.unwrap()
+    };
+    // Along the arc of radius 2 about r = 3: 2 * (3 * pi / 2 + 2).
+    let arm = 4.5 + 2.0 * (3.0 * std::f64::consts::FRAC_PI_2 + 2.0);
+    let edge_nm = torque(5.0) - torque(0.0);
+    assert!(
+        (edge_nm / (3.0 * 5.0 * arm / 1000.0) - 1.0).abs() < 1e-3,
+        "{edge_nm}"
+    );
+    // The chip is at least the flat cutter's 0.8111 N·m, and thins little.
+    let chip_nm = torque(0.0);
+    assert!((0.8111..0.87).contains(&chip_nm), "{chip_nm}");
+}
+
 const CELL: f64 = 0.2;
 
 /// The widest and deepest sideways cuts, found another way: the stock as a

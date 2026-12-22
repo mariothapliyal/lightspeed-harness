@@ -146,7 +146,8 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // pass as a pocket's, and a face's at the flat of the cutter.
     // Power and torque take in the edge force a material declares, in sideways
     // cuts, drilling and plunging, and the peak force prices every tooth at its
-    // own chip.
+    // own chip. A corner radius, a taper or a ball end is priced length by
+    // length of its edge, each at its own radius, chip and lean.
     // The width and depth of cut behind the power, torque and deflection
     // checks are those of the metal the planned moves meet over the declared
     // stock, not the declared stepover, and moves straight down are checked
@@ -161,7 +162,7 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // planned.
     (
         16,
-        "7fd7a424e237367193a7008dc8753080e5dee66b88fff042c90ad7ba4afa7685",
+        "c5070294d405466d8b066f60b5d97881927e76dc32dfa759c4d1396cceb5ad99",
     ),
 ];
 

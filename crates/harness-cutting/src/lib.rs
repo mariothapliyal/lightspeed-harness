@@ -23,8 +23,13 @@
 //! [`SpecificCuttingForce`], which is built at the cut's chip thickness and
 //! not from a bare handbook number; the peak takes kc1.1 and its exponent,
 //! because every tooth has its own chip.
+//!
+//! A square end mill's edge runs straight up its side. A corner radius or a
+//! taper is given as several [`EdgeLength`]s, and [`side_power_kw`] and
+//! [`peak_edge_forces_n`] price each at its own radius and chip.
 
 mod deflection;
+mod edge;
 mod error;
 mod milling;
 
@@ -32,6 +37,7 @@ pub use deflection::{
     second_moment_of_area_mm4, tip_deflection_mm, tip_deflection_with_shear_mm,
     MaterialToolSection, ToolSection,
 };
+pub use edge::{peak_edge_forces_n, side_power_kw, EdgeLength};
 pub use error::{CuttingError, MAX_INPUT, MIN_INPUT};
 pub use milling::{
     chip_load_mm, cutting_power_kw, edge_power_kw, feed_per_tooth_for_chip_thickness_mm,

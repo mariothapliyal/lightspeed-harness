@@ -21,6 +21,7 @@
 //! 9. **Export** ([`export_release`] -> [`ExportBundle`]): hard eight-condition release gate with no
 //!    force or bypass option.
 
+mod cutter_edge;
 pub mod decode;
 mod engagement;
 pub mod engine;
