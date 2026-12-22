@@ -28,6 +28,7 @@ use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, TenantId};
 use crate::result::ToolResult;
+use crate::state::TenantState;
 use crate::study::rfc3339;
 
 /// What a released sheet says about its release.
@@ -117,8 +118,15 @@ fn people(word: &str) -> String {
     super::capitalised(&word.replace('_', " "))
 }
 
-/// The measured length and status of one library tool, as one moment saw them.
-fn measured(entry: &LibraryEntry) -> Value {
+/// The measured length, diameter and status of one library tool, as one
+/// moment saw them. The diameter is read from the shop's measurements, which
+/// are only ever added to.
+fn measured(shop: Option<&TenantState>, entry: &LibraryEntry) -> Value {
+    let diameter = entry.measurement.as_ref().and_then(|measurement| {
+        let assembly = shop?.tooling.assemblies.get(&entry.assembly)?;
+        let index = usize::try_from(measurement.number).ok()?.checked_sub(1)?;
+        Some(assembly.measurements.get(index)?.input.diameter_mm?.get())
+    });
     let (length, text) = match &entry.measurement {
         Some(measurement) => (
             mm(measurement.gauge_length_mm.get()),
@@ -133,6 +141,7 @@ fn measured(entry: &LibraryEntry) -> Value {
     json!({
         "measured_gauge_length": length,
         "measured_text": text,
+        "measured_diameter": diameter.map(mm),
         "measurement": entry.measurement.as_ref().map(|m| m.number),
         "status": entry.status,
         "status_text": people(&entry.status),
@@ -184,7 +193,7 @@ fn tool_row(env: &ReadEnv, engine: &Value, at_run: Option<&LibraryEntry>) -> Val
     row["holder"] = json!(entry.holder);
     row["stick_out"] = mm(entry.stick_out_mm.get());
     row["declared_gauge_length"] = mm(entry.declared_gauge_mm.get());
-    row["at_run"] = measured(entry);
+    row["at_run"] = measured(env.shop, entry);
     let Some(shop) = env.shop else {
         row["now"] = Value::Null;
         row["changed"] = Value::Null;
@@ -194,15 +203,18 @@ fn tool_row(env: &ReadEnv, engine: &Value, at_run: Option<&LibraryEntry>) -> Val
     match library_entry(shop, &entry.assembly, entry.station) {
         Ok(now) => {
             let changes = library_changes(std::slice::from_ref(entry), std::slice::from_ref(&now));
-            row["now"] = measured(&now);
+            row["now"] = measured(env.shop, &now);
             row["changed"] = json!(!changes.is_empty());
-            row["changed_text"] = json!(if changes.is_empty() {
-                "Unchanged since the run".to_owned()
-            } else {
+            let number = |entry: &LibraryEntry| entry.measurement.as_ref().map(|m| m.number);
+            row["changed_text"] = json!(if !changes.is_empty() {
                 format!(
                     "Changed since the run: {}. Run the job again before it is released.",
                     changes.join(", ")
                 )
+            } else if number(&now) != number(entry) {
+                "Measured again, same length: the program does not change".to_owned()
+            } else {
+                "Unchanged since the run".to_owned()
             });
         }
         Err(error) => {

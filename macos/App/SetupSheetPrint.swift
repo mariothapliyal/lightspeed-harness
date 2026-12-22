@@ -176,10 +176,11 @@ struct SetupSheetDocument {
                   case false?: changed = "No. \(tool.changedText)"
                   case nil: changed = tool.changedText
                   }
+                  let diameter = tool.diameterAtRun.isEmpty ? "" : "\ndiameter \(tool.diameterAtRun)"
                   let station = tool.lengthComp.isEmpty ? tool.station : "\(tool.station)\n\(tool.lengthComp)"
                   return [station, "\(tool.id)\n\(tool.cutterText)\n\(tool.sourceText)",
                           "\(tool.holder)\n\(tool.stickOut)", tool.declaredGauge,
-                          "\(tool.measuredAtRun)\n\(tool.statusAtRun)", "\(tool.measuredNow)\n\(tool.statusNow)", changed]
+                          "\(tool.measuredAtRun)\(diameter)\n\(tool.statusAtRun)", "\(tool.measuredNow)\n\(tool.statusNow)", changed]
               },
               strong: { row, column in
                   column == 0 || (column == 6 && row < sheet.tools.count && sheet.tools[row].changed == true)

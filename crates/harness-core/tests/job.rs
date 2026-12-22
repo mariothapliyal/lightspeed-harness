@@ -1551,6 +1551,21 @@ fn the_setup_sheet_is_not_released_and_flags_a_tool_measured_again_since_the_run
     );
     assert_eq!(ok(sheet(&hub, &id)).metadata["sheet_digest"], digest);
 
+    // Measured again at the same length: the program is the same, so the
+    // sheet does not say to run again, and the gate does not either.
+    ok(measure(&hub, 70.0));
+    let same = ok(sheet(&hub, &id));
+    let tool = &same.metadata["sheet"]["tools"][0];
+    assert_eq!(tool["at_run"]["measured_diameter"]["text"], "5.995 mm");
+    assert_eq!(tool["at_run"]["measurement"], 1);
+    assert_eq!(tool["now"]["measurement"], 2);
+    assert_eq!(tool["changed"], false);
+    assert_eq!(
+        tool["changed_text"],
+        "Measured again, same length: the program does not change"
+    );
+    assert!(same.findings.is_empty(), "{same:#?}");
+
     // Measured again: the run-time values stay, the values now differ, and
     // the sheet says the tool changed since the run.
     ok(measure(&hub, 70.02));
@@ -1558,7 +1573,7 @@ fn the_setup_sheet_is_not_released_and_flags_a_tool_measured_again_since_the_run
     let tool = &after.metadata["sheet"]["tools"][0];
     assert_eq!(tool["at_run"]["measured_gauge_length"]["value"], 70.0);
     assert_eq!(tool["now"]["measured_gauge_length"]["value"], 70.02);
-    assert_eq!(tool["now"]["measured_text"], "70.02 mm (measurement 2)");
+    assert_eq!(tool["now"]["measured_text"], "70.02 mm (measurement 3)");
     assert_eq!(tool["changed"], true);
     assert_eq!(
         tool["changed_text"],

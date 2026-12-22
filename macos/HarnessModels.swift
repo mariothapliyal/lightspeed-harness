@@ -4471,6 +4471,8 @@ struct SheetTool: Sendable, Equatable {
     let declaredGauge: String
     /// How the program takes the tool's length: "G43 H1", or "No G43". Empty in an older sheet.
     let lengthComp: String
+    /// The diameter measured with that length, or empty when none was.
+    let diameterAtRun: String
     let measuredAtRun: String
     let statusAtRun: String
     let measuredNow: String
@@ -4488,6 +4490,7 @@ struct SheetTool: Sendable, Equatable {
         stickOut = JobText.of(json["stick_out"])
         declaredGauge = JobText.of(json["declared_gauge_length"])
         lengthComp = json["length_comp"]?["short"]?.string ?? ""
+        diameterAtRun = json["at_run"]?["measured_diameter"]?["text"]?.string ?? ""
         measuredAtRun = JobText.of(json["at_run"]?["measured_text"])
         statusAtRun = JobText.of(json["at_run"]?["status_text"])
         let now = json["now"].flatMap { $0.isNull ? nil : $0 }

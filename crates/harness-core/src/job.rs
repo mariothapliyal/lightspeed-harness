@@ -516,16 +516,27 @@ impl Resolution {
     }
 }
 
-/// Says which library tools differ between two resolutions, in words.
+/// Says which library tools differ between two resolutions, in words. Only
+/// what goes into the manifest counts, as the gate judges it: a new
+/// measurement of the same length and a new status change no program.
 pub fn library_changes(before: &[LibraryEntry], now: &[LibraryEntry]) -> Vec<String> {
+    let length = |entry: &LibraryEntry| entry.measurement.as_ref().map(|m| m.gauge_length_mm);
+    // The entry without what does not reach the manifest.
+    let declared = |entry: &LibraryEntry| LibraryEntry {
+        measurement: None,
+        status: String::new(),
+        ..entry.clone()
+    };
     let mut changes = Vec::new();
     for entry in before {
         match now.iter().find(|found| found.assembly == entry.assembly) {
             None => changes.push(format!("{} can no longer be used", entry.assembly)),
-            Some(found) if found.measurement != entry.measurement => {
+            Some(found) if length(found) != length(entry) => {
                 changes.push(format!("{} was measured again", entry.assembly));
             }
-            Some(found) if found != entry => changes.push(format!("{} changed", entry.assembly)),
+            Some(found) if declared(found) != declared(entry) => {
+                changes.push(format!("{} changed", entry.assembly));
+            }
             Some(_) => {}
         }
     }

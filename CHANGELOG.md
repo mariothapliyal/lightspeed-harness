@@ -6,6 +6,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Machining
 
+- A tool measured again at the same length no longer makes a released setup sheet say to run the job again. The sheet also gives each tool's measured diameter.
 - A mistyped field name in a job, setup or force data draft is a problem instead of being dropped, so a misspelt peck depth no longer drills a hole in one plunge. A value left from another kind of operation is noted as not used.
 - A person can go back to an earlier version of a job: importing its job file again, or recording it unchanged from the job editor, makes it the latest version. Before, the import, the editor and the gate each refused and pointed at the others.
 - A spindle speed, feed or floor height with more decimals than the program writes is refused with the rounded number to use, instead of failing the run later or being rounded in the program without a word. The setup sheet prints these with every decimal the program has.
