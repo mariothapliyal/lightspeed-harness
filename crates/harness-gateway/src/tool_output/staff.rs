@@ -588,7 +588,8 @@ fn autonomy() -> Value {
 pub(super) fn metadata(tool: &str) -> Option<Value> {
     Some(match tool {
         "product.create" => json!({"product": name()}),
-        "product.revise" => json!({"product": name(), "product_revision": digest()}),
+        "product.revise" => json!({"product": name(), "product_revision": digest(),
+            "stale": flag(), "parent": digest(), "latest": digest(), "changed_since": strings()}),
         "product.update" => {
             json!({"product": name(), "product_revision": digest(), "updated_lines": strings()})
         }

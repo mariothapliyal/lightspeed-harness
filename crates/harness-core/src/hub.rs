@@ -72,7 +72,7 @@ const MAX_FINDING_BYTES: usize = MAX_STATEMENT_LEN;
 /// Joins `items` with `separator`, keeping the text within
 /// `MAX_FINDING_BYTES`. When items are left out it is cut on a character
 /// boundary and ends with how many more there were, as `and N more {what}`.
-fn bounded_list(items: &[String], separator: &str, what: &str) -> String {
+pub(crate) fn bounded_list(items: &[String], separator: &str, what: &str) -> String {
     let mut text = String::new();
     for (index, item) in items.iter().enumerate() {
         let gap = if index == 0 { "" } else { separator };

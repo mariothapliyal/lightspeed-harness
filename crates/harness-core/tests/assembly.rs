@@ -639,7 +639,7 @@ fn requirements_are_verified_from_the_assembly_check_of_the_exact_revision() {
             ProductCommand::Revise {
                 change: None,
                 product: ProductId::parse("box").unwrap(),
-                parent: Some(sunk),
+                parent: Some(parts_only),
                 lines: serde_json::from_value(json!([
                     { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }
                 ]))

@@ -17,9 +17,10 @@ use harness_core::build::{BuildCommand, Source, Status};
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{
-    AcceptanceContent, Basis, ChangeRequest, GateCommand, GateEvent, GateTarget, Level,
+    AcceptanceContent, Basis, ChangeContent, ChangeRequest, GateCommand, GateEvent, GateTarget,
+    Level,
 };
-use harness_core::product::{Item, ProductCommand, ProductEvent};
+use harness_core::product::{Item, ProductCommand, ProductEvent, ProductRevisionContent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
 use harness_core::study::{Reported, StudyCommand};
@@ -1073,10 +1074,42 @@ fn impact_between_sibling_revisions_keeps_shared_assumptions_and_shows_no_other_
         &ok(revise(hub, Some(&first), lines(&f.plate, 6), reason())),
         "product_revision",
     );
-    let c = digest(
-        &ok(revise(hub, Some(&first), lines(&f.plate, 8), reason())),
-        "product_revision",
+    // One revised from the first as well is refused today. Earlier builds
+    // recorded such a revision, so it is appended as they wrote it.
+    let content = ProductRevisionContent {
+        product: box_id(),
+        parent: Some(first.clone()),
+        lines: serde_json::from_value(lines(&f.plate, 8)).unwrap(),
+    };
+    let c = content.id().unwrap();
+    let change = ChangeContent {
+        product: box_id(),
+        from: first,
+        to: c.clone(),
+        reason: "Try another screw count.".into(),
+        closes: Vec::new(),
+    };
+    let state = TenantState::replay(&forged(
+        w.root.path(),
+        &honest(w.root.path()),
+        "agent-1",
+        START,
+        vec![
+            ProductEvent::Gate {
+                record: GateEvent::ChangeRecorded { content: change },
+            },
+            ProductEvent::RevisionCreated {
+                revision: c.clone(),
+                content,
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        state.products.products[&box_id()].revisions.last(),
+        Some(&c)
     );
+    let hub = &open(w.root.path(), &w.clock, &w.drift);
     let impact = ok(product(
         hub,
         "agent-1",

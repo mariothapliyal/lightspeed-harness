@@ -83,6 +83,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - Customer agents can read a design's context, dry-run an edit and propose it, through the gateway. A source rebuild there needs a sandboxed worker, and only a named person on the hub adopts a proposal.
 - An edit keeps its base's parameters, material and quantity unless it says otherwise, and the reply names what it kept. Before, an agent's small edit of a design saved with a parameter set the parameter back and dropped the material and quantity.
 - `design propose` takes `--parameters`, and a proposal records the parameters it was built with.
+- `product revise` refuses a revision based on one that is no longer the latest, and names what changed since. Before, the second of two agents working at once undid the first one's change without a word.
 - The Mac app's Design tab can hand a goal to an agent of your choice over MCP, scoped to one part, revision and request.
 
 ### Products

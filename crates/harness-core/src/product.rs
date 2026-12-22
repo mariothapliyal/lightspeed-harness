@@ -272,6 +272,16 @@ pub enum Route {
     BuyCustom,
 }
 
+impl Route {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Make => "make",
+            Self::Buy => "buy",
+            Self::BuyCustom => "buy_custom",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Line {
@@ -295,6 +305,60 @@ pub struct ProductRevisionContent {
     pub parent: Option<Digest>,
     /// Lines in designator order, so the same lines always hash the same.
     pub lines: Vec<Line>,
+}
+
+/// Each designator whose line differs between two revisions, with what
+/// changed in words.
+fn changed_lines(
+    before: &ProductRevisionContent,
+    after: &ProductRevisionContent,
+) -> Vec<(Designator, String)> {
+    let by = |content: &ProductRevisionContent| -> BTreeMap<Designator, Line> {
+        content
+            .lines
+            .iter()
+            .map(|line| (line.designator.clone(), line.clone()))
+            .collect()
+    };
+    let (before, after) = (by(before), by(after));
+    let counted = |line: &Line| format!("{} {}", line.quantity.value, line.quantity.unit.as_str());
+    let named = |line: &Line| format!("{} of {}", counted(line), line.item.reference());
+    let mut changed = Vec::new();
+    for (at, line) in &after {
+        match before.get(at) {
+            None => changed.push((at.clone(), format!("{at} was added: {}", named(line)))),
+            Some(earlier) if earlier == line => {}
+            Some(earlier) => {
+                let mut parts = Vec::new();
+                if earlier.quantity != line.quantity {
+                    parts.push(format!("from {} to {}", counted(earlier), counted(line)));
+                }
+                if earlier.item != line.item {
+                    parts.push(format!(
+                        "to {} instead of {}",
+                        line.item.reference(),
+                        earlier.item.reference()
+                    ));
+                }
+                if earlier.route != line.route {
+                    parts.push(format!("to route {}", line.route.as_str()));
+                }
+                if earlier.note != line.note {
+                    parts.push("in its note".to_owned());
+                }
+                if earlier.placements != line.placements {
+                    parts.push("in where it sits".to_owned());
+                }
+                changed.push((at.clone(), format!("{at} changed {}", parts.join(" and "))));
+            }
+        }
+    }
+    for (at, line) in &before {
+        if !after.contains_key(at) {
+            changed.push((at.clone(), format!("{at} was removed: {}", named(line))));
+        }
+    }
+    changed
 }
 
 impl ProductRevisionContent {
@@ -1120,11 +1184,15 @@ impl ProductState {
                 change,
             } => {
                 lines.sort_by(|a, b| a.designator.cmp(&b.designator));
-                let (record, mut result) = self.plan_revision(ProductRevisionContent {
+                let content = ProductRevisionContent {
                     product,
                     parent,
                     lines,
-                })?;
+                };
+                if let Some(refusal) = self.based_on_an_old_revision(&content)? {
+                    return Ok((Vec::new(), refusal));
+                }
+                let (record, mut result) = self.plan_revision(content)?;
                 let events = record.into_iter().collect();
                 let events = self.with_change(events, change, &mut result, tenant, env)?;
                 Ok((events, result))
@@ -1177,6 +1245,54 @@ impl ProductState {
             lines,
         })?;
         Ok((record, result.meta("updated_lines", json!(moved))))
+    }
+
+    /// A refusal when a new revision names a parent that is no longer the
+    /// product's latest: recording it would drop, unsaid, what was changed
+    /// since. Asked only when the command arrives, so logs that hold such a
+    /// revision still read.
+    fn based_on_an_old_revision(
+        &self,
+        content: &ProductRevisionContent,
+    ) -> Result<Option<ToolResult>> {
+        let (Some(parent), Some(latest)) = (&content.parent, self.latest(&content.product)) else {
+            return Ok(None);
+        };
+        // Sent again, it is refused as already recorded; and a parent that is
+        // no revision of the product at all is refused as that.
+        if parent == latest
+            || self.revisions.contains_key(&content.id()?)
+            || !self.product(&content.product)?.revisions.contains(parent)
+        {
+            return Ok(None);
+        }
+        let since = changed_lines(self.revision(parent)?, self.revision(latest)?);
+        let text = if since.is_empty() {
+            "its lines are the same as in that one".to_owned()
+        } else {
+            let said: Vec<String> = since.iter().map(|(_, said)| said.clone()).collect();
+            format!(
+                "since then {}",
+                crate::hub::bounded_list(&said, "; ", "line(s)")
+            )
+        };
+        Ok(Some(
+            ToolResult::refusal(
+                format!(
+                    "Refused: product {} was revised after {parent}, which this revision names as its parent. The latest is {latest}; {text}.",
+                    content.product
+                ),
+                format!("Read the latest with product.bom, carry those changes into your lines, and send them again with parent {latest}. Nothing was changed."),
+            )
+            .meta("stale", true)
+            .meta("product", content.product.as_str())
+            .meta("parent", parent.as_str())
+            .meta("latest", latest.as_str())
+            .meta(
+                "changed_since",
+                json!(since.iter().map(|(at, _)| at).collect::<Vec<_>>()),
+            ),
+        ))
     }
 
     fn plan_revision(

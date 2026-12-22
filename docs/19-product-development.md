@@ -539,7 +539,7 @@ Every command returns the standard [result shape](04-tools-and-agent-loop.md#res
 
 | Family | Commands | Refused when |
 |---|---|---|
-| Product | `product.create`, `product.revise`, `product.update`, `product.bom`, `product.where_used`, `product.impact` | A line has no unit, an unknown item or a duplicate designator; the product contains itself; `update` when nothing is out of date; a new revision of a baselined product without a change reason |
+| Product | `product.create`, `product.revise`, `product.update`, `product.bom`, `product.where_used`, `product.impact` | A line has no unit, an unknown item or a duplicate designator; the product contains itself; `update` when nothing is out of date; a new revision of a baselined product without a change reason; `revise` from a parent that is no longer the latest revision |
 | Catalogue | `catalogue.add`, `catalogue.prefer` | An attribute has no unit; `prefer` is called by an actor the sourcing policy does not name |
 | Offer | `sourcing.declare_policy`, `offer.record`, `offer.approve_alternate`, `offer.reject`, `offer.show`, `offer.list` | A new policy declared by an actor the current policy does not name, or naming no approver; no capture stored; no validity period declared; the approver is not named in the policy or recorded the offer |
 | Cost | `cost.roll_up`, `cost.estimate` | `cost.roll_up`: no sourcing policy is declared, or no build quantity is given. Otherwise it returns complete or incomplete with what is missing. `cost.estimate` needs no policy; it refuses an estimate of zero |
@@ -668,7 +668,7 @@ Step 1 is in `crates/harness-core/src/product.rs`, with its proof in `crates/har
 | Command | `lsh` form | What it does |
 |---|---|---|
 | `product.create` | `lsh product create <id> <name>` | Creates a product |
-| `product.revise` | `lsh product revise <id> <lines.json> [--parent <digest>]` | Records a product revision from a JSON list of lines. The hub sorts lines by designator before hashing, so the same lines in any order are the same revision |
+| `product.revise` | `lsh product revise <id> <lines.json> [--parent <digest>]` | Records a product revision from a JSON list of lines. The hub sorts lines by designator before hashing, so the same lines in any order are the same revision. The parent must be the latest revision: one based on an older revision is refused, naming the latest and each line added, removed or changed since, so two people or agents working at once cannot undo each other unseen. A variant for a study is sent with the latest as its parent. Revisions already recorded side by side still read |
 | `product.update` | `lsh product update <id>` | Records a new revision in which each part and sub-assembly line names the latest revision of its part or product. Nothing moves on its own: a new part revision only shows the product as out of date until this is run |
 | `product.bom` | `lsh product bom <revision> [--flat]` | Reads the engineering BOM. `--flat` totals every item through all sub-assemblies, exactly |
 | `product.where_used` | `lsh product where-used --part <id>` (or `--product`, `--part-revision`, `--product-revision`, `--artifact`) | Lists direct uses, and the product revisions that hold one through a sub-assembly |

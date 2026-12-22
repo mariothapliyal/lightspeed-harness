@@ -819,3 +819,85 @@ fn a_revision_or_product_over_the_limits_is_refused_by_the_hub_but_still_replays
     .to_string();
     assert!(error.contains("missing"), "{error}");
 }
+
+#[test]
+fn a_revision_based_on_an_old_one_is_refused_naming_what_changed_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let (ada, ben) = (context("lightspeed"), context("lightspeed"));
+    let bracket = part_revision(&hub, &ada, "bracket", None, b"bracket v1");
+    let cover = part_revision(&hub, &ada, "cover", None, b"cover v1");
+    let foot = part_revision(&hub, &ada, "foot", None, b"foot v1");
+    ok(create(&hub, &ada, "stand"));
+    let first = revision_of(revise(
+        &hub,
+        &ada,
+        "stand",
+        None,
+        vec![
+            made("A1", &bracket, "1"),
+            made("A2", &cover, "1"),
+            made("A3", &foot, "4"),
+        ],
+    ));
+    // Two agents start from the same revision. The first adds a line, changes
+    // a count and drops the feet.
+    let second = revision_of(revise(
+        &hub,
+        &ada,
+        "stand",
+        Some(first.clone()),
+        vec![
+            made("A1", &bracket, "2"),
+            made("A2", &cover, "1"),
+            made("A4", &cover, "1"),
+        ],
+    ));
+    let before = hub.state(&ada.tenant).unwrap();
+    // The second, had it been recorded, would have undone all of that.
+    let own = vec![
+        made("A1", &bracket, "1"),
+        made("A2", &cover, "3"),
+        made("A3", &foot, "4"),
+    ];
+    let late = revise(&hub, &ben, "stand", Some(first.clone()), own);
+    assert!(!late.ok);
+    for said in [
+        format!("The latest is {second}"),
+        "A1 changed from 1 each to 2 each".to_owned(),
+        format!("A4 was added: 1 each of {cover}"),
+        format!("A3 was removed: 4 each of {foot}"),
+    ] {
+        assert!(late.summary.contains(&said), "{said}: {}", late.summary);
+    }
+    assert_eq!(late.metadata["latest"], second.as_str());
+    assert_eq!(late.metadata["changed_since"], json!(["A1", "A4", "A3"]));
+    assert_eq!(hub.state(&ada.tenant).unwrap(), before);
+    // The first agent sending its own command again is told it is recorded.
+    refused(
+        &revise(
+            &hub,
+            &ada,
+            "stand",
+            Some(first),
+            vec![
+                made("A1", &bracket, "2"),
+                made("A2", &cover, "1"),
+                made("A4", &cover, "1"),
+            ],
+        ),
+        "already exists",
+    );
+    // Its own change over the latest is taken.
+    revision_of(revise(
+        &hub,
+        &ben,
+        "stand",
+        Some(second),
+        vec![
+            made("A1", &bracket, "2"),
+            made("A2", &cover, "3"),
+            made("A4", &cover, "1"),
+        ],
+    ));
+}
