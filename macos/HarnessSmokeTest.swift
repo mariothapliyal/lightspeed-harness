@@ -3541,7 +3541,7 @@ struct HarnessSmokeTest {
                      && gate.approvals.first?["by"]?.string == "mario",
                      "With every record the gate passes and export is allowed: \(passing.metadata.prettyText)")
         precondition(gate.beforeGate.first { $0.id == "part_size" }?.text
-                     == "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm, within 0.01 mm.",
+                     == "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm, within 0.01 mm. Only sizes are compared: nothing compares the finished shape with the part's model. The run checked that no cut enters the protected inner box and that no stock is left outside the outer one.",
                      "After inspection the sample part fits its envelope: \(passing.metadata.prettyText)")
         let readsBefore = [passing.metadata, try workspace.jobResult(result).metadata, try workspace.jobSetupSheet(result).metadata,
                            try workspace.jobList().metadata, try workspace.jobShow("job-face-plate-release").metadata, try workspace.state()]

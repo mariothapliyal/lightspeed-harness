@@ -4246,7 +4246,7 @@ fn the_inspected_part_fits_the_finished_part_envelope_whichever_way_it_is_turned
     assert_eq!(check(&read, "part_size")["state"], "passed");
     assert_eq!(
         check(&read, "part_size")["text"],
-        "The inspected part, 10 by 10 by 10 mm, fits the job's finished part envelope, 10 by 10 by 9.92 mm to 10 by 10 by 10.08 mm, within 0.01 mm."
+        "The inspected part, 10 by 10 by 10 mm, fits the job's finished part envelope, 10 by 10 by 9.92 mm to 10 by 10 by 10.08 mm, within 0.01 mm. Only sizes are compared: nothing compares the finished shape with the part's model. The run checked that no cut enters the protected inner box and that no stock is left outside the outer one."
     );
     // It is listed right after the stock size.
     let order: Vec<&str> = read.metadata["before_gate"]
@@ -4272,10 +4272,40 @@ fn the_inspected_part_fits_the_finished_part_envelope_whichever_way_it_is_turned
         with_envelope([30.0, 40.0, 9.92], [30.0, 40.0, 10.08]),
     )
     .gate();
-    assert_eq!(
-        check(&read, "part_size")["text"],
-        "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 30 by 40 by 9.92 mm to 30 by 40 by 10.08 mm, within 0.01 mm."
+    let text = check(&read, "part_size")["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 30 by 40 by 9.92 mm to 30 by 40 by 10.08 mm, within 0.01 mm."),
+        "{text}"
     );
+}
+
+#[test]
+fn an_envelope_that_leaves_more_than_a_tenth_of_a_millimetre_on_the_part_fails() {
+    let part = [40.0, 30.0, 10.0];
+    let inner = [40.0, 30.0, 9.92];
+    // The blank's own 12 mm declared as the finished height: a job that
+    // faces nothing would leave no stock outside it.
+    let case = Case::with_part(part, with_envelope(inner, [40.0, 30.0, 12.0]));
+    let text = "The outer box of the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 12 mm, is too large for the inspected part, 40 by 30 by 10 mm: it leaves 2 mm on its smallest size, 10 mm, and at most 0.1 mm may be left, or stock still on the part would pass as finished. Sizes are compared largest to smallest, so it does not matter which way the part is turned. Make a new job version with the right envelope, or import the right revision of the part.";
+    assert_eq!(
+        the_failed_check(&case.gate()),
+        ("part_size".to_owned(), text.to_owned())
+    );
+    case.export_refused("Part size: The outer box of the job's finished part envelope");
+    let read = Case::with_part(part, with_envelope(inner, [40.1, 30.1, 10.1])).gate();
+    assert_eq!(check(&read, "part_size")["state"], "passed");
+    // The protected box may be as small as a pocket needs, and a job may
+    // leave leftover unchecked: the check says what that means.
+    let read = Case::with_part(part, |file| {
+        let mut file = with_envelope([10.0, 10.0, 2.0], [40.0, 30.0, 10.08])(file);
+        file["manifest"]["target"]["check_leftover"] = json!(false);
+        file
+    })
+    .gate();
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    assert!(check(&read, "part_size")["text"].as_str().unwrap().ends_with(
+        "nothing compares the finished shape with the part's model. The run checked that no cut enters the protected inner box and nothing about stock left on the part, because this job does not check leftover."
+    ));
 }
 
 #[test]

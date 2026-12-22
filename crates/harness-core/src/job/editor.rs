@@ -2062,7 +2062,7 @@ struct Target {
 
 fn target_section(draft: &Draft, findings: &mut Vec<Finding>) -> (Section, Option<Target>) {
     let mut section = Section::new("target", "Finished part envelope");
-    section.note = Some("The protected box must not be touched by any tool. Stock left outside the outer box at the end is reported as leftover when that is checked.".to_owned());
+    section.note = Some("The protected box must not be touched by any tool. Stock left outside the outer box at the end is reported as leftover when that is checked, so on each size it may be at most 0.1 mm larger than the inspected part.".to_owned());
     let mut reader = Reader::new(&draft.values, "target", None, findings);
     let inner_min = reader.xyz("inner_min", "Protected box lower corner");
     let inner_max = reader.xyz("inner_max", "Protected box upper corner");

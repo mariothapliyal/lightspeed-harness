@@ -6,6 +6,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Machining
 
+- The release gate refuses a job whose finished part envelope is more than 0.1 mm larger than the inspected part on any size, because stock left inside it would pass as finished, and says that nothing compares the finished shape with the part's model.
 - An approval counts only while what it rests on is unchanged (the part's requirements, answers, geometry inspection, requirements check and accepted findings) and while the person who gave it is still an approver. The gate says why one does not count, and the same person can approve again. Releases already made are not affected.
 - The setup sheet says how the program takes tool length: `G43 H` for each tool, or, for a controller without it, that there is no compensation and the work offset Z is set with this tool's tip. It also gives the safe retract height, how rapids were taken to move and the home position.
 - The setup sheet prints what the controller's G54 to G59 register must hold, and says what the figure assumes. Before, it printed the part origin's place in the machine's own frame as "machine coordinates", which differs from the register by the gauge line's position: 90 mm in Z on the sample machine.

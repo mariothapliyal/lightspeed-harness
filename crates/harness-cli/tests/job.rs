@@ -812,7 +812,7 @@ fn lsh_job_gate_answers_condition_by_condition_and_passes_once_every_record_is_i
     // at 0, 0, 0: only the sizes are compared.
     assert_eq!(
         part_size(&gate)["text"],
-        "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm, within 0.01 mm."
+        "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm, within 0.01 mm. Only sizes are compared: nothing compares the finished shape with the part's model. The run checked that no cut enters the protected inner box and that no stock is left outside the outer one."
     );
     for check in gate["metadata"]["before_gate"].as_array().unwrap() {
         assert_eq!(check["state"], "passed", "{check:#}");

@@ -799,10 +799,8 @@ fn part_size_check(read: &ReadEnv, facts: &Facts, manifest: &[u8]) -> Check {
         ),
         InspectedSize::Size(size) => size,
     };
-    let envelope = serde_json::from_slice::<Value>(manifest)
-        .ok()
-        .and_then(|value| envelope_corners(&value));
-    let Some((inner, outer)) = envelope else {
+    let manifest = serde_json::from_slice::<Value>(manifest).unwrap_or_default();
+    let Some((inner, outer)) = envelope_corners(&manifest) else {
         return Check::failed(
             CHECK,
             TITLE,
@@ -810,7 +808,18 @@ fn part_size_check(read: &ReadEnv, facts: &Facts, manifest: &[u8]) -> Check {
         );
     };
     match part_size_agreement(part, inner, outer) {
-        Ok(text) => Check::passed(CHECK, TITLE, text),
+        Ok(text) => {
+            let leftover = if manifest["target"]["check_leftover"].as_bool() == Some(true) {
+                "that no stock is left outside the outer one"
+            } else {
+                "nothing about stock left on the part, because this job does not check leftover"
+            };
+            Check::passed(
+                CHECK,
+                TITLE,
+                format!("{text} Only sizes are compared: nothing compares the finished shape with the part's model. The run checked that no cut enters the protected inner box and {leftover}."),
+            )
+        }
         Err(text) => Check::failed(
             CHECK,
             TITLE,
