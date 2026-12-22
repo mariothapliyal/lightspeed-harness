@@ -36,6 +36,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Design
 
+- A part whose name holds a comma no longer gets a broken STEP header from the build123d worker, and an overlap the CAD kernel cannot measure stops the assembly check instead of reading as no overlap.
 - Customer agents can read a design's context, dry-run an edit and propose it, through the gateway. A source rebuild there needs a sandboxed worker, and only a named person on the hub adopts a proposal.
 - The Mac app's Design tab can hand a goal to an agent of your choice over MCP, scoped to one part, revision and request.
 

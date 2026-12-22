@@ -35,6 +35,13 @@ class NormaliseTest(unittest.TestCase):
         self.assertIn("'Open CASCADE Shape Model'", text)
         self.assertIn("'build123d'", text)
 
+    def test_a_name_with_a_comma_a_quote_or_a_bracket_stays_whole(self):
+        for name in ("Bracket, left", "it''s", "plate (2); rev B", ""):
+            with self.subTest(name=name):
+                header = HEADER.replace("Open CASCADE Shape Model", name)
+                text = worker._normalise(header.format(time="2026-12-02T10:00:00"))
+                self.assertEqual(text, header.format(time="1970-01-01T00:00:00"))
+
     def test_text_with_no_header_is_left_alone(self):
         self.assertEqual(worker._normalise("DATA;\n#1 = X();\n"), "DATA;\n#1 = X();\n")
 

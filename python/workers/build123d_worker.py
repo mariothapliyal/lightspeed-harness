@@ -23,23 +23,14 @@ import runpy
 import sys
 
 # A STEP header carries the time of export. It is fixed here so that the same
-# source always gives the same bytes.
-_FILE_NAME = re.compile(r"FILE_NAME\s*\((.*?)\)\s*;", re.S)
+# source always gives the same bytes. The part's name comes before it as a STEP
+# string, which may hold a comma or a `);` of its own.
+_FILE_NAME = re.compile(r"FILE_NAME\s*\(\s*('(?:[^']|'')*')\s*,\s*'(?:[^']|'')*'")
 _FIXED_TIME = "'1970-01-01T00:00:00'"
 
 
 def _normalise(text: str) -> str:
-    def fix(match: re.Match) -> str:
-        fields = match.group(1)
-        first, sep, rest = fields.partition(",")
-        if not sep:
-            return match.group(0)
-        _, sep2, after = rest.partition(",")
-        if not sep2:
-            return match.group(0)
-        return f"FILE_NAME({first},{_FIXED_TIME},{after});"
-
-    return _FILE_NAME.sub(fix, text, count=1)
+    return _FILE_NAME.sub(lambda match: f"FILE_NAME({match.group(1)},{_FIXED_TIME}", text, count=1)
 
 
 # What one of each unit is in the kernel's units: millimetres, degrees, or a bare
