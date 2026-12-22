@@ -1285,3 +1285,34 @@ fn a_study_with_more_candidates_than_one_entry_lists_is_still_concluded_and_chos
         "{error}"
     );
 }
+
+#[test]
+fn a_candidate_added_before_its_price_is_judged_again_the_way_the_hub_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    // It holds a bracket, which nobody has priced.
+    let lines = design(10).lines;
+    let first = revise(&hub, None, lines.clone());
+    ok(open_study(&hub, "price", content(&[], 5)));
+    let added = ok(add(&hub, "price", &first, Spend::default()));
+    assert_eq!(added.metadata["ranked"], false);
+    let advice = "record them as a new revision with product.revise";
+    assert!(added.next_actions.join(" ").contains(advice), "{added:#?}");
+    offer(
+        &hub,
+        json!({
+            "item": { "catalogue": "bracket" }, "supplier": "fastener-co", "url": "https://example.com/bracket",
+            "price": { "minor_units": 500, "currency": "NZD", "gst": "included" },
+            "pack": { "value": 1, "unit": "each" }, "lead_time_days": 3,
+            "attributes": { "size": { "text": "M5" } }
+        }),
+        "<html>bracket</html>",
+    );
+    refused(&add(&hub, "price", &first, Spend::default()), advice);
+    // Doing what it says works.
+    let again = revise(&hub, Some(first), lines);
+    let judged = ok(add(&hub, "price", &again, Spend::default()));
+    assert_eq!(judged.metadata["ranked"], true, "{judged:#?}");
+}

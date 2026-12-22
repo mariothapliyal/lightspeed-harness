@@ -30,6 +30,10 @@ pub const MAX_CANDIDATES: u32 = 10_000;
 /// the size of a log entry. A longer conclusion names its lists by digest.
 const MAX_LISTED: usize = 1_000;
 
+/// How the lines of a candidate are judged a second time. A candidate is
+/// judged once, so that a ranking compares figures that do not move.
+const JUDGE_AGAIN: &str = "record them as a new revision with product.revise, naming the latest revision as its parent, and add that";
+
 /// The digest of a conclusion's three lists.
 fn lists_digest(lists: &(Vec<Digest>, Vec<Digest>, Vec<Digest>)) -> Result<Digest> {
     crate::canonical::digest(lists)
@@ -536,7 +540,7 @@ impl StudyState {
                 {
                     return Err(Error::invalid(
                         "candidate",
-                        format!("{revision} is already a candidate of study {study}"),
+                        format!("{revision} is already a candidate of study {study}, judged by what was known when it was added; to judge the same lines again, {JUDGE_AGAIN}"),
                     ));
                 }
                 Self::check_evaluation(&found.content, revision, evaluation, products)?;
@@ -1018,6 +1022,11 @@ impl ProductState {
                     found.content.budget.max_candidates as usize - found.candidates.len() - 1,
                 );
                 result.findings.clone_from(&evaluation.reasons);
+                if !evaluation.ranked {
+                    result = result.next(format!(
+                        "Once that is put right, such as a price recorded, these lines can be judged again: {JUDGE_AGAIN}."
+                    ));
+                }
                 let mut events: Vec<ProductEvent> = results
                     .into_iter()
                     .map(|record| ProductEvent::Verification { record })

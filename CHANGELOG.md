@@ -95,6 +95,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - `pilot` reports a substituted part in any unit that was measured, and a unit that failed what another passed. A measurement stops counting once its unit is changed.
 - Withdrawing a requirement a revision failed no longer lets it pass `pilot` in silence: a named person accepts going on without it. A withdrawn requirement can be added again, and its results still count.
 - A study with more than about 1,950 candidates can be concluded. Before, it took up to 10,000 and could then never be closed.
+- A study says how to judge a candidate again that was added before its prices were known.
 - A product revision too large for the log is refused with its size and advice to split it, not with a storage message, and a build of a product with thousands of lines can be started.
 - `design rebuild` takes a design proposal or a part revision too, and `concept` judges a part that came from an adopted proposal by its latest rebuild. Before, such a part was reported as "imported, not rebuilt" and could not be rebuilt.
 - `lsh verify` judges assembly checks and structural records again from their stored files, and refuses one that says something else.

@@ -1866,7 +1866,9 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
     "ranked": false,
     "study": "cost"
   },
-  "next_actions": [],
+  "next_actions": [
+    "Once that is put right, such as a price recorded, these lines can be judged again: record them as a new revision with product.revise, naming the latest revision as its parent, and add that."
+  ],
   "ok": true,
   "recovery_hint": null,
   "summary": "Added candidate 2caa4d6d8c2b to study cost: it is kept on record and not ranked."
