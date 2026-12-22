@@ -3485,9 +3485,14 @@ struct HarnessSmokeTest {
         try grow.seekToEnd()
         try grow.write(contentsOf: Data(line4.utf8))
         try grow.close()
+        // Segment 0 overwritten in place: a read of every segment would stop at its first line, so
+        // finding every entry shows only the last segment's new bytes were read.
+        try Data((String(repeating: "x", count: (line1 + line2).utf8.count - 1) + "\n").utf8).write(to: logURL)
         let s2 = LedgerEvent.readIncremental(from: logURL, cache: s1)
         precondition(s2.events.map(\.seq) == [1, 2, 3, 4] && s2.event(seq: 4)?.digest == "d4",
-                     "An entry appended to the last segment is read")
+                     "An entry appended to the last segment is read, and only it")
+        precondition(s2.offset == UInt64((line3 + line4).utf8.count), "The cache goes on from the end of the last segment")
+        try Data((line1 + line2).utf8).write(to: logURL)
         try Data(#"{"seq":3,"digest":"d3"}"#.utf8).write(to: headURL)
         let s3 = LedgerEvent.readIncremental(from: logURL, cache: s2)
         precondition(s3.events.map(\.seq) == [1, 2, 3], "Only the entries the head commits are kept across segments")

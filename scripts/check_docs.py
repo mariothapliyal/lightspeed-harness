@@ -91,14 +91,15 @@ def frontmatter_values(text):
 
 def is_date(text):
     """Whether text is a real UTC date, YYYY-MM-DD, or a UTC time, YYYY-MM-DDTHH:MM:SSZ."""
+    # strptime, not fromisoformat: before Python 3.11 fromisoformat refuses a trailing Z.
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-        parse = datetime.date.fromisoformat
+        layout = "%Y-%m-%d"
     elif re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", text):
-        parse = datetime.datetime.fromisoformat
+        layout = "%Y-%m-%dT%H:%M:%SZ"
     else:
         return False
     try:
-        parse(text)
+        datetime.datetime.strptime(text, layout)
     except ValueError:
         return False
     return True

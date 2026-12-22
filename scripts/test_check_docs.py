@@ -92,6 +92,26 @@ class MapChecksTest(unittest.TestCase):
             self.problems({"docs/a.md": FRONT.format(status="Proposed", date="2026-12-22")}), []
         )
 
+    def test_a_utc_time_is_read_without_fromisoformat(self):
+        # Before Python 3.11, datetime.fromisoformat refuses a trailing Z.
+        real = check_docs.datetime.datetime
+
+        class OldDatetime(real):
+            @classmethod
+            def fromisoformat(cls, text):
+                if text.endswith("Z"):
+                    raise ValueError("Invalid isoformat string")
+                return real.fromisoformat(text)
+
+        check_docs.datetime.datetime = OldDatetime
+        try:
+            self.assertTrue(check_docs.is_date("2026-12-21T10:00:00Z"))
+            self.assertFalse(check_docs.is_date("2026-12-21T25:00:00Z"))
+            self.assertTrue(check_docs.is_date("2026-02-28"))
+            self.assertFalse(check_docs.is_date("2026-02-30"))
+        finally:
+            check_docs.datetime.datetime = real
+
     def test_last_updated_must_be_a_real_date(self):
         for bad in ("2026-13-01", "Dec 2026", "2026-12-22 10:00"):
             problems = self.problems({"docs/a.md": FRONT.format(status="Current", date=bad)})

@@ -72,6 +72,7 @@ fn compare(name: &str, prediction: &Prediction, measured: &Measured) -> Vec<Stri
 
 impl Hub {
     fn design_worker(&self) -> Result<&dyn crate::design::DesignWorker> {
+        super::note_worker_call();
         self.design.as_deref().ok_or_else(|| {
             Error::invalid(
                 "hub",
@@ -327,6 +328,9 @@ impl Hub {
                 .ok_or_else(|| Error::not_found("output", &name))?
                 .clone();
             let prediction = predictions.get(&name).cloned();
+            if self.geometry.is_some() {
+                super::note_worker_call();
+            }
             let measured = match &self.geometry {
                 None => {
                     if prediction.is_some() {

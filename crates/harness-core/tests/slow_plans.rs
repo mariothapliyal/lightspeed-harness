@@ -238,3 +238,78 @@ fn a_command_planned_while_its_tenant_changed_is_planned_again() {
         harness_core::event::EventKind::ArtifactAdded { .. }
     ));
 }
+
+#[test]
+fn a_command_whose_worker_ran_is_planned_again_only_holding_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (entered_tx, entered) = channel();
+    let (release, release_rx) = channel();
+    let hub = Hub::open(dir.path()).with_geometry(Box::new(GatedWorker {
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    }));
+    let tenant = context("acme");
+    let part = |name: &str| Command::CreatePart {
+        part: PartId::parse(name).unwrap(),
+        name: name.into(),
+    };
+    ok(hub.execute(&tenant, part("bracket")));
+    let file = ok(hub.execute(
+        &tenant,
+        Command::AddArtifact {
+            bytes: b"ISO-10303-21;\nEND-ISO-10303-21;\n".to_vec(),
+            media_type: "model/step".into(),
+            name: Some("bracket.step".into()),
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let revision = Digest::parse(
+        ok(hub.execute(
+            &tenant,
+            Command::CreateRevision {
+                part: PartId::parse("bracket").unwrap(),
+                parent: None,
+                artifacts: BTreeMap::from([("geometry".to_owned(), file)]),
+                material: None,
+                quantity: None,
+                units: BTreeMap::new(),
+            },
+        ))
+        .metadata["revision"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut third_run = false;
+    let mut writer_waited = false;
+    std::thread::scope(|scope| {
+        let render = scope.spawn(|| {
+            hub.execute(
+                &tenant,
+                Command::RenderGeometry {
+                    revision: revision.clone(),
+                    role: "geometry".into(),
+                },
+            )
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The tenant changes while the worker runs, so this plan cannot be committed.
+        ok(hub.execute(&tenant, part("plate")));
+        release.send(()).unwrap();
+        // The worker runs again, now with the tenant's lock held: a writer waits for it.
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let blocked = scope.spawn(|| hub.execute(&tenant, part("cover")));
+        std::thread::sleep(Duration::from_millis(300));
+        writer_waited = !blocked.is_finished();
+        release.send(()).unwrap();
+        if entered.recv_timeout(Duration::from_secs(1)).is_ok() {
+            third_run = true;
+            release.send(()).unwrap();
+        }
+        assert!(render.join().unwrap().ok);
+        assert!(blocked.join().unwrap().ok);
+    });
+    assert!(writer_waited, "the second plan was made with no lock held");
+    assert!(!third_run, "the worker ran a third time");
+}

@@ -791,6 +791,21 @@ impl Clock for SystemClock {
 /// it is planned holding the tenant's file lock (see `Hub::run_planned`).
 const UNLOCKED_PLANS: usize = 2;
 
+thread_local! {
+    /// How many times this thread has asked for an outside worker.
+    static WORKER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Notes that planning on this thread asked for an outside worker, so a plan
+/// that ran one is made again only holding the lock (see `Hub::run_planned`).
+pub(super) fn note_worker_call() {
+    WORKER_CALLS.with(|calls| calls.set(calls.get().wrapping_add(1)));
+}
+
+fn worker_calls() -> u64 {
+    WORKER_CALLS.with(std::cell::Cell::get)
+}
+
 struct CachedTenant {
     /// Shared with plans made on a copy, so taking one costs no clone and
     /// the slot is held only to take it (see [`Hub::snapshot`]).
@@ -1203,10 +1218,13 @@ impl Hub {
         // planning can wait on a worker. It is committed under the tenant's
         // file lock only if the log has not moved since. The last attempt holds
         // the file lock while it plans, so a busy tenant cannot hold a command
-        // off for ever.
+        // off for ever. A plan that ran an outside worker is made again only
+        // holding the lock, so a busy tenant runs the worker at most twice.
         let own_queue = shop == Some(&context.tenant) && command.reads_queue();
+        let mut worker_ran = false;
         for attempt in 0..=UNLOCKED_PLANS {
-            let mut writer = if attempt == UNLOCKED_PLANS {
+            let locked = attempt == UNLOCKED_PLANS || worker_ran;
+            let mut writer = if locked {
                 Some(self.log.lock_tenant(&context.tenant)?)
             } else {
                 None
@@ -1232,6 +1250,7 @@ impl Hub {
                     queue.as_ref().or(shop_snapshot.as_ref()).unwrap_or(&*state),
                 )
             });
+            let calls = worker_calls();
             let plan = self.plan(
                 context,
                 &state,
@@ -1240,6 +1259,7 @@ impl Hub {
                 at_ms,
                 via_gateway,
             )?;
+            worker_ran |= worker_calls() != calls;
             if plan.kinds.is_empty() {
                 return Ok(plan.result);
             }
@@ -1247,7 +1267,7 @@ impl Hub {
                 Some(writer) => writer,
                 None => self.log.lock_tenant(&context.tenant)?,
             };
-            if own_queue && attempt < UNLOCKED_PLANS {
+            if own_queue && !locked {
                 let now = self.reconcile_shop_queue(&context.tenant, None, None)?;
                 if queue
                     .as_ref()
@@ -1263,6 +1283,9 @@ impl Hub {
                 .as_ref()
                 .is_none_or(|entry| entry.head_digest != head)
             {
+                if locked {
+                    break;
+                }
                 continue;
             }
             return self.commit_plan(&mut cached, context, &writer, at_ms, plan);
@@ -2002,6 +2025,7 @@ impl Hub {
     }
 
     fn worker(&self) -> Result<&dyn GeometryWorker> {
+        note_worker_call();
         self.geometry
             .as_deref()
             .ok_or_else(|| Error::invalid("hub", "it has no geometry worker"))

@@ -27,6 +27,21 @@ def make_repo(root, state="built"):
 
 
 class StatusTest(unittest.TestCase):
+    def test_without_tomllib_the_status_file_reads_the_same(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        expected = status.load(root)
+        saved = status.tomllib
+        status.tomllib = None
+        try:
+            self.assertEqual(status.load(root), expected)
+            self.assertEqual(status.run(root, check=True), [])
+            with self.assertRaises(ValueError):
+                status.parse_simple_toml('[[area]]\nname = """many\nlines"""\n')
+            self.assertEqual(status.parse_simple_toml('[[area]]\nname = "a \\"b\\""\nprs = [1, 2]\n'),
+                             {"area": [{"name": 'a "b"', "prs": [1, 2]}]})
+        finally:
+            status.tomllib = saved
+
     def test_render_then_check_and_a_stale_table_is_reported(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

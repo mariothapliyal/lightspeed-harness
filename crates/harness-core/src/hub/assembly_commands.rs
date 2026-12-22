@@ -60,6 +60,7 @@ fn part_id(name: &str, taken: &BTreeSet<PartId>) -> Result<PartId> {
 
 impl Hub {
     fn assembly_worker(&self) -> Result<&dyn AssemblyWorker> {
+        super::note_worker_call();
         self.assembly.as_deref().ok_or_else(|| {
             Error::invalid(
                 "hub",

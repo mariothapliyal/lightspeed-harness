@@ -1984,24 +1984,8 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
             return cache
         }
         if cache.url == url, cache.segment == 0, cache.inode == inode, fileSize > cache.offset, cache.offset > 0,
-           let last = cache.events.last, committed.map({ $0 >= last.seq }) ?? true,
-           let handle = try? FileHandle(forReadingFrom: url) {
-            defer { try? handle.close() }
-            // Read from one byte early: the cached part must still end at a line break here.
-            if (try? handle.seek(toOffset: cache.offset - 1)) != nil,
-               let data = try? handle.readToEnd(),
-               data.first == UInt8(ascii: "\n"),
-               let tail = continuation(of: last, in: data.dropFirst(), committed: committed) {
-                var next = cache
-                next.offset = cache.offset + UInt64(tail.bytes)
-                next.modTime = modTime
-                next.events.reserveCapacity(next.events.count + tail.events.count)
-                for event in tail.events {
-                    next.indexBySeq[event.seq] = next.events.count
-                    next.events.append(event)
-                }
-                return next
-            }
+           let next = readTail(of: url, after: cache, committed: committed, modTime: modTime) {
+            return next
         }
         guard let data = try? Data(contentsOf: url) else { return LedgerLogCache(url: url) }
         var parsed: [LedgerEvent] = []
@@ -2040,10 +2024,34 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         }
     }
 
-    /// Reads a log of more than one segment: the cache stands while the last segment and the number
-    /// of segments are unchanged, and otherwise every segment is read again in order. Like the hub,
-    /// it keeps only the entries the head commits, and stops at a line that does not follow the one
-    /// before it.
+    /// The cache with the entries appended to `file` after `cache.offset`, or nil when they do not
+    /// provably continue the cached ones, so the caller reads the whole log again.
+    private static func readTail(
+        of file: URL, after cache: LedgerLogCache, committed: Int?, modTime: Date?
+    ) -> LedgerLogCache? {
+        guard let last = cache.events.last, committed.map({ $0 >= last.seq }) ?? true,
+              let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        // Read from one byte early: the cached part must still end at a line break here.
+        guard (try? handle.seek(toOffset: cache.offset - 1)) != nil,
+              let data = try? handle.readToEnd(),
+              data.first == UInt8(ascii: "\n"),
+              let tail = continuation(of: last, in: data.dropFirst(), committed: committed) else { return nil }
+        var next = cache
+        next.offset = cache.offset + UInt64(tail.bytes)
+        next.modTime = modTime
+        next.events.reserveCapacity(next.events.count + tail.events.count)
+        for event in tail.events {
+            next.indexBySeq[event.seq] = next.events.count
+            next.events.append(event)
+        }
+        return next
+    }
+
+    /// Reads a log of more than one segment. While the number of segments is unchanged, only what
+    /// was appended to the last one is read, as for a one-file log; otherwise every segment is read
+    /// again in order. Like the hub, it keeps only the entries the head commits, and stops at a line
+    /// that does not follow the one before it.
     private static func readSegments(_ segments: [URL], of url: URL, cache: LedgerLogCache) -> LedgerLogCache {
         let committed = committedSeq(beside: url)
         let lastIndex = segments.count - 1
@@ -2054,15 +2062,22 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         let size = sizeNum.uint64Value
         let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
         let modTime = attrs[.modificationDate] as? Date
-        if cache.url == url, cache.segment == lastIndex, cache.inode == inode, cache.offset == size,
-           modTime == cache.modTime, committed.map({ $0 == cache.events.last?.seq }) ?? true {
-            return cache
+        if cache.url == url, cache.segment == lastIndex, cache.inode == inode, cache.offset > 0 {
+            if size == cache.offset, modTime == cache.modTime {
+                return cache
+            }
+            if size > cache.offset,
+               let next = readTail(of: segments[lastIndex], after: cache, committed: committed, modTime: modTime) {
+                return next
+            }
         }
         var parsed: [LedgerEvent] = []
         var index: [Int: Int] = [:]
-        reading: for segment in segments {
+        // Where the entries read end in the last segment, so the next read goes on from there.
+        var offset = 0
+        reading: for (number, segment) in segments.enumerated() {
             guard let data = try? Data(contentsOf: segment) else { break }
-            for (line, _) in completeLines(data[...]) {
+            for (line, end) in completeLines(data[...]) {
                 guard let event = LedgerEvent(line: Data(line)) else { continue }
                 if let committed, event.seq > committed { break reading }
                 if let previous = parsed.last, event.seq != previous.seq + 1 || event.prev != previous.digest {
@@ -2070,10 +2085,11 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
                 }
                 index[event.seq] = parsed.count
                 parsed.append(event)
+                if number == lastIndex { offset = end }
             }
         }
         return LedgerLogCache(
-            url: url, inode: inode, modTime: modTime, offset: size,
+            url: url, inode: inode, modTime: modTime, offset: UInt64(offset),
             events: parsed, indexBySeq: index, segment: lastIndex
         )
     }

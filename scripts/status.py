@@ -10,8 +10,13 @@ The file is the only place status is written; the tables are copies.
 import pathlib
 import posixpath
 import re
+import json
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python before 3.11, such as the python3 in Apple's Command Line Tools
+    tomllib = None
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STATUS = pathlib.Path("docs/status.toml")
@@ -26,10 +31,42 @@ FIELDS = ("name", "doc", "state", "built", "not_built", "decisions", "updated")
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
+TABLE = re.compile(r"^\[\[(\w+)\]\]$")
+PAIR = re.compile(r'^(\w+)\s*=\s*("(?:[^"\\]|\\.)*"|\[[\d,\s]*\])$')
+
+
+def parse_simple_toml(text):
+    """Reads the part of TOML the status file uses: comments, [[name]] tables, and keys whose
+    values are one-line basic strings or lists of whole numbers. Raises ValueError on anything else.
+    Used where Python has no tomllib, so the same file reads on Python before 3.11."""
+    data = {}
+    table = None
+    for number, line in enumerate(text.splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        heading = TABLE.match(line)
+        if heading:
+            table = {}
+            data.setdefault(heading.group(1), []).append(table)
+            continue
+        pair = PAIR.match(line)
+        if pair is None or table is None:
+            raise ValueError(f"line {number}: not read; write it as a key = \"text\" under [[area]]")
+        key, value = pair.groups()
+        if key in table:
+            raise ValueError(f"line {number}: {key} is given twice")
+        table[key] = json.loads(value)
+    return data
+
+
 def load(root=ROOT):
     """The areas in the status file, or raises ValueError naming the first problem."""
-    with open(root / STATUS, "rb") as handle:
-        data = tomllib.load(handle)
+    if tomllib is None:
+        data = parse_simple_toml((root / STATUS).read_text(encoding="utf-8"))
+    else:
+        with open(root / STATUS, "rb") as handle:
+            data = tomllib.load(handle)
     areas = data.get("area")
     if not isinstance(areas, list) or not areas:
         raise ValueError(f"{STATUS}: no [[area]] tables")
@@ -96,7 +133,7 @@ def run(root=ROOT, check=False):
     """Problems found, as lines; rewrites the tables unless check."""
     try:
         areas = load(root)
-    except (OSError, ValueError, tomllib.TOMLDecodeError) as error:
+    except (OSError, ValueError) as error:  # tomllib.TOMLDecodeError is a ValueError
         return [str(error)]
     problems = []
     for target in TARGETS:
