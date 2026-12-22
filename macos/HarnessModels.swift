@@ -1504,7 +1504,11 @@ enum StaleCheck {
         }
         var now: [String: Bool] = [:]
         for requirement in requirements { now[requirement.id] = requirement.isConfirmed }
-        if checked != now { return "A requirement was added or confirmed after this check." }
+        if checked != now {
+            if now.allSatisfy({ checked[$0.key] == $0.value }) { return "A requirement was withdrawn after this check." }
+            return checked.keys.allSatisfy({ now[$0] != nil }) ? "A requirement was added or confirmed after this check."
+                : "Requirements were withdrawn, and added or confirmed, after this check."
+        }
         let open = Set(questions.filter { $0.answer == nil }.map(\.id))
         if Set(report["open_questions"]?.strings ?? []) != open { return "A question was raised or answered after this check." }
         return nil

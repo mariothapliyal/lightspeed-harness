@@ -1510,6 +1510,19 @@ struct HarnessSmokeTest {
         func record(_ check: String, _ passed: Bool, _ findings: [String]) -> JSON {
             .object(["revision": .string("r"), "check": .string(check), "passed": .bool(passed), "findings": .array(findings.map(JSON.string))])
         }
+        // A check no longer holds once a requirement was added, confirmed or withdrawn, and it says which.
+        func requirement(_ id: String, confirmed: Bool) -> RequirementRecord {
+            RequirementRecord(id: id, json: confirmed ? .object(["confirmed_by": .string("mario")]) : .object([:]))
+        }
+        let checkedReport = JSON.object(["outcomes": .array(["a", "b"].map { .object(["requirement": .string($0), "confirmed": .bool(true)]) })])
+        let overtook = { (now: [RequirementRecord]) in
+            StaleCheck.requirements(report: checkedReport, requirements: now, questions: [], inspection: nil)
+        }
+        let a = requirement("a", confirmed: true), b = requirement("b", confirmed: true), c = requirement("c", confirmed: false)
+        precondition(overtook([a, b]) == nil && overtook([a]) == "A requirement was withdrawn after this check."
+                     && overtook([a, b, c]) == "A requirement was added or confirmed after this check."
+                     && overtook([a, c]) == "Requirements were withdrawn, and added or confirmed, after this check.",
+                     "What overtook a check is named: \(overtook([a]) ?? "")")
         let superseded = WorkspaceState(json: .object([
             "evidence": .object(["e1": record("dfm.check", false, ["No machine"]), "e2": record("geometry.inspect", true, []),
                                  "e3": record("dfm.check", true, [])]),
