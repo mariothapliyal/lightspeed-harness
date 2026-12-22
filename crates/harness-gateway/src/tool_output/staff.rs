@@ -663,7 +663,7 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         "design.submit" => {
             json!({"submission": digest(), "kind": design_kind(), "worker": nullable(worker()),
             "parameters": parameters(), "inherited": inherited(),
-            "outputs": design_outputs(), "predictions_hold": flag(), "output": name(), "part": name(), "current_revision": nullable(digest())})
+            "unchanged": flag(), "outputs": design_outputs(), "predictions_hold": flag(), "output": name(), "part": name(), "current_revision": nullable(digest())})
         }
         "design.rebuild" => {
             json!({"submission": digest(), "proposal": digest(), "passed": flag(), "worker": worker(),

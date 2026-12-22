@@ -237,7 +237,12 @@ fn the_same_source_and_versions_give_the_same_digests_and_only_the_rebuild_count
         .iter()
         .map(|(name, output)| (name.clone(), Some(output.revision.clone())))
         .collect();
-    refused(&submit(&hub, same.clone()), "identical submission");
+    // Saved again with nothing changed, it names what is recorded and adds nothing.
+    let before = hub.state(&actor("mario").tenant).unwrap();
+    let again = ok(submit(&hub, same.clone()));
+    assert_eq!(again.metadata["unchanged"], true);
+    assert_eq!(again.metadata["submission"], submission.as_str());
+    assert_eq!(hub.state(&actor("mario").tenant).unwrap(), before);
     let rebuilt = ok(design(
         &hub,
         &actor("agent-1"),

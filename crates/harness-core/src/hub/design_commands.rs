@@ -648,8 +648,18 @@ impl Hub {
             findings: findings.clone(),
         };
         let submission = content.id()?;
+        // Saved again with nothing changed: every output is the revision it
+        // already was, so there is nothing to record.
+        let unchanged = state.products.designs.submissions.contains_key(&submission);
         let mut result = ToolResult::success(format!(
-            "Recorded design submission {submission}: {} output(s) {}, {} finding(s).{}",
+            "{}: {} output(s) {}, {} finding(s).{}",
+            if unchanged {
+                format!(
+                    "Nothing changed: this design is already recorded as submission {submission}"
+                )
+            } else {
+                format!("Recorded design submission {submission}")
+            },
             content.outputs.len(),
             if kind == SourceKind::Script {
                 "rebuilt by the hub's worker"
@@ -659,6 +669,7 @@ impl Hub {
             findings.len(),
             inherited.text()
         ))
+        .meta("unchanged", unchanged)
         .meta("submission", submission.as_str())
         .meta("kind", json!(kind))
         .meta("worker", json!(content.worker))
@@ -685,6 +696,9 @@ impl Hub {
         }
         result.findings.extend(inherited.finding());
         result.findings.extend(findings);
+        if unchanged {
+            return Ok(Plan::new(result));
+        }
         plan.result = result;
         Ok(plan.event(EventKind::Product {
             record: ProductEvent::Design {

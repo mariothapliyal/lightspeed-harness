@@ -801,7 +801,7 @@ Step 5 is in `crates/harness-core/src/design.rs` and `crates/harness-core/src/hu
 
 | Command | `lsh` form | What it does |
 |---|---|---|
-| `design.submit` | `lsh --design-worker <worker.json> design submit <spec.json> --source <folder>` | The hub stores every source file, runs the declared worker on them, and makes a part revision from each file the worker produced. Each revision names its geometry and its source tree. The geometry worker measures each output and compares it with the prediction |
+| `design.submit` | `lsh --design-worker <worker.json> design submit <spec.json> --source <folder>` | The hub stores every source file, runs the declared worker on them, and makes a part revision from each file the worker produced. Each revision names its geometry and its source tree. The geometry worker measures each output and compares it with the prediction. Saved again with nothing changed, the reply names the submission already recorded and nothing is added |
 | `design.submit` (exact) | `lsh design submit <spec.json> --exact <name>=<file.step>` | Takes exact geometry with no recipe. Labelled as such; no parameters, no rebuild |
 | `design.rebuild` | `lsh --design-worker <worker.json> design rebuild <digest>` | Runs the worker again from the stored source and parameters and records whether the same bytes came out. The digest is a submission, a design proposal, or a part revision that either of them made or that was derived from it with the same source and geometry. Exit code 3 when they did not |
 | `design.show` | `lsh design show <submission>` | The submission with its outputs, measurements, findings and rebuild checks |
