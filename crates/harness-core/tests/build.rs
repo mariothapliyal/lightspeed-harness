@@ -648,7 +648,8 @@ fn a_bad_build_command_is_refused_and_writes_nothing() {
 #[test]
 fn a_forged_build_start_whose_lines_are_not_the_products_fails_replay() {
     // One screw fewer, a line left out, no lines, and a digest of others.
-    let cases: [fn(&mut Vec<PlannedLine>) -> Option<Digest>; 4] = [
+    type Change = fn(&mut Vec<PlannedLine>) -> Option<Digest>;
+    let cases: [Change; 4] = [
         |lines| {
             lines[1].need = Decimal::parse("1").unwrap();
             None
