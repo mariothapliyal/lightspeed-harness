@@ -297,7 +297,7 @@ fn metadata(tool: &str) -> Option<Value> {
         }
         "quote.request" | "quote.get" => {
             json!({"quote": digest(), "status": quote_status(), "reason": text(), "record": quote_record(),
-            "orderable": flag(), "current_lead_time": lead_time()})
+            "order": digest(), "orderable": flag(), "current_lead_time": lead_time()})
         }
         "quote.compare" => {
             let quote =

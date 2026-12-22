@@ -217,7 +217,7 @@ fn order_detail_result(
         {
             result.findings.push(format!("Order is on hold: {action}"));
             result = result.next(
-                "Review the shop hold note, call handoff.request if clarification is needed, or cancel with order.cancel.",
+                "Answer the shop's hold note with handoff.request. Only shop staff can cancel an order on hold; ask for that the same way.",
             );
         }
     }

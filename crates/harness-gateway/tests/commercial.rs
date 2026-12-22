@@ -13,8 +13,8 @@ use harness_core::order::{
 };
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
 use harness_core::shop::{
-    CuttingTool, ExpediteOption, LeadTimeSchedule, MachineProfile, MaterialPrice, PriceBook,
-    ServiceTier,
+    CuttingTool, ExpediteOption, LeadTimeSchedule, MachineProfile, MaterialPrice,
+    PhysicsPricingConfig, PriceBook, ServiceTier,
 };
 use harness_core::{
     ActorId, Command, Context, Digest, Hub, Length, PartId, Role, TenantId, ToolResult,
@@ -1040,6 +1040,77 @@ fn a_quote_is_ordered_once_unless_the_caller_says_it_is_a_repeat() {
     shop.verify();
 }
 
+/// `quote.get` says what `order.intent` would: once its order is confirmed the
+/// quote is spent, and it is free again when that order is cancelled.
+#[test]
+fn a_quote_that_is_ordered_does_not_read_as_orderable() {
+    let shop = Shop::new();
+    let quote = digest(
+        &ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+        "quote",
+    );
+    let read = || ok(shop.agent("acme", get_quote(&quote)));
+    assert!(read().metadata.get("order").is_none());
+    let order = digest(&ok(shop.agent("acme", intent(&quote, "o"))), "order");
+    let waiting = read();
+    assert_eq!(waiting.metadata["orderable"], true);
+    assert_eq!(waiting.metadata["order"], order.as_str());
+    assert!(
+        waiting.next_actions[0].contains("run order.confirm"),
+        "{waiting:#?}"
+    );
+    ok(shop.staff("acme", confirm(&order)));
+    let ordered = read();
+    assert_eq!(ordered.metadata["orderable"], false);
+    assert_eq!(
+        ordered.findings,
+        [format!(
+            "This quote is already ordered: order {order} is confirmed."
+        )]
+    );
+    assert!(
+        ordered.next_actions[0].contains("repeat: true"),
+        "{ordered:#?}"
+    );
+    refused(shop.agent("acme", intent(&quote, "o2")));
+    ok(shop.staff("acme", cancel(&order)));
+    assert_eq!(read().metadata["orderable"], true);
+}
+
+/// The physics model has its own time for drilling, so a price worked out with
+/// it does not say that it uses the price book's time per hole.
+#[test]
+fn a_quote_names_only_the_figures_it_was_worked_out_from() {
+    let physics = PriceBook {
+        physics_pricing: Some(PhysicsPricingConfig {
+            finishing_area_mm2_per_min: 5000.0,
+            drilling_feed_mm_per_min: 100.0,
+            tool_change_minutes: 0.5,
+            thin_section_finish_factor_bps: 15_000,
+        }),
+        ..price_book()
+    };
+    for (book, figures) in [
+        (price_book(), "density, removal rate and time per hole"),
+        (physics, "density and removal rate"),
+    ] {
+        let shop = Shop::with(mill(), book);
+        shop.create_plate();
+        let revision = shop.checked_revision(Some(1), None);
+        let line = format!("Material: {AL}. Uses the declared {figures}");
+        for (quote, end) in [
+            (shop.quote(&revision, None), "; no toolpath"),
+            (
+                shop.agent("acme", submit("q", 1, ServiceTier::Standard)),
+                ".",
+            ),
+        ] {
+            let said = assumptions(&ok(quote));
+            assert!(said.contains(&format!("{line}{end}")), "{said}");
+        }
+    }
+}
+
 /// Ten agents at once, each with an order inside the per-order limit, cannot
 /// take the tenant past its total, and a new mandate does not start it again.
 #[test]
@@ -1220,7 +1291,26 @@ fn an_order_in_production_is_not_cancelled_by_a_side_door() {
     // Held before production, it does go back to scheduled, and the customer may cancel it.
     let shop = Shop::new();
     let order = digest(&shop.confirmed("acme", 1, ServiceTier::Standard), "order");
-    ok(shop.staff("acme", advance(&order, OrderStatus::OnHold)));
+    let hold = Command::Order(OrderCommand::Advance {
+        order: order.clone(),
+        status: OrderStatus::OnHold,
+        note: None,
+        job: None,
+        release_result: None,
+        carrier: None,
+        tracking_number: None,
+        evidence_artifacts: Vec::new(),
+        action_required: Some("Which edges are deburred?".to_owned()),
+        without_evidence: None,
+    });
+    ok(shop.staff("acme", hold));
+    // On hold it is the shop's to cancel, and the customer is told so.
+    refused(shop.agent("acme", cancel(&order)));
+    let held = look(&shop, &order);
+    assert!(
+        held.next_actions[0].contains("Only shop staff can cancel"),
+        "{held:#?}"
+    );
     ok(shop.staff("acme", advance(&order, OrderStatus::Scheduled)));
     ok(shop.agent("acme", cancel(&order)));
     shop.verify();

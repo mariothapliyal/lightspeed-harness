@@ -95,6 +95,17 @@ fn requirements_refusal(check: &RequirementsCheck) -> Option<Plan> {
     })
 }
 
+/// Which declared figures a price is worked out from. The physics model has its
+/// own drilling time, which takes the place of the time per hole.
+fn priced_from(material: &str, book: &PriceBook) -> String {
+    let figures = if book.physics_pricing.is_some() {
+        "density and removal rate"
+    } else {
+        "density, removal rate and time per hole"
+    };
+    format!("Material: {material}. Uses the declared {figures}")
+}
+
 /// What a quote says about the requirements that are not in its price: those
 /// the hub could not check, and the tolerance of each dimension it could.
 fn not_priced(check: &RequirementsCheck) -> Vec<String> {
@@ -665,7 +676,7 @@ impl Hub {
         assumptions.extend(excluded);
         assumptions.extend(requirement_assumptions);
         assumptions.extend([
-            format!("Material: {material}. Uses the declared density, removal rate and time per hole; no toolpath has been generated."),
+            format!("{}; no toolpath has been generated.", priced_from(material, &book)),
             "Material and machining are rounded to cents per part. Setup, material and machining are the only charged lines; GST is rounded on the job total.".to_owned(),
         ]);
         if book.physics_pricing.is_some() {
@@ -1378,7 +1389,7 @@ impl Hub {
         let mut quote_assumptions = dfm_assumptions;
         quote_assumptions.extend(requirement_assumptions);
         quote_assumptions.extend([
-            format!("Material: {material}. Uses the declared density, removal rate and time per hole."),
+            format!("{}.", priced_from(&material, &book)),
             "Material and machining are rounded to cents per part. Setup, material and machining are the only charged lines; GST is rounded on the job total."
                 .to_owned(),
         ]);
@@ -1504,7 +1515,30 @@ impl Hub {
         let content = find_quote(state, quote)?;
         let standing = quote_standing(state, shop, content, now_ms)?;
         let mut result = quote_result(quote, content, &standing)?;
+        let ordered = state.orders.order_of_quote(quote, None);
+        if let Some(order) = ordered {
+            result = result.meta("order", order.order.as_str());
+        }
+        // A quote is ordered once, so order.intent refuses this one now.
+        if let Some(placed) = ordered.filter(|order| order.confirmation.is_some()) {
+            result.findings.push(format!(
+                "This quote is already ordered: order {} is {}.",
+                placed.order,
+                placed.status.as_str()
+            ));
+            result.next_actions = vec![
+                "Run order.get to follow that order. To buy the same parts again on purpose, send order.intent with repeat: true and a new idempotency key."
+                    .to_owned(),
+            ];
+            return Ok(Plan::new(result.meta("orderable", false)));
+        }
         let mut orderable = standing.is_valid();
+        if let Some(waiting) = ordered.filter(|_| orderable) {
+            result.next_actions = vec![format!(
+                "Order {} of this quote waits to be confirmed: run order.confirm, or order.cancel to order it another way.",
+                waiting.order
+            )];
+        }
         if let Some(now) = orderable
             .then(|| self.lead_time_now(state, shop, content, now_ms))
             .transpose()?
