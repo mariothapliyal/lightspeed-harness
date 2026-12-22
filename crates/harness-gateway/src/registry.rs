@@ -184,6 +184,19 @@ pub fn tools_for(role: Role) -> Value {
     }
 }
 
+/// `{"tools": [...]}` for a role, as the bytes that are sent. Written out
+/// once: every agent asks for the list first, and it is by far the largest
+/// thing the server says.
+pub(crate) fn tool_list(role: Role) -> &'static [u8] {
+    static CUSTOMER_LIST: OnceLock<Vec<u8>> = OnceLock::new();
+    static STAFF_LIST: OnceLock<Vec<u8>> = OnceLock::new();
+    match role {
+        Role::Customer => &CUSTOMER_LIST,
+        Role::Staff => &STAFF_LIST,
+    }
+    .get_or_init(|| json!({ "tools": tools_for(role) }).to_string().into_bytes())
+}
+
 /// Every tool in the registry as (tool name, hub command name, staff only).
 /// A read-only tool runs no hub command; its hub name is empty.
 pub fn registered() -> Vec<(&'static str, &'static str, bool)> {

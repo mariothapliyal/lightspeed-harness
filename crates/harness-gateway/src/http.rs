@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 
 use crate::discovery;
 use crate::mcp;
-use crate::{call, has_tool, tools_for, CallError, Identity, MAX_REQUEST_BYTES};
+use crate::registry::tool_list;
+use crate::{call, has_tool, CallError, Identity, MAX_REQUEST_BYTES};
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = MAX_REQUEST_BYTES;
 pub const DEFAULT_MAX_WORKERS: usize = 64;
@@ -1352,6 +1353,13 @@ impl<'a> HttpServer<'a> {
                     );
                 }
             };
+            if let Some(list) = mcp::tool_list_reply(&identity, &request) {
+                return (
+                    HttpResponse::json_bytes(200, list).with_mcp_protocol(),
+                    tenant,
+                    actor,
+                );
+            }
             let resp = match mcp::handle_request(self.hub, &identity, &request) {
                 Ok(Some(reply)) => HttpResponse::new(200, reply).with_mcp_protocol(),
                 Ok(None) => HttpResponse::empty(202).with_mcp_protocol(),
@@ -1366,7 +1374,7 @@ impl<'a> HttpServer<'a> {
         if path == "/v1/tools" {
             if method == "GET" {
                 return (
-                    HttpResponse::new(200, json!({"tools": tools_for(identity.role())})),
+                    HttpResponse::json_bytes(200, tool_list(identity.role()).to_vec()),
                     tenant,
                     actor,
                 );
@@ -1524,6 +1532,8 @@ impl HandledRequest {
 
 enum ResponseBody {
     Json(Value),
+    /// JSON already written out.
+    JsonBytes(Vec<u8>),
     Text(String),
     Empty,
 }
@@ -1547,6 +1557,13 @@ impl HttpResponse {
             mcp_protocol: false,
             keep_alive: None,
             body: ResponseBody::Json(body),
+        }
+    }
+
+    fn json_bytes(status: u16, bytes: Vec<u8>) -> Self {
+        Self {
+            body: ResponseBody::JsonBytes(bytes),
+            ..Self::empty(status)
         }
     }
 
@@ -2027,6 +2044,7 @@ fn write_http_response(
             Some("application/json"),
             serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
         ),
+        ResponseBody::JsonBytes(bytes) => (Some("application/json"), bytes.clone()),
         ResponseBody::Text(text) => (Some("text/plain; charset=utf-8"), text.as_bytes().to_vec()),
         ResponseBody::Empty => (None, Vec::new()),
     };
