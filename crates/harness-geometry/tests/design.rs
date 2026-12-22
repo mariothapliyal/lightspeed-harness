@@ -955,7 +955,7 @@ type Change = dyn Fn(&mut SubmissionContent);
 #[test]
 fn a_forged_submission_that_planning_would_refuse_fails_replay() {
     let number = |text: &str| Decimal::parse(text).unwrap();
-    let cases: [(&str, Box<Change>); 4] = [
+    let cases: [(&str, Box<Change>); 5] = [
         (
             "outside its declared range",
             Box::new(|content| {
@@ -986,6 +986,13 @@ fn a_forged_submission_that_planning_would_refuse_fails_replay() {
                         max: None,
                     },
                 );
+            }),
+        ),
+        (
+            // Its geometry is not what its part revision holds.
+            "output plate does not match its part revision",
+            Box::new(|content| {
+                content.outputs.get_mut("plate").unwrap().geometry = Digest::of(BLIND);
             }),
         ),
         (

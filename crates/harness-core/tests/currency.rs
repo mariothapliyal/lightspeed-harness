@@ -679,3 +679,37 @@ fn a_requirement_withdrawn_after_it_failed_does_not_let_pilot_pass_in_silence() 
     );
     hub.verify(&actor("mario").tenant).unwrap();
 }
+
+#[test]
+fn an_uncertain_hub_result_blocks_pilot_and_nobody_may_accept_it() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    // Made in house, so no offer says how long the plate takes.
+    let mut made = lines(&f.plate, 4);
+    for line in made.as_array_mut().unwrap() {
+        if line["item"]["part_revision"].is_string() {
+            line["route"] = json!("make");
+        }
+    }
+    let revision = new_revision(hub, made);
+    let soon = require(
+        hub,
+        json!({ "product": "box", "statement": "It is here in ten days.", "source": "Brief",
+                "method": "analysis", "check": { "check": "lead_time_at_most", "build_quantity": 1, "days": 10 } }),
+    );
+    run_checks(hub, &revision);
+    let pilot = check(hub, &revision, Level::Pilot);
+    let key = format!("requirement:{soon}:uncertain");
+    let found = pilot.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|condition| condition["key"] == key)
+        .unwrap_or_else(|| panic!("{pilot:#?}"));
+    assert_eq!(found["acceptable"], false);
+    refused(
+        &accept(hub, "mario", &revision, Level::Pilot, &key),
+        "it has to be put right",
+    );
+}

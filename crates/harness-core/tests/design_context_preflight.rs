@@ -12,12 +12,13 @@ use harness_core::design::{
     ProposalSource, RebuildInput, SourceInput, SubmitInput, WorkerId,
 };
 use harness_core::event::{EventKind, FsEventLog};
-use harness_core::gate::{GateCommand, Level};
+use harness_core::gate::{Basis, GateCommand, GateEvent, Level};
 use harness_core::geometry::{GeometryInput, GeometryReport, GeometryWorker, Measurements};
 use harness_core::order::{HandoffContent, OrderCommand};
-use harness_core::product::{Line, ProductCommand};
+use harness_core::product::{Line, ProductCommand, ProductEvent};
 use harness_core::requirement::{QuestionContent, Source};
 use harness_core::shop::{MachineProfile, PriceBook, ServiceTier};
+use harness_core::state::TenantState;
 use harness_core::verification::{AssumptionContent, VerificationCommand};
 use harness_core::{
     ActorId, Command, Context, Digest, Error, Hub, LengthUnit, PartId, ProductId, Role,
@@ -2070,45 +2071,60 @@ fn missing(hub: &Hub, revision: &Digest, level: Level) -> Vec<String> {
         .collect()
 }
 
+/// Confirms that the plate is made of `spec`.
+fn need_material(hub: &Hub, spec: &str) {
+    let run = |command| ok(hub.execute(&actor("mario"), command));
+    let added = run(Command::AddRequirement {
+        content: serde_json::from_value(json!({
+            "part": "plate", "requirement": { "kind": "material", "spec": spec },
+            "source": { "from": "stated", "by": "mario", "text": "brief" }
+        }))
+        .unwrap(),
+    });
+    run(Command::ConfirmRequirement {
+        requirement: digest(&added, "requirement"),
+        feature: None,
+    });
+}
+
+/// Takes the plate through the part checks to a quote for one.
+fn quote_plate(hub: &Hub, plate: &Digest) {
+    need_material(hub, "6061-T6");
+    for command in [
+        Command::InspectGeometry {
+            revision: plate.clone(),
+            role: "geometry".into(),
+            cross_check: None,
+        },
+        Command::CheckDfm {
+            revision: plate.clone(),
+        },
+        Command::CheckRequirements {
+            revision: plate.clone(),
+        },
+        Command::RequestQuote {
+            revision: plate.clone(),
+            quantity: Some(1),
+            service_tier: None,
+        },
+    ] {
+        ok(hub.execute(&actor("mario"), command));
+    }
+}
+
 #[test]
 fn production_does_not_count_a_requirements_check_older_than_the_requirements() {
     let (_root, hub, _) = setup_hub();
     let plate = proposal_base(&hub);
     let staff = actor("mario");
     let run = |command| ok(hub.execute(&staff, command));
-    let need = |spec: &str| {
-        let added = run(Command::AddRequirement {
-            content: serde_json::from_value(json!({
-                "part": "plate", "requirement": { "kind": "material", "spec": spec },
-                "source": { "from": "stated", "by": "mario", "text": "brief" }
-            }))
-            .unwrap(),
-        });
-        run(Command::ConfirmRequirement {
-            requirement: digest(&added, "requirement"),
-            feature: None,
-        });
-    };
+    let need = |spec: &str| need_material(&hub, spec);
     let recheck = || {
         run(Command::CheckRequirements {
             revision: plate.clone(),
         })
     };
-    need("6061-T6");
-    run(Command::InspectGeometry {
-        revision: plate.clone(),
-        role: "geometry".into(),
-        cross_check: None,
-    });
-    run(Command::CheckDfm {
-        revision: plate.clone(),
-    });
-    recheck();
-    run(Command::RequestQuote {
-        revision: plate.clone(),
-        quantity: Some(1),
-        service_tier: None,
-    });
+    quote_plate(&hub, &plate);
     let revision = product_of(&hub, &plate, "make");
     let not_yet = "level:pilot:not_passed".to_owned();
     assert_eq!(
@@ -2666,5 +2682,49 @@ fn an_adopted_proposal_is_rebuilt_like_a_submission_and_concept_judges_it() {
             },
         ),
         "was not found",
+    );
+}
+
+#[test]
+fn a_forged_pass_that_rests_on_a_quote_which_had_expired_fails_replay() {
+    let (root, hub, _) = setup_hub();
+    let plate = proposal_base(&hub);
+    let staff = actor("mario");
+    quote_plate(&hub, &plate);
+    let revision = product_of(&hub, &plate, "make");
+    let state = hub.state(&staff.tenant).unwrap();
+    let (quote, content) = state.quotes.iter().next().unwrap();
+    let checked = ok(product(
+        &hub,
+        "agent",
+        ProductCommand::Gate(GateCommand::Check {
+            revision: revision.clone(),
+            level: Level::Concept,
+        }),
+    ));
+    let mut basis: Basis = serde_json::from_value(checked.metadata["basis"].clone()).unwrap();
+    basis.quotes = vec![quote.clone()];
+    basis.as_of_ms = content.expires_at_ms;
+    let error = TenantState::replay(&forged(
+        root.path(),
+        &honest(root.path()),
+        "mario",
+        content.expires_at_ms,
+        vec![ProductEvent::Gate {
+            record: GateEvent::Passed {
+                product_revision: revision,
+                level: Level::Concept,
+                approver: staff.actor,
+                basis: Box::new(basis),
+            },
+        }],
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(&format!(
+            "quote {quote} had expired when the gate was decided"
+        )),
+        "{error}"
     );
 }
