@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use harness_core::hub::Clock;
-use harness_core::product::ProductCommand;
+use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::research::{
     ExperimentSpec, Number, Outcome, ResearchCommand, Subject, TruthKind, Verdict,
 };
 use harness_core::study::{Reported, StudyCommand};
-use harness_core::verification::{Truth, VerificationCommand};
+use harness_core::verification::{Truth, VerificationCommand, VerificationEvent};
 use harness_core::{Command, Digest, ExperimentId, Hub, PartId, PracticeId, StudyId, ToolResult};
 use serde_json::{json, Value};
 
@@ -836,4 +836,33 @@ fn a_structural_report_is_not_held_to_the_suite_report_size_limit() {
             report: stored,
         },
     ));
+}
+
+#[test]
+fn verify_refuses_a_structural_record_its_report_does_not_give() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    let state = hub.verify(&actor("mario").tenant).unwrap();
+    // The same stored report, said to show a tenth of the deflection.
+    let mut content = state.products.verification.structural[0].content.clone();
+    content.product_revision = fix.second;
+    content.measurements.deflection_mm = serde_json::from_value(json!("-0.041")).unwrap();
+    forge(
+        root.path(),
+        "agent-1",
+        ProductEvent::Verification {
+            record: VerificationEvent::StructuralRecorded { content },
+        },
+    )
+    .unwrap();
+    let error = open(root.path())
+        .verify(&actor("mario").tenant)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("does not give what is recorded from it"),
+        "{error}"
+    );
 }

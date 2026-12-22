@@ -1694,6 +1694,35 @@ impl ProductState {
         ))
     }
 
+    /// Reads a structural record's stored report again, for `verify`.
+    pub(crate) fn rederive_structural(
+        &self,
+        content: &StructuralContent,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let (events, _) = self.plan_structural(
+            content.product_revision.clone(),
+            content.report.clone(),
+            bytes,
+        )?;
+        let read = ProductEvent::Verification {
+            record: VerificationEvent::StructuralRecorded {
+                content: content.clone(),
+            },
+        };
+        if events == [read] {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                "structural report",
+                format!(
+                    "the stored report {} does not give what is recorded from it",
+                    content.report
+                ),
+            ))
+        }
+    }
+
     /// Each confirmed requirement's state for one exact product revision.
     pub(crate) fn matrix(&self, revision: &Digest, env: &Env<'_>) -> Result<ToolResult> {
         Ok(self.matrix_rows(revision, env)?.into_result())

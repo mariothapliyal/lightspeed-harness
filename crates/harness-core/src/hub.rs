@@ -1145,6 +1145,17 @@ impl Hub {
         for release in &rebuilt.jobs.releases {
             self.rederive_job_release(tenant, &rebuilt, release)?;
         }
+        // An assembly check must follow from its stored facts, and a
+        // structural record from its stored report.
+        for record in &rebuilt.products.assembly.checks {
+            self.rederive_assembly_check(tenant, &rebuilt, &record.content)?;
+        }
+        for record in &rebuilt.products.verification.structural {
+            let report = self.artifacts.get(tenant, &record.content.report)?;
+            rebuilt
+                .products
+                .rederive_structural(&record.content, &report)?;
+        }
         let slot = self.slot(tenant)?;
         let mut cached = Self::lock(&slot)?;
         *cached = Some(CachedTenant {

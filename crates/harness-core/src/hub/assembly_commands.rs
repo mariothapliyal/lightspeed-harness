@@ -328,17 +328,9 @@ impl Hub {
             .collect();
         let mut facts = worker.facts(&parts)?;
         Self::check_facts_shape(&facts, &parts)?;
-        // The facts are stored as the worker reported them; the hub pairs
-        // holes on unit axes.
+        // The facts are stored as the worker reported them.
         let bytes = canonical::to_bytes(&facts)?;
-        for hole in facts
-            .instances
-            .iter_mut()
-            .flat_map(|instance| instance.holes.iter_mut())
-        {
-            let length = hole.axis.iter().map(|v| v * v).sum::<f64>().sqrt();
-            hole.axis = hole.axis.map(|v| v / length);
-        }
+        Self::unit_axes(&mut facts);
 
         let line_of_part: BTreeMap<usize, usize> = part_of_line
             .iter()
@@ -450,22 +442,7 @@ impl Hub {
         });
 
         // Interfaces, and the screwed joint on each.
-        let instances: Vec<&[Hole]> = facts
-            .instances
-            .iter()
-            .map(|instance| instance.holes.as_slice())
-            .collect();
-        let line_of_instance: Vec<Option<usize>> = facts
-            .instances
-            .iter()
-            .map(|instance| line_of_part.get(&instance.part).copied())
-            .collect();
-        checks.extend(Self::check_joints(
-            state,
-            content,
-            &instances,
-            &line_of_instance,
-        ));
+        checks.extend(Self::check_joints(state, content, &facts, &line_of_part));
 
         // Mass: part volume times declared density, and catalogue masses.
         let book = match shop {
@@ -564,6 +541,108 @@ impl Hub {
             },
             bytes,
         ))
+    }
+
+    /// Makes hole axes unit vectors, which the hub pairs holes on.
+    fn unit_axes(facts: &mut AssemblyFacts) {
+        let holes = facts.instances.iter_mut().flat_map(|i| &mut i.holes);
+        for hole in holes {
+            let length = hole.axis.iter().map(|v| v * v).sum::<f64>().sqrt();
+            hole.axis = hole.axis.map(|v| v / length);
+        }
+    }
+
+    /// Judges a recorded assembly check again from its stored facts, for
+    /// `verify`. A clash the facts show was recorded as one, under any
+    /// rules. Under today's rules nothing passed that was not placed and
+    /// read, and while the product's interfaces are those it was judged
+    /// against, every joint comes out as recorded. The mass is not worked
+    /// out again: its densities are the shop's.
+    pub(super) fn rederive_assembly_check(
+        &self,
+        tenant: &TenantId,
+        state: &TenantState,
+        record: &AssemblyCheckContent,
+    ) -> Result<()> {
+        let refuse = |check: &str, why: &str| {
+            Err(Error::invalid(
+                "assembly check",
+                format!(
+                    "the stored facts {} of product revision {} do not give its {check} result: {why}",
+                    record.facts, record.product_revision
+                ),
+            ))
+        };
+        let stored = self.artifacts.get(tenant, &record.facts)?;
+        let mut facts: AssemblyFacts = serde_json::from_slice(&stored)?;
+        let outcome = |name: &str| {
+            let found = record.checks.iter().find(|check| check.check == name);
+            found.map(|check| check.outcome)
+        };
+        let clashes = facts.parts.iter().any(|part| !part.valid)
+            || facts
+                .overlaps
+                .iter()
+                .any(|overlap| overlap.volume_mm3 > OVERLAP_TOLERANCE_MM3);
+        let recorded = outcome("interference");
+        if clashes && recorded.is_some_and(|recorded| recorded != Outcome::Failed) {
+            return refuse(
+                "interference",
+                "they show a clash or a solid that is not valid",
+            );
+        }
+        if record.rules < ASSEMBLY_RULES {
+            return Ok(());
+        }
+        let content = state.products.revision(&record.product_revision)?;
+        let part_lines: Vec<usize> = content
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| matches!(line.item, Item::PartRevision(_)))
+            .map(|(index, _)| index)
+            .collect();
+        // The worker was given each part line whose geometry is exact.
+        let all_read = facts.parts.len() == part_lines.len();
+        let all_seen = all_read
+            && part_lines.len() == content.lines.len()
+            && !facts.instances.is_empty()
+            && content.lines.iter().all(|line| !line.placements.is_empty());
+        let whole = if all_seen {
+            Outcome::Passed
+        } else {
+            Outcome::Uncertain
+        };
+        let interference = if clashes { Outcome::Failed } else { whole };
+        for (name, now) in [("completeness", whole), ("interference", interference)] {
+            if outcome(name) != Some(now) {
+                return refuse(name, "it is another outcome");
+            }
+        }
+        let interfaces = state.products.assembly.interface_digest(&content.product)?;
+        // With a part line not read, which line each part is of is not known.
+        if !all_read || record.interfaces != interfaces {
+            return Ok(());
+        }
+        Self::unit_axes(&mut facts);
+        let line_of_part = part_lines.into_iter().enumerate().collect();
+        let joints = Self::check_joints(state, content, &facts, &line_of_part);
+        let named = |checks: &[CheckResult]| -> Vec<(String, Outcome)> {
+            checks
+                .iter()
+                .filter(|check| {
+                    check.check.starts_with("interface:") || check.check.starts_with("fastener:")
+                })
+                .map(|check| (check.check.clone(), check.outcome))
+                .collect()
+        };
+        let (now, recorded) = (named(&joints), named(&record.checks));
+        if now != recorded {
+            let at = now.iter().zip(&recorded).find(|(now, then)| now != then);
+            let name = at.map_or("interface", |((name, _), _)| name);
+            return refuse(name, "it is another outcome, or a joint is left out");
+        }
+        Ok(())
     }
 
     /// The product's interfaces that do not apply to `revision`, each with
@@ -667,9 +746,19 @@ impl Hub {
     fn check_joints(
         state: &TenantState,
         content: &ProductRevisionContent,
-        instances: &[&[Hole]],
-        line_of_instance: &[Option<usize>],
+        facts: &AssemblyFacts,
+        line_of_part: &BTreeMap<usize, usize>,
     ) -> Vec<CheckResult> {
+        let instances: Vec<&[Hole]> = facts
+            .instances
+            .iter()
+            .map(|instance| instance.holes.as_slice())
+            .collect();
+        let line_of_instance: Vec<Option<usize>> = facts
+            .instances
+            .iter()
+            .map(|instance| line_of_part.get(&instance.part).copied())
+            .collect();
         let lines = &content.lines;
         let line_by =
             |designator: &Designator| lines.iter().position(|line| &line.designator == designator);
@@ -695,7 +784,7 @@ impl Hub {
                 bores_of.entry(*side).or_insert_with(|| {
                     line_of_instance
                         .iter()
-                        .zip(instances)
+                        .zip(&instances)
                         .enumerate()
                         .filter(|(_, (line, _))| **line == Some(*side))
                         .flat_map(|(at, (_, holes))| bores(at, holes))
@@ -777,7 +866,7 @@ impl Hub {
                     &fastener.screw,
                     least,
                     screws_needed.get(&fastener.screw),
-                    instances,
+                    &instances,
                 );
                 checks.push(result(
                     format!("fastener:{}", interface.name),

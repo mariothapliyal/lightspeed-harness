@@ -95,6 +95,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - A study with more than about 1,950 candidates can be concluded. Before, it took up to 10,000 and could then never be closed.
 - A product revision too large for the log is refused with its size and advice to split it, not with a storage message, and a build of a product with thousands of lines can be started.
 - `design rebuild` takes a design proposal or a part revision too, and `concept` judges a part that came from an adopted proposal by its latest rebuild. Before, such a part was reported as "imported, not rebuilt" and could not be rebuilt.
+- `lsh verify` judges assembly checks and structural records again from their stored files, and refuses one that says something else.
 - A screwed joint is judged from the real stack along its axis: where the head sits, any gap, which way the hole opens and whether the hole suits the thread. Before, an M5 screw passed into a 1 mm hole, into a 4.95 mm hole and across a gap. What the hub cannot tell is uncertain, not a pass. Assembly checks with a fastener need running again.
 - Screws and dowels between the same two parts, and counterbored holes, are told apart. Before, such a joint could only fail.
 - A design proposal that was declined, or that nobody has adopted, can no longer be put in a product, priced or bought. Lines already recorded still read, and the `concept` gate names them.

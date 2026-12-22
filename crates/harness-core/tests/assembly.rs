@@ -13,13 +13,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use harness_core::assembly::{
-    AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, Hole, InstanceFacts, Overlap,
-    PartFacts, PlacedPart, TreePart,
+    AssemblyCheckContent, AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, Hole,
+    InstanceFacts, Overlap, PartFacts, PlacedPart, TreePart,
 };
 use harness_core::design::{FileBytes, WorkerId};
 use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::state::TenantState;
-use harness_core::verification::VerificationCommand;
+use harness_core::verification::{Outcome, VerificationCommand};
 use harness_core::{
     ActorId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role, TenantId, ToolResult,
 };
@@ -1928,4 +1928,63 @@ fn an_assembly_check_whose_joints_were_judged_by_earlier_rules_is_out_of_date() 
         shown.findings[0].contains("judged its screwed joints by earlier rules"),
         "{shown:#?}"
     );
+}
+
+#[test]
+fn verify_refuses_an_assembly_check_that_its_stored_facts_contradict() {
+    // The cover sinks 2 mm into the base, so two parts share volume.
+    let forged = |at: f64, change: fn(&mut AssemblyCheckContent)| {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path(), Some(StandIn { broken: false }));
+        let f = fixture(&hub);
+        let (revision, _) = check(&hub, &f.base, &f.cover, json!([0, 0, at]), "m5x12");
+        let state = hub.verify(&mario().tenant).unwrap();
+        let latest = state.products.assembly.latest(&revision).unwrap();
+        let mut content = latest.content.clone();
+        change(&mut content);
+        // The log alone cannot tell: the facts are a stored file.
+        forge(dir.path(), "agent-1", AssemblyEvent::Checked { content }).unwrap();
+        self::hub(dir.path(), None)
+            .verify(&mario().tenant)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    fn outcome(content: &mut AssemblyCheckContent, name: &str, to: Outcome) {
+        let found = content.checks.iter_mut().find(|c| c.check == name);
+        found.unwrap().outcome = to;
+    }
+    let error = forged(9.0, |c| outcome(c, "interference", Outcome::Passed)).unwrap_err();
+    assert!(
+        error.contains("interference") && error.contains("show a clash"),
+        "{error}"
+    );
+    // So is one that says it was judged by the first rules.
+    let error = forged(9.0, |c| {
+        outcome(c, "interference", Outcome::Uncertain);
+        c.rules = 0;
+    })
+    .unwrap_err();
+    assert!(error.contains("show a clash"), "{error}");
+    // The screws, which nobody can place, are never "passed" over.
+    let error = forged(11.0, |c| outcome(c, "completeness", Outcome::Passed)).unwrap_err();
+    assert!(error.contains("completeness"), "{error}");
+    let error = forged(15.0, |c| {
+        outcome(c, "fastener:cover-to-base", Outcome::Passed);
+    })
+    .unwrap_err();
+    assert!(error.contains("fastener:cover-to-base"), "{error}");
+    let error = forged(11.0, |c| {
+        c.checks
+            .retain(|check| !check.check.starts_with("fastener:"));
+    })
+    .unwrap_err();
+    assert!(error.contains("a joint is left out"), "{error}");
+    // What the facts do give verifies.
+    forged(11.0, |_| ()).unwrap();
+    // As does an old check, whose joints were judged by other rules.
+    forged(15.0, |c| {
+        outcome(c, "fastener:cover-to-base", Outcome::Passed);
+        c.rules = 0;
+    })
+    .unwrap();
 }
