@@ -16,6 +16,7 @@ Short how-tos for the changes agents make most often. Each names the files to to
 | [Add a Mac screen](add-a-mac-screen.md) | add a page, tab or sheet to the Mac app |
 | [Add a worker](add-a-worker.md) | run an outside program (CAD, analysis, PMI) for the hub or the agent |
 | [Run tests fast](run-tests-fast.md) | want to run one test, one file or one crate while you work |
+| [Work in parallel](work-in-parallel.md) | have several agents change the repository at once, and merge what they did |
 
 Every recipe ends with the same check: `bash scripts/check.sh`, which runs what the `rust` and `docs` workflows run on Linux.
 

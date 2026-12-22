@@ -6,7 +6,7 @@ last_updated_utc: "2026-12-22"
 
 # Agent-first codebase
 
-Most changes to this repository are made by AI agents. This plan makes the repository easy for an agent to understand, change and check, without reading a changelog first. It is part 4 of the December 2026 review. Steps 1 to 12 and 14 are built. Steps 13 and 15 to 17 are planned: some wait for a decision. The plan is not final until Mario approves it.
+Most changes to this repository are made by AI agents. This plan makes the repository easy for an agent to understand, change and check, without reading a changelog first. It is part 4 of the December 2026 review. Steps 1 to 12, 14 and 18 are built, and 16 is started. Steps 13, 15 and 17 are planned: some wait for a decision. The plan is not final until Mario approves it.
 
 ## The problem
 
@@ -150,6 +150,10 @@ Adding one hub command still touches about four lists kept by hand: `reads_shop`
 ### 17. One identity per person in git (not started)
 
 A `.mailmap` so each person's commits show under one name. It needs the owner to choose the name and address to keep.
+
+### 18. Work in parallel (built)
+
+Several agents changed the repository at once in December 2026, and nearly every serious fault of the last review sat where two of them met. [Work in parallel](recipes/work-in-parallel.md) says how to split the work, what to expect in the merge, and what to look for afterwards. The docs check now also fails when a crate has a test file that [run tests fast](recipes/run-tests-fast.md) does not name: that table had gone stale.
 
 ## Decisions for Mario
 

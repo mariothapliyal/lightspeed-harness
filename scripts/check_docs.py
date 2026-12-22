@@ -212,6 +212,7 @@ def check_repo(root=ROOT):
                     problems.append(f"{rel}: no heading for {target}")
 
     problems.extend(check_map_pages(root, texts))
+    problems.extend(check_test_table(root, texts))
     return files, problems
 
 
@@ -241,6 +242,24 @@ def check_map_pages(root, texts):
             problems.append(
                 f"AGENTS.md: {count} lines; keep it a map of at most {AGENTS_MAX_LINES} lines"
             )
+    return problems
+
+
+def check_test_table(root, texts):
+    """The page that says where the tests are names every crate's test files."""
+    page = root / "docs/recipes/run-tests-fast.md"
+    if page not in texts:
+        return []
+    rows = [line for line in texts[page].splitlines() if line.startswith("|")]
+    problems = []
+    for folder in sorted((root / "crates").glob("*/tests")):
+        crate = folder.parent.name
+        named = " ".join(row for row in rows if f"`{crate}`" in row)
+        problems.extend(
+            f"{page.relative_to(root)}: {crate} has the test file {test.name}, which its row does not name"
+            for test in sorted(folder.glob("*.rs"))
+            if f"`{test.name}`" not in named
+        )
     return problems
 
 

@@ -33,12 +33,12 @@ The integration tests of `harness-cli` run the real `lsh` binary; Cargo builds i
 
 | Crate | Test files in `tests/` |
 |---|---|
-| `harness-core` | `job.rs`, `tooling.rs`, `product.rs`, `phase0.rs` (parts, revisions, tenancy, the log), `golden.rs`, `research.rs`, `ledger.rs`, `run_lifecycle.rs`, `run_link.rs`, `gate.rs`, `autonomy.rs`, `build.rs`, `lots.rs`, `study.rs`, `sourcing.rs`, `structure.rs`, `verification.rs`, `assembly.rs`, `exchange.rs`, `design_context_preflight.rs`, `slow_plans.rs`, `matrix_golden.rs`, `rollup_golden.rs` |
-| `harness-cli` | `cli.rs`, `commands.rs`, `design.rs`, `golden.rs`, `job.rs`, `job_cutting.rs`, `job_editor.rs`, `job_setup.rs`, `job_toolpath.rs`, `order.rs`, `run_ledger.rs`, `serve.rs`, `stock_trial.rs` |
-| `harness-gateway` | `exit_proof.rs`, `http.rs`, `live_ordering.rs`, `product.rs` |
+| `harness-core` | `job.rs`, `tooling.rs`, `product.rs`, `phase0.rs` (parts, revisions, tenancy, the log), `golden.rs`, `research.rs`, `ledger.rs`, `run_lifecycle.rs`, `run_link.rs`, `gate.rs`, `autonomy.rs`, `build.rs`, `lots.rs`, `study.rs`, `sourcing.rs`, `structure.rs`, `verification.rs`, `assembly.rs`, `exchange.rs`, `design_context_preflight.rs`, `currency.rs` (what evidence still counts), `person_keys.rs` (signed acts), `slow_plans.rs`, `matrix_golden.rs`, `rollup_golden.rs` |
+| `harness-cli` | `cli.rs`, `commands.rs`, `design.rs`, `golden.rs`, `job.rs`, `job_cutting.rs`, `job_editor.rs`, `job_gate.rs`, `job_setup.rs`, `job_toolpath.rs`, `order.rs`, `order_draft.rs`, `person.rs`, `run_ledger.rs`, `serve.rs`, `stock_trial.rs` |
+| `harness-gateway` | `commercial.rs` (quotes, orders and mandates), `exit_proof.rs`, `http.rs`, `live_ordering.rs`, `product.rs`, `trial_limits.rs` |
 | `harness-cam` | `control_behaviour.rs` (what controls do differently), `engagement.rs` (the metal each move meets), `engine.rs`, `library_tools.rs`, `lift_off.rs`, `manifest_and_plan.rs`, `post_decode_and_verify.rs`, `random_jobs.rs` (random jobs judged from the program text alone), `release_gate.rs`, `release_gate_conditions.rs` |
-| `harness-kinematics` | `kinematics.rs`, `stock.rs`, `verify.rs` |
-| `harness-geometry` | `design.rs`, `measure.rs`, `phase1.rs`, `phase2.rs` |
+| `harness-kinematics` | `kinematics.rs`, `random_moves.rs`, `stock.rs`, `verify.rs` |
+| `harness-geometry` | `design.rs`, `measure.rs`, `phase1.rs`, `phase2.rs`, `quoting_parts.rs` |
 | `harness-cutting`, `harness-measurements`, `harness-experiment-design` | `cutting.rs`, `readers.rs`, `design.rs` |
 
 Three tests draw the same random cases on every run: `random_jobs.rs` and `engagement.rs` of `harness-cam`, and `random_moves.rs` of `harness-kinematics`. After a change to the planner, the post or the reader, run more of the first two once: `CAM_RANDOM_JOBS=2000 cargo test -p harness-cam --test random_jobs`.

@@ -128,6 +128,16 @@ class MapChecksTest(unittest.TestCase):
         index = doc + "[New area](27-new-area.md)\n"
         self.assertEqual(self.problems({"docs/27-new-area.md": doc, "docs/README.md": index}), [])
 
+    def test_a_test_file_the_recipe_does_not_name_is_reported(self):
+        page = FRONT.format(status="Current", date="2026-12-22") + "| `one` | `a.rs`{} |\n| `two` | `b.rs` |\n"
+        files = {"crates/one/tests/a.rs": "", "crates/one/tests/b.rs": "", "crates/two/tests/b.rs": ""}
+        name = "docs/recipes/run-tests-fast.md"
+        self.assertEqual(
+            self.problems({**files, name: page.format("")}),
+            [f"{name}: one has the test file b.rs, which its row does not name"],
+        )
+        self.assertEqual(self.problems({**files, name: page.format(", `b.rs`")}), [])
+
     def test_a_branch_named_on_a_map_page_is_reported(self):
         for line in ("Built on branch `x`.", "See feat/job-editor.", "In worktree-agent-abc."):
             problems = self.problems({"AGENTS.md": f"# Map\n\n{line}\n"})

@@ -36,7 +36,7 @@ The build status of every area is kept in one file, [status.toml](status.toml), 
 | [Live ordering and agent conversion](24-live-ordering-and-agent-conversion.md) | built | Orders, mandates with totals, lead times, the shop queue and inbox, and fulfillment over serve-mcp and serve-http; per-address connection limits and a header deadline | - | pending |
 | [Preflight, onboarding and physics quotes](25-preflight-onboarding-and-physics-quotes.md) | built | Stateless preflight, atomic quote submission, trial onboarding with per-address sign-up and per-token call and storage limits, thin-wall physics DFM and pricing | - | pending |
 | [Signed acts](decisions/0004-named-person-identity.md) | built | Person and recovery keys; every entry in an approver's name signed over its content and checked on replay; lsh --sign-key and --sign-with-caller; Mac Secure Enclave signing | SSH keys and hardware keys other than the Secure Enclave | approved |
-| [Agent-first codebase](26-agent-first-codebase.md) | partly built | Steps 1-12 and 14: status file, AGENTS.md map, one check command, docs checks, command catalogue, recipes, glossary, Swift checks on Linux | Steps 13 and 15-17: generated clients, smaller documents, fewer hand-kept lists, .mailmap | pending |
+| [Agent-first codebase](26-agent-first-codebase.md) | partly built | Steps 1-12, 14 and 18: status file, AGENTS.md map, one check command, docs checks, command catalogue, recipes, glossary, Swift checks on Linux, working in parallel | Steps 13 and 15-17: generated clients, smaller documents, the rest of the hand-kept lists, .mailmap | pending |
 
 <!-- status:end -->
 
