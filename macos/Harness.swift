@@ -1389,6 +1389,11 @@ extension HarnessClient {
         )
     }
 
+    /// The gate levels a product revision passed, whether each still stands and why not. Writes nothing.
+    func gateShow(_ revision: String) throws -> Reply {
+        try command(["gate", "show"], positionals: [revision])
+    }
+
     func finishBuild(_ id: String) throws -> Reply {
         try command(["build", "finish"], positionals: [id])
     }

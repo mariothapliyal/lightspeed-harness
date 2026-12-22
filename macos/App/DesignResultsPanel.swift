@@ -389,7 +389,7 @@ private struct DesignBodyResults: View {
                               systemImage: "arrow.up.right")
                     }
                     .buttonStyle(GhostButtonStyle(compact: true))
-                    ProductResultReadout(level: model.heldLevel(of: productRevision.id),
+                    ProductResultReadout(revision: productRevision.id,
                                          structural: model.structuralResults.filter {
                                              $0.productRevision == productRevision.id && $0.partRevision == revision.id
                                          })

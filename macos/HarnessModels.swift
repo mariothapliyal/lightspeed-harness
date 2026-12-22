@@ -3252,6 +3252,38 @@ struct BuildRecord: Identifiable, Sendable, Equatable {
     var inHand: Int { lines.filter(\.inHand).count }
 }
 
+/// Where one product revision stands at the gates, from `lsh gate show`. A level that was passed lapses when
+/// something it rested on changes, and holds again once that is put right.
+struct GateStanding: Sendable, Equatable {
+    struct Lapsed: Identifiable, Sendable, Equatable {
+        let level: String
+        /// Why the revision would not pass it now, in the hub's words.
+        let reasons: [String]
+        var id: String { level }
+    }
+
+    /// The highest level it passed.
+    let holds: String?
+    /// The highest level it passed and would pass now.
+    let standsAt: String?
+    let lapsed: [Lapsed]
+
+    /// Nil when the answer does not name the revision.
+    init?(metadata: JSON, revision: String) {
+        guard let row = metadata["revisions"]?.array?.first(where: { $0["product_revision"]?.string == revision }) else { return nil }
+        holds = row["holds"]?.string
+        standsAt = row["stands_at"]?.string
+        lapsed = (row["levels"]?.array ?? []).filter { $0["stands"]?.bool == false }.map { level in
+            Lapsed(level: level["level"]?.string ?? "", reasons: (level["lapsed_because"]?.array ?? []).compactMap { $0["text"]?.string })
+        }
+    }
+
+    var text: String {
+        if let standsAt { return standsAt.capitalized }
+        return holds == nil ? "No level passed yet" : "No level stands now"
+    }
+}
+
 /// Products and everything recorded about them, read tolerantly from the workspace state.
 struct ProductsModel: Sendable, Equatable {
     let products: [ProductRecord]
@@ -3362,7 +3394,8 @@ struct ProductsModel: Sendable, Equatable {
 
     func product(_ id: String) -> ProductRecord? { productsByID[id] }
 
-    /// The highest gate level a product revision holds, if any.
+    /// The highest gate level a product revision passed, if any: what the hub goes by when it asks for a
+    /// change's reason. Whether the level still stands is the hub's to say (`GateStanding`).
     func heldLevel(of revision: String) -> String? {
         heldLevels[revision]
     }

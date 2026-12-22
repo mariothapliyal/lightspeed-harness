@@ -186,6 +186,7 @@ struct HarnessSmokeTest {
         precondition(designScope.changed(to: "workspace-b"), "A different workspace clears the design editor")
         precondition(designScope.changed(to: "workspace-a"), "Returning to a workspace starts a fresh editor")
         try structuralPartNames()
+        try gateFlow(app: app, root: root, step: step)
         #if !os(Linux)
         // These need the SolidCraft editor and worker the app bundles, which are built for a Mac.
         try designFlow(app: app, root: root, stlFixture: stlFixture)
@@ -313,6 +314,46 @@ struct HarnessSmokeTest {
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
         do { _ = try call() } catch HarnessError.refused(let summary, _, _) { return summary }
         preconditionFailure(expected)
+    }
+
+    /// A gate level that was passed reads as standing only while the hub says that it does.
+    static func gateFlow(app: URL, root: URL, step: URL) throws {
+        let client = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                   root: root.appendingPathComponent("Gate data"), tenant: "acme", actor: "mario", shop: nil)
+        func file(_ name: String, _ json: JSON) throws -> String {
+            let url = root.appendingPathComponent("gate-\(name).json")
+            try JSONEncoder().encode(json).write(to: url)
+            return url.path
+        }
+        _ = try client.declareSourcingPolicy(URL(fileURLWithPath: file("policy", .object([
+            "offer_validity_days": .number(30), "gst_basis_points": .number(1500), "approvers": .array([.string("mario")])]))))
+        try client.createPart("plate", name: "Plate")
+        let part = try client.createRevision(part: "plate", artifacts: ["geometry": client.addArtifact(step, mediaType: "model/step")],
+                                             material: "6061-T6", quantity: 1)
+        _ = try client.inspect(part)
+        _ = try client.createProduct("stand", name: "Stand")
+        let made = try client.command(["product", "revise"], positionals: ["stand", file("lines", .array([.object([
+            "designator": .string("P1"), "item": .object(["part_revision": .string(part)]), "route": .string("make"),
+            "quantity": .object(["value": .string("1"), "unit": .string("each")])])]))])
+        let added = try client.command(["requirement", "add"], positionals: [file("requirement", .object([
+            "product": .string("stand"), "statement": .string("Holds a 10 kg load"), "source": .string("brief")]))])
+        guard let revision = made.metadata["product_revision"]?.string, let requirement = added.metadata["requirement"]?.string else {
+            preconditionFailure("The product and its requirement name themselves")
+        }
+        _ = try client.confirmProductRequirement(requirement)
+        let none = GateStanding(metadata: try client.gateShow(revision).metadata, revision: revision)
+        _ = try client.command(["gate", "pass"], positionals: [revision, "concept"])
+        let passed = GateStanding(metadata: try client.gateShow(revision).metadata, revision: revision)
+        precondition(none?.text == "No level passed yet" && passed?.text == "Concept" && passed?.lapsed.isEmpty == true,
+                     "A passed level that stands is shown: \(String(describing: passed))")
+        _ = try client.command(["requirement", "withdraw"], [.value("reason", "No load now")], positionals: [requirement])
+        let lapsed = GateStanding(metadata: try client.gateShow(revision).metadata, revision: revision)
+        precondition(lapsed?.text == "No level stands now" && lapsed?.holds == "concept" && lapsed?.lapsed.map(\.level) == ["concept"]
+                     && lapsed?.lapsed.first?.reasons.first?.contains("has no confirmed requirement") == true,
+                     "A level that lapsed does not read as held, and says why: \(String(describing: lapsed))")
+        let state = WorkspaceState(json: try client.state())
+        precondition(state.products.heldLevel(of: revision) == "concept" && state.products.product("stand").map(state.products.changeNeedsReason) == true,
+                     "A change still needs its reason, as the hub asks for one after any level passed")
     }
 
     static func structuralPartNames() throws {

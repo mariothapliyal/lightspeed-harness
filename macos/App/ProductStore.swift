@@ -79,6 +79,11 @@ extension WorkspaceStore {
         hubCache.invalidate()
     }
 
+    /// Where a product revision stands at the gates, as the hub judges it now.
+    func gateAnswer(_ revision: String) -> JSON? {
+        hubInfo("gate-show:\(tenant):\(revision)") { try $0.gateShow(revision) }
+    }
+
     // MARK: Products
 
     /// Creates a product under the identifier the person chose. True when it was recorded.
