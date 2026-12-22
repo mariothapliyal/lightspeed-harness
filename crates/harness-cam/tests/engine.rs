@@ -767,9 +767,9 @@ fn the_register_on_the_sheet_puts_every_axis_where_the_plan_has_it() {
                     mv.end_part_tip_mm.1,
                     mv.end_part_tip_mm.2,
                 ];
-                for axis in 0..3 {
+                for (axis, word) in word.into_iter().enumerate() {
                     let length = if axis == 2 { offset_h } else { 0.0 };
-                    let controller = value(axis) + word[axis] + length;
+                    let controller = value(axis) + word + length;
                     let planned = mv.end_joints.linear_mm[axis];
                     assert!(
                         (controller - planned).abs() < 1e-9,
