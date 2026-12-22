@@ -203,9 +203,22 @@ fn submit(a: &Args<'_>) -> ArgsResult<Command> {
         outputs,
         base_revisions: parse(a, "base_revisions")?,
         materials: maybe(a, "materials")?.unwrap_or_default(),
+        quantities: maybe(a, "quantities")?.unwrap_or_default(),
         predictions: maybe(a, "predictions")?.unwrap_or_default(),
         claimed,
     })))
+}
+
+/// What a caller says about an edit's parameters.
+const PARAMETERS: &str = "Parameters to change, by name: value, unit, min, max, or null to drop one. The rest are those the base was built with; an empty object means none.";
+
+/// A map by output whose missing entries keep the base's value.
+fn kept_from_base(what: &str, value: Value) -> Value {
+    json!({
+        "type": "object",
+        "description": format!("{what} One left out keeps its base's; null means none."),
+        "additionalProperties": {"anyOf": [value, {"type": "null"}]}
+    })
 }
 
 fn preflight_source(source: &Value) -> ArgsResult<(BTreeMap<String, FileBytes>, String)> {
@@ -863,8 +876,9 @@ pub(crate) fn tools() -> Vec<Tool> {
                 ("script_files", files_schema(), false),
                 ("entry", text(), false),
                 ("exact_outputs", files_schema(), false),
-                ("parameters", object("Parameters by name: value, unit, min, max"), false),
-                ("materials", json!({"type": "object", "additionalProperties": text()}), false),
+                ("parameters", object(PARAMETERS), false),
+                ("materials", kept_from_base("Material by output.", text()), false),
+                ("quantities", kept_from_base("Quantity by output.", json!({"type": "integer", "minimum": 1})), false),
                 ("predictions", object("Predictions by output: volume_mm3, bbox_mm"), false),
                 ("claimed", files_schema(), false),
             ],
@@ -920,7 +934,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                     true,
                 ),
                 ("base", digest(), true),
-                ("parameters", object("Parameters by name: value, unit, min, max"), false),
+                ("parameters", object(PARAMETERS), false),
                 ("output", name(), false),
                 ("material", text(), false),
                 ("quantity", json!({"type": "integer", "minimum": 1}), false),
@@ -939,6 +953,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                 }), true),
                 ("base", digest(), true),
                 ("rationale", text(), true),
+                ("parameters", object(PARAMETERS), false),
                 ("predictions", object("Predictions by output: volume_mm3, bbox_mm"), false),
                 ("request_id", digest(), false),
             ],
@@ -949,6 +964,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                     source: ProposalSource { files, entry },
                     base: a.digest("base")?,
                     rationale: a.text("rationale")?.to_owned(),
+                    parameters: maybe(a, "parameters")?.unwrap_or_default(),
                     predictions: maybe(a, "predictions")?.unwrap_or_default(),
                     request_id: maybe_digest(a, "request_id")?,
                 })))

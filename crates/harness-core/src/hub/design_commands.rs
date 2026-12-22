@@ -12,9 +12,10 @@ pub(super) type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 use crate::canonical;
 use crate::design::{
     check_output_name, check_parameters, check_source, check_source_path, DesignCommand,
-    DesignEvent, Measured, Output, Prediction, PreflightInput, RebuildInput, SourceInput,
-    SourceKind, SourceTree, SubmissionContent, SubmissionRecord, SubmitInput, WorkerId,
-    MAX_OUTPUTS, MAX_SOURCE_BYTES, MAX_SOURCE_FILES, PREDICTION_ABSOLUTE_MM, PREDICTION_RELATIVE,
+    DesignEvent, Measured, Output, Parameter, ParameterEdit, Prediction, PreflightInput,
+    RebuildInput, SourceInput, SourceKind, SourceTree, SubmissionContent, SubmissionRecord,
+    SubmitInput, WorkerId, MAX_OUTPUTS, MAX_SOURCE_BYTES, MAX_SOURCE_FILES, PREDICTION_ABSOLUTE_MM,
+    PREDICTION_RELATIVE,
 };
 use crate::error::{Error, Result};
 use crate::event::EventKind;
@@ -31,13 +32,114 @@ pub(super) struct RebuiltEdit {
     pub entry: String,
     pub primary: String,
     pub geometry: Vec<u8>,
+    pub parameters: BTreeMap<String, Parameter>,
+    /// What was inherited from the base, in words for the summary.
+    pub inherited: String,
+}
+
+/// What an edit took from its base because the caller did not say, and what
+/// of the base's it does not carry on.
+#[derive(Default)]
+struct Inherited {
+    parameters: BTreeMap<String, Parameter>,
+    left_out: BTreeMap<String, Parameter>,
+    materials: BTreeMap<String, String>,
+    quantities: BTreeMap<String, u32>,
+}
+
+fn listed(parameters: &BTreeMap<String, Parameter>) -> String {
+    let named: Vec<String> = parameters
+        .iter()
+        .map(|(name, parameter)| format!("{name} = {} {}", parameter.value, parameter.unit))
+        .collect();
+    super::bounded_list(&named, ", ", "parameter(s)")
+}
+
+impl Inherited {
+    /// The parameters an edit is built with, noting what came from the base
+    /// and what was dropped.
+    fn parameters(
+        &mut self,
+        edit: ParameterEdit,
+        base: &BTreeMap<String, Parameter>,
+    ) -> BTreeMap<String, Parameter> {
+        let given: BTreeSet<String> = edit
+            .0
+            .iter()
+            .flat_map(|given| given.keys().cloned())
+            .collect();
+        let used = edit.over(base);
+        for (name, parameter) in base {
+            if !used.contains_key(name) {
+                self.left_out.insert(name.clone(), parameter.clone());
+            } else if !given.contains(name) {
+                self.parameters.insert(name.clone(), parameter.clone());
+            }
+        }
+        used
+    }
+
+    /// In words, for a summary: empty when nothing was inherited.
+    fn text(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.parameters.is_empty() {
+            parts.push(listed(&self.parameters));
+        }
+        for (name, material) in &self.materials {
+            parts.push(format!("material {material} of {name}"));
+        }
+        for (name, quantity) in &self.quantities {
+            parts.push(format!("quantity {quantity} of {name}"));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Inherited from the base: {}.",
+                super::bounded_list(&parts, ", ", "value(s)")
+            )
+        }
+    }
+
+    /// What the base was built with that this edit is not.
+    fn finding(&self) -> Option<String> {
+        (!self.left_out.is_empty()).then(|| {
+            format!(
+                "The base was built with {}, which this edit leaves out, so the design's own values stand.",
+                listed(&self.left_out)
+            )
+        })
+    }
+
+    fn json(&self) -> serde_json::Value {
+        json!({
+            "parameters": self.parameters,
+            "parameters_left_out": self.left_out,
+            "materials": self.materials,
+            "quantities": self.quantities,
+        })
+    }
+
+    /// A worker's refusal, saying which parameters it was given that the
+    /// caller did not name: the edited source may no longer have them.
+    fn explain(&self, error: Error) -> Error {
+        match error {
+            Error::Invalid { what, reason } if !self.parameters.is_empty() => Error::invalid(
+                what,
+                format!(
+                    "{reason} (built with {}, inherited from the base; give \"parameters\": {{}} for none, or null for one the source no longer has)",
+                    listed(&self.parameters)
+                ),
+            ),
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct MatchedSubmission<'a> {
     id: &'a Digest,
     record: &'a SubmissionRecord,
-    through_proposal: bool,
 }
 
 fn decimal(value: f64) -> Option<Decimal> {
@@ -146,6 +248,7 @@ impl Hub {
             outputs: declared,
             base_revisions,
             materials,
+            quantities,
             predictions,
             claimed,
         } = input;
@@ -203,19 +306,73 @@ impl Hub {
                 ));
             }
         }
-        check_parameters(&parameters)?;
         for name in predictions
             .keys()
             .chain(claimed.keys())
             .chain(materials.keys())
+            .chain(quantities.keys())
         {
             if !declared.contains_key(name) {
                 return Err(Error::invalid(
                     "design submission",
-                    format!("{name} is given a prediction, a claim or a material but is not a declared output"),
+                    format!("{name} is given a prediction, a claim, a material or a quantity but is not a declared output"),
                 ));
             }
         }
+        // What the caller does not say, the edit takes from its base.
+        let mut inherited = Inherited::default();
+        let mut state_of: BTreeMap<&String, (Option<String>, Option<u32>)> = BTreeMap::new();
+        let mut recipes: Vec<&BTreeMap<String, Parameter>> = Vec::new();
+        for (name, part) in &declared {
+            let base = state
+                .parts
+                .get(part)
+                .and_then(|record| record.revisions.last())
+                .and_then(|id| state.revisions.get_key_value(id));
+            if let Some(recipe) = base.and_then(|(id, content)| built_with(state, id, content)) {
+                if !recipes.contains(&recipe) {
+                    recipes.push(recipe);
+                }
+            }
+            let base = base.map(|(_, content)| content);
+            let material = materials.get(name).cloned().unwrap_or_else(|| {
+                let kept = base.and_then(|content| content.material.clone());
+                if let Some(kept) = &kept {
+                    inherited.materials.insert(name.clone(), kept.clone());
+                }
+                kept
+            });
+            let quantity = quantities.get(name).copied().unwrap_or_else(|| {
+                let kept = base.and_then(|content| content.quantity);
+                if let Some(kept) = kept {
+                    inherited.quantities.insert(name.clone(), kept);
+                }
+                kept
+            });
+            state_of.insert(name, (material, quantity));
+        }
+        let parameters = match (&source, recipes.as_slice()) {
+            // Exact geometry has no recipe to inherit; parameters given with it are refused below.
+            (SourceInput::Exact { .. }, _) => parameters.over(&BTreeMap::new()),
+            (_, []) => parameters.over(&BTreeMap::new()),
+            (_, [recipe]) => inherited.parameters(parameters, recipe),
+            // An empty list says none, whatever each was built with.
+            (_, _) if parameters == ParameterEdit::none() => BTreeMap::new(),
+            (_, [first, second, ..]) => {
+                let shown = |recipe: &BTreeMap<String, Parameter>| {
+                    if recipe.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        listed(recipe)
+                    }
+                };
+                return Err(Error::invalid(
+                    "design submission",
+                    format!("its outputs were last built with different parameters ({}; {}), so none can be inherited; state every parameter, or give \"parameters\": {{}} and submit each output's design on its own", shown(first), shown(second)),
+                ));
+            }
+        };
+        check_parameters(&parameters)?;
 
         let mut plan = Plan::new(ToolResult::success(""));
         let (kind, tree, worker, built): (_, _, Option<WorkerId>, BTreeMap<String, Vec<u8>>) =
@@ -227,11 +384,13 @@ impl Hub {
                         .into_iter()
                         .map(|(path, file)| (path, file.0))
                         .collect();
-                    let built = worker.rebuild(&RebuildInput {
-                        files: &files,
-                        entry: &entry,
-                        parameters: &parameters,
-                    })?;
+                    let built = worker
+                        .rebuild(&RebuildInput {
+                            files: &files,
+                            entry: &entry,
+                            parameters: &parameters,
+                        })
+                        .map_err(|error| inherited.explain(error))?;
                     let mut listed = BTreeMap::new();
                     for (path, bytes) in files {
                         listed.insert(
@@ -392,6 +551,7 @@ impl Hub {
             if let Some(tree) = &tree {
                 artifacts.insert("design_source".to_owned(), tree.clone());
             }
+            let (material, quantity) = state_of.get(&name).cloned().unwrap_or_default();
             let latest = state
                 .parts
                 .get(&part)
@@ -399,7 +559,7 @@ impl Hub {
             let unchanged = latest
                 .and_then(|id| state.revisions.get(id).map(|content| (id, content)))
                 .is_some_and(|(id, content)| {
-                    if content.material.as_ref() != materials.get(&name) {
+                    if content.material != material || content.quantity != quantity {
                         return false;
                     }
                     if tree.is_none() {
@@ -441,8 +601,8 @@ impl Hub {
                         part: part.clone(),
                         parent: latest.cloned(),
                         artifacts,
-                        material: materials.get(&name).cloned(),
-                        quantity: None,
+                        material,
+                        quantity,
                         units: BTreeMap::new(),
                     };
                     let revision = content.id()?;
@@ -475,20 +635,23 @@ impl Hub {
         };
         let submission = content.id()?;
         let mut result = ToolResult::success(format!(
-            "Recorded design submission {submission}: {} output(s) {}, {} finding(s).",
+            "Recorded design submission {submission}: {} output(s) {}, {} finding(s).{}",
             content.outputs.len(),
             if kind == SourceKind::Script {
                 "rebuilt by the hub's worker"
             } else {
                 "taken as exact geometry with no recipe"
             },
-            findings.len()
+            findings.len(),
+            inherited.text()
         ))
         .meta("submission", submission.as_str())
         .meta("kind", json!(kind))
         .meta("worker", json!(content.worker))
         .meta("outputs", json!(content.outputs))
         .meta("predictions_hold", findings.is_empty())
+        .meta("parameters", json!(content.parameters))
+        .meta("inherited", inherited.json())
         .next("Use the part revisions as lines with product.revise or product.update.");
         if kind == SourceKind::Exact {
             result.findings.push(
@@ -506,6 +669,7 @@ impl Hub {
                     .to_owned(),
             );
         }
+        result.findings.extend(inherited.finding());
         result.findings.extend(findings);
         plan.result = result;
         Ok(plan.event(EventKind::Product {
@@ -762,9 +926,7 @@ impl Hub {
                     "tree": tree_digest.as_str(),
                     "entry": manifest.entry,
                     "submission": matched_submission.map(|submission| submission.id.as_str()),
-                    "parameters": matched_submission
-                        .filter(|submission| !submission.through_proposal)
-                        .map(|submission| &submission.record.content.parameters),
+                    "parameters": built_with(state, rev_id, rev_content),
                     "is_solidcraft_json": is_solidcraft,
                 });
             }
@@ -1060,6 +1222,11 @@ impl Hub {
             ));
         }
 
+        let mut inherited = Inherited::default();
+        let parameters = inherited.parameters(
+            parameters,
+            built_with(state, &base, base_rev).unwrap_or(&BTreeMap::new()),
+        );
         check_parameters(&parameters)?;
         check_source(&files, &entry)?;
         if quantity_override == Some(0) {
@@ -1089,6 +1256,14 @@ impl Hub {
             return Ok(profile_required());
         }
 
+        // The part these are of is the one the base is a revision of.
+        let named = part.as_str().to_owned();
+        if let (None, Some(material)) = (&material_override, &base_rev.material) {
+            inherited.materials.insert(named.clone(), material.clone());
+        }
+        if let (None, Some(quantity)) = (quantity_override, base_rev.quantity) {
+            inherited.quantities.insert(named, quantity);
+        }
         let effective_material = material_override.or_else(|| base_rev.material.clone());
         let effective_quantity = quantity_override.or(base_rev.quantity).unwrap_or(1);
 
@@ -1097,11 +1272,13 @@ impl Hub {
             .into_iter()
             .map(|(path, file)| (path, file.0))
             .collect();
-        let mut built = worker.rebuild(&RebuildInput {
-            files: &raw_files,
-            entry: &entry,
-            parameters: &parameters,
-        })?;
+        let mut built = worker
+            .rebuild(&RebuildInput {
+                files: &raw_files,
+                entry: &entry,
+                parameters: &parameters,
+            })
+            .map_err(|error| inherited.explain(error))?;
         if built.is_empty() {
             return Err(Error::invalid(
                 "design preflight",
@@ -1292,6 +1469,8 @@ impl Hub {
                 entry,
                 primary: primary_name.clone(),
                 geometry,
+                parameters: parameters.clone(),
+                inherited: inherited.text(),
             });
         }
 
@@ -1334,7 +1513,9 @@ impl Hub {
             )
         };
 
-        let mut result = ToolResult::success(summary)
+        let mut result = ToolResult::success(format!("{summary}{}", inherited.text()))
+            .meta("parameters", json!(parameters))
+            .meta("inherited", inherited.json())
             .meta("committed", false)
             .meta("passed", all_passed)
             .meta("part", part.as_str())
@@ -1357,6 +1538,7 @@ impl Hub {
                     .to_owned(),
             );
         }
+        result.findings.extend(inherited.finding());
         result.findings.extend(all_findings);
         result = if all_passed {
             result.next(
@@ -1446,6 +1628,39 @@ fn proposal_output_mapping<'a>(
     }
 }
 
+/// The parameters a part revision was built with: those of the submission or
+/// proposal that made it, or made the revision it was derived from with the
+/// same source. `None` when that is not known: it has no design source, or
+/// is a proposal from before parameters were kept.
+fn built_with<'a>(
+    state: &'a TenantState,
+    rev_id: &'a Digest,
+    rev_content: &'a RevisionContent,
+) -> Option<&'a BTreeMap<String, Parameter>> {
+    let tree = rev_content.artifacts.get("design_source")?;
+    let (mut id, mut content) = (rev_id, rev_content);
+    loop {
+        if let Some(proposal) = state.design_proposals.get(id) {
+            return proposal.content.parameters.as_ref();
+        }
+        let made = state
+            .products
+            .designs
+            .submissions
+            .iter()
+            .filter(|(_, record)| record.content.outputs.values().any(|o| &o.revision == id))
+            .max_by_key(|(submission, record)| (record.at_ms, *submission));
+        if let Some((_, record)) = made {
+            return Some(&record.content.parameters);
+        }
+        (id, content) = state.revisions.get_key_value(content.parent.as_ref()?)?;
+        if content.part != rev_content.part || content.artifacts.get("design_source") != Some(tree)
+        {
+            return None;
+        }
+    }
+}
+
 /// Finds the latest design submission that produced `rev_id` or an ancestor
 /// retaining the same `design_source` artifact for the same part.
 fn find_submission_for_revision<'a>(
@@ -1472,9 +1687,7 @@ fn find_submission_for_revision<'a>(
         }
         current = Some((parent_id, parent));
     }
-    let mut through_proposal = false;
     for candidate in candidate_revs {
-        through_proposal |= state.design_proposals.contains_key(candidate);
         let mut best: Option<(&Digest, &SubmissionRecord)> = None;
         for (sub_id, record) in &state.products.designs.submissions {
             if record
@@ -1492,11 +1705,7 @@ fn find_submission_for_revision<'a>(
             }
         }
         if let Some((id, record)) = best {
-            return Some(MatchedSubmission {
-                id,
-                record,
-                through_proposal,
-            });
+            return Some(MatchedSubmission { id, record });
         }
     }
     None
@@ -1530,10 +1739,11 @@ mod tests {
                 files: BTreeMap::from([("design.json".into(), crate::design::FileBytes(vec![]))]),
                 entry: "design.json".into(),
             },
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             outputs: BTreeMap::from([("plate".into(), PartId::parse("plate").unwrap())]),
             base_revisions: BTreeMap::new(),
             materials: BTreeMap::new(),
+            quantities: BTreeMap::new(),
             predictions: BTreeMap::new(),
             claimed: BTreeMap::new(),
         };

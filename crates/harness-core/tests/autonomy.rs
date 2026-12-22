@@ -20,7 +20,8 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::{AutonomyCommand, DesignLevel, Versions};
 use harness_core::build::{BuildCommand, LineRef, Source, Status};
 use harness_core::design::{
-    DesignCommand, DesignWorker, FileBytes, RebuildInput, SourceInput, SubmitInput, WorkerId,
+    DesignCommand, DesignWorker, FileBytes, ParameterEdit, RebuildInput, SourceInput, SubmitInput,
+    WorkerId,
 };
 use harness_core::gate::{Basis, GateCommand, GateEvent, Level};
 use harness_core::product::{ProductCommand, ProductEvent};
@@ -119,10 +120,11 @@ fn submit(hub: &Hub, who: &str, part: &str, text: &str) -> ToolResult {
                 )]),
                 entry: format!("{part}.py"),
             },
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             outputs: BTreeMap::from([(part.to_owned(), id)]),
             base_revisions: BTreeMap::from([(part.to_owned(), base)]),
-            materials: BTreeMap::from([(part.to_owned(), "6061-T6".to_owned())]),
+            materials: BTreeMap::from([(part.to_owned(), Some("6061-T6".to_owned()))]),
+            quantities: BTreeMap::new(),
             predictions: BTreeMap::new(),
             claimed: BTreeMap::new(),
         }))),

@@ -800,14 +800,23 @@ Step 5 is in `crates/harness-core/src/design.rs` and `crates/harness-core/src/hu
 | `design.show` | `lsh design show <submission>` | The submission with its outputs, measurements, findings and rebuild checks |
 | `design.context` | `lsh design context <part> [--revision <digest>]` | Read-only snapshot of a part's current revision, SolidCraft design JSON (when present), body names, measurements, DFM findings, open questions, current quote, simulated FieldCraft results and outstanding requests |
 | `design.preflight` | `lsh --design-worker <worker.json> design preflight --source <file-or-dir> --base <digest>` | Validates `base` (refusing stale bases before invoking the worker), rebuilds in memory, inspects geometry, runs DFM and estimates NZD ex-GST / incl-GST pricing without writing any revision or event |
-| `design.propose` | `lsh --design-worker <worker.json> design propose <part> --source <file-or-dir> --base <digest> --rationale <text> [--predictions <file>]` | Rebuilds, compares optional geometry predictions with hub measurements, and records a non-current child with DFM findings and NZD ex-GST / incl-GST estimate deltas where comparable |
+| `design.propose` | `lsh --design-worker <worker.json> design propose <part> --source <file-or-dir> --base <digest> --rationale <text> [--parameters <file>] [--predictions <file>]` | Rebuilds, compares optional geometry predictions with hub measurements, and records a non-current child with DFM findings and NZD ex-GST / incl-GST estimate deltas where comparable |
 | `design.adopt` | `lsh design adopt <proposal>` | A named person makes a pending proposal current only if its base is still current |
 | `design.decline` | `lsh design decline <proposal> [--reason <text>]` | Closes a pending proposal without changing the current revision |
 | `design.changes` | `lsh design changes --after-seq <cursor> [--part <part>]` | Pages through revisions, proposals, adoptions, declines and design requests by tenant log sequence |
 
 The [Design tab lifecycle and feed contract](23-design-tab.md#checked-proposals-and-change-feed-d42) describes the verification report, estimate deltas and cursor.
 
-The spec file names `entry`, `parameters` (each with a value, a unit and an optional range), `outputs` (output name to part id) and `predictions` (volume and bounding box per output). `--claim <name>=<file>` sends the agent's own copy of an output; it must equal the rebuild or the submission is refused. Giving one output twice with `--exact` or `--claim`, or `entry` together with `--exact`, is refused. A source folder with a link in it, anything in it that is not a regular file (a pipe, a socket or a device), more than 64 files or more than 4 MiB is refused.
+The spec file names `entry`, `parameters` (each with a value, a unit and an optional range), `outputs` (output name to part id), `materials` and `quantities` (per output) and `predictions` (volume and bounding box per output).
+
+**An edit keeps what its base had, unless it says otherwise.** This holds for `design.submit`, `design.preflight` and `design.propose`:
+
+- Parameters left out are those the base was built with. A list changes the ones it names, and drops one given as `null`. An empty list means none, which is what the Mac app sends, since its editor has applied them to the design.
+- A material or quantity left out is the base revision's; `null` means none.
+- The reply names what was inherited, in its summary and in `inherited`, and a finding names each parameter of the base that the edit leaves out.
+- When the outputs of one submission were last built with different parameters, none can be inherited and the hub asks for them.
+
+ `--claim <name>=<file>` sends the agent's own copy of an output; it must equal the rebuild or the submission is refused. Giving one output twice with `--exact` or `--claim`, or `entry` together with `--exact`, is refused. A source folder with a link in it, anything in it that is not a regular file (a pipe, a socket or a device), more than 64 files or more than 4 MiB is refused.
 
 Both the spec and the gateway's `design.submit` require `base_revisions`, with exactly one entry per output: the part revision the edits were based on, or `null` if the part has no revisions. For example, a first save can use `"outputs": {"plate": "plate"}, "base_revisions": {"plate": null}`. A stale base refuses the entire submission before the rebuild and identifies the current revision. Review that revision and reconcile changes before resubmitting. Use the output revisions in a successful reply as the bases for the next edit.
 

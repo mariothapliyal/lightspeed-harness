@@ -25,7 +25,7 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::{AutonomyCommand, ClassContent, DesignLevel, Versions};
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::design::{
-    DesignCommand, DesignRequestInput, FileBytes, Parameter, Prediction, PreflightInput,
+    DesignCommand, DesignRequestInput, FileBytes, ParameterEdit, Prediction, PreflightInput,
     ProposalInput, ProposalSource, SourceInput, SubmitInput, MAX_SOURCE_BYTES, MAX_SOURCE_FILES,
 };
 use harness_core::exchange::{self, Format};
@@ -1062,7 +1062,7 @@ enum Design {
         /// Quantity override for pricing.
         #[arg(long)]
         quantity: Option<u32>,
-        /// Optional JSON file of parameter overrides (same map shape as design submit's `parameters`).
+        /// JSON file of parameters to change, as in design submit's `parameters`. The rest are the base's.
         #[arg(long)]
         parameters: Option<PathBuf>,
     },
@@ -1078,6 +1078,9 @@ enum Design {
         /// Entry file when --source is a folder (defaults to design.json).
         #[arg(long)]
         entry: Option<String>,
+        /// JSON file of parameters to change, as in design submit's `parameters`. The rest are the base's.
+        #[arg(long)]
+        parameters: Option<PathBuf>,
         /// Optional JSON file of predictions by output name.
         #[arg(long)]
         predictions: Option<PathBuf>,
@@ -1158,15 +1161,21 @@ struct DesignSpec {
     /// The file the worker runs, for script source.
     #[serde(default)]
     entry: Option<String>,
+    /// Left out, those the base was built with. An empty list means none; a
+    /// list changes the ones it names, and drops one given as null.
     #[serde(default)]
-    parameters: BTreeMap<String, Parameter>,
+    parameters: ParameterEdit,
     /// Each output name and the part it is a revision of.
     outputs: BTreeMap<String, String>,
     /// Expected part revision by output name; null means the part has no revisions.
     base_revisions: BTreeMap<String, Option<Digest>>,
-    /// The material of an output, by output name.
+    /// The material of an output, by output name. One left out keeps its
+    /// base's; null means none.
     #[serde(default)]
-    materials: BTreeMap<String, String>,
+    materials: BTreeMap<String, Option<String>>,
+    /// The quantity of an output, by output name, as for its material.
+    #[serde(default)]
+    quantities: BTreeMap<String, Option<u32>>,
     #[serde(default)]
     predictions: BTreeMap<String, Prediction>,
 }
@@ -1237,6 +1246,11 @@ fn source_files(root: &Path) -> Result<BTreeMap<String, FileBytes>, Error> {
     Ok(files)
 }
 
+/// What a file says about an edit's parameters; with no file, nothing.
+fn parameter_edit(file: Option<&Path>) -> Result<ParameterEdit, Error> {
+    Ok(file.map(spec_file).transpose()?.unwrap_or_default())
+}
+
 fn design(action: Design) -> Result<Request, Error> {
     let command = match action {
         Design::Submit {
@@ -1300,6 +1314,7 @@ fn design(action: Design) -> Result<Request, Error> {
                 outputs,
                 base_revisions: spec.base_revisions,
                 materials: spec.materials,
+                quantities: spec.quantities,
                 predictions: spec.predictions,
                 claimed: claims,
             }))
@@ -1323,16 +1338,12 @@ fn design(action: Design) -> Result<Request, Error> {
             quantity,
             parameters,
         } => {
-            let parameters: BTreeMap<String, Parameter> = match parameters {
-                Some(path) => spec_file(&path)?,
-                None => BTreeMap::new(),
-            };
             let ProposalSource { files, entry } = proposal_source(&source, entry)?;
             DesignCommand::Preflight(Box::new(PreflightInput {
                 files,
                 entry,
                 base: Digest::parse(&base)?,
-                parameters,
+                parameters: parameter_edit(parameters.as_deref())?,
                 output,
                 material,
                 quantity,
@@ -1345,6 +1356,7 @@ fn design(action: Design) -> Result<Request, Error> {
             base,
             rationale,
             entry,
+            parameters,
             predictions,
             request_id,
         } => DesignCommand::Propose(Box::new(ProposalInput {
@@ -1352,6 +1364,7 @@ fn design(action: Design) -> Result<Request, Error> {
             source: proposal_source(&source, entry)?,
             base: Digest::parse(&base)?,
             rationale,
+            parameters: parameter_edit(parameters.as_deref())?,
             predictions: predictions
                 .as_deref()
                 .map(spec_file)

@@ -64,6 +64,44 @@ pub struct Parameter {
     pub max: Option<Decimal>,
 }
 
+/// What a caller says about the parameters of an edit. Left out, the edit
+/// is built with the parameters its base was built with. An empty list means
+/// none. A list that names some changes those, or drops the ones given as
+/// null, and keeps the rest of the base's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ParameterEdit(pub Option<BTreeMap<String, Option<Parameter>>>);
+
+impl ParameterEdit {
+    /// No parameter, whatever the base was built with.
+    pub fn none() -> Self {
+        Self(Some(BTreeMap::new()))
+    }
+
+    /// States one parameter, keeping the rest.
+    pub fn set(&mut self, name: impl Into<String>, parameter: Parameter) {
+        self.0
+            .get_or_insert_default()
+            .insert(name.into(), Some(parameter));
+    }
+
+    /// The parameters to build with, given those the base was built with.
+    pub(crate) fn over(self, base: &BTreeMap<String, Parameter>) -> BTreeMap<String, Parameter> {
+        let given = match self.0 {
+            Some(given) if given.is_empty() => return BTreeMap::new(),
+            given => given.unwrap_or_default(),
+        };
+        let mut all = base.clone();
+        for (name, parameter) in given {
+            match parameter {
+                Some(parameter) => all.insert(name, parameter),
+                None => all.remove(&name),
+            };
+        }
+        all
+    }
+}
+
 /// What the agent expects an output to measure.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,13 +139,16 @@ pub enum SourceInput {
 #[derive(Clone, Debug, Serialize)]
 pub struct SubmitInput {
     pub source: SourceInput,
-    pub parameters: BTreeMap<String, Parameter>,
+    pub parameters: ParameterEdit,
     /// Each output the source produces, and the part it is a revision of.
     pub outputs: BTreeMap<String, PartId>,
     /// The expected head of each output's part, or None for a part with no revisions.
     pub base_revisions: BTreeMap<String, Option<Digest>>,
-    /// The material of an output, where the design states one.
-    pub materials: BTreeMap<String, String>,
+    /// The material of an output. One left out keeps its base's; null means none.
+    pub materials: BTreeMap<String, Option<String>>,
+    /// The quantity of an output. One left out keeps its base's; null means none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub quantities: BTreeMap<String, Option<u32>>,
     pub predictions: BTreeMap<String, Prediction>,
     /// Digests of the agent's own outputs, if it sends any. They must equal the rebuild.
     pub claimed: BTreeMap<String, Digest>,
@@ -121,8 +162,8 @@ pub struct PreflightInput {
     pub entry: String,
     /// Expected current revision of the target part. Checked before rebuilding.
     pub base: Digest,
-    /// Optional parameter overrides applied by the design worker.
-    pub parameters: BTreeMap<String, Parameter>,
+    /// Parameter overrides the design worker applies, over the base's.
+    pub parameters: ParameterEdit,
     /// Optional output name to treat as the primary body when the source builds multiple bodies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
@@ -148,6 +189,8 @@ pub struct ProposalInput {
     pub source: ProposalSource,
     pub base: Digest,
     pub rationale: String,
+    /// Parameter overrides the design worker applies, over the base's.
+    pub parameters: ParameterEdit,
     pub predictions: BTreeMap<String, Prediction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<Digest>,
@@ -160,6 +203,10 @@ pub struct ProposalContent {
     pub rationale: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<Digest>,
+    /// The parameters it was built with. Left out by earlier builds, which
+    /// built every proposal with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<BTreeMap<String, Parameter>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1122,7 +1122,7 @@
               "type": "string"
             },
             "parameters": {
-              "description": "Parameters by name: value, unit, min, max",
+              "description": "Parameters to change, by name: value, unit, min, max, or null to drop one. The rest are those the base was built with; an empty object means none.",
               "type": "object"
             },
             "predictions": {
@@ -1162,6 +1162,10 @@
             "base": {
               "pattern": "^[0-9a-f]{64}$",
               "type": "string"
+            },
+            "parameters": {
+              "description": "Parameters to change, by name: value, unit, min, max, or null to drop one. The rest are those the base was built with; an empty object means none.",
+              "type": "object"
             },
             "part": {
               "pattern": "^[a-z0-9_-]{1,64}$",
@@ -2350,8 +2354,16 @@
             },
             "materials": {
               "additionalProperties": {
-                "type": "string"
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
+              "description": "Material by output. One left out keeps its base's; null means none.",
               "type": "object"
             },
             "outputs": {
@@ -2362,11 +2374,26 @@
               "type": "object"
             },
             "parameters": {
-              "description": "Parameters by name: value, unit, min, max",
+              "description": "Parameters to change, by name: value, unit, min, max, or null to drop one. The rest are those the base was built with; an empty object means none.",
               "type": "object"
             },
             "predictions": {
               "description": "Predictions by output: volume_mm3, bbox_mm",
+              "type": "object"
+            },
+            "quantities": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "description": "Quantity by output. One left out keeps its base's; null means none.",
               "type": "object"
             },
             "script_files": {
@@ -5904,7 +5931,7 @@
               },
               {
                 "flag": "--parameters",
-                "help": "Optional JSON file of parameter overrides (same map shape as design submit's `parameters`)",
+                "help": "JSON file of parameters to change, as in design submit's `parameters`. The rest are the base's",
                 "id": "parameters",
                 "takes_value": true
               }
@@ -5942,6 +5969,12 @@
                 "flag": "--entry",
                 "help": "Entry file when --source is a folder (defaults to design.json)",
                 "id": "entry",
+                "takes_value": true
+              },
+              {
+                "flag": "--parameters",
+                "help": "JSON file of parameters to change, as in design submit's `parameters`. The rest are the base's",
+                "id": "parameters",
                 "takes_value": true
               },
               {

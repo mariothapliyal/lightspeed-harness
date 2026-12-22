@@ -208,6 +208,8 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
     let tree: String
     let geometry: String
     let material: String?
+    /// What it was built with, for the editor to apply when it is opened.
+    let parameters: [String: JSON]
     let proposedAt: Int
     let decision: String?
 
@@ -229,6 +231,7 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
         self.tree = tree
         self.geometry = geometry
         self.material = revision["material"]?.string
+        self.parameters = content["parameters"]?.object ?? [:]
         self.proposedAt = proposedAt
         if let decision = record["decision"], !decision.isNull {
             guard let status = decision.array?.first?["status"]?.string else { return nil }
@@ -250,7 +253,7 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
         materials[output] = material
         let results = DesignResults(outputs: .object([output: .object(["revision": .string(id)])]), findings: [])
         return DesignSourceRecord(tree: tree, outputs: outputs, baseRevisions: bases,
-                                  materials: materials, parameters: [:], results: results)
+                                  materials: materials, parameters: parameters, results: results)
     }
 }
 

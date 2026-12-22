@@ -357,7 +357,7 @@ fn customer_wording(text: &str) -> String {
     .replace("before saving with design.submit", "before sending a proposal with design.propose")
     .replace(
         "Call design.submit with the edited SolidCraft source and base_revisions to record a new revision while preserving CAD feature history.",
-        "Apply any preflight parameter overrides directly in the SolidCraft source and rerun design.preflight without overrides. Then call design.propose with that source and the current base for a named person to review.",
+        "Call design.propose with the same source, parameters and current base for a named person to review. Parameters you do not name are those the base was built with.",
     )
     .replace(
         "Run verify to see what was recorded",

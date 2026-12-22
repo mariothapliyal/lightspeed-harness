@@ -213,6 +213,14 @@ fn parameters() -> Value {
     ))
 }
 
+/// What an edit kept from its base, and the base's parameters it dropped.
+fn inherited() -> Value {
+    object(
+        json!({"parameters": parameters(), "parameters_left_out": parameters(),
+        "materials": map(text()), "quantities": map(count())}),
+    )
+}
+
 fn measured() -> Value {
     object(json!({"volume_mm3": decimal(), "bbox_mm": vector(3, decimal())}))
 }
@@ -289,7 +297,8 @@ fn design_estimates() -> Value {
 
 fn design_preflight() -> Value {
     let estimates = design_estimates();
-    json!({"committed": {"const": false}, "stale": flag(), "passed": flag(), "part": name(),
+    json!({"parameters": parameters(), "inherited": inherited(),
+        "committed": {"const": false}, "stale": flag(), "passed": flag(), "part": name(),
         "base_revision": digest(), "current_revision": nullable(digest()), "primary_output": design_output_name(),
         "material": nullable(text()), "quantity": count(), "worker": worker(), "geometry_valid": flag(),
         "measurements": measurements(), "features": features(), "thin_sections": thin_sections(),
@@ -331,7 +340,8 @@ fn part_revision() -> Value {
 
 fn proposal_content() -> Value {
     object(
-        json!({"revision": part_revision(), "output": design_output_name(), "rationale": text(), "request_id": digest()}),
+        json!({"revision": part_revision(), "output": design_output_name(), "rationale": text(), "request_id": digest(),
+            "parameters": parameters()}),
     )
 }
 
@@ -349,7 +359,7 @@ fn design_proposal_context() -> Value {
         "report": digest(),
         "verification": object(json!({
             "part": name(), "base": digest(), "rationale": text(), "source": digest(), "geometry": digest(),
-            "predictions": map(measured()), "verification": object(design_proposal_verification()),
+            "parameters": parameters(), "predictions": map(measured()), "verification": object(design_proposal_verification()),
             "findings": strings(), "request_id": digest()
         }))
     }))
@@ -641,6 +651,7 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         }
         "design.submit" => {
             json!({"submission": digest(), "kind": design_kind(), "worker": nullable(worker()),
+            "parameters": parameters(), "inherited": inherited(),
             "outputs": design_outputs(), "predictions_hold": flag(), "output": name(), "part": name(), "current_revision": nullable(digest())})
         }
         "design.rebuild" => {

@@ -15,7 +15,9 @@ use harness_core::assembly::{
     AssemblyFacts, AssemblyWorker, InstanceFacts, Overlap, PartFacts, PlacedPart, TreePart,
 };
 use harness_core::build::LineRef;
-use harness_core::design::{DesignCommand, FileBytes, SourceInput, SubmitInput, WorkerId};
+use harness_core::design::{
+    DesignCommand, FileBytes, ParameterEdit, SourceInput, SubmitInput, WorkerId,
+};
 use harness_core::event::{Event, EventKind, FsEventLog};
 use harness_core::hub::Clock;
 use harness_core::product::{Item, ProductCommand, ProductEvent};
@@ -333,10 +335,11 @@ pub fn box_fixture(hub: &Hub) -> BoxFixture {
                 )]),
                 entry: "plate.py".into(),
             },
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             outputs: BTreeMap::from([("plate".to_owned(), PartId::parse("plate").unwrap())]),
             base_revisions: BTreeMap::from([("plate".to_owned(), None)]),
-            materials: BTreeMap::from([("plate".to_owned(), "6061-T6".to_owned())]),
+            materials: BTreeMap::from([("plate".to_owned(), Some("6061-T6".to_owned()))]),
+            quantities: BTreeMap::new(),
             predictions: BTreeMap::new(),
             claimed: BTreeMap::new(),
         }))),

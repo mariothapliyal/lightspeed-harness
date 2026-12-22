@@ -1588,9 +1588,8 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
                 .iter()
                 .any(|action| {
                     action.as_str().is_some_and(|action| {
-                        action.contains("parameter overrides directly in the SolidCraft source")
-                            && action.contains("rerun design.preflight without overrides")
-                            && action.contains("call design.propose with that source")
+                        action.contains("design.propose with the same source, parameters")
+                            && action.contains("those the base was built with")
                     })
                 }),
             "{preflight:#}"

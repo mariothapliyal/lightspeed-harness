@@ -373,6 +373,9 @@ impl TenantState {
             EventKind::DesignProposed { proposal, content } => {
                 statement("proposal rationale", &content.rationale)?;
                 crate::design::check_output_name(&content.output)?;
+                if let Some(parameters) = &content.parameters {
+                    crate::design::check_parameters(parameters)?;
+                }
                 self.check_revision(proposal, &content.revision)?;
                 self.check_proposal_base(&content.revision)?;
                 if let Some(request_id) = &content.request_id {

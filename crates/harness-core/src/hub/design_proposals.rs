@@ -68,6 +68,7 @@ impl Hub {
             source,
             base,
             rationale,
+            parameters,
             predictions,
             request_id,
         } = input;
@@ -94,7 +95,7 @@ impl Hub {
                 files: source.files,
                 entry: source.entry,
                 base: base.clone(),
-                parameters: BTreeMap::new(),
+                parameters,
                 output: None,
                 material: None,
                 quantity: None,
@@ -204,6 +205,7 @@ impl Hub {
             "base": base,
             "rationale": rationale,
             "source": source,
+            "parameters": rebuilt.parameters,
             "geometry": geometry,
             "predictions": predictions,
             "verification": plan.result.metadata,
@@ -232,7 +234,7 @@ impl Hub {
             units: BTreeMap::new(),
         };
         let proposal = revision.id()?;
-        plan.result.summary = format!("Recorded design proposal {proposal} for part {part}. The current revision is unchanged.");
+        plan.result.summary = format!("Recorded design proposal {proposal} for part {part}. The current revision is unchanged.{}", rebuilt.inherited);
         plan.result.next_actions = vec![
             "Ask a named person to review the findings and adopt or decline the proposal."
                 .to_owned(),
@@ -255,6 +257,7 @@ impl Hub {
                 output: rebuilt.primary,
                 rationale,
                 request_id,
+                parameters: Some(rebuilt.parameters),
             },
         }))
     }
