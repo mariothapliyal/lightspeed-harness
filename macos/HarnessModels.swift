@@ -861,7 +861,7 @@ struct WorkspaceState: Sendable, Equatable {
     let priceBook: String?
     let products: ProductsModel
     /// Each person's registered signing key, as uncompressed SEC1 hex (decision 0004).
-    let personKeys: [String: String]
+    let personKeys: [String: [String]]
     /// The digest of every signing key ever registered, revoked ones too: none is registered twice.
     let knownKeys: Set<String>
     /// The newest evidence id for each revision and check, built once when the state is read.
@@ -877,7 +877,7 @@ struct WorkspaceState: Sendable, Equatable {
     init(json: JSON) {
         seq = json["seq"]?.int ?? 0
         products = ProductsModel(json: json["products"] ?? .null)
-        personKeys = (json["person_keys"]?["current"]?.object ?? [:]).compactMapValues { $0["public_key"]?.string }
+        personKeys = (json["person_keys"]?["current"]?.object ?? [:]).mapValues { ($0.array ?? []).compactMap { $0["public_key"]?.string } }
         knownKeys = Set((json["person_keys"]?["known"]?.object ?? [:]).keys)
         let submissions = json["products"]?["designs"]?["submissions"]?.object ?? [:]
         var sources: [String: DesignSourceRecord] = [:]
@@ -2239,6 +2239,8 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
     let kind: JSON
     /// The digest of the key that signed this entry, when its person has one (decision 0004).
     let signedBy: String?
+    /// For a later entry of one act: the entry whose signature covers it.
+    let signedWith: Int?
 
     var id: Int { seq }
 
@@ -2252,6 +2254,7 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         digest = json["digest"]?.string ?? ""
         prev = json["prev"]?.string ?? ""
         signedBy = json["signed"]?["key"]?.string
+        signedWith = json["signed"]?["with"]?.int
     }
 
     var category: Category {

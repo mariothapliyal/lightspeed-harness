@@ -302,7 +302,7 @@ final class WorkspaceStore: ObservableObject {
     /// for each thing the person asks for.
     private func signer(registeredIn state: WorkspaceState) -> (any ActSigner)? {
         guard let key = SigningKeys.enclaveKey(actor: actor),
-              state.personKeys[actor] == key.publicKeyHex else { return nil }
+              state.personKeys[actor]?.contains(key.publicKeyHex) == true else { return nil }
         return key
     }
 

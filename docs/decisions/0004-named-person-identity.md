@@ -11,25 +11,30 @@ last_updated_utc: "2026-12-22"
 
 ## Decision
 
-Each named person (an approver in the tenant's sourcing policy) registers a P-256 public key with the hub, through the staff command `person.register_key`, signed with that key. From then on the hub refuses any entry written in that person's name, in that tenant, unless it carries their signature over the command's digest and the newest log entry they saw. On a Mac the key lives in the Secure Enclave and each signature asks for Touch ID or the login password; elsewhere it is a P-256 key file.
+An approver in the tenant's sourcing policy registers a P-256 public key with the hub, through the staff command `person.register_key`. From the tenant's first key on, nothing is written there in an approver's name without a signature, by one of that person's keys, over exactly what is written. On a Mac the key lives in the Secure Enclave and signing asks for Touch ID or the login password; elsewhere it is a P-256 key file.
 
 ## As built
 
-Built and run on Linux (`cargo test`); the Mac signing was checked only in the Mac app workflow, with a software key, since CI Macs have no Secure Enclave.
+Built and run on Linux (`cargo test`). The Mac side is checked by the Mac app workflow with a software key, since CI Macs have no Secure Enclave: no Touch ID prompt has been seen.
 
-- **Every act, not four commands.** The proposal named four acts. Signing only those leaves a hole: anyone could change the sourcing policy in the person's name, unsigned, and name themselves an approver. So every entry in a keyed person's name is signed, and replay checks each signature again (`crates/harness-core/src/person_key.rs`, `TenantState::apply`).
-- **Approvers without a key.** Once any approver in the policy has a key, an approver without one is not a named person until they register one. Otherwise an unsigned caller could act in that approver's name instead.
-- **What is signed.** The canonical JSON of the format `lightspeed-act/1`, the tenant, the actor, the command's digest and the newest entry's number. The hub works out the command's digest itself and writes the command only straight after that entry, so a signature cannot be moved to another command or used twice. Each entry stores the signature (`signed` on the entry), so anyone reading the log can check it.
-- **Revoking.** A key is revoked by its person, or, when it is lost, by another approver who signs with a key of their own. A key is registered once per tenant and never taken back.
-- **`lsh`.** `--sign-key PATH` (or `LSH_SIGN_KEY`) signs with a PEM key, PKCS#8 or SEC1, such as `openssl ecparam -name prime256v1 -genkey -out key.pem` writes. `--signing-request` prints what to sign and runs nothing that writes; `--signature HEX --signed-seq N` runs the command with a signature made elsewhere. `lsh person register-key`, `revoke-key` and `keys`.
-- **Mac app.** Settings, General, Signing key: create a Secure Enclave key, then register it in the workspace. While the workspace holds it as the actor's key, every change asks `lsh` what to sign, signs it, and runs it signed. The person is asked for Touch ID or the login password once for each thing they ask for, such as an import, which takes several commands. A key signs only for the name it was made for. Drawing a part to show it is nobody's act: it runs as `mac-app`, unsigned. Activity shows which key signed each entry.
+- **What is signed is what is written.** The canonical JSON of the format `lightspeed-act/1`, the tenant, the actor, the run link, the time, the number and digest of the newest entry the person saw, and the digest of every entry the act writes. So an entry cannot be changed, a signature cannot be moved to another entry, and the history up to the entry the person saw cannot be changed, without breaking the signature. The first version, never merged, signed the command's digest and an entry number; a copied signature then passed `lsh verify`.
+- **One use.** A person's signature must name an entry no older than the last one in their name, so it serves once. An unused one lapses after 15 minutes.
+- **Others may write meanwhile.** The hub plans the act, asks for the signature with no lock held, then writes. What others wrote in between does not matter as long as the act would still write the same. If it would not, the person is asked again, at most four times. A job run asks after the engine has finished, and does not run it again. A person who could not sign is refused before the engine starts.
+- **Every act, not four commands.** Signing only the four acts first proposed leaves a hole: anyone could change the sourcing policy in the person's name, unsigned, and name themselves an approver.
+- **Approvers without a key.** Once the tenant has had a key, nothing can be written in the name of an approver who has none, or of anyone who ever had one. Revoking a key never makes a name free to use.
+- **Whose key it is.** The first key in a tenant is registered by its own person and signed with itself. Every later one is signed by a key already registered: the person's own, or another approver's, who admits it. So nobody can register a key in an approver's name, and an approver with no key is no way in.
+- **Losing a key.** A person may hold up to four keys. The first registration needs a second key kept somewhere else (`--recovery-key`), or an explicit `--no-recovery`. The last key any approver has cannot be revoked, and a policy must name an approver who has one. Another approver may revoke a lost key.
+- **Replay.** Every signature is checked again whenever the log is read (`crates/harness-core/src/person_key.rs`, `TenantState::replay`), on all processors, and a bad one is reported with its entry.
+- **`lsh`.** `lsh person new-key --out FILE` makes a key. `--sign-key PATH` (or `LSH_SIGN_KEY`) signs with a PEM key, PKCS#8 or SEC1. `--sign-with-caller` is for a program that starts `lsh`: `lsh` prints one line, `{"sign": {"tenant", "actor", "summary", "writes", "message_hex"}}`, and reads one line back, `{"public_key", "signature"}` or `{"refused": "why"}`. `lsh person register-key`, `revoke-key` and `keys`.
+- **Mac app.** Settings, General, Signing key: create a Secure Enclave key, register it with a recovery key saved to a file, add another person's or another Mac's key, and revoke one. The Touch ID prompt says what the act does in the hub's words, once for each thing the person asks for. A key signs only for the name it was made for. Drawing a part to show it is nobody's act: it runs as `mac-app`, unsigned. Activity shows which key signed each entry.
+- **The gateway never signs.** A call over MCP or HTTP in the name of a person who signs is refused.
 - **Not built.** SSH keys (`ssh-keygen -Y sign` signs its own format, not the plain ECDSA the hub checks) and hardware keys other than the Secure Enclave.
 
 ## Limits
 
-A key in a Secure Enclave cannot be copied. If a tenant has one approver and their Mac is lost, nobody can revoke the key, so nobody can act as a named person there again. The app says so before it registers a sole approver's key. How a sole approver should recover is not decided.
-
-The first registration is trusted as it comes: someone who can run `lsh` as a named person before that person registers can register a key in their name. The person sees it when their own registration is refused, and another approver with a key can revoke it. Signatures bind acts to keys, not keys to people: who holds a key is still a matter of trust outside the hub.
+- **The first key is trusted as it comes.** Before a tenant's first key, anyone who can run `lsh` there can act as an approver, or register the first key as one. Check who holds it with `lsh person keys`.
+- **The end of a log can be cut off.** Someone who can write the data folder can remove entries from the end, with the head to match, and nothing inside the folder shows it. Entries after a person's last signature are not covered until they sign again.
+- **Keys, not people.** Signatures bind acts to keys. Who holds a key is a matter of trust outside the hub, and `--no-recovery` with one lost key locks a tenant for good.
 
 ## Why
 
@@ -42,4 +47,4 @@ Read, not run: the hub records whatever actor name the caller gives. The Mac app
 
 ## Consequences
 
-A new event kind for registered keys (`person_key`), an optional `signed` field on every entry, and an `lsh` way to sign. Existing logs keep reading: entries before the change stay as recorded, with no signature.
+A new event kind for registered keys (`person_key`), an optional `signed` field on every entry, and an `lsh` way to sign. The first entry of an act holds the signature; its other entries name the first (`{"with": 12}`). Existing logs keep reading: entries before the first key stay as recorded, with no signature. Each signature takes about 0.2 ms of processor time to check whenever the log is read.

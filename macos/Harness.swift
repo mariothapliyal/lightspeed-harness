@@ -409,16 +409,6 @@ enum Lsh {
         identity.map(\.argument) + words + options.map(\.argument) + (positionals.isEmpty ? [] : ["--"] + positionals)
     }
 
-    /// What a command acts on, for a prompt a person reads: its first positional value. A digest is cut as
-    /// the app shows it, a file goes by its name, and a long text is cut.
-    static func subject(of arguments: [String]) -> String? {
-        guard let end = arguments.firstIndex(of: "--"), end + 1 < arguments.count else { return nil }
-        let value = arguments[end + 1]
-        if value.hasPrefix("/") { return URL(fileURLWithPath: value).lastPathComponent }
-        if value.count == 64, value.allSatisfy(\.isHexDigit) { return Format.short(value) }
-        return value.count > 40 ? String(value.prefix(40)) + "…" : value
-    }
-
     /// What a process printed on its error stream, cut to a readable length.
     static func errorText(_ data: Data, limit: Int = 600) -> String {
         let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -439,13 +429,33 @@ enum Lsh {
         let status: Int32
     }
 
+    /// What a program prints until it ends, answering each line `{"sign": ...}` it prints first
+    /// (`lsh --sign-with-caller`). Such lines are not part of what it returns.
+    private static func readAnswering(_ output: FileHandle, to input: FileHandle, _ answer: (JSON) -> JSON) -> Data {
+        var data = Data()
+        while true {
+            let chunk = output.availableData
+            if chunk.isEmpty { break }
+            data.append(chunk)
+            while let end = data.firstIndex(of: 10), let question = try? JSON.parse(Data(data[..<end]))["sign"] {
+                data = Data(data[data.index(after: end)...])
+                guard var line = try? JSONEncoder().encode(answer(question)) else { continue }
+                line.append(10)
+                try? input.write(contentsOf: line)
+            }
+        }
+        try? input.close()
+        return data
+    }
+
     /// Runs a program with an empty environment. Standard error goes to its own
     /// file so it cannot fill a pipe while standard output is read. A timeout
     /// stops the program and throws; a cancelled token stops it and throws
     /// `HarnessError.cancelled`.
     static func run(
         _ executable: URL, _ arguments: [String], in directory: URL? = nil,
-        timeoutSeconds: Double? = nil, cancelToken: ProcessCancelToken? = nil, input: Data? = nil
+        timeoutSeconds: Double? = nil, cancelToken: ProcessCancelToken? = nil, input: Data? = nil,
+        answer: ((JSON) -> JSON)? = nil
     ) throws -> Output {
         let process = Process()
         let output = Pipe()
@@ -476,6 +486,12 @@ enum Lsh {
             inputFile = file
             process.standardInput = try FileHandle(forReadingFrom: file)
         }
+        let questions = answer.map { _ in Pipe() }
+        if let questions {
+            // A program that has ended reads no answer: the write then fails, and does not end the app.
+            _ = fcntl(questions.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            process.standardInput = questions
+        }
 
         if let cancelToken, !cancelToken.attach(process) {
             throw HarnessError.cancelled
@@ -503,7 +519,12 @@ enum Lsh {
         }
         defer { timer?.cancel() }
 
-        let data = output.fileHandleForReading.readDataToEndOfFile()
+        let data: Data
+        if let answer, let questions {
+            data = readAnswering(output.fileHandleForReading, to: questions.fileHandleForWriting, answer)
+        } else {
+            data = output.fileHandleForReading.readDataToEndOfFile()
+        }
         process.waitUntilExit()
         timer?.cancel()
 
@@ -551,37 +572,28 @@ extension ActSigner {
 /// What a person can do about their signing key in one workspace, from the key this Mac holds for
 /// them and what the workspace's log says (decision 0004).
 enum SigningKeyState: Equatable, Sendable {
-    /// No key here, and none registered: make one.
+    /// No key on this Mac: make one.
     case noKey
-    /// A key here that was never registered: register it.
+    /// A key here, in a workspace where nobody signs yet: register it.
     case unregistered
-    /// The key here is the registered one: every change is signed with it.
+    /// The key here is one of the person's registered keys: every change is signed with it.
     case registered
+    /// A key here that is not registered, where people sign: someone who signs admits it.
+    case waiting
     /// A key here that was registered and revoked. A key is registered once, so make a new one.
     case revoked
-    /// The registered key, by digest, is not on this Mac: only another approver can revoke it.
-    case elsewhere(String)
 
-    /// `local` and `registered` are public keys in hex; `known` holds the digest of every key ever registered.
-    static func of(local: (any ActSigner)?, registered: String?, known: Set<String>) -> SigningKeyState {
-        if let registered {
-            if local?.publicKeyHex == registered { return .registered }
-            return .elsewhere(digest(of: registered) ?? registered)
-        }
+    /// `registered` holds the person's public keys in hex, `known` the digest of every key ever registered.
+    static func of(local: (any ActSigner)?, registered: [String], known: Set<String>) -> SigningKeyState {
         guard let local else { return .noKey }
-        return known.contains(local.keyDigest) ? .revoked : .unregistered
+        if registered.contains(local.publicKeyHex) { return .registered }
+        if known.contains(local.keyDigest) { return .revoked }
+        return known.isEmpty ? .unregistered : .waiting
     }
 
     /// A public key's digest, as the hub names the key; nil when the text is not hex.
     static func digest(of publicKeyHex: String) -> String? {
         Hex.decode(publicKeyHex).map { Format.hexString(SHA256.hash(data: $0)) }
-    }
-
-    /// Said before a first registration when nobody else could revoke a lost key.
-    static func warning(actor: String, approvers: [String]) -> String? {
-        guard approvers == [actor] else { return nil }
-        return "You are the only approver here. If this Mac is lost, replaced or erased, its key goes with it, and nobody could "
-            + "revoke it: no one could approve, accept or release anything in this workspace again. Name a second approver first."
     }
 }
 
@@ -673,10 +685,22 @@ struct HarnessClient: Sendable {
 
     // MARK: Signing keys
 
-    /// Registers `signer`'s key as the actor's in this tenant, signed with it.
-    func registerPersonKey(_ signer: any ActSigner) throws -> Reply {
-        try with(tenant: tenant, signer: signer)
-            .command(["person", "register-key"], [.value("public-key", signer.publicKeyHex)])
+    /// Registers `signer`'s key as the actor's in this tenant, signed with it. The first key in a tenant
+    /// comes with a second for the same person, or with nil when they go ahead with one.
+    func registerPersonKey(_ signer: any ActSigner, recovery: URL?) throws -> Reply {
+        try with(tenant: tenant, signer: signer).command(["person", "register-key"], [
+            .value("public-key", signer.publicKeyHex), recovery.map { .value("recovery-key", $0.path) } ?? .flag("no-recovery")
+        ])
+    }
+
+    /// Admits a key as `person`'s, signed by the actor: another approver's, or the actor's on another Mac.
+    func admitPersonKey(_ publicKeyHex: String, for person: String) throws -> Reply {
+        try command(["person", "register-key"], [.value("public-key", publicKeyHex), .value("person", person)])
+    }
+
+    /// Makes a new key in a file only this account can read, to keep somewhere else.
+    func newKeyFile(at file: URL) throws {
+        _ = try command(["person", "new-key"], [.value("out", file.path)])
     }
 
     /// Revokes a person's key: the actor's own, or a lost one of another approver.
@@ -684,12 +708,12 @@ struct HarnessClient: Sendable {
         try command(["person", "revoke-key"], positionals: [person, digest])
     }
 
-    /// The tenant's registered keys: each person's public key, in hex.
-    func personKeys() throws -> [String: String] {
+    /// The tenant's registered keys: each person's public keys, in hex.
+    func personKeys() throws -> [String: [String]] {
         let reply = try command(["person", "keys"])
-        var keys: [String: String] = [:]
+        var keys: [String: [String]] = [:]
         for entry in reply.metadata["keys"]?.array ?? [] {
-            if let person = entry["person"]?.string, let key = entry["public_key"]?.string { keys[person] = key }
+            if let person = entry["person"]?.string, let key = entry["public_key"]?.string { keys[person, default: []].append(key) }
         }
         return keys
     }
@@ -1136,33 +1160,31 @@ struct HarnessClient: Sendable {
         return incomplete
     }
 
-    /// Runs `lsh`, signing what it writes when there is a signer. `lsh`
-    /// first names what to sign (a read runs as it is); the signed command
-    /// is asked for once more if another writer moved the log in between.
+    /// Runs `lsh`. When it asks for the person's signature over what it is about to write, their key
+    /// signs, and the person reads what the act does in the hub's own words.
     private func execute(_ arguments: [String]) throws -> (JSON, Int32, String) {
-        guard let signer else { return try unsigned(arguments) }
+        guard let signer else { return try run(arguments, answer: nil) }
         guard signer.actor == actor else {
             throw HarnessError.message("This Mac’s signing key is \(signer.actor)’s, not \(actor)’s. Open Settings → General to make a key for \(actor).")
         }
-        var attempt = 0
-        while true {
-            attempt += 1
-            let asked = try unsigned([LshOption.flag("signing-request").argument] + arguments)
-            guard asked.1 == 0, let metadata = asked.0["metadata"],
-                  let message = metadata["signing_message_hex"]?.string.flatMap(Hex.decode),
-                  let seq = metadata["signed_seq"]?.int else {
-                return asked
+        return try run([LshOption.flag("sign-with-caller").argument] + arguments) { question in
+            guard let message = question["message_hex"]?.string.flatMap(Hex.decode) else {
+                return .object(["refused": .string("the app could not read what to sign")])
             }
-            let kind = metadata["command_kind"]?.string ?? "this command"
-            let subject = Lsh.subject(of: arguments).map { " \($0)" } ?? ""
-            let signature = try signer.sign(message, reason: "sign \(kind)\(subject) as \(actor)")
-            let signed = try unsigned([LshOption.value("signature", Format.hexString(signature)).argument,
-                                       LshOption.value("signed-seq", String(seq)).argument] + arguments)
-            let moved = signed.0["ok"]?.bool == false
-                && (signed.0["summary"]?.string ?? "").contains("sign the command again")
-            if moved && attempt < 2 { continue }
-            return signed
+            do {
+                let signature = try signer.sign(message, reason: Self.signingReason(question))
+                return .object(["public_key": .string(signer.publicKeyHex), "signature": .string(Format.hexString(signature))])
+            } catch {
+                return .object(["refused": .string(error.localizedDescription)])
+            }
         }
+    }
+
+    /// What the Touch ID prompt says after "Lightspeed Harness is trying to".
+    static func signingReason(_ question: JSON) -> String {
+        let summary = question["summary"]?.string ?? "a change"
+        let shown = summary.count > 160 ? String(summary.prefix(160)) + "…" : summary
+        return "sign as \(question["actor"]?.string ?? "you") in \(question["tenant"]?.string ?? "this workspace"): \(shown)"
     }
 
     private var identity: [LshOption] {
@@ -1171,11 +1193,11 @@ struct HarnessClient: Sendable {
         return identity
     }
 
-    private func unsigned(_ arguments: [String]) throws -> (JSON, Int32, String) {
+    private func run(_ arguments: [String], answer: ((JSON) -> JSON)?) throws -> (JSON, Int32, String) {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let output = try Lsh.run(
             executable, Lsh.arguments(identity: identity, []) + arguments, in: root,
-            timeoutSeconds: timeoutSeconds, cancelToken: cancelToken
+            timeoutSeconds: timeoutSeconds, cancelToken: cancelToken, answer: answer
         )
         guard output.exited, let json = try? JSON.parse(output.stdout) else {
             throw HarnessError.message(Lsh.stoppedMessage(output.stderr))
