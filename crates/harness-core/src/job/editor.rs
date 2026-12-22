@@ -3525,7 +3525,17 @@ fn check_composed(
         }
     };
     let content = meaning(file)?;
-    for version in env.versions {
+    // Compared with each job's latest version only: a draft that is an
+    // earlier one again is how a person goes back to it.
+    let latest = env.versions.iter().filter(|version| {
+        env.state
+            .jobs
+            .jobs
+            .get(&version.job)
+            .and_then(|record| record.latest())
+            .is_some_and(|latest| latest.version == version.version)
+    });
+    for version in latest {
         if version.content() == &content {
             findings.push(Finding::general(
                 "job",

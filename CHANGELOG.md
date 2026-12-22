@@ -6,6 +6,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Machining
 
+- A person can go back to an earlier version of a job: importing its job file again, or recording it unchanged from the job editor, makes it the latest version. Before, the import, the editor and the gate each refused and pointed at the others.
 - A spindle speed, feed or floor height with more decimals than the program writes is refused with the rounded number to use, instead of failing the run later or being rounded in the program without a word. The setup sheet prints these with every decimal the program has.
 - The release gate refuses a job whose finished part envelope is more than 0.1 mm larger than the inspected part on any size, because stock left inside it would pass as finished, and says that nothing compares the finished shape with the part's model.
 - An approval counts only while what it rests on is unchanged (the part's requirements, answers, geometry inspection, requirements check and accepted findings) and while the person who gave it is still an approver. The gate says why one does not count, and the same person can approve again. Releases already made are not affected.

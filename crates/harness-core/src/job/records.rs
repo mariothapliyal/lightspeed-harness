@@ -590,8 +590,21 @@ impl JobRecord {
         self.versions.last()
     }
 
+    /// The version with this job file. The same file may be imported again to
+    /// go back to it, so the last time counts.
     pub fn version(&self, version: &Digest) -> Option<&JobVersion> {
-        self.versions.iter().find(|found| &found.version == version)
+        self.versions
+            .iter()
+            .rev()
+            .find(|found| &found.version == version)
+    }
+
+    /// The place of the last version with this job file, 1 for the first.
+    pub fn number(&self, version: &Digest) -> Option<usize> {
+        self.versions
+            .iter()
+            .rposition(|found| &found.version == version)
+            .map(|index| index + 1)
     }
 
     /// The version named, or the latest when none is named.
@@ -864,12 +877,26 @@ impl JobState {
             .ok_or_else(|| Error::not_found("job result", result))
     }
 
-    /// The job that holds `version`, if any.
-    pub fn version_owner(&self, version: &Digest) -> Option<&JobId> {
-        self.jobs
-            .iter()
-            .find(|(_, record)| record.version(version).is_some())
-            .map(|(job, _)| job)
+    /// Refuses a job file that is the job's latest version already, read the
+    /// same way. An earlier one may be imported again: that is how a person
+    /// goes back to it. So may the latest, when this hub reads more of it
+    /// than the one that imported it did.
+    pub fn check_new_version(&self, job: &JobId, version: &Digest, summary: &Digest) -> Result<()> {
+        let owner = self.jobs.iter().find(|(name, record)| {
+            if *name == job {
+                record
+                    .latest()
+                    .is_some_and(|latest| &latest.version == version && &latest.summary == summary)
+            } else {
+                record.version(version).is_some()
+            }
+        });
+        owner.map_or(Ok(()), |(owner, _)| {
+            Err(Error::invalid(
+                "job file",
+                format!("this version is already imported, as a version of job {owner}"),
+            ))
+        })
     }
 
     /// Size limits for new records, kept apart from [`Self::check`] so older
@@ -941,12 +968,7 @@ impl JobState {
                     .revisions
                     .get(revision)
                     .ok_or_else(|| Error::not_found("revision", revision))?;
-                if let Some(owner) = self.version_owner(version) {
-                    return Err(Error::invalid(
-                        "job file",
-                        format!("this version is already imported, as a version of job {owner}"),
-                    ));
-                }
+                self.check_new_version(job, version, summary)?;
                 if let Some(existing) = self.jobs.get(job) {
                     if existing.part != content.part {
                         return Err(Error::invalid(

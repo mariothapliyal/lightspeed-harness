@@ -23,19 +23,24 @@ impl Hub {
         let mut out = Vec::new();
         for (job, record) in &state.jobs.jobs {
             for (index, version) in record.versions.iter().enumerate() {
+                // A job file imported again is read once, at its last place.
+                let number = index + 1;
+                if record.number(&version.version) != Some(number) {
+                    continue;
+                }
                 let key = (context.tenant.clone(), version.version.clone());
                 let cached = {
                     let guard = Self::lock(&self.job_versions)?;
                     guard.get(&key).cloned()
                 };
-                if let Some(found) = cached {
+                if let Some(found) = cached.filter(|found| found.number == number) {
                     out.push(found);
                     continue;
                 }
                 let bytes = self.artifacts.get(&context.tenant, &version.version)?;
                 let parsed = Arc::new(StoredVersion::read(
                     job.clone(),
-                    index + 1,
+                    number,
                     version.version.clone(),
                     &bytes,
                 )?);

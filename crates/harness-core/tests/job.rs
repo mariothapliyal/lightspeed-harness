@@ -3876,8 +3876,46 @@ fn a_newer_job_version_or_part_revision_fails_its_check() {
         text.starts_with("A newer version of job bracket-op1 was imported ("),
         "{text}"
     );
-    assert!(text.ends_with("). Run the newest version."), "{text}");
+    assert!(
+        text.ends_with(
+            "). Run the newest version, or import this version's job file again to go back to it."
+        ),
+        "{text}"
+    );
     case.export_refused("Latest version: A newer version of job bracket-op1 was imported");
+    // Going back: the first file imported again is the third version, and
+    // its result, qualification and approval are the job's again.
+    let first = wrap(manifest(&case.revision), one_tool());
+    let back = ok(import(&case.hub, &first));
+    assert!(
+        back.summary
+            .starts_with("Imported job bracket-op1, version 3, ")
+            && back
+                .summary
+                .ends_with("It is the job file of version 1 again."),
+        "{}",
+        back.summary
+    );
+    refused(&import(&case.hub, &first), "already imported");
+    assert_eq!(case.gate().metadata["passed"], true);
+    ok(export(&case.hub, &case.id));
+    // Read by its file it is version 3, and one version is the latest.
+    let shown = ok(job(
+        &case.hub,
+        JobCommand::Show {
+            job: JobId::parse("bracket-op1").unwrap(),
+            version: Some(serde_json::from_value(back.metadata["version"].clone()).unwrap()),
+        },
+    ));
+    assert_eq!(shown.summary, "Job bracket-op1, version 3 of 3.");
+    let latest: Vec<&Value> = shown.metadata["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| &v["latest"])
+        .collect();
+    assert_eq!(latest, [&json!(false), &json!(false), &json!(true)]);
+    case.hub.verify(&tenant("acme")).unwrap();
 
     let case = Case::sample();
     let added = ok(case.hub.execute(

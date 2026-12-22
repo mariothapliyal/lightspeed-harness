@@ -157,7 +157,7 @@ Jobs live in the workspace tenant, beside the part revision they are for ([decis
 
 ### Job
 
-Event `job_imported`: `job`, `version` (the job file's artifact digest), `revision`, `machine` (or none), the library tool list (assembly and station only), and `summary`, the digest of an artifact that holds the manifest summary from `read` and its display rows. The importer and time are the event's. A drill operation with many holes can make the display rows large, so they are never put in the event. Recording the same bytes again is refused ("this version is already imported"). The job's part is the revision's part.
+Event `job_imported`: `job`, `version` (the job file's artifact digest), `revision`, `machine` (or none), the library tool list (assembly and station only), and `summary`, the digest of an artifact that holds the manifest summary from `read` and its display rows. The importer and time are the event's. A drill operation with many holes can make the display rows large, so they are never put in the event. Recording the bytes of the job's latest version again is refused ("this version is already imported"), unless this hub reads more of the file than the one that imported it did, so its `summary` differs. The bytes of an earlier version may be imported again: that makes it the latest, and the results, approvals and qualification steps of that job file count again as they did. The job's part is the revision's part.
 
 ### Pipeline result
 
@@ -271,7 +271,7 @@ These are not in `export_release`. The hub refuses export when any fails, and th
 |---|---|
 | Shop set | No shop tenant is configured |
 | Finished | The result stopped before stage 8, so there is no program |
-| Latest version | A newer version of the job was imported |
+| Latest version | A newer version of the job was imported. Importing this one's job file again makes it the latest |
 | Latest revision | A newer revision of the part was recorded |
 | Requirements met | The part has recorded requirements and the latest `requirements.check` of the revision says one is not met, there is no such check, or it does not count: it is older in the log than the newest requirement, confirmation, question or answer about the part, or rests on another geometry inspection than the one condition 2 counts. A part with no recorded requirement passes, and the check says so. A requirement the hub cannot check (a thread, a finish, a note, a dimension tied to no feature) does not fail: the check names it, the reply to `job.approve` and `requirements_not_checked` in the gate's answer list it, and so does the setup sheet, so whoever approves covers it knowingly. Not checked while condition 1 or 2 names what is missing (`crates/harness-core/src/job/requirements.rs`) |
 | Shop machine | The job has no shop machine (a bare manifest), or the machine is no longer declared |

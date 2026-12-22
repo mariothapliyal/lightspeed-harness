@@ -272,7 +272,8 @@ pub fn show(env: &ReadEnv, job: &JobId, version: Option<&Digest>) -> Result<Tool
     let versions: Vec<Value> = record
         .versions
         .iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(index, v)| {
             json!({
                 "version": v.version,
                 "revision": v.revision,
@@ -280,7 +281,7 @@ pub fn show(env: &ReadEnv, job: &JobId, version: Option<&Digest>) -> Result<Tool
                 "library_tools": v.library_tools,
                 "by": v.by,
                 "at_ms": v.at_ms,
-                "latest": record.latest().is_some_and(|latest| latest.version == v.version),
+                "latest": index + 1 == record.versions.len(),
             })
         })
         .collect();
@@ -301,11 +302,7 @@ pub fn show(env: &ReadEnv, job: &JobId, version: Option<&Digest>) -> Result<Tool
     }
     Ok(ToolResult::success(format!(
         "Job {job}, version {} of {}.",
-        record
-            .versions
-            .iter()
-            .position(|v| v.version == found.version)
-            .map_or(0, |index| index + 1),
+        record.number(&found.version).unwrap_or_default(),
         record.versions.len()
     ))
     .meta("job", job.as_str())

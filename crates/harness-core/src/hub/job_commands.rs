@@ -258,18 +258,12 @@ impl Hub {
         let crate::job::ImportCheck { file, summary, .. } = checked;
         let job = JobId::parse(&summary.job_id)?;
         let version = Digest::of(&bytes);
-        if let Some(owner) = state.jobs.version_owner(&version) {
-            return Err(Error::invalid(
-                "job file",
-                format!("this version is already imported, as a version of job {owner}"),
-            ));
-        }
-        let versions = state
-            .jobs
-            .jobs
-            .get(&job)
-            .map_or(0, |record| record.versions.len())
-            + 1;
+        let record = state.jobs.jobs.get(&job);
+        let versions = record.map_or(0, |record| record.versions.len()) + 1;
+        let again = record
+            .and_then(|record| record.number(&version))
+            .map(|number| format!(" It is the job file of version {number} again."))
+            .unwrap_or_default();
         let mut plan = Plan::new(ToolResult::success(""));
         plan.add_artifact(state, bytes, "application/json", "job-file.json");
         let summary_digest = plan.add_artifact(
@@ -278,8 +272,11 @@ impl Hub {
             "application/json",
             "job-summary.json",
         );
+        state
+            .jobs
+            .check_new_version(&job, &version, &summary_digest)?;
         let mut result = ToolResult::success(format!(
-            "Imported job {job}, version {versions}, for revision {}.",
+            "Imported job {job}, version {versions}, for revision {}.{again}",
             summary.revision
         ))
         .artifact(version.clone())

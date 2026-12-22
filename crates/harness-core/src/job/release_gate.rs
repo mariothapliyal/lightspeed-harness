@@ -240,7 +240,7 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
             "latest_version",
             "Latest version",
             format!(
-                "A newer version of job {} was imported ({}). Run the newest version.",
+                "A newer version of job {} was imported ({}). Run the newest version, or import this version's job file again to go back to it.",
                 content.job, latest.version
             ),
         ),

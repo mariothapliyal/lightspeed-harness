@@ -238,6 +238,21 @@ fn new_version_fills_the_editor_from_a_stored_version_and_records_the_next_versi
         ],
     );
     assert_eq!(from_first["metadata"]["draft"], typed);
+    // It is the older version unchanged, which is how a person goes back.
+    assert_eq!(from_first["metadata"]["ready"], true, "{from_first:#}");
+    let (code, back) = lsh.record(&typed);
+    assert_eq!(code, 0, "{back:#}");
+    assert_eq!(back["metadata"]["versions"], 3);
+    // Now it is the latest, so it has nothing to record, and version 2 has.
+    let answer = lsh.draft(&typed);
+    has_finding(
+        &answer,
+        "job",
+        None,
+        None,
+        "same job file as version 3 of job job-face-plate-01",
+    );
+    assert_eq!(lsh.draft(&next)["metadata"]["ready"], true);
     let (code, _) = lsh.run("acme", &["job", "draft", "--from", "no-such-job"]);
     assert_eq!(code, 1);
     // A draft that names a version the hub does not hold is refused.

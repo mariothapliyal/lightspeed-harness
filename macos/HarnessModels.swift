@@ -4187,6 +4187,8 @@ struct JobRow: Identifiable, Sendable, Equatable {
 /// One imported version of a job, as `lsh job show` lists them, oldest first.
 struct JobVersionRow: Identifiable, Sendable, Equatable {
     let id: String
+    /// Its place among the job's versions, 1 for the first.
+    let number: Int
     let revision: String
     let machine: String?
     let libraryTools: [JSON]
@@ -4194,8 +4196,9 @@ struct JobVersionRow: Identifiable, Sendable, Equatable {
     let at: JSON
     let latest: Bool
 
-    init(json: JSON) {
+    init(json: JSON, number: Int) {
         id = json["version"]?.string ?? ""
+        self.number = number
         revision = json["revision"]?.string ?? ""
         machine = json["machine"]?.string
         libraryTools = json["library_tools"]?.array ?? []
@@ -4233,7 +4236,9 @@ struct JobDeclaration: Sendable, Equatable {
         fixtures = metadata["fixtures"]?.array ?? []
         tools = metadata["tools"]?.array ?? []
         operations = metadata["operations"]?.array ?? []
-        versions = (metadata["versions"]?.array ?? []).map(JobVersionRow.init(json:))
+        // A job file imported again to go back to it is listed once, at its last place.
+        let imported = (metadata["versions"]?.array ?? []).enumerated().map { JobVersionRow(json: $1, number: $0 + 1) }
+        versions = imported.filter { row in !imported.contains { $0.id == row.id && $0.number > row.number } }
         results = (metadata["results"]?.array ?? []).map(JobResultBrief.init(json:))
     }
 
