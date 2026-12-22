@@ -1594,7 +1594,8 @@ fn features(model: &Model) -> Vec<Feature> {
         .into_iter()
         .filter(Cylinder::is_whole)
         .map(|c| {
-            let through = (c.kind == FeatureKind::Hole).then(|| !has_floor(model, &edges, &c));
+            let open_ends = (c.kind == FeatureKind::Hole)
+                .then(|| closed_ends(model, &edges, &c).map(|closed| !closed));
             let name = match c.kind {
                 FeatureKind::Hole => "hole",
                 FeatureKind::Boss => "boss",
@@ -1617,9 +1618,10 @@ fn features(model: &Model) -> Vec<Feature> {
                 kind: c.kind,
                 diameter_mm: 2.0 * c.radius,
                 length_mm: c.high - c.low,
-                through,
+                through: open_ends.map(|[low, high]| low && high),
                 axis_origin_mm: add(c.point, scale(c.direction, c.low)),
                 axis_direction: c.direction,
+                open_ends,
             }
         })
         .collect();
@@ -1627,18 +1629,23 @@ fn features(model: &Model) -> Vec<Feature> {
     features
 }
 
-/// A hole is blind when faces close one of its ends: a flat or radiused floor, a drill
+/// Which ends of a hole faces close, the lower along its axis first. A hole with a closed
+/// end is blind. What closes one is a flat or radiused floor, a drill
 /// point or a ball end. They start at the hole's own circle at that end, lie wholly inside
 /// the bore beyond it, on the hole's own solid, and every other edge they have joins
 /// another of them, or a hole crossing from the side (a cross-drilled point stays closed).
-fn has_floor(model: &Model, edges: &[HashMap<u64, Vec<usize>>], cylinder: &Cylinder) -> bool {
+fn closed_ends(
+    model: &Model,
+    edges: &[HashMap<u64, Vec<usize>>],
+    cylinder: &Cylinder,
+) -> [bool; 2] {
     let size = cylinder.radius.max(1.0);
     let tol = 1e-7 * size;
     let on_axis = |p: Vec3| norm(cross(sub(p, cylinder.point), cylinder.direction));
     let height = |p: Vec3| dot(sub(p, cylinder.point), cylinder.direction);
     let solid = cylinder.solid;
     let (Some(faces), Some(map)) = (model.solids.get(solid), edges.get(solid)) else {
-        return false;
+        return [false; 2];
     };
     let closes = |end: f64, beyond: f64| {
         let rim = |curve: &Curve| match curve {
@@ -1729,7 +1736,7 @@ fn has_floor(model: &Model, edges: &[HashMap<u64, Vec<usize>>], cylinder: &Cylin
         }
         true
     };
-    closes(cylinder.low, -1.0) || closes(cylinder.high, 1.0)
+    [closes(cylinder.low, -1.0), closes(cylinder.high, 1.0)]
 }
 
 /// Chords per full turn when an arc is walked as a polygon.

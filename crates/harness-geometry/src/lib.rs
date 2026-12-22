@@ -52,7 +52,9 @@ impl GeometryWorker for LocalGeometryWorker {
     }
 
     fn version(&self) -> &str {
-        env!("CARGO_PKG_VERSION")
+        // Names what a report holds, so one made before a kind of finding was
+        // added is not taken as saying there is none.
+        concat!(env!("CARGO_PKG_VERSION"), "+open-ends")
     }
 
     fn inspect(&self, input: &GeometryInput<'_>) -> Result<GeometryReport> {

@@ -725,6 +725,22 @@ fn joined_extent(hole: &Feature, other: &Feature) -> Option<(f64, f64)> {
         .then_some((low, high))
 }
 
+/// Whether a hole's ends are open, in order along `axis`, which its own runs with or against.
+pub(crate) fn ends_along(hole: &Feature, axis: [f64; 3]) -> Option<[bool; 2]> {
+    let along: f64 = hole
+        .axis_direction
+        .into_iter()
+        .zip(axis)
+        .map(|(a, b)| a * b)
+        .sum();
+    let [near, far] = hole.open_ends?;
+    Some(if along < 0.0 {
+        [far, near]
+    } else {
+        [near, far]
+    })
+}
+
 fn merge_bores(holes: Vec<Feature>) -> Vec<Feature> {
     // In input order, each bore absorbs the earliest pending section it joins,
     // then looks again from the front, since the longer bore may now reach a
@@ -752,6 +768,19 @@ fn merge_bores(holes: Vec<Feature>) -> Vec<Feature> {
             let Some(section) = pending[index].take() else {
                 break;
             };
+            // Each end of the joined bore is the end of the section that reaches it.
+            bore.open_ends = ends_along(&bore, bore.axis_direction)
+                .zip(ends_along(&section, bore.axis_direction))
+                .map(|(own, other)| {
+                    [
+                        if low < 0.0 { other[0] } else { own[0] },
+                        if high > bore.length_mm {
+                            other[1]
+                        } else {
+                            own[1]
+                        },
+                    ]
+                });
             let start = low.min(0.0);
             bore.length_mm = high.max(bore.length_mm) - start;
             for (origin, direction) in bore.axis_origin_mm.iter_mut().zip(bore.axis_direction) {
@@ -1165,6 +1194,7 @@ mod reach_tests {
                         through: [Some(true), Some(false), None][below(3) as usize],
                         axis_origin_mm: [x, 0.0, below(10) as f64],
                         axis_direction: direction,
+                        open_ends: None,
                     }
                 })
                 .collect();
@@ -1186,6 +1216,7 @@ mod reach_tests {
             through: Some(true),
             axis_origin_mm: [0.0, 0.0, 2.0],
             axis_direction: [0.0, 0.0, 1.0],
+            open_ends: None,
         };
         let low = Feature {
             id: "low".to_owned(),
@@ -1245,6 +1276,7 @@ mod reach_tests {
             through: Some(true),
             axis_origin_mm: [0.0, 0.0, 0.0],
             axis_direction: [0.0, 0.0, 1.0],
+            open_ends: None,
         };
         let pilot = Feature {
             id: "pilot".to_owned(),
@@ -1574,6 +1606,7 @@ mod pricing_tests {
             through: Some(true),
             axis_origin_mm: [x, y, -10.0],
             axis_direction: [0.0, 0.0, 1.0],
+            open_ends: None,
         };
         PartShape {
             bbox_mm: [100.0, 60.0, 20.0],
@@ -1882,6 +1915,7 @@ mod lead_time_and_remediation_tests {
                 through: Some(false),
                 axis_origin_mm: [10.0, -5.0, 4.0],
                 axis_direction: [0.0, 0.0, 1.0],
+                open_ends: None,
             }],
             thin_sections: Vec::new(),
         };
@@ -1949,6 +1983,7 @@ mod lead_time_and_remediation_tests {
                 through: Some(true),
                 axis_origin_mm: [0.0, 0.0, 0.0],
                 axis_direction: [0.0, 0.0, 1.0],
+                open_ends: None,
             }],
             thin_sections: vec![thin_wall],
         };

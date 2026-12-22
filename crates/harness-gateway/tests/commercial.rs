@@ -1,7 +1,7 @@
 //! What a customer is told about price, dates, spending and orders, and what
 //! the shop then sees, through the hub as the gateway calls it.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +21,11 @@ use harness_core::{
 use harness_geometry::LocalGeometryWorker;
 
 const AL: &str = "6061-T6";
+const OFFSET_HOLE: &[u8] =
+    include_bytes!("../../harness-geometry/tests/fixtures/offset_hole_plate.step");
+const UNDERSIDE_HOLE: &[u8] =
+    include_bytes!("../../harness-geometry/tests/fixtures/underside_hole.step");
+const SIDE_HOLE: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/side_hole.step");
 const BLOCK: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/block.step");
 const PLATE: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/plate_with_hole.step");
 /// Monday 22 December 2025, 00:00 UTC.
@@ -1088,6 +1093,196 @@ fn an_order_that_asked_for_evidence_is_not_dispatched_without_it_in_silence() {
     // An order for the finished part alone owes nothing.
     let (shop, order) = ordered(EvidenceLevel::FinishedPartOnly);
     ok(shop.staff("acme", dispatch(&order, &[], None, None)));
+}
+
+/// The mill with 10 mm and 20 mm tools of 30 mm reach.
+fn mill_with_small_tools() -> MachineProfile {
+    MachineProfile {
+        tools: [10.0, 20.0]
+            .map(|diameter_mm| CuttingTool {
+                diameter_mm,
+                reach_mm: 30.0,
+            })
+            .into(),
+        ..mill()
+    }
+}
+
+impl Shop {
+    /// Orders one of `file` for acme, and reads the shop's drafted job.
+    fn drafted(&self, file: &[u8]) -> ToolResult {
+        let quote = ok(self.agent(
+            "acme",
+            submit_file("q", "plate", file, 1, ServiceTier::Standard),
+        ));
+        let order = digest(
+            &ok(self.agent("acme", intent(&digest(&quote, "quote"), "o"))),
+            "order",
+        );
+        ok(self.staff("acme", confirm(&order)));
+        self.job_draft(&order)
+    }
+
+    fn job_draft(&self, order: &Digest) -> ToolResult {
+        ok(self.staff(
+            "shop",
+            Command::Order(OrderCommand::JobDraft {
+                order: order.clone(),
+                customer: None,
+            }),
+        ))
+    }
+}
+
+/// The plate is drawn about its centre, so its corner is at (-20, -15, -5). The
+/// stock is a millimetre larger all round, and its corner is there too: the
+/// hole at (10, 5) is 31 mm and 21 mm from it, as in the part.
+#[test]
+fn a_drafted_job_places_the_stock_round_the_model_and_its_holes() {
+    let shop = Shop::with(mill_with_small_tools(), price_book());
+    ok(shop.staff(
+        "shop",
+        Command::Job(harness_core::job::JobCommand::DeclareStock {
+            stock: harness_core::StockId::parse("al-42x32x12").unwrap(),
+            spec: serde_json::from_value(serde_json::json!({
+                "material": AL, "shape": {"kind": "box", "size_mm": [42, 32, 12]}
+            }))
+            .unwrap(),
+        }),
+    ));
+    let drafted = shop.drafted(OFFSET_HOLE);
+    let draft = &drafted.metadata["draft"];
+    for (key, value) in [
+        ("corner_x", "-21.000"),
+        ("corner_y", "-16.000"),
+        ("corner_z", "-6.000"),
+        ("machine", "mill"),
+        ("stock", "al-42x32x12"),
+    ] {
+        assert_eq!(draft["values"][key], value, "{key}: {draft:#}");
+    }
+    let operations = draft["operations"].as_array().unwrap();
+    assert_eq!(operations.len(), 1);
+    assert_eq!(
+        operations[0]["rows"],
+        serde_json::json!([["10.000", "5.000"]])
+    );
+    assert_eq!(operations[0]["values"]["bottom_z"], "-5.000");
+    assert!(drafted.findings.is_empty(), "{drafted:#?}");
+    shop.verify();
+}
+
+/// A hole that opens below, drafted from above, would be drilled right through.
+#[test]
+fn a_drafted_job_names_the_holes_it_cannot_drill_from_above() {
+    for (file, why) in [
+        (UNDERSIDE_HOLE, "opens on the underside"),
+        (SIDE_HOLE, "does not run along Z"),
+    ] {
+        let shop = Shop::with(mill_with_small_tools(), price_book());
+        let drafted = shop.drafted(file);
+        assert_eq!(
+            drafted.metadata["draft"]["operations"],
+            serde_json::json!([]),
+            "{why}"
+        );
+        assert_eq!(drafted.findings.len(), 1);
+        let said = &drafted.findings[0];
+        assert!(
+            said.contains(why) && said.contains("20.000 mm across, 10.000 mm deep"),
+            "{said}"
+        );
+        assert_eq!(
+            drafted.metadata["job_brief"]["another_setup"][0],
+            said.as_str()
+        );
+    }
+}
+
+/// The shop's copy of the part carries what the customer requires, waiting for
+/// a person in the shop, and each set of requirements has a part of its own.
+#[test]
+fn an_order_carries_its_requirements_into_the_shop() {
+    let shop = Shop::new();
+    shop.create_plate();
+    let thread = shop.require(
+        RequirementKind::Thread {
+            designation: "M6".to_owned(),
+        },
+        None,
+        true,
+    );
+    let question = digest(
+        &ok(shop.staff(
+            "acme",
+            Command::RaiseQuestion {
+                content: harness_core::requirement::QuestionContent {
+                    part: plate(),
+                    text: "Which edges are deburred?".to_owned(),
+                    source: Source::Stated {
+                        by: ActorId::parse("sam").unwrap(),
+                        text: "the drawing does not say".to_owned(),
+                    },
+                },
+            },
+        )),
+        "question",
+    );
+    ok(shop.agent(
+        "acme",
+        Command::AnswerQuestion {
+            question,
+            answer: "All of them.".to_owned(),
+        },
+    ));
+    let order = |key: &str| {
+        let quote = ok(shop.agent("acme", submit(key, 1, ServiceTier::Standard)));
+        let order = digest(
+            &ok(shop.agent("acme", intent(&digest(&quote, "quote"), key))),
+            "order",
+        );
+        ok(shop.staff("acme", confirm(&order)));
+        order
+    };
+    let first = shop.job_draft(&order("first"));
+    let brief = &first.metadata["job_brief"];
+    assert_eq!(brief["requirements"][0]["requirement"], thread.as_str());
+    assert_eq!(brief["requirements"][0]["checked"], false);
+    assert_eq!(brief["answers"][0]["answer"], "All of them.");
+    assert!(
+        first.findings.contains(
+            &"The customer requires thread M6, which was not checked and not priced.".to_owned()
+        ),
+        "{first:#?}"
+    );
+    let shop_part = |draft: &ToolResult| {
+        PartId::parse(draft.metadata["draft"]["values"]["part"].as_str().unwrap()).unwrap()
+    };
+    let shop_id = TenantId::parse("shop").unwrap();
+    let state = shop.hub.state(&shop_id).unwrap();
+    let first_part = shop_part(&first);
+    let carried: Vec<_> = state.requirements_of(&first_part).collect();
+    assert_eq!(carried.len(), 1);
+    assert!(
+        carried[0].1.confirmed_by.is_none(),
+        "the gate waits for the shop"
+    );
+    let Source::Stated { text, .. } = &carried[0].1.content.source else {
+        panic!("{:?}", carried[0].1.content.source)
+    };
+    assert!(
+        text.contains(thread.as_str()) && text.contains("confirmed by sam"),
+        "{text}"
+    );
+
+    // The next order of the same revision, without the thread, is another part.
+    ok(shop.staff("acme", withdraw(&thread)));
+    let second = shop.job_draft(&order("second"));
+    assert_ne!(shop_part(&first), shop_part(&second));
+    let state = shop.hub.state(&shop_id).unwrap();
+    assert_eq!(state.requirements_of(&shop_part(&second)).count(), 0);
+    assert_eq!(state.requirements_of(&shop_part(&first)).count(), 1);
+    shop.verify();
 }
 
 /// Sixty plates are 1,201 minutes on the mill: three days. Each expedite order

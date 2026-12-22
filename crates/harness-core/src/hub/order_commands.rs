@@ -5,21 +5,25 @@ use std::ops::Bound;
 use serde_json::json;
 
 use super::person_keys::{Given, Try};
+use super::requirement_check::Verdict;
 use super::shop_commands::{quote_standing, slipped};
 use super::shop_index::{KeptCustomer, ShopQueueCache};
 use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK};
 use crate::error::{Error, Result};
 use crate::event::{EventKind, TenantLock};
+use crate::geometry::Feature;
 use crate::ids::{ActorId, Digest, JobId, PartId, TenantId};
 use crate::job::editor::{Draft, DraftItem, DRAFT_FORMAT, NEW_JOB_VALUES};
+use crate::job::StockShape;
 use crate::order::{
     nzd, validate_idempotency_key, EvidenceLevel, MandateAsk, OrderCommand, OrderConfirmation,
-    OrderEvent, OrderIntentContent, OrderMandateContent, OrderRecord, OrderStatus, ShopJobBrief,
-    ShopQueueEntry,
+    OrderEvent, OrderIntentContent, OrderMandateContent, OrderRecord, OrderStatus, OrderedAnswer,
+    OrderedRequirement, ShopJobBrief, ShopQueueEntry,
 };
+use crate::requirement::{RequirementContent, Source};
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
-use crate::shop::{required_reach, MachineProfile, PartShape, PriceBook};
+use crate::shop::{ends_along, required_reach, MachineProfile, PartShape, PriceBook};
 use crate::state::{statement, TenantState};
 
 type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
@@ -189,13 +193,56 @@ fn mm_to_um(mm: f64) -> u64 {
     }
 }
 
-fn shop_part_id(customer: &TenantId, source: &Digest) -> Result<PartId> {
-    PartId::parse(Digest::of(format!("order-cam-part/{customer}/{source}").as_bytes()).as_str())
+/// A length as the job editor takes it, to a micrometre.
+fn draft_mm(mm: f64) -> String {
+    // Adding zero turns a negative zero into a plain one.
+    format!("{:.3}", (mm * 1000.0).round() / 1000.0 + 0.0)
+}
+
+fn hole_words(hole: &Feature) -> String {
+    let [x, y, z] = hole.axis_origin_mm;
+    format!(
+        "Hole {} ({:.3} mm across, {:.3} mm deep, at X {}, Y {}, Z {})",
+        hole.id,
+        hole.diameter_mm,
+        hole.length_mm,
+        draft_mm(x),
+        draft_mm(y),
+        draft_mm(z)
+    )
+}
+
+/// Why a hole cannot be drilled from above in the drafted setup, if it cannot.
+fn not_drilled_from_above(hole: &Feature) -> Option<&'static str> {
+    if hole.axis_direction[2].abs() < 0.99 {
+        return Some("does not run along Z, so it needs another setup.");
+    }
+    match ends_along(hole, [0.0, 0.0, 1.0]) {
+        Some([_, true]) => None,
+        Some([_, false]) => Some("opens on the underside, so it needs another setup."),
+        None => Some("was inspected before the side it opens on was recorded; inspect the part again and draw it by hand."),
+    }
+}
+
+/// The shop's own part for an ordered revision. Orders of it with other
+/// requirements get other parts, so neither order's stand in for the other's.
+fn shop_part_id(
+    customer: &TenantId,
+    source: &Digest,
+    requirements: Option<&Digest>,
+) -> Result<PartId> {
+    let set = requirements
+        .map(|set| format!("/{set}"))
+        .unwrap_or_default();
+    PartId::parse(
+        Digest::of(format!("order-cam-part/{customer}/{source}{set}").as_bytes()).as_str(),
+    )
 }
 
 fn shop_revision(
     customer: &TenantId,
     source: &Digest,
+    requirements: Option<&Digest>,
     state: &TenantState,
 ) -> Result<RevisionContent> {
     let mut content = state
@@ -203,7 +250,7 @@ fn shop_revision(
         .get(source)
         .ok_or_else(|| Error::not_found("ordered revision", source))?
         .clone();
-    content.part = shop_part_id(customer, source)?;
+    content.part = shop_part_id(customer, source, requirements)?;
     content.parent = None;
     Ok(content)
 }
@@ -215,9 +262,11 @@ impl Hub {
         plan: &mut Plan,
         customer: &TenantId,
         source: &Digest,
+        ordered: &ShopJobBrief,
         customer_state: &TenantState,
     ) -> Result<()> {
-        let content = shop_revision(customer, source, customer_state)?;
+        let set = ordered.requirement_set()?;
+        let content = shop_revision(customer, source, set.as_ref(), customer_state)?;
         let revision = content.id()?;
         if shop_state.revisions.contains_key(&revision)
             || plan.kinds.iter().any(|kind| {
@@ -251,9 +300,73 @@ impl Hub {
             part: content.part.clone(),
             name: format!("Order CAM: {customer}/{source_part}"),
         });
+        let part = content.part.clone();
         plan.kinds
             .push(EventKind::RevisionCreated { revision, content });
+        // The customer's staff confirmed these for the customer. In the shop they
+        // start unconfirmed, so the release gate waits for a person here to
+        // take each one on.
+        for ordered in &ordered.requirements {
+            let content = RequirementContent {
+                part: part.clone(),
+                feature: ordered.feature.clone(),
+                requirement: ordered.kind.clone(),
+                source: Source::Stated {
+                    by: ordered.confirmed_by.clone(),
+                    text: format!(
+                        "Requirement {} of {customer}/{source_part}, confirmed by {}: {}",
+                        ordered.requirement, ordered.confirmed_by, ordered.said
+                    ),
+                },
+            };
+            plan.kinds.push(EventKind::RequirementAdded {
+                requirement: content.id()?,
+                content,
+            });
+        }
         Ok(())
+    }
+
+    /// The part's requirements and answered questions, for the shop.
+    fn ordered_requirements(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        record: &OrderRecord,
+    ) -> Result<(Vec<OrderedRequirement>, Vec<OrderedAnswer>)> {
+        let part = &record.content.part;
+        let mut requirements = Vec::new();
+        if state.requirements_of(part).next().is_some() {
+            let check = self.requirements_check(context, state, &record.content.revision)?;
+            for outcome in check.outcomes {
+                let Some(confirmed_by) = outcome.record.confirmed_by else {
+                    continue;
+                };
+                requirements.push(OrderedRequirement {
+                    requirement: outcome.requirement,
+                    checked: outcome.met == Verdict::Met,
+                    said: match &outcome.record.content.source {
+                        Source::Artifact { excerpt, .. } => excerpt.clone(),
+                        Source::Stated { text, .. } => text.clone(),
+                    },
+                    kind: outcome.record.content.requirement,
+                    feature: outcome.record.feature,
+                    confirmed_by,
+                });
+            }
+        }
+        let answers = state
+            .questions
+            .values()
+            .filter(|question| &question.content.part == part)
+            .filter_map(|question| {
+                Some(OrderedAnswer {
+                    question: question.content.text.clone(),
+                    answer: question.answer.as_ref()?.text.clone(),
+                })
+            })
+            .collect();
+        Ok((requirements, answers))
     }
 
     /// Builds a deterministic shop-floor CAM brief (`ShopJobBrief`) and a
@@ -308,6 +421,7 @@ impl Hub {
             .and_then(|profile| profile.setup_id);
 
         let stock_mm = shape.stock_mm(allowance);
+        let (requirements, answers) = self.ordered_requirements(context, state, record)?;
         let job_key = Digest::of(format!("{}/{order}", context.tenant).as_bytes());
         let suggested_job_id = JobId::parse(&format!("order-{}", job_key.short()))?;
 
@@ -316,10 +430,56 @@ impl Hub {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         values.insert("job_id".to_owned(), suggested_job_id.as_str().to_owned());
+        values.insert("machine".to_owned(), record.content.profile_name.clone());
+        // The draft's holes are where the model has them, so the stock is
+        // placed round the model: its lower corner less the allowance.
+        if let Some(measured) = &report.primary.measurements {
+            for (key, low) in ["corner_x", "corner_y", "corner_z"]
+                .into_iter()
+                .zip(measured.bbox_min_mm)
+            {
+                values.insert(key.to_owned(), draft_mm(low - allowance));
+            }
+        }
+        let blank = shop_state.jobs.stock.iter().find(|(_, blank)| {
+            blank.spec.material == record.content.material
+                && matches!(&blank.spec.shape, StockShape::Box { size_mm }
+                    if size_mm.iter().zip(stock_mm).all(|(have, want)| (have.get() - want).abs() <= 0.01))
+        });
+        if let Some((id, _)) = blank {
+            values.insert("stock".to_owned(), id.as_str().to_owned());
+        }
+        let mut brief = ShopJobBrief {
+            suggested_job_id: suggested_job_id.clone(),
+            part: record.content.part.clone(),
+            revision: record.content.revision.clone(),
+            material: record.content.material.clone(),
+            quantity: record.content.quantity,
+            setup_id: setup_id.clone(),
+            stock_um: stock_mm.map(mm_to_um),
+            part_bbox_um: shape.bbox_mm.map(mm_to_um),
+            hole_count: shape.holes.len() as u32,
+            min_hole_diameter_um: shape.holes.iter().map(|h| mm_to_um(h.diameter_mm)).min(),
+            max_hole_reach_um: shape
+                .holes
+                .iter()
+                .map(|h| mm_to_um(required_reach(h, &shape.holes)))
+                .max(),
+            thin_section_count: shape.thin_sections.len() as u32,
+            draft_artifact: None,
+            another_setup: Vec::new(),
+            requirements,
+            answers,
+        };
         let (part, revision) = if shop_tenant == &context.tenant {
             (record.content.part.clone(), record.content.revision.clone())
         } else {
-            let snapshot = shop_revision(&context.tenant, &record.content.revision, state)?;
+            let snapshot = shop_revision(
+                &context.tenant,
+                &record.content.revision,
+                brief.requirement_set()?.as_ref(),
+                state,
+            )?;
             let revision = snapshot.id()?;
             (snapshot.part, revision)
         };
@@ -339,12 +499,16 @@ impl Hub {
             matched_material.unwrap_or_else(|| "none".to_owned()),
         );
 
-        // Group Z-aligned holes by (diameter_0.01mm, bottom_z_0.01mm) into native
-        // `job::editor` 2-column `["X", "Y"]` drill operations, bounded by MAX_DRAFT_ROWS.
+        // Group the holes a tool can drill from above by (diameter_0.01mm,
+        // bottom_z_0.01mm) into native `job::editor` 2-column `["X", "Y"]` drill
+        // operations, bounded by MAX_DRAFT_ROWS. The rest are named, not drafted.
         type HoleGroupMap = BTreeMap<(i64, i64), (f64, Vec<Vec<String>>)>;
         let mut hole_groups: HoleGroupMap = BTreeMap::new();
         for hole in &shape.holes {
-            if hole.axis_direction[2].abs() < 0.99 {
+            if let Some(why) = not_drilled_from_above(hole) {
+                brief
+                    .another_setup
+                    .push(format!("{} {why}", hole_words(hole)));
                 continue;
             }
             let z_bottom = if hole.axis_direction[2] >= 0.0 {
@@ -361,9 +525,15 @@ impl Hub {
                 .or_insert_with(|| (z_bottom, Vec::new()));
             if entry.1.len() < crate::job::editor::MAX_DRAFT_ROWS {
                 entry.1.push(vec![
-                    format!("{:.3}", hole.axis_origin_mm[0]),
-                    format!("{:.3}", hole.axis_origin_mm[1]),
+                    draft_mm(hole.axis_origin_mm[0]),
+                    draft_mm(hole.axis_origin_mm[1]),
                 ]);
+            } else {
+                brief.another_setup.push(format!(
+                    "{} is past the {} holes one operation holds; add it by hand.",
+                    hole_words(hole),
+                    crate::job::editor::MAX_DRAFT_ROWS
+                ));
             }
         }
         let mut operations = Vec::new();
@@ -374,7 +544,7 @@ impl Hub {
                 format!("drill-{}-d{}", idx + 1, diam_hundredths),
             );
             op_values.insert("kind".to_owned(), "drill".to_owned());
-            op_values.insert("bottom_z".to_owned(), format!("{z_bottom:.3}"));
+            op_values.insert("bottom_z".to_owned(), draft_mm(z_bottom));
             op_values.insert("retract".to_owned(), "rapid".to_owned());
             operations.push(DraftItem {
                 values: op_values,
@@ -393,27 +563,7 @@ impl Hub {
         let draft_digest = Digest::of(&draft_bytes);
         let file_name = format!("{}.draft.json", suggested_job_id.as_str());
 
-        let min_hole_diameter_um = shape.holes.iter().map(|h| mm_to_um(h.diameter_mm)).min();
-        let max_hole_reach_um = shape
-            .holes
-            .iter()
-            .map(|h| mm_to_um(required_reach(h, &shape.holes)))
-            .max();
-        let brief = ShopJobBrief {
-            suggested_job_id,
-            part: record.content.part.clone(),
-            revision: record.content.revision.clone(),
-            material: record.content.material.clone(),
-            quantity: record.content.quantity,
-            setup_id,
-            stock_um: stock_mm.map(mm_to_um),
-            part_bbox_um: shape.bbox_mm.map(mm_to_um),
-            hole_count: shape.holes.len() as u32,
-            min_hole_diameter_um,
-            max_hole_reach_um,
-            thin_section_count: shape.thin_sections.len() as u32,
-            draft_artifact: Some(draft_digest),
-        };
+        brief.draft_artifact = Some(draft_digest);
         Ok((Some(brief), Some((file_name, draft_bytes))))
     }
 
@@ -534,10 +684,11 @@ impl Hub {
                 if let Some(brief) = &entry.job_brief {
                     if &entry.customer != shop
                         && brief.draft_artifact.is_some()
-                        && !shop_snapshot
-                            .state
-                            .parts
-                            .contains_key(&shop_part_id(&entry.customer, &brief.revision)?)
+                        && !shop_snapshot.state.parts.contains_key(&shop_part_id(
+                            &entry.customer,
+                            &brief.revision,
+                            brief.requirement_set()?.as_ref(),
+                        )?)
                     {
                         shop_snapshot = self.reconcile_shop_queue(
                             shop,
@@ -687,9 +838,24 @@ impl Hub {
                         entry.head_digest.clone(),
                         &entry.state,
                         |record| {
-                            shop_revision(&tenant, &record.content.revision, &entry.state)
-                                .and_then(|content| content.id())
-                                .ok()
+                            let set = entry
+                                .state
+                                .orders
+                                .queue_intents
+                                .get(&record.order)
+                                .and_then(|intent| intent.job_brief.as_ref())
+                                .map(ShopJobBrief::requirement_set)
+                                .transpose()
+                                .ok()?
+                                .flatten();
+                            shop_revision(
+                                &tenant,
+                                &record.content.revision,
+                                set.as_ref(),
+                                &entry.state,
+                            )
+                            .and_then(|content| content.id())
+                            .ok()
                         },
                     );
                     kept_changed |= kept.keep(&tenant, read);
@@ -729,18 +895,19 @@ impl Hub {
                     continue;
                 };
                 if let Some(entry) = state.orders.queue_entry(&tenant, &record.order) {
-                    if &tenant != shop
-                        && publish.is_some_and(|(_, _, import)| import.includes(record.status))
-                        && entry
-                            .job_brief
-                            .as_ref()
-                            .is_some_and(|brief| brief.draft_artifact.is_some())
+                    let imports = &tenant != shop
+                        && publish.is_some_and(|(_, _, import)| import.includes(record.status));
+                    if let Some(brief) = entry
+                        .job_brief
+                        .as_ref()
+                        .filter(|brief| imports && brief.draft_artifact.is_some())
                     {
                         self.plan_order_cam_import(
                             &state,
                             &mut plan,
                             &tenant,
                             &record.content.revision,
+                            brief,
                             customer,
                         )?;
                     }
@@ -829,18 +996,19 @@ impl Hub {
                 };
                 entry.status = record.status;
                 entry.updated_at_ms = record.updated_at_ms;
-                if &tenant != shop
-                    && publish.is_some_and(|(_, _, import)| import.includes(record.status))
-                    && entry
-                        .job_brief
-                        .as_ref()
-                        .is_some_and(|brief| brief.draft_artifact.is_some())
+                let imports = &tenant != shop
+                    && publish.is_some_and(|(_, _, import)| import.includes(record.status));
+                if let Some(brief) = entry
+                    .job_brief
+                    .as_ref()
+                    .filter(|brief| imports && brief.draft_artifact.is_some())
                 {
                     self.plan_order_cam_import(
                         &state,
                         &mut plan,
                         &tenant,
                         &record.content.revision,
+                        brief,
                         customer,
                     )?;
                 }
@@ -1752,7 +1920,11 @@ impl Hub {
                                 .get("revision")
                                 .is_some_and(|rev| rev == brief.revision.as_str())
                         {
-                            let part = shop_part_id(&entry.customer, &brief.revision)?;
+                            let part = shop_part_id(
+                                &entry.customer,
+                                &brief.revision,
+                                brief.requirement_set()?.as_ref(),
+                            )?;
                             let revision = state
                                 .parts
                                 .get(&part)
@@ -1767,7 +1939,7 @@ impl Hub {
                     }
                     None => None,
                 };
-                let result = ToolResult::success(format!(
+                let mut result = ToolResult::success(format!(
                     "Loaded auto-drafted CAM job brief {} for order {order} ({} x {} in {}, {} hole(s)).",
                     brief.suggested_job_id,
                     brief.quantity,
@@ -1781,6 +1953,30 @@ impl Hub {
                 .meta("evidence_level", serde_json::to_value(entry.evidence_level)?)
                 .meta("job_brief", serde_json::to_value(brief)?)
                 .meta("draft", draft_json);
+                result.findings = brief.another_setup.clone();
+                result
+                    .findings
+                    .extend(brief.requirements.iter().map(|ordered| {
+                        format!(
+                            "The customer requires {}{}{}.",
+                            ordered.kind.describe(),
+                            ordered
+                                .feature
+                                .as_deref()
+                                .map(|feature| format!(" on {feature}"))
+                                .unwrap_or_default(),
+                            if ordered.checked {
+                                ""
+                            } else {
+                                ", which was not checked and not priced"
+                            }
+                        )
+                    }));
+                if !brief.requirements.is_empty() && entry.customer != context.tenant {
+                    result = result.next(
+                        "Confirm each requirement on the shop's part with confirm_requirement when the job meets it; the release gate waits for them.",
+                    );
+                }
                 Ok((Plan::new(result), None))
             }
             OrderCommand::RequestHandoff { content } => {

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, JobId, PartId, SetupId, TenantId};
+use crate::requirement::RequirementKind;
 use crate::shop::{Amount, LeadTimeEstimate, PriceBreakdown, QueueAhead, ServiceTier, DAY_MS};
 use crate::state::{check_text, nonblank, statement, MAX_FIELD_LEN};
 
@@ -609,6 +610,29 @@ impl OrderRecord {
     }
 }
 
+/// A requirement of the ordered part as it stood when the order was confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderedRequirement {
+    /// The requirement's id in the customer's records.
+    pub requirement: Digest,
+    pub kind: RequirementKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<String>,
+    pub confirmed_by: ActorId,
+    /// What the customer said, as recorded.
+    pub said: String,
+    /// Whether the hub checked it against the geometry. One it did not check
+    /// was not priced either.
+    pub checked: bool,
+}
+
+/// A question about the ordered part, with the customer's answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderedAnswer {
+    pub question: String,
+    pub answer: String,
+}
+
 /// Auto-drafted shop-floor CAM brief generated when a customer order confirms.
 /// Stored strictly inside the shop tenant alongside an optional
 /// `lightspeed-job-draft-1` artifact ready to open in `lsh job draft` or the
@@ -636,6 +660,27 @@ pub struct ShopJobBrief {
     /// Shop-tenant artifact digest holding the pre-filled `lightspeed-job-draft-1` JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_artifact: Option<Digest>,
+    /// What the draft leaves out, one line each: a hole that does not open
+    /// upward, or that runs off the Z axis, needs another setup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub another_setup: Vec<String>,
+    /// The part's requirements when the order was confirmed. The shop's copy
+    /// of the part carries them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<OrderedRequirement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<OrderedAnswer>,
+}
+
+impl ShopJobBrief {
+    /// Names the set of requirements ordered, or none when there were none.
+    /// Orders of one revision with other requirements get a part of their own
+    /// in the shop.
+    pub fn requirement_set(&self) -> Result<Option<Digest>> {
+        (!self.requirements.is_empty())
+            .then(|| canonical::digest(&self.requirements))
+            .transpose()
+    }
 }
 
 /// Non-IP scheduling entry stored in the shop tenant's event log so live

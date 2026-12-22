@@ -102,6 +102,10 @@ pub struct Feature {
     pub through: Option<bool>,
     pub axis_origin_mm: [f64; 3],
     pub axis_direction: [f64; 3],
+    /// For holes: whether each end is open, the one at `axis_origin_mm`
+    /// first. Reports stored before this was found have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_ends: Option<[bool; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

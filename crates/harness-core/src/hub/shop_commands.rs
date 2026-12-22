@@ -2116,6 +2116,7 @@ mod option_tests {
             through: Some(false),
             axis_origin_mm: [0.0; 3],
             axis_direction: [0.0, 0.0, 1.0],
+            open_ends: None,
         };
         let counterbore = Feature {
             id: "counterbore".to_owned(),
@@ -2232,6 +2233,7 @@ mod option_tests {
             through: Some(false),
             axis_origin_mm: [0.0; 3],
             axis_direction: [0.0, 0.0, 1.0],
+            open_ends: None,
         };
         let counterbore = Feature {
             id: "counterbore".to_owned(),
