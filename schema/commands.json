@@ -2903,6 +2903,8 @@
       "build.receive",
       "build.assign_serials",
       "build.install",
+      "build.correct_delivery",
+      "build.correct_install",
       "build.where_lot",
       "build.plan_assembly",
       "build.confirm_assembly",
@@ -5028,9 +5030,172 @@
                 "flag": "--stock",
                 "id": "stock",
                 "takes_value": true
+              },
+              {
+                "flag": "--reason",
+                "help": "Why more arrived, once the line is in hand or the build finished",
+                "id": "reason",
+                "takes_value": true
               }
             ],
             "name": "receive"
+          },
+          {
+            "about": "Correct a delivery that was recorded wrong. What you give replaces what was recorded; give nothing to withdraw it. Only a person named in the sourcing policy may",
+            "arguments": [
+              {
+                "id": "build",
+                "positional": true,
+                "required": true,
+                "takes_value": true
+              },
+              {
+                "flag": "--catalogue",
+                "id": "catalogue",
+                "takes_value": true
+              },
+              {
+                "flag": "--part-revision",
+                "id": "part_revision",
+                "takes_value": true
+              },
+              {
+                "flag": "--artifact",
+                "id": "artifact",
+                "takes_value": true
+              },
+              {
+                "flag": "--unit",
+                "help": "Needed only when the item is on more than one line: each, mm, g or ml",
+                "id": "unit",
+                "takes_value": true
+              },
+              {
+                "flag": "--route",
+                "help": "Needed only when the item is on more than one line: make, buy or buy_custom",
+                "id": "route",
+                "takes_value": true
+              },
+              {
+                "flag": "--delivery",
+                "help": "Its place in the line's deliveries, from 0, as as-built lists them",
+                "id": "delivery",
+                "required": true,
+                "takes_value": true
+              },
+              {
+                "flag": "--reason",
+                "id": "reason",
+                "required": true,
+                "takes_value": true
+              },
+              {
+                "flag": "--quantity",
+                "id": "quantity",
+                "takes_value": true
+              },
+              {
+                "flag": "--lot",
+                "id": "lot",
+                "takes_value": true
+              },
+              {
+                "flag": "--offer",
+                "id": "offer",
+                "takes_value": true
+              },
+              {
+                "flag": "--order-reference",
+                "id": "order_reference",
+                "takes_value": true
+              },
+              {
+                "flag": "--run",
+                "id": "run",
+                "takes_value": true
+              },
+              {
+                "flag": "--stock",
+                "id": "stock",
+                "takes_value": true
+              }
+            ],
+            "name": "correct-delivery"
+          },
+          {
+            "about": "Correct an install that was recorded wrong, or record that a part was taken out and what was fitted instead. Only a person named in the sourcing policy may",
+            "arguments": [
+              {
+                "id": "build",
+                "positional": true,
+                "required": true,
+                "takes_value": true
+              },
+              {
+                "flag": "--catalogue",
+                "id": "catalogue",
+                "takes_value": true
+              },
+              {
+                "flag": "--part-revision",
+                "id": "part_revision",
+                "takes_value": true
+              },
+              {
+                "flag": "--artifact",
+                "id": "artifact",
+                "takes_value": true
+              },
+              {
+                "flag": "--unit",
+                "help": "Needed only when the item is on more than one line: each, mm, g or ml",
+                "id": "unit",
+                "takes_value": true
+              },
+              {
+                "flag": "--route",
+                "help": "Needed only when the item is on more than one line: make, buy or buy_custom",
+                "id": "route",
+                "takes_value": true
+              },
+              {
+                "flag": "--install",
+                "help": "Its place in the line's installs, from 0, as as-built lists them",
+                "id": "install",
+                "required": true,
+                "takes_value": true
+              },
+              {
+                "flag": "--reason",
+                "id": "reason",
+                "required": true,
+                "takes_value": true
+              },
+              {
+                "flag": "--taken-out",
+                "help": "The part was in the unit and was taken out. Without this, the record was wrong from the start",
+                "id": "taken_out",
+                "takes_value": false
+              },
+              {
+                "flag": "--serial",
+                "help": "The unit that holds the part",
+                "id": "serial",
+                "takes_value": true
+              },
+              {
+                "flag": "--lot",
+                "help": "The lot it is from",
+                "id": "lot",
+                "takes_value": true
+              },
+              {
+                "flag": "--quantity",
+                "id": "quantity",
+                "takes_value": true
+              }
+            ],
+            "name": "correct-install"
           },
           {
             "about": "Give each unit of a build its serial number",

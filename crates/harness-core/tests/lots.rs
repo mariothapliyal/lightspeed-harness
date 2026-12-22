@@ -9,9 +9,9 @@
 
 use std::collections::BTreeMap;
 
-use harness_core::build::{BuildCommand, Source, Status};
-use harness_core::lots::UnitCommand;
-use harness_core::product::{Decimal, Item, ProductCommand};
+use harness_core::build::{BuildCommand, BuildEvent, Source, Status};
+use harness_core::lots::{UnitCommand, UnitEvent};
+use harness_core::product::{Decimal, Item, ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
     CatalogueId, Command, Digest, Hub, LotId, PartId, ProductId, SerialId, ToolResult,
@@ -168,6 +168,7 @@ fn receive(
             quantity: amount(quantity),
             lot: lot(from),
             source,
+            reason: None,
         },
     )
 }
@@ -615,6 +616,7 @@ fn a_substitution_is_refused_once_items_arrived_and_a_mistaken_one_is_withdrawn(
             quantity: amount("4"),
             lot: lot("lot-b"),
             source: stock("Bin 4"),
+            reason: None,
         },
     ));
     ok(units(
@@ -861,4 +863,280 @@ fn a_substitute_file_is_read_intact_before_the_substitution_is_recorded() {
     assert!(!result.ok, "{result:#?}");
     assert!(result.summary.contains("damaged"), "{}", result.summary);
     assert_eq!(hub.state(&actor("mario").tenant).unwrap(), before);
+}
+
+/// A build of two stands with their serial numbers, and eight screws from
+/// two lots.
+fn two_stands(hub: &Hub) -> Fixture {
+    let f = fixture(hub);
+    ok(build(
+        hub,
+        "mario",
+        BuildCommand::Start {
+            build: id("b1"),
+            revision: f.stand.clone(),
+            quantity: 2,
+        },
+    ));
+    ok(units(
+        hub,
+        "mario",
+        UnitCommand::AssignSerials {
+            build: id("b1"),
+            serials: vec![serial("s1"), serial("s2")],
+        },
+    ));
+    for from in ["lot-a", "lot-b"] {
+        ok(receive(hub, "mario", &f.screw, "4", from, stock("Shelf")));
+    }
+    f
+}
+
+/// Corrects install `install` of the screws' line.
+fn correct_install(
+    hub: &Hub,
+    who: &str,
+    f: &Fixture,
+    install: usize,
+    taken_out: bool,
+    now: Option<(&str, &str)>,
+) -> ToolResult {
+    units(
+        hub,
+        who,
+        UnitCommand::CorrectInstall {
+            build: id("b1"),
+            line: on(&f.screw),
+            install,
+            reason: "Checked against the box.".into(),
+            taken_out,
+            unit: None,
+            lot: now.map(|(from, _)| lot(from)),
+            quantity: now.map(|(_, quantity)| amount(quantity)),
+        },
+    )
+}
+
+/// The units the hub says hold a lot.
+fn holding(hub: &Hub, from: &str) -> Value {
+    ok(units(
+        hub,
+        "mario",
+        UnitCommand::WhereLot { lot: lot(from) },
+    ))
+    .metadata["units"]
+        .clone()
+}
+
+#[test]
+fn an_install_recorded_wrong_is_corrected_so_a_recall_finds_the_right_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = two_stands(&hub);
+    // s1 took lot-b, and lot-a was typed.
+    ok(install(&hub, &f.screw, "s1", "lot-a", "4"));
+    refused(
+        &install(&hub, &f.screw, "s1", "lot-b", "4"),
+        "build.correct_install",
+    );
+    refused(
+        &correct_install(&hub, "agent-1", &f, 0, false, Some(("lot-b", "4"))),
+        "cannot correct an install",
+    );
+    refused(
+        &correct_install(&hub, "mario", &f, 0, false, Some(("lot-a", "4"))),
+        "already recorded",
+    );
+    refused(
+        &correct_install(&hub, "mario", &f, 0, false, Some(("lot-b", "5"))),
+        "only 4 of lot lot-b",
+    );
+    refused(
+        &correct_install(&hub, "mario", &f, 3, false, None),
+        "has no install 3",
+    );
+    ok(correct_install(
+        &hub,
+        "mario",
+        &f,
+        0,
+        false,
+        Some(("lot-b", "4")),
+    ));
+    assert_eq!(holding(&hub, "lot-a"), json!([]));
+    assert_eq!(holding(&hub, "lot-b"), json!(["s1"]));
+    // The first record is kept, with who corrected it and why.
+    let line = as_built(&hub).metadata["lines"][1].clone();
+    assert_eq!(line["installed"][0]["lot"], "lot-a");
+    assert_eq!(line["installed"][0]["corrected"]["replaced_by"], 1);
+    assert_eq!(line["installed"][0]["corrected"]["signed"]["by"], "mario");
+    let traced = ok(units(
+        &hub,
+        "mario",
+        UnitCommand::WhereLot { lot: lot("lot-a") },
+    ));
+    assert!(
+        traced.findings[0].contains("s1 of build b1 was recorded by mistake as holding 4"),
+        "{traced:#?}"
+    );
+    assert_eq!(
+        traced.metadata["uses"][0]["no_longer_in"][0]["serial"],
+        "s1"
+    );
+    // The screws that were never in s1 are free for s2, and the same record
+    // is not corrected twice.
+    ok(install(&hub, &f.screw, "s2", "lot-a", "4"));
+    refused(
+        &correct_install(&hub, "mario", &f, 0, false, None),
+        "install 1 took its place",
+    );
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
+fn a_replaced_part_is_recorded_with_its_new_lot_even_after_the_build_is_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = two_stands(&hub);
+    ok(install(&hub, &f.screw, "s1", "lot-a", "4"));
+    ok(install(&hub, &f.screw, "s2", "lot-b", "4"));
+    ok(receive(
+        &hub,
+        "mario",
+        &f.bracket,
+        "2",
+        "lot-m",
+        stock("Shelf"),
+    ));
+    for unit in ["s1", "s2"] {
+        ok(install(&hub, &f.bracket, unit, "lot-m", "1"));
+    }
+    ok(build(
+        &hub,
+        "mario",
+        BuildCommand::Finish { build: id("b1") },
+    ));
+    // A box of new screws arrives for a unit that came back.
+    refused(
+        &receive(&hub, "mario", &f.screw, "4", "lot-c", stock("Shelf")),
+        "is finished",
+    );
+    let deliver = |who: &str| {
+        units(
+            &hub,
+            who,
+            UnitCommand::Receive {
+                build: id("b1"),
+                line: on(&f.screw),
+                quantity: amount("4"),
+                lot: lot("lot-c"),
+                source: stock("Shelf"),
+                reason: Some("s1 came back with a stripped thread.".into()),
+            },
+        )
+    };
+    refused(&deliver("agent-1"), "cannot record that items arrived");
+    ok(deliver("mario"));
+    ok(correct_install(
+        &hub,
+        "mario",
+        &f,
+        0,
+        true,
+        Some(("lot-c", "4")),
+    ));
+    assert_eq!(holding(&hub, "lot-a"), json!([]));
+    assert_eq!(holding(&hub, "lot-c"), json!(["s1"]));
+    let taken = ok(units(
+        &hub,
+        "mario",
+        UnitCommand::WhereLot { lot: lot("lot-a") },
+    ));
+    assert!(
+        taken.findings[0].contains("held, until it was taken out, 4"),
+        "{taken:#?}"
+    );
+    // Taken out is not back on the shelf.
+    assert_eq!(taken.metadata["uses"][0]["not_installed"], "0");
+    let built = as_built(&hub);
+    assert_eq!(built.metadata["lines"][1]["status"], "received");
+    assert!(built.metadata["finished"].is_object());
+}
+
+#[test]
+fn a_delivery_recorded_wrong_is_corrected_and_the_line_waits_for_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = two_stands(&hub);
+    ok(install(&hub, &f.screw, "s1", "lot-b", "4"));
+    let correct = |delivery: usize, quantity: Option<&str>, to: Option<&str>| {
+        units(
+            &hub,
+            "mario",
+            UnitCommand::CorrectDelivery {
+                build: id("b1"),
+                line: on(&f.screw),
+                delivery,
+                reason: "Counted again.".into(),
+                quantity: quantity.map(amount),
+                lot: to.map(lot),
+                source: None,
+            },
+        )
+    };
+    // Screws a unit holds cannot have come from nowhere.
+    refused(
+        &correct(1, None, Some("lot-x")),
+        "unit(s) s1 hold 4 of lot lot-b",
+    );
+    // Only 3 came from lot-a, so the line is short by one again.
+    let short = ok(correct(0, Some("3"), None));
+    assert_eq!(short.metadata["in_hand"], false);
+    assert!(
+        short.findings[0].contains("no longer in hand"),
+        "{short:#?}"
+    );
+    let line = as_built(&hub).metadata["lines"][1].clone();
+    assert_eq!(
+        (&line["status"], &line["received"]),
+        (&json!("to_get"), &json!("7"))
+    );
+    refused(
+        &build(&hub, "mario", BuildCommand::Finish { build: id("b1") }),
+        "not yet received",
+    );
+    ok(receive(
+        &hub,
+        "mario",
+        &f.screw,
+        "1",
+        "lot-c",
+        stock("Shelf"),
+    ));
+    assert_eq!(as_built(&hub).metadata["lines"][1]["status"], "received");
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
+fn a_forged_lot_correction_by_an_agent_fails_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = two_stands(&hub);
+    ok(install(&hub, &f.screw, "s1", "lot-a", "4"));
+    let forged = ProductEvent::Build {
+        record: BuildEvent::Units {
+            record: UnitEvent::InstallCorrected {
+                build: id("b1"),
+                line: 1,
+                install: 0,
+                reason: "Hide the recall.".into(),
+                taken_out: false,
+                with: None,
+            },
+        },
+    };
+    let error = forge(dir.path(), "agent-1", forged)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("correct an install"), "{error}");
 }

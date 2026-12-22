@@ -34,7 +34,7 @@ pub enum Status {
 }
 
 impl Status {
-    fn first(route: Route) -> Self {
+    pub(crate) fn first(route: Route) -> Self {
         match route {
             Route::Make => Self::ToMake,
             Route::Buy | Route::BuyCustom => Self::ToGet,
@@ -327,18 +327,28 @@ impl BuildState {
             .ok_or_else(|| Error::not_found("build", build))
     }
 
+    /// A line of a build that is not finished.
     pub(crate) fn open_line<'a>(
         &'a self,
         build: &BuildId,
         line: usize,
     ) -> Result<(&'a BuildRecord, &'a BuildLine)> {
-        let record = self.build(build)?;
-        if record.finished.is_some() {
+        let found = self.line(build, line)?;
+        if found.0.finished.is_some() {
             return Err(Error::invalid(
                 "build",
-                format!("{build} is finished and takes no more changes"),
+                format!("{build} is finished and takes no more changes, but for a correction or a replacement delivery with its reason"),
             ));
         }
+        Ok(found)
+    }
+
+    pub(crate) fn line<'a>(
+        &'a self,
+        build: &BuildId,
+        line: usize,
+    ) -> Result<(&'a BuildRecord, &'a BuildLine)> {
+        let record = self.build(build)?;
         let found = record
             .lines
             .get(line)
@@ -397,7 +407,7 @@ impl BuildState {
                         ),
                     ));
                 }
-                if status.is_done() && !found.deliveries.is_empty() {
+                if status.is_done() && found.standing_deliveries().next().is_some() {
                     let need = u128::from(found.planned.need.micro());
                     if found.received_micro() < need {
                         return Err(Error::invalid(
@@ -436,7 +446,9 @@ impl BuildState {
                         format!("the line is already {}", found.status.as_str()),
                     ));
                 }
-                if !found.deliveries.is_empty() || !found.installed.is_empty() {
+                if found.standing_deliveries().next().is_some()
+                    || found.standing_installs().next().is_some()
+                {
                     return Err(Error::invalid(
                         "substitution",
                         "the line already has deliveries or installs of its item; a substitution is recorded before items arrive",
@@ -570,7 +582,7 @@ impl BuildState {
         }
     }
 
-    fn line_mut(&mut self, build: &BuildId, line: usize) -> Option<&mut BuildLine> {
+    pub(crate) fn line_mut(&mut self, build: &BuildId, line: usize) -> Option<&mut BuildLine> {
         self.builds.get_mut(build)?.lines.get_mut(line)
     }
 
@@ -848,6 +860,14 @@ impl ProductState {
                     .unwrap_or("another item"),
                 difference["reason"].as_str().unwrap_or_default()
             ));
+        }
+        for (index, line) in record.lines.iter().enumerate() {
+            for (what, at, correction) in line.corrections() {
+                result.findings.push(format!(
+                    "Line {index}: {what} {at} was corrected by {}. Reason: {}",
+                    correction.signed.by, correction.reason
+                ));
+            }
         }
         Ok(result.meta("differences", differences))
     }

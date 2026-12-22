@@ -39,6 +39,8 @@ const NEVER_TOOLS: &[&str] = &[
     "product.requirement.withdraw",
     "assumption.answer",
     "build.receive",
+    "build.correct_delivery",
+    "build.correct_install",
     "build.finish",
     "build.confirm_assembly",
     "study.choose",

@@ -640,6 +640,59 @@ enum Build {
         run: Option<String>,
         #[arg(long, group = "source")]
         stock: Option<String>,
+        /// Why more arrived, once the line is in hand or the build finished.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Correct a delivery that was recorded wrong. What you give replaces what
+    /// was recorded; give nothing to withdraw it. Only a person named in the
+    /// sourcing policy may.
+    CorrectDelivery {
+        build: String,
+        #[command(flatten)]
+        line: LineArgs,
+        /// Its place in the line's deliveries, from 0, as as-built lists them.
+        #[arg(long)]
+        delivery: usize,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        quantity: Option<String>,
+        #[arg(long)]
+        lot: Option<String>,
+        #[arg(long, group = "source")]
+        offer: Option<String>,
+        #[arg(long, requires = "offer")]
+        order_reference: Option<String>,
+        #[arg(long, group = "source")]
+        run: Option<String>,
+        #[arg(long, group = "source")]
+        stock: Option<String>,
+    },
+    /// Correct an install that was recorded wrong, or record that a part was
+    /// taken out and what was fitted instead. Only a person named in the
+    /// sourcing policy may.
+    CorrectInstall {
+        build: String,
+        #[command(flatten)]
+        line: LineArgs,
+        /// Its place in the line's installs, from 0, as as-built lists them.
+        #[arg(long)]
+        install: usize,
+        #[arg(long)]
+        reason: String,
+        /// The part was in the unit and was taken out. Without this, the
+        /// record was wrong from the start.
+        #[arg(long)]
+        taken_out: bool,
+        /// The unit that holds the part.
+        #[arg(long)]
+        serial: Option<String>,
+        /// The lot it is from.
+        #[arg(long)]
+        lot: Option<String>,
+        #[arg(long)]
+        quantity: Option<String>,
     },
     /// Give each unit of a build its serial number.
     Serials { build: String, serials: Vec<String> },
@@ -1857,6 +1910,7 @@ fn build(action: Build) -> Result<Request, Error> {
             order_reference,
             run,
             stock,
+            reason,
         } => units(UnitCommand::Receive {
             build: id(&build)?,
             line: line_ref(line)?,
@@ -1864,6 +1918,49 @@ fn build(action: Build) -> Result<Request, Error> {
             lot: harness_core::LotId::parse(&lot)?,
             source: build_source(offer, order_reference, run, stock)?
                 .ok_or_else(|| Error::invalid("source", "give --offer, --run or --stock"))?,
+            reason,
+        }),
+        Build::CorrectDelivery {
+            build,
+            line,
+            delivery,
+            reason,
+            quantity,
+            lot,
+            offer,
+            order_reference,
+            run,
+            stock,
+        } => units(UnitCommand::CorrectDelivery {
+            build: id(&build)?,
+            line: line_ref(line)?,
+            delivery,
+            reason,
+            quantity: quantity.as_deref().map(amount).transpose()?,
+            lot: lot.as_deref().map(harness_core::LotId::parse).transpose()?,
+            source: build_source(offer, order_reference, run, stock)?,
+        }),
+        Build::CorrectInstall {
+            build,
+            line,
+            install,
+            reason,
+            taken_out,
+            serial,
+            lot,
+            quantity,
+        } => units(UnitCommand::CorrectInstall {
+            build: id(&build)?,
+            line: line_ref(line)?,
+            install,
+            reason,
+            taken_out,
+            unit: serial
+                .as_deref()
+                .map(harness_core::SerialId::parse)
+                .transpose()?,
+            lot: lot.as_deref().map(harness_core::LotId::parse).transpose()?,
+            quantity: quantity.as_deref().map(amount).transpose()?,
         }),
         Build::Serials { build, serials } => units(UnitCommand::AssignSerials {
             build: id(&build)?,

@@ -688,6 +688,46 @@ fn deliveries_lots_and_serial_numbers_are_recorded_from_the_command_line() {
         "--quantity",
         "4",
     ]);
+    // Typed on the wrong unit, and put right.
+    lsh.ok(&[
+        "build",
+        "correct-install",
+        "b1",
+        "--catalogue",
+        "m5-screw",
+        "--install",
+        "0",
+        "--serial",
+        "sn-2",
+        "--reason",
+        "Typed on the wrong unit.",
+    ]);
+    lsh.ok(&[
+        "build",
+        "correct-install",
+        "b1",
+        "--catalogue",
+        "m5-screw",
+        "--install",
+        "1",
+        "--serial",
+        "sn-1",
+        "--reason",
+        "It was sn-1 after all.",
+    ]);
+    lsh.ok(&[
+        "build",
+        "correct-delivery",
+        "b1",
+        "--catalogue",
+        "m5-screw",
+        "--delivery",
+        "1",
+        "--quantity",
+        "4",
+        "--reason",
+        "Counted again.",
+    ]);
     let found = lsh.ok(&["build", "where-lot", "lot-a"]);
     assert_eq!(found["metadata"]["units"], serde_json::json!(["sn-1"]));
     assert_eq!(

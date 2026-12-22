@@ -400,6 +400,12 @@ fn needs_person(record: &ProductEvent, products: &ProductState) -> Option<&'stat
                 record: UnitEvent::Received { .. },
             } => Some("record that items arrived"),
             BuildEvent::Units {
+                record: UnitEvent::DeliveryCorrected { .. },
+            } => Some("correct a delivery"),
+            BuildEvent::Units {
+                record: UnitEvent::InstallCorrected { .. },
+            } => Some("correct an install"),
+            BuildEvent::Units {
                 record: UnitEvent::AssemblyConfirmed { .. },
             } => Some("confirm an assembly order"),
             _ => None,

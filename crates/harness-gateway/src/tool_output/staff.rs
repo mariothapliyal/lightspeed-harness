@@ -76,9 +76,16 @@ fn build_source() -> Value {
     )
 }
 
+fn correction() -> Value {
+    object(
+        json!({"reason": text(), "taken_out": flag(), "replaced_by": unsigned(), "signed": signed()}),
+    )
+}
+
 fn deliveries() -> Value {
     rows(
-        json!({"quantity": decimal(), "lot": name(), "source": build_source(), "signed": signed()}),
+        json!({"quantity": decimal(), "lot": name(), "source": build_source(), "reason": text(),
+        "signed": signed(), "corrected": correction()}),
     )
 }
 
@@ -89,7 +96,8 @@ fn build_view() -> Value {
             "status": build_status(), "source": nullable(build_source()), "received": decimal(),
             "history": rows(json!({"status": build_status(), "by": name(), "at_ms": unsigned()})),
             "deliveries": deliveries(), "as_designed": flag(), "used": described(json!({})),
-            "installed": rows(json!({"unit": name(), "lot": name(), "quantity": decimal(), "signed": signed()}))}))),
+            "installed": rows(json!({"unit": name(), "lot": name(), "quantity": decimal(), "signed": signed(),
+                "corrected": correction()}))}))),
         "serials": array(name()), "units": rows(json!({"serial": name(),
             "lines": rows(json!({"line": unsigned(), "item": item(),
                 "lots": rows(json!({"lot": name(), "quantity": decimal()}))}))})),
@@ -635,7 +643,9 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         "build.where_lot" => json!({"lot": name(), "builds": array(name()), "units": array(name()),
             "uses": array(described(json!({"build": name(), "product_revision": digest(), "line": unsigned(),
                 "delivered": decimal(), "not_installed": decimal(), "deliveries": deliveries(),
-                "units": rows(json!({"serial": name(), "quantity": decimal()}))})))}),
+                "units": rows(json!({"serial": name(), "quantity": decimal()})),
+                "no_longer_in": rows(json!({"serial": name(), "quantity": decimal(), "taken_out": flag(),
+                    "reason": text(), "signed": signed()}))})))}),
         "build.plan_assembly" => json!({"product_revision": digest(), "plan": digest()}),
         "product.requirement.add" => json!({"requirement": digest()}),
         "verification.check" => json!({"product_revision": digest(), "passed": flag(),

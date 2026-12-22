@@ -377,6 +377,8 @@ impl Command {
         Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::Receive { .. }))) => "build.receive",
         Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::AssignSerials { .. }))) => "build.assign_serials",
         Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::Install { .. }))) => "build.install",
+        Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::CorrectDelivery { .. }))) => "build.correct_delivery",
+        Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::CorrectInstall { .. }))) => "build.correct_install",
         Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::WhereLot { .. }))) => "build.where_lot" reads,
         Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::PlanAssembly { .. }))) => "build.plan_assembly",
         Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::ConfirmAssembly { .. }))) => "build.confirm_assembly",
