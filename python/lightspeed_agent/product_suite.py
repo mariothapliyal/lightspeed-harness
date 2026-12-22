@@ -97,6 +97,9 @@ class Brief:
     interfaces: tuple[Mapping[str, Any], ...] = ()
     # A supplier's listing for making each part: supplier, currency and price in cents ex GST.
     price_list: Mapping[str, Any] | None = None
+    # Lines the text asks for without giving a designator, such as a hinge's pin: how many may stand
+    # beside `parts`.
+    unnamed: int = 0
 
 
 @dataclass(frozen=True)
@@ -199,7 +202,7 @@ TASKS: tuple[Task, ...] = (
         # Headroom: a larger assembly.
         "sa-frame-ten", ASSEMBLY, "D3",
         Brief("A frame of ten parts: four posts, four rails and two plates, bolted at every joint.",
-              {f"A{n}": "block" for n in range(1, 11)}, "frame"),
+              {f"A{n}": "block" for n in range(1, 11)}, "frame", unnamed=2),  # the bolts and their nuts
         (_distinct(3), NO_CLASH, INTERFACES),
     ),
     Task(
@@ -207,7 +210,7 @@ TASKS: tuple[Task, ...] = (
         "sa-hinge", ASSEMBLY, "D4",
         Brief("A hinge: two leaves A1 and A2 on one pin, turning through 90 degrees.",
               {"A1": "plate_with_hole", "A2": "plate_with_hole"}, "hinge",
-              interfaces=({"name": "knuckle", "a": "A2", "b": "A1", "holes": 2},)),
+              interfaces=({"name": "knuckle", "a": "A2", "b": "A1", "holes": 2},), unnamed=1),  # the pin
         (_distinct(3), NO_CLASH, INTERFACES),
     ),
 )
@@ -612,12 +615,15 @@ class SuiteRunner:
         return []
 
     def _brief_gates(self, task: Task, lines: Sequence[Mapping[str, Any]]) -> list[str]:
-        """Compares the size and holes of each part, as the hub measures them, with the brief."""
+        """Compares what was handed in with the brief: how many of each part and nothing besides, and each
+        part's size and holes as the hub measures them."""
         gates = []
+        if sum(line["designator"] not in task.brief.parts for line in lines) > task.brief.unnamed:
+            gates.append("brief:more_lines_than_were_asked_for")
         for designator, shape in task.brief.parts.items():
             held = [line for line in lines if line["designator"] == designator]
             part = held[0]["item"].get("part_revision") if len(held) == 1 else None
-            if part is None or held[0]["quantity"]["value"] != "1":
+            if part is None or held[0]["quantity"] != {"value": "1", "unit": "each"}:
                 gates.append(f"brief:one_{designator}_was_asked_for")
                 continue
             measured = self.person.inspect_geometry(part)

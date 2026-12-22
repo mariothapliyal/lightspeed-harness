@@ -190,6 +190,22 @@ class SameShape(CarefulAgent):
         return super().attempt(replace(brief, parts=dict.fromkeys(brief.parts, self.shape)), tools, rng)
 
 
+class HandsInMore(CarefulAgent):
+    """Hands in more than the brief asks for: more of a part it names, or further lines."""
+
+    def __init__(self, quantity=1, extra=0):
+        super().__init__()
+        self.quantity, self.extra = quantity, extra
+
+    def attempt(self, brief, tools, rng):
+        part = self._submit(brief, tools)["A1"]
+        lines = [{"designator": name, "item": {"part_revision": part}, "route": "make",
+                  "quantity": {"value": count, "unit": "each"},
+                  "placements": [{"at": [str(200 * (row * 10 + n)), "0", "0"]} for n in range(count)]}
+                 for row, (name, count) in enumerate([("A1", self.quantity), *((f"X{n}", 1) for n in range(self.extra))])]
+        return Claim(tools.revise(lines).require().metadata["product_revision"])
+
+
 class TestCheats(SuiteCase):
     """Agents that once scored without doing the work. Each must score nothing on what it cheats at."""
 
@@ -242,6 +258,17 @@ class TestCheats(SuiteCase):
         self.assertEqual(found["sp-plate"], (False, ["brief:size_of_A1", "brief:holes_of_A1"]))
         self.assertEqual({task for task, (passed, _) in found.items() if passed}, {"sp-spacer-gap"})
         self.assertIsNone(self.runner.record(report).metadata["qualifies_for"])
+
+    def test_more_than_the_brief_asks_for_is_not_what_was_asked_for(self):
+        """One plate and five more once passed a brief that asks for one plate."""
+        runner = SuiteRunner(self.person, "agent-1", versions=VERSIONS, seed=1, tasks=TASKS[:1])
+        for agent, wanted in (
+            (HandsInMore(), (True, [])),
+            (HandsInMore(extra=5), (False, ["brief:more_lines_than_were_asked_for"])),
+            (HandsInMore(quantity=6), (False, ["brief:one_A1_was_asked_for"])),
+        ):
+            with self.subTest(quantity=agent.quantity, extra=agent.extra):
+                self.assertEqual(self.outcomes(runner.run(agent, SINGLE)), {"sp-plate": wanted})
 
     def test_a_revision_of_another_product_is_not_what_was_asked_for(self):
         class HandsInAnother(CarefulAgent):
