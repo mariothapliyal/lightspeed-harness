@@ -514,6 +514,11 @@ pub fn build(
             .filter_map(Value::as_str)
             .map(str::to_owned),
     );
+    at_the_machine.extend(super::reads::short_life(
+        env,
+        content,
+        &engine["operations"],
+    ));
     at_the_machine.extend(
         not_checked.iter().map(|found| {
             format!("Check this requirement of the part; the hub could not: {found}.")

@@ -50,6 +50,43 @@ pub fn quantity_text(value: f64, unit: &str) -> String {
     format!("{text} {unit}")
 }
 
+/// Each library tool of a result with less life left than the job plans to
+/// use, in words. A person's declared limit and recorded use on one side,
+/// the plan's time with the tool, rapids included, on the other. It does not
+/// stop a release: whether to fit a fresh cutter is the operator's choice.
+pub(crate) fn short_life(
+    env: &ReadEnv,
+    content: &PipelineResult,
+    operations: &Value,
+) -> Vec<String> {
+    let Some(shop) = env.shop else {
+        return Vec::new();
+    };
+    content
+        .library
+        .iter()
+        .filter_map(|entry| {
+            let seconds = operations
+                .as_array()?
+                .iter()
+                .filter(|op| op["tool_record_id"].as_str() == Some(entry.assembly.as_str()))
+                .filter_map(|op| op["time"]["value"].as_f64())
+                .fold(0.0, |total, time| total + time);
+            let planned = seconds / 60.0;
+            let assembly = shop.tooling.assembly(&entry.assembly).ok()?;
+            let serial = shop.tooling.serial(&assembly.spec.serial).ok()?;
+            let limit = serial.life_limit()?.minutes?.get();
+            let left = (limit - serial.used_minutes()).max(0.0);
+            (planned > left).then(|| {
+                format!(
+                    "Tool {} has {left:.1} of {limit} minutes of life left, and the job plans {planned:.1} minutes with it. Fit a fresh cutter, or be ready to change it.",
+                    entry.assembly
+                )
+            })
+        })
+        .collect()
+}
+
 /// A number with its unit and the hub's text for it.
 pub fn quantity(value: f64, unit: &str) -> Value {
     json!({ "value": value, "unit": unit, "text": quantity_text(value, unit) })

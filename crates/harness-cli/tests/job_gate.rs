@@ -8,7 +8,7 @@ mod common;
 
 use common::{
     approvers, fixture, gate, import_and_run_file, needed, plate_revision, qualify_all,
-    refused_for, release, release_job, release_workspace, shop_for_release, Lsh,
+    read_fixture, refused_for, release, release_job, release_workspace, shop_for_release, Lsh,
 };
 use serde_json::{json, Value};
 
@@ -384,4 +384,35 @@ fn the_released_sheet_says_how_the_program_takes_tool_length_and_where_it_moves_
         .unwrap()
         .starts_with("G54 X 0 Y 0 Z -14.99 mm, with em10-a in the spindle"));
     assert!(header(&sheet, "Rapid moves").contains("a straight line only"));
+}
+
+#[test]
+fn a_tool_with_less_life_left_than_the_job_needs_is_named_and_does_not_stop_the_release() {
+    let lsh = Lsh::new();
+    let (_, result) = passing(&lsh);
+    let read_gate = ["job", "gate", result.as_str()];
+    assert_eq!(lsh.ok("acme", &read_gate)["findings"], json!([]));
+    let serial = read_fixture("job-shop-records.json")["assembly"]["serial"].clone();
+    let serial = serial.as_str().unwrap();
+    let life = |minutes: &str| {
+        let args = [
+            "tooling",
+            "set-life",
+            serial,
+            "--minutes",
+            minutes,
+            "--reason",
+            "maker's table",
+        ];
+        lsh.ok("shop", &args);
+    };
+    life("60");
+    assert_eq!(lsh.ok("acme", &read_gate)["findings"], json!([]));
+    life("0.1");
+    let says = "Tool em10-a has 0.1 of 0.1 minutes of life left, and the job plans 0.8 minutes with it. Fit a fresh cutter, or be ready to change it.";
+    let read = lsh.ok("acme", &read_gate);
+    assert_eq!(read["findings"], json!([says]));
+    assert_eq!(read["metadata"]["passed"], true);
+    let (_, sheet) = release(&lsh, &result);
+    assert_eq!(at_the_machine(&sheet, says), 1);
 }

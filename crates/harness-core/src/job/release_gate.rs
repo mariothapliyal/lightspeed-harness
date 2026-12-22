@@ -1363,7 +1363,15 @@ pub fn answer(
                    "reason": found.reason, "result": found.result})
         })
         .collect();
-    let mut answer = ToolResult::success(summary)
+    let short = match read.read::<Value>(&content.summary) {
+        Ok(summary) => reads::short_life(read, content, &summary["operations"]),
+        // Another check says that the summary cannot be read.
+        Err(_) => Vec::new(),
+    };
+    let mut answer = ToolResult::success(summary);
+    // Said, not a condition: the operator may fit a fresh cutter.
+    answer.findings = short;
+    let mut answer = answer
         .meta("result", id.as_str())
         .meta("job", content.job.as_str())
         .meta("version", content.version.as_str())
