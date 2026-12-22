@@ -403,6 +403,7 @@ struct ToolPage: View {
                 if spec["corner_radius_mm"] != nil { KeyValueRow(key: "Corner radius", value: ToolText.number(spec["corner_radius_mm"], unit: "mm")) }
                 if spec["point_angle_deg"] != nil { KeyValueRow(key: "Point angle", value: ToolText.number(spec["point_angle_deg"], unit: "°")) }
                 if spec["tip_diameter_mm"] != nil { KeyValueRow(key: "Tip diameter", value: ToolText.number(spec["tip_diameter_mm"], unit: "mm")) }
+                if let centre = store.toolsOverview?.forms?.centreCutting(spec) { KeyValueRow(key: "Cuts at its centre", value: centre) }
                 KeyValueRow(key: "Substrate", value: [spec["substrate"]?.string, spec["coating"]?.string].compactMap { $0 }.joined(separator: " · "))
                 if let note = spec["note"]?.string {
                     Text(note).font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)

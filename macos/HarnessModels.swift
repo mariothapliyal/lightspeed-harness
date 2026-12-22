@@ -4001,6 +4001,15 @@ struct ToolFormFacts: Sendable, Equatable {
     }
 
     func cutter(_ kind: String) -> CutterKind? { cutterKinds[kind] }
+
+    /// Whether a defined cutter is said to cut at its centre, and so may be sent straight down into metal.
+    /// Nil for a kind the hub does not ask it of.
+    func centreCutting(_ spec: JSON) -> String? {
+        let said = spec["centre_cutting"]?.bool
+        guard said != nil || cutter(spec["kind"]?.string ?? "")?.centreCutting == true else { return nil }
+        let choice = said.map { $0 ? "true" : "false" } ?? ""
+        return CutterDraft.centreChoices.first { $0.0 == choice }?.1
+    }
 }
 
 /// The refusal before sending when the app has not read the hub's form facts.

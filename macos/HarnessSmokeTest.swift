@@ -2117,6 +2117,10 @@ struct HarnessSmokeTest {
         precondition(cutter.spec?["centre_cutting"] == .bool(false), "Or not to")
         cutter.kind = "drill"
         precondition(cutter.takesCentreCutting == false && cutter.spec?["centre_cutting"] == nil, "A drill cuts at its centre by what it is")
+        let flat = { (said: JSON?) in JSON.object(["kind": .string("flat"), "centre_cutting": said ?? .null]) }
+        precondition(facts.centreCutting(flat(.bool(true))) == "Yes" && facts.centreCutting(flat(.bool(false))) == "No"
+                     && facts.centreCutting(flat(nil)) == "Not said" && facts.centreCutting(.object(["kind": .string("drill")])) == nil,
+                     "A cutter's page says whether it may be sent straight down into metal, as it was defined")
         precondition(cutter.spec?["point_angle_deg"] == .number(118) && cutter.spec?["kind"] == .string("drill"),
                      "A drill sends the point angle typed earlier")
         cutter.kind = "chamfer"
