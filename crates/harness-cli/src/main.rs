@@ -376,7 +376,11 @@ enum Action {
     /// Show the tenant's current state.
     State,
     /// Rebuild the state from the log and check every stored artifact.
-    Verify,
+    Verify {
+        /// First record the newest entry again, when events.head is an old copy: every entry after it is read and checked, and none is lost.
+        #[arg(long)]
+        restore_head: bool,
+    },
     /// Print, as JSON, every lsh command and flag, every hub command name and
     /// every gateway tool with its input schema. Reads no data.
     Commands,
@@ -1442,7 +1446,9 @@ enum Offer {
 /// A read that does not go through a command.
 enum Query {
     State,
-    Verify,
+    Verify {
+        restore_head: bool,
+    },
     GetArtifact {
         artifact: Digest,
         out: Option<PathBuf>,
@@ -2480,7 +2486,9 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Catalogue(action) => return catalogue(action),
         Action::Offer(action) => return offer(action),
         Action::State => return Ok(Request::Query(Query::State)),
-        Action::Verify => return Ok(Request::Query(Query::Verify)),
+        Action::Verify { restore_head } => {
+            return Ok(Request::Query(Query::Verify { restore_head }))
+        }
         Action::Commands => {
             return Err(Error::invalid(
                 "lsh commands",
@@ -3013,8 +3021,19 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 "cannot be set on read-only queries",
             ));
         }
-        Request::Query(Query::Verify) => {
-            Ok((serde_json::to_value(hub.verify(&context.tenant)?)?, 0))
+        Request::Query(Query::Verify { restore_head }) => {
+            if restore_head {
+                let newest = hub.restore_head(&context.tenant)?;
+                eprintln!("The newest entry is recorded as entry {newest}.");
+            }
+            let state = hub.verify(&context.tenant)?;
+            for file in hub.set_aside_files(&context.tenant)? {
+                eprintln!(
+                    "{} holds what a command that was stopped part-way had written. It never happened; the file may be removed.",
+                    file.display()
+                );
+            }
+            Ok((serde_json::to_value(state)?, 0))
         }
         Request::Query(Query::State) => Ok((serde_json::to_value(hub.state(&context.tenant)?)?, 0)),
         Request::Query(Query::GetArtifact { artifact, out }) => {

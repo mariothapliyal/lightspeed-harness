@@ -218,9 +218,11 @@ impl TenantState {
     /// rules of replay, not those of a new command (see [`crate::rules`]).
     pub fn replay(events: &[Event]) -> Result<Self> {
         let mut state = Self::default();
+        state.person_keys.defer();
         for event in events {
             state.apply(event)?;
         }
+        state.person_keys.check_pending()?;
         state.person_keys.check_whole()?;
         Ok(state)
     }
@@ -834,7 +836,7 @@ impl TenantState {
                 ));
             }
         }
-        self.person_keys.admit(
+        let admitted = self.person_keys.admit(
             SignedEntry {
                 tenant: &body.tenant,
                 actor: &body.actor,
@@ -847,7 +849,11 @@ impl TenantState {
             },
             &self.products.sourcing,
             &self.heads,
-        )?;
+        );
+        admitted.map_err(|error| Error::DamagedLog {
+            seq: body.seq,
+            reason: error.to_string(),
+        })?;
         crate::rules::under(crate::rules::Rules::Replay, || {
             self.apply_entry(
                 &body.kind,
@@ -1117,7 +1123,10 @@ impl TenantState {
                     .insert(evidence.clone(), content.clone())
                     .is_some();
                 if existed {
-                    self.evidence_order.retain(|id| id != evidence);
+                    // A repeat is nearly always of something recent.
+                    if let Some(at) = self.evidence_order.iter().rposition(|id| id == evidence) {
+                        self.evidence_order.remove(at);
+                    }
                 }
                 self.evidence_order.push(evidence.clone());
             }

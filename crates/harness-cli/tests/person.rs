@@ -253,7 +253,14 @@ fn a_gateway_token_is_issued_only_with_the_persons_signature() {
             "--no-recovery",
         ],
     );
-    let issue = ["auth", "issue", "--for-tenant", "buyer", "--for-actor", "agent"];
+    let issue = [
+        "auth",
+        "issue",
+        "--for-tenant",
+        "buyer",
+        "--for-actor",
+        "agent",
+    ];
     lsh.refused("mario", &issue, "must be signed");
     let tokens = |lsh: &Lsh| {
         lsh.ok("claude", &["auth", "list"])["metadata"]["tokens"]

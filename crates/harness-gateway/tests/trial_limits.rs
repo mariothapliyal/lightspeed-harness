@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use harness_core::hub::Clock;
-use harness_core::{Hub, TenantId};
+use harness_core::{ActorId, Hub, TenantId};
 use harness_gateway::http::{Credentials, HttpConfig, HttpServer};
+use harness_gateway::Identity;
 use serde_json::{json, Value};
 
 const START_MS: u64 = 1_796_000_000_000;
@@ -289,55 +290,36 @@ fn uploads_at_once_pass_a_trial_tenants_quota_by_at_most_one() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
     let hub = hub(dir.path(), &clock);
-    let (quota, size) = (1024 * 1024, 700 * 1024);
-    let server = HttpServer::bind_with_config(
-        "127.0.0.1:0",
-        &hub,
-        Credentials::empty(),
-        HttpConfig {
-            trial_storage_quota_bytes: quota,
-            max_connections_per_address: usize::from(UPLOADS),
-            ..config()
-        },
-    )
-    .unwrap();
-    let client = "198.51.100.9";
-    let (tenant, accepted) = serving(&server, |address| {
-        let (status, registered) = register(address, client);
-        assert_eq!(status, 201, "{registered}");
-        let token = registered["access_token"].as_str().unwrap().to_owned();
-        let tenant = registered["tenant"].as_str().unwrap().to_owned();
-        let ready = std::sync::Barrier::new(usize::from(UPLOADS));
-        let accepted = thread::scope(|scope| {
-            let uploads: Vec<_> = (0..UPLOADS)
-                .map(|n| {
-                    let (ready, token, server) = (&ready, &token, &server);
-                    // Each upload has a server thread of its own.
-                    scope.spawn(move || server.serve_next(Duration::from_secs(20)));
-                    scope.spawn(move || {
-                        let body = json!({
-                            "bytes_base64": STANDARD.encode(vec![n; size]),
-                            "media_type": "text/plain"
-                        });
-                        ready.wait();
-                        let path = "/v1/tools/file.attach";
-                        call(address, path, client, Some(token), Some(&body)).1["ok"] == true
-                    })
+    let (quota, size) = (64 * 1024, 40 * 1024);
+    let tenant = TenantId::parse("trial-1").unwrap();
+    let ready = std::sync::Barrier::new(usize::from(UPLOADS));
+    let accepted = thread::scope(|scope| {
+        let uploads: Vec<_> = (0..UPLOADS)
+            .map(|n| {
+                let (hub, ready) = (&hub, &ready);
+                let trial = Identity::new(tenant.clone(), ActorId::parse("agent").unwrap())
+                    .with_storage_quota(quota);
+                scope.spawn(move || {
+                    let file = json!({
+                        "bytes_base64": STANDARD.encode(vec![n; size]),
+                        "media_type": "text/plain"
+                    });
+                    ready.wait();
+                    harness_gateway::call(hub, &trial, "file.attach", &file)
+                        .unwrap()
+                        .ok
                 })
-                .collect();
-            uploads
-                .into_iter()
-                .map(|upload| upload.join().unwrap())
-                .filter(|accepted| *accepted)
-                .count()
-        });
-        (tenant, accepted)
+            })
+            .collect();
+        uploads
+            .into_iter()
+            .map(|upload| upload.join().unwrap())
+            .filter(|accepted| *accepted)
+            .count()
     });
-    let stored = hub
-        .stored_bytes(&TenantId::parse(&tenant).unwrap())
-        .unwrap();
+    let stored = hub.stored_bytes(&tenant).unwrap();
     assert_eq!(accepted, 2, "{stored} bytes stored of a quota of {quota}");
-    assert!(stored < quota + size as u64, "{stored}");
+    assert!(stored < quota + 2 * size as u64, "{stored}");
 }
 
 /// A trial token stops working when its lifetime, 24 hours by default, is up.

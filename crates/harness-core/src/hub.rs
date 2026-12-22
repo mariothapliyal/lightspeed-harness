@@ -4,7 +4,7 @@
 //! event log, and only then applied. A refused command writes nothing.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1125,6 +1125,23 @@ impl Hub {
         self.artifacts.get(tenant, digest)
     }
 
+    /// For a log whose record of the newest entry is an old copy: checks
+    /// that the entries after it follow on and replay, and records the newest
+    /// one again. Returns its number.
+    pub fn restore_head(&self, tenant: &TenantId) -> Result<u64> {
+        let lock = self.log.lock_tenant(tenant)?;
+        let slot = self.slot(tenant)?;
+        *Self::lock(&slot)? = None;
+        self.log
+            .restore_head(&lock, |events| TenantState::replay(events).map(|_| ()))
+    }
+
+    /// The files beside the tenant's log that hold what a writer that
+    /// stopped part-way had written.
+    pub fn set_aside_files(&self, tenant: &TenantId) -> Result<Vec<PathBuf>> {
+        self.log.set_aside_files(tenant)
+    }
+
     /// Rebuilds the tenant's state from the log on disk and checks that every
     /// recorded artifact is present and undamaged. Returns the rebuilt state.
     /// The checks run with no lock held; the rebuilt state then replaces the
@@ -1136,6 +1153,9 @@ impl Hub {
         }
         let (events, end, head_digest) = self.log.read_committed_with_offset(tenant)?;
         let rebuilt = TenantState::replay(&events)?;
+        self.log
+            .check_tail(tenant, end, rebuilt.seq, &head_digest)?;
+        rebuilt.research.rederive_conclusions()?;
         for (digest, info) in &rebuilt.artifacts {
             let size = self.artifacts.verify(tenant, digest)?;
             if size != info.size {
@@ -1742,6 +1762,7 @@ impl Hub {
             at_ms,
             Some(entry.state.seq),
             crate::event::Attached {
+                known: Some((entry.state.seq, &entry.head_digest, entry.end)),
                 run: context.run.as_ref(),
                 signed,
             },

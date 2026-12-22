@@ -283,6 +283,27 @@ fn a_signature_cannot_be_copied_and_what_it_covers_cannot_be_changed() {
     verify(root).unwrap();
 }
 
+/// Many signed entries are checked together when the log is read, and the
+/// one that does not hold is named.
+#[test]
+fn a_bad_signature_among_many_is_found_and_named() {
+    let (dir, mario) = keyed();
+    let root = dir.path();
+    let hub = signs(root, &mario);
+    for n in 0..60 {
+        ok(hub.execute(&actor("mario"), part(&format!("p{n}"))));
+    }
+    verify(root).unwrap();
+    let mut entries = lines(root);
+    entries[40]["at_ms"] = json!(START + 5);
+    forge(root, entries);
+    match verify(root).unwrap_err() {
+        // Its own signature fails, and those after it saw another entry 41.
+        Error::DamagedLog { seq, .. } => assert!((41..=42).contains(&seq), "{seq}"),
+        other => panic!("{other}"),
+    }
+}
+
 /// The run an act is linked to is part of what is signed.
 #[test]
 fn the_run_link_is_signed() {

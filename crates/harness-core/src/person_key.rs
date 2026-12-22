@@ -127,6 +127,19 @@ pub struct PersonKeys {
     pub last: BTreeMap<ActorId, u64>,
     #[serde(skip)]
     open: Option<OpenBatch>,
+    /// While a whole log is read, the signatures found, to be checked
+    /// together at the end. `None` when each is checked as it comes.
+    #[serde(skip)]
+    pending: Option<Vec<Pending>>,
+}
+
+/// A signature still to be checked against its key and message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pending {
+    seq: u64,
+    public_key: String,
+    message: Vec<u8>,
+    signature: String,
 }
 
 /// One entry, as its signature is checked.
@@ -305,7 +318,15 @@ impl PersonKeys {
             &batch.after,
             &batch.entries,
         )?;
-        verify(public_key, &message, &batch.signature)?;
+        match &mut self.pending {
+            Some(pending) => pending.push(Pending {
+                seq: entry.seq,
+                public_key: public_key.clone(),
+                message,
+                signature: batch.signature.clone(),
+            }),
+            None => verify(public_key, &message, &batch.signature)?,
+        }
         let mut rest: Vec<Digest> = batch.entries.iter().skip(1).cloned().collect();
         rest.reverse();
         if !rest.is_empty() {
@@ -319,6 +340,41 @@ impl PersonKeys {
         }
         self.last.insert(actor.clone(), entry.seq);
         Ok(())
+    }
+
+    /// Before a whole log is read: checks its signatures together at the
+    /// end, in [`PersonKeys::check_pending`], on every processor.
+    pub(crate) fn defer(&mut self) {
+        self.pending = Some(Vec::new());
+    }
+
+    /// Checks every signature kept since [`PersonKeys::defer`]. The first
+    /// that does not hold is reported with its entry.
+    pub(crate) fn check_pending(&mut self) -> Result<()> {
+        let pending = self.pending.take().unwrap_or_default();
+        let bad = |pending: &[Pending]| {
+            pending.iter().find_map(|one| {
+                verify(&one.public_key, &one.message, &one.signature)
+                    .err()
+                    .map(|error| (one.seq, error.to_string()))
+            })
+        };
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let share = pending.len().div_ceil(threads).max(16);
+        let first = std::thread::scope(|scope| {
+            let checks: Vec<_> = pending
+                .chunks(share)
+                .map(|part| scope.spawn(move || bad(part)))
+                .collect();
+            checks.into_iter().find_map(|check| match check.join() {
+                Ok(found) => found,
+                Err(_) => Some((0, "a signature check stopped".to_owned())),
+            })
+        });
+        match first {
+            None => Ok(()),
+            Some((seq, reason)) => Err(Error::DamagedLog { seq, reason }),
+        }
     }
 
     /// Refuses a log that ends part-way through a signed act.

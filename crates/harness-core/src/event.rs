@@ -47,6 +47,8 @@ pub const MAX_EVENT_LOG_BYTES: u64 = 64 * 1024 * 1024;
 /// Default size past which a writer begins a new segment (16 MiB).
 pub const SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_HEAD_BYTES: u64 = 4096;
+/// How the files that hold what a stopped writer left are named.
+const SET_ASIDE: &str = "events.set-aside-";
 
 /// How large entries and segments of a log may be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +274,9 @@ struct Head {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Attached<'a> {
     pub(crate) run: Option<&'a RunLink>,
+    /// What the caller read of the log under the same lock: the newest
+    /// entry, and where the entries end. It is not read again.
+    pub(crate) known: Option<(u64, &'a Digest, LogPosition)>,
     /// One signature over all the entries written together.
     pub(crate) signed: Option<&'a crate::person_key::BatchSignature>,
 }
@@ -796,6 +801,14 @@ impl FsEventLog {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.check_head(&[], head)?;
+                if self.segment_path(tenant, 1).exists() {
+                    return Err(Error::DamagedLog {
+                        seq: 1,
+                        reason:
+                            "the first segment (events.jsonl) is missing but later ones are there"
+                                .into(),
+                    });
+                }
                 return Ok((Vec::new(), LogPosition::default()));
             }
             Err(error) => return Err(error.into()),
@@ -850,31 +863,181 @@ impl FsEventLog {
             .0)
     }
 
-    /// Cuts what a writer that stopped part-way left after the committed
-    /// entries: bytes past `end` in its segment, and any later segment.
-    fn drop_uncommitted(&self, tenant: &TenantId, end: LogPosition) -> Result<()> {
-        match OpenOptions::new()
-            .write(true)
-            .open(self.segment_path(tenant, end.segment))
-        {
-            Ok(file) => {
-                if file.metadata()?.len() > end.offset {
-                    file.set_len(end.offset)?;
-                    file.sync_all()?;
+    /// Refuses a log whose entries go on past `head` by more than one
+    /// command. A writer that stops part-way leaves at most the one it was
+    /// writing, so a head with more after it is an old one: a file restored
+    /// from a backup, or put back by a sync tool. The entries after it
+    /// happened. `head` is read again last: a second command can only have
+    /// begun once it had moved on.
+    pub(crate) fn check_tail(
+        &self,
+        tenant: &TenantId,
+        end: LogPosition,
+        seq: u64,
+        digest: &Digest,
+    ) -> Result<()> {
+        let before = self.head_bytes(tenant)?;
+        let (mut at, mut last, mut prev) = (end, seq, digest.clone());
+        let mut first: Option<EventBody> = None;
+        loop {
+            // A line that does not read or follow is what a stopped writer left.
+            let Ok((mut found, next)) = self.scan(tenant, at, last, &prev, 1)? else {
+                return Ok(());
+            };
+            let Some(event) = found.pop() else {
+                return Ok(());
+            };
+            let one_command = first.as_ref().is_none_or(|first| {
+                first.at_ms == event.body.at_ms
+                    && first.actor == event.body.actor
+                    && first.run == event.body.run
+                    && !matches!(event.body.signed, Some(ActSignature::Batch(_)))
+            });
+            if !one_command {
+                break;
+            }
+            (at, last, prev) = (next, event.body.seq, event.digest);
+            first.get_or_insert(event.body);
+        }
+        if self.head_bytes(tenant)? != before {
+            return Ok(());
+        }
+        Err(Error::DamagedLog {
+            seq: seq + 1,
+            reason: format!(
+                "events.head names entry {seq} as the newest, but entries of more than one later command follow it, so it is an old copy; nothing is lost: lsh verify --restore-head reads them all and records the newest"
+            ),
+        })
+    }
+
+    /// Records the newest entry anew, for a log whose head is an old copy
+    /// (see [`FsEventLog::check_tail`]). `accept` is given every entry that
+    /// reads and follows the one before it, and refuses if they are not a
+    /// sound log. Returns the number of the newest.
+    pub(crate) fn restore_head(
+        &self,
+        lock: &TenantLock,
+        accept: impl FnOnce(&[Event]) -> Result<()>,
+    ) -> Result<u64> {
+        let tenant = &lock.tenant;
+        let head = self
+            .head_bytes(tenant)?
+            .ok_or_else(|| Error::invalid("event log", "it has no events.head to restore from"))?;
+        let (mut events, end) = self.read_against(tenant, Some(&head))?;
+        let (mut at, mut prev) = (
+            end,
+            events
+                .last()
+                .map_or_else(Digest::zero, |last| last.digest.clone()),
+        );
+        while let Ok((mut found, next)) = self.scan(tenant, at, events.len() as u64, &prev, 1)? {
+            let Some(event) = found.pop() else { break };
+            (at, prev) = (next, event.digest.clone());
+            events.push(event);
+        }
+        accept(&events)?;
+        let Some(last) = events.last() else {
+            return Ok(0);
+        };
+        let (seq, digest) = (last.body.seq, last.digest.clone());
+        *self
+            .head_slot(tenant)?
+            .lock()
+            .map_err(|_| Error::invalid("event log", "an earlier write failed part-way"))? = None;
+        self.publish_head(tenant, &Head { seq, digest })?;
+        Ok(seq)
+    }
+
+    /// The files that hold what stopped writers left, set aside.
+    pub fn set_aside_files(&self, tenant: &TenantId) -> Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        match fs::read_dir(self.root.join(tenant.as_str())) {
+            Ok(listing) => {
+                for entry in listing {
+                    let entry = entry?;
+                    if entry.file_name().to_string_lossy().starts_with(SET_ASIDE) {
+                        files.push(entry.path());
+                    }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let mut later = end.segment.checked_add(1);
-        while let Some(segment) = later {
-            match fs::remove_file(self.segment_path(tenant, segment)) {
-                Ok(()) => later = segment.checked_add(1),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+        files.sort();
+        Ok(files)
+    }
+
+    /// Moves what a writer that stopped part-way left after the committed
+    /// entries out of the log, into a file of its own: bytes past `end` in
+    /// its segment, and any later segment. Its command was never answered,
+    /// so the entries never happened, but nothing is thrown away.
+    fn set_aside_uncommitted(
+        &self,
+        tenant: &TenantId,
+        end: LogPosition,
+        head: &Head,
+    ) -> Result<()> {
+        let here = self.segment_path(tenant, end.segment);
+        let length = match fs::metadata(&here) {
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
+        let mut later = Vec::new();
+        let mut segment = end.segment.checked_add(1);
+        while let Some(path) = segment
+            .map(|segment| self.segment_path(tenant, segment))
+            .filter(|path| path.exists())
+        {
+            later.push(path);
+            segment = segment.and_then(|segment| segment.checked_add(1));
+        }
+        if length <= end.offset && later.is_empty() {
+            return Ok(());
+        }
+        self.check_tail(tenant, end, head.seq, &head.digest)?;
+        let mut aside = self.new_set_aside(tenant, head.seq + 1)?;
+        if length > end.offset {
+            let mut file = fs::File::open(&here)?;
+            file.seek(SeekFrom::Start(end.offset))?;
+            std::io::copy(&mut file, &mut aside)?;
+        }
+        for path in &later {
+            std::io::copy(&mut fs::File::open(path)?, &mut aside)?;
+        }
+        aside.sync_all()?;
+        self.sync_dir(tenant)?;
+        if length > end.offset {
+            let file = OpenOptions::new().write(true).open(&here)?;
+            file.set_len(end.offset)?;
+            file.sync_all()?;
+        }
+        // The last first: a stop here leaves no gap a reader could stumble on.
+        for path in later.iter().rev() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// A new file for what was found from entry `seq` on.
+    fn new_set_aside(&self, tenant: &TenantId, seq: u64) -> Result<fs::File> {
+        let dir = self.root.join(tenant.as_str());
+        for copy in 0..u32::MAX {
+            let name = match copy {
+                0 => format!("{SET_ASIDE}{seq}.jsonl"),
+                _ => format!("{SET_ASIDE}{seq}-{copy}.jsonl"),
+            };
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(name))
+            {
+                Ok(file) => return Ok(file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(())
+        Err(Error::invalid("event log", "has too many files set aside"))
     }
 
     /// Takes back entries written at `at` for a batch that was not committed.
@@ -897,7 +1060,7 @@ impl FsEventLog {
         attached: Attached<'_>,
         kinds: Vec<EventKind>,
     ) -> Result<(Vec<Event>, LogPosition)> {
-        let Attached { run, signed } = attached;
+        let Attached { run, signed, known } = attached;
         let tenant = &lock.tenant;
         if lock.dir != self.root.join(tenant.as_str()) {
             return Err(Error::invalid(
@@ -916,9 +1079,22 @@ impl FsEventLog {
                 .map_or(0, |meta| meta.len());
             cached.end.offset == on_disk && cached.head_bytes == current_head_bytes
         });
-        let (mut head, committed) = match cached {
-            Some(cached) => (cached.head.clone(), cached.end),
-            None => {
+        let known = known.filter(|(seq, digest, _)| {
+            current_head_bytes
+                .as_deref()
+                .and_then(|bytes| Self::parse_head_bytes(bytes, 0).ok())
+                .is_some_and(|head| head.seq == *seq && head.digest == **digest)
+        });
+        let (mut head, committed) = match (cached, known) {
+            (Some(cached), _) => (cached.head.clone(), cached.end),
+            (None, Some((seq, digest, end))) => (
+                Head {
+                    seq,
+                    digest: digest.clone(),
+                },
+                end,
+            ),
+            (None, None) => {
                 let (events, end) = self.read_against(tenant, current_head_bytes.as_deref())?;
                 let head = match events.last() {
                     Some(last) => Head {
@@ -943,6 +1119,7 @@ impl FsEventLog {
                 "another writer changed it since it was last read; read it again and retry",
             ));
         }
+        let committed_head = head.clone();
         let head_seq_before = head.seq;
         let first = head.seq + 1;
         let mut events = Vec::with_capacity(kinds.len());
@@ -1020,7 +1197,7 @@ impl FsEventLog {
         }
         // A reader reads a segment to its end before the next one, so nothing
         // uncommitted may stay after the committed entries.
-        self.drop_uncommitted(tenant, committed)?;
+        self.set_aside_uncommitted(tenant, committed, &committed_head)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1313,6 +1490,68 @@ mod tests {
         let text = fs::read_to_string(fresh.segment_path(&tenant(), 0)).unwrap();
         assert_eq!(text.lines().count(), 4);
         assert!(!text.contains("torn"));
+        // What was dropped is kept beside the log.
+        let aside = fresh.set_aside_files(&tenant()).unwrap();
+        assert_eq!(aside.len(), 1);
+        let kept = fs::read_to_string(&aside[0]).unwrap();
+        assert!(kept.contains("\"d\"") && kept.ends_with("torn"), "{kept}");
+    }
+
+    /// A head put back from a copy, or a sync tool's, with the entries of
+    /// several commands after it: the entries happened, so nothing may be
+    /// written over them, and they come back.
+    #[test]
+    fn an_old_head_is_refused_and_restored_and_its_entries_are_never_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let old = fs::read(log.head_path(&tenant())).unwrap();
+        let actor = ActorId::parse("mario").unwrap();
+        for at in 10..14 {
+            log.append(&tenant(), &actor, at, part_created(&format!("p{at}")))
+                .unwrap();
+        }
+        let whole = fs::read(log.segment_path(&tenant(), 0)).unwrap();
+        fs::write(log.head_path(&tenant()), old).unwrap();
+
+        let fresh = FsEventLog::new(dir.path());
+        let refused = fresh
+            .append(&tenant(), &actor, 20, part_created("e"))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("--restore-head"), "{refused}");
+        assert_eq!(fs::read(fresh.segment_path(&tenant(), 0)).unwrap(), whole);
+        assert!(fresh.set_aside_files(&tenant()).unwrap().is_empty());
+
+        let lock = fresh.lock_tenant(&tenant()).unwrap();
+        assert!(fresh
+            .restore_head(&lock, |_| Err(Error::invalid("log", "is not sound")))
+            .is_err());
+        assert_eq!(fresh.read(&tenant()).unwrap().len(), 3);
+        assert_eq!(fresh.restore_head(&lock, |_| Ok(())).unwrap(), 7);
+        drop(lock);
+        fresh
+            .append(&tenant(), &actor, 20, part_created("e"))
+            .unwrap();
+        assert_eq!(fresh.read(&tenant()).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn a_log_without_its_first_segment_is_not_an_empty_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        fs::rename(
+            log.segment_path(&tenant(), 0),
+            log.segment_path(&tenant(), 1),
+        )
+        .unwrap();
+        fs::remove_file(log.head_path(&tenant())).unwrap();
+        let fresh = FsEventLog::new(dir.path());
+        assert!(fresh.read(&tenant()).is_err());
+        let actor = ActorId::parse("mario").unwrap();
+        assert!(fresh
+            .append(&tenant(), &actor, 9, part_created("d"))
+            .is_err());
+        assert!(fresh.segment_path(&tenant(), 1).exists());
     }
 
     #[test]

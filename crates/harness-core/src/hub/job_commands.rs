@@ -476,7 +476,7 @@ impl Hub {
             stages: checked.stages.clone(),
             stopped: checked.stopped.clone(),
             digests: checked.derived.digests.clone(),
-            facts: checked.derived.facts.clone(),
+            facts: checked.derived.facts,
             findings: checked
                 .derived
                 .findings
@@ -485,7 +485,7 @@ impl Hub {
                 .cloned()
                 .collect(),
             finding_counts: counts,
-            work: work.clone(),
+            work,
             summary: Digest::of(&checked.summary),
         };
         let id = content.id()?;

@@ -1058,6 +1058,27 @@ fn judge(
 }
 
 impl ResearchState {
+    /// Works out each recorded conclusion again from its trials, for
+    /// `verify`. A conclusion made by a rule this code does not know is left
+    /// as it was recorded.
+    pub(crate) fn rederive_conclusions(&self) -> Result<()> {
+        for (id, record) in &self.experiments {
+            let Some(conclusion) = &record.conclusion else {
+                continue;
+            };
+            if ![VERDICT_RULE, STOCK_VERDICT_RULE].contains(&conclusion.rule.as_str()) {
+                continue;
+            }
+            if record.conclude()? != *conclusion {
+                return Err(Error::invalid(
+                    "conclusion",
+                    format!("of experiment {id} does not follow from its recorded trials"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn experiment(&self, id: &ExperimentId) -> Result<&Experiment> {
         self.experiments
             .get(id)

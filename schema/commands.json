@@ -6646,19 +6646,49 @@
         "about": "Register and revoke the keys that sign a named person's acts",
         "commands": [
           {
-            "about": "Register the key that signs your acts from now on; sign it with that key",
+            "about": "Make a new P-256 key in a PEM file only this account may read, and print its public key",
+            "arguments": [
+              {
+                "flag": "--out",
+                "id": "out",
+                "required": true,
+                "takes_value": true
+              }
+            ],
+            "name": "new-key"
+          },
+          {
+            "about": "Register a key that signs an approver's acts from now on. The first in a tenant is signed with itself; later ones by an approver who has a key",
             "arguments": [
               {
                 "flag": "--public-key",
                 "help": "The SEC1 P-256 public key in hex. Defaults to the public half of --sign-key",
                 "id": "public_key",
                 "takes_value": true
+              },
+              {
+                "flag": "--person",
+                "help": "Whose key it is, when you admit another approver's. Defaults to you",
+                "id": "person",
+                "takes_value": true
+              },
+              {
+                "flag": "--recovery-key",
+                "help": "A second key for the same person, kept somewhere else: a key file, or a public key in hex",
+                "id": "recovery_key",
+                "takes_value": true
+              },
+              {
+                "flag": "--no-recovery",
+                "help": "Go ahead though this would be the only key that can sign in the tenant",
+                "id": "no_recovery",
+                "takes_value": false
               }
             ],
             "name": "register-key"
           },
           {
-            "about": "Revoke a person's key: your own, or, signed with your key, another approver's",
+            "about": "Revoke a key: your own, or another approver's lost one",
             "arguments": [
               {
                 "id": "person",
@@ -6819,6 +6849,14 @@
       },
       {
         "about": "Rebuild the state from the log and check every stored artifact",
+        "arguments": [
+          {
+            "flag": "--restore-head",
+            "help": "First record the newest entry again, when events.head is an old copy: every entry after it is read and checked, and none is lost",
+            "id": "restore_head",
+            "takes_value": false
+          }
+        ],
         "name": "verify"
       },
       {
@@ -6889,22 +6927,10 @@
         "takes_value": true
       },
       {
-        "flag": "--signing-request",
-        "help": "Print what to sign for this command and run nothing that writes",
-        "id": "signing_request",
+        "flag": "--sign-with-caller",
+        "help": "Ask the program that started lsh for a signature when one is needed: lsh prints one line of JSON, {\"sign\": ...}, and reads one line back",
+        "id": "sign_with_caller",
         "takes_value": false
-      },
-      {
-        "flag": "--signature",
-        "help": "A signature made outside lsh (DER, hex) over the message --signing-request printed",
-        "id": "signature",
-        "takes_value": true
-      },
-      {
-        "flag": "--signed-seq",
-        "help": "The log entry --signing-request named, which the signature was made at",
-        "id": "signed_seq",
-        "takes_value": true
       }
     ]
   }

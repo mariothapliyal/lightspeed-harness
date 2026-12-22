@@ -25,8 +25,8 @@ The data model is the product. Models and machines will change; the record of wh
 | **Release record** | Permission to run a program on a machine. | Lists the evidence and approvals it relied on. |
 | **Run record** | What the machine did. | Comes from MHS readings, not from the plan. |
 | **Inspection record** | What was measured on the finished part. | Linked to the revision and the run. |
-| **Event** | Anything that happened. | Append-only. An entry in the name of a person with a signing key carries their signature ([decision 0004](decisions/0004-named-person-identity.md)). |
-| **Person key** | A named person's P-256 public key, registered or revoked. | Registered by the person, signed with it. While it is current, every entry in their name must be signed with it. |
+| **Event** | Anything that happened. | Append-only. Once a tenant has a signing key, every entry in an approver's name carries their signature over its content ([decision 0004](decisions/0004-named-person-identity.md)). |
+| **Person key** | A named person's P-256 public key, registered or revoked. | The tenant's first is signed with itself; every later one by a key registered before it. A key is registered once and never comes back after it is revoked. |
 
 The Quoting-engine already has `Claim` and `PartRecord` with source and conflict handling. These records extend that idea from quoting to the whole job.
 
@@ -56,7 +56,7 @@ Every arrow is a hash reference. Anyone can ask of a finished part: which requir
 
 Each tenant's log holds one event per line, as a JSON object (`crates/harness-core/src/event.rs`).
 
-- **The log is kept in segments.** Segment 0 is `events.jsonl`, so a log written before segments is segment 0 and reads as before. When a batch of events would take the current segment past 16 MiB, the writer begins the next file: `events.1.jsonl`, `events.2.jsonl` and so on. A batch is never split. `events.head` names the newest event, in whichever segment.
+- **The log is kept in segments.** Segment 0 is `events.jsonl`, so a log written before segments is segment 0 and reads as before. When a batch of events would take the current segment past 16 MiB, the writer begins the next file: `events.1.jsonl`, `events.2.jsonl` and so on. A batch is never split. `events.head` names the newest event, in whichever segment. What a writer that was stopped part-way left after it is moved to `events.set-aside-<n>.jsonl` by the next writer, never deleted. When entries of more than one command follow it, it is an old copy, such as a file restored from a backup: the next write and `lsh verify` refuse, and `lsh verify --restore-head` checks the entries after it and records the newest again.
 - **The segments are one chain.** The first event of a segment names the digest of the last event of the segment before, as every event names the one before it. A reader reads the segments in turn, so a missing, reordered or edited segment breaks the chain and `lsh verify` reports the log as damaged.
 - **The sizes are settings.** An event line is at most 256 KiB. A reader accepts a segment of up to 64 MiB, the most a whole log could hold before segments. A program using the hub can set all three (`LogLimits`, `Hub::with_log_limits`); `lsh` uses the defaults.
 - **Older readers.** An `lsh` from before segments reads `events.jsonl` alone, so it reports a tenant with a second segment as damaged: the head names events it cannot find. The Mac app also reads `events.jsonl` alone today (`macos/HarnessModels.swift`), so it would show only the events in segment 0. It has not been changed or run against a segmented log.
