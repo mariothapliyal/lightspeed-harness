@@ -61,6 +61,7 @@ struct HarnessSmokeTest {
         shopDraftRules()
         themeRules()
         jobModelRules()
+        try setupSheetPageRules()
         toolpathRules()
 
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -2237,6 +2238,27 @@ struct HarnessSmokeTest {
                      "A result with no plan has no moves and says why")
         precondition(JobToolpath.number(-0.0001) == "0" && JobToolpath.number(9.92) == "9.92" && JobToolpath.number(12) == "12",
                      "Numbers read as the hub writes them")
+    }
+
+    /// The setup sheet as the page prints it, from the hub's fields.
+    @MainActor static func setupSheetPageRules() throws {
+        let metadata = try JSON.parse(Data(#"""
+        {"sheet": {"job": "job-1", "result": "r", "released": false, "release_text": "Not released: do not run", "fixtures": [
+            {"record_id": "vise-jaw-front", "frame_text": "part coordinates", "min_text": "X -5 Y -12 Z -5 mm", "max_text": "X 45 Y -2 Z 6 mm",
+             "contact_text": "May touch the stock",
+             "converted": {"frame": "machine", "frame_text": "machine coordinates", "min_text": "X -65 Y -57 Z -35 mm", "max_text": "X -15 Y -47 Z -24 mm"},
+             "converted_text": "In machine coordinates through the planned work offset: the bounds of its eight corners."},
+            {"record_id": "table-stop", "frame_text": "machine coordinates", "min_text": "X 0 Y 0 Z 0 mm", "max_text": "X 5 Y 5 Z 5 mm",
+             "contact_text": "Must not touch the stock", "converted": null, "converted_text": "Given in machine coordinates. Not converted."}
+        ]}, "sheet_digest": "d"}
+        """#.utf8))
+        let sheet = JobSetupSheet(metadata: metadata)
+        precondition(sheet.fixtures.map(\.convertedCorners) == [
+            "In machine coordinates:\nX -65 Y -57 Z -35 mm\nto X -15 Y -47 Z -24 mm", "Given in machine coordinates. Not converted."
+        ], "Converted corners name the frame the hub converted them to: \(sheet.fixtures.map(\.convertedCorners))")
+        let page = SetupSheetDocument.text(sheet).string
+        precondition(page.contains("In machine coordinates:\nX -65 Y -57 Z -35 mm") && !page.contains("work offset's frame"),
+                     "The page never calls machine coordinates the work offset's own: \(page)")
     }
 
     static func jobModelRules() {

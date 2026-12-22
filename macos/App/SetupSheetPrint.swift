@@ -155,12 +155,9 @@ struct SetupSheetDocument {
             paragraph("The job declares no fixtures.", font: SetupSheetLayout.font(9))
         } else {
             table(widths: [16, 16, 16, 16, 22, 14],
-                  titles: ["Record", "Frame", "Min corner", "Max corner", "In the work offset's frame", "Stock contact"],
+                  titles: ["Record", "Frame", "Min corner", "Max corner", "Converted corners", "Stock contact"],
                   rows: sheet.fixtures.map { fixture in
-                      let converted = fixture.convertedMinText.map { min in
-                          "\(min)\nto \(fixture.convertedMaxText ?? "—")"
-                      } ?? fixture.convertedText
-                      return [fixture.id, fixture.frameText, fixture.minText, fixture.maxText, converted, fixture.contactText]
+                      [fixture.id, fixture.frameText, fixture.minText, fixture.maxText, fixture.convertedCorners, fixture.contactText]
                   })
             let notes = Array(Set(sheet.fixtures.map(\.recordText) + sheet.fixtures.compactMap { fixture in
                 fixture.convertedMinText == nil ? nil : fixture.convertedText

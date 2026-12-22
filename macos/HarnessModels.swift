@@ -4173,6 +4173,13 @@ struct SheetFixture: Sendable, Equatable {
         convertedText = JobText.of(json["converted_text"])
         recordText = JobText.of(json["record_text"])
     }
+
+    /// The corners converted to the machine, under the frame the hub names for them, such as "machine
+    /// coordinates": they are not measured from the work offset. Or why the hub did not convert them.
+    var convertedCorners: String {
+        guard let frame = convertedFrameText, let min = convertedMinText, let max = convertedMaxText else { return convertedText }
+        return "In \(frame):\n\(min)\nto \(max)"
+    }
 }
 
 /// One tool on the setup sheet: as the program was verified with it, and as the shop has it now.
