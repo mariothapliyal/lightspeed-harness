@@ -1418,7 +1418,9 @@ fn the_linux_sandbox_keeps_a_worker_from_reading_or_changing_what_is_not_its_own
          cat '{secret}' >/dev/null 2>&1 && {{ echo 'READ ANOTHER FOLDER' >&2; exit 8; }}\n\
          ls '{data}' >/dev/null 2>&1 && {{ echo 'LISTED THE HUB ROOT' >&2; exit 9; }}\n\
          cat /proc/$PPID/environ >/dev/null 2>&1 && {{ echo 'READ THE ENVIRONMENT OF LSH' >&2; exit 10; }}\n\
-         /usr/bin/id >/dev/null 2>&1 && {{ echo 'RAN ANOTHER PROGRAM' >&2; exit 11; }}\n\
+         for program in find sed perl python3; do\n\
+         \"/usr/bin/$program\" --version >/dev/null 2>&1 && {{ echo \"RAN $program\" >&2; exit 11; }}\n\
+         done\n\
          cat /etc/hostname >/dev/null 2>&1 && {{ echo 'READ /etc' >&2; exit 12; }}\n\
          ls /home >/dev/null 2>&1 && {{ echo 'LISTED /home' >&2; exit 13; }}\n\
          (echo x >> '{log}') 2>/dev/null && {{ echo 'APPENDED TO THE LOG' >&2; exit 14; }}\n\

@@ -169,7 +169,10 @@ const SYSTEM_FOLDERS: [&str; 5] = [
 ];
 
 /// The system programs a sandboxed worker may run, beyond its own program.
-/// Only these: the rest of `/bin` (`launchctl` among them) stays shut.
+/// Only these: the rest of `/bin` (`launchctl` among them) stays shut. On a
+/// Linux system whose core tools are one program under many names (Ubuntu
+/// 26.04), allowing `cat` allows the others too, such as `id`: they are the
+/// same file, and no less confined.
 const SYSTEM_RUNNABLE: [&str; 7] = [
     // The shell a script worker runs under.
     "/bin/sh",
