@@ -798,6 +798,13 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    /// Whether the latest run of a check asks something of a person: it did not pass, for more than a
+    /// requirement the hub cannot check.
+    func needsAttention(_ latest: EvidenceRecord) -> Bool {
+        if latest.passed { return false }
+        return latest.check != "requirements.check" || requirementsVerdict(for: latest.revision)?.allowsQuote != true
+    }
+
     func requirementOutcomes(for revision: String) -> [JSON] {
         requirementsReport(for: revision)?["outcomes"]?.array ?? []
     }
@@ -1089,9 +1096,7 @@ final class WorkspaceStore: ObservableObject {
             try client.checkRequirements(revision)
         }
         if let reply {
-            banner = Banner(kind: reply.checkPassed ? .success : .info, title: reply.checkPassed
-                            ? "Every confirmed requirement is met" : "The requirements are not met yet",
-                            detail: reply.checkPassed ? nil : (reply.findings.first ?? reply.nextActions.first))
+            banner = Banner(.requirementsChecked(reply))
         }
     }
 

@@ -352,7 +352,7 @@ private struct DesignBodyResults: View {
             }
             if let evidence = store.state.latestEvidence("requirements.check", for: revision.id) {
                 if let stale = store.staleRequirements(revision) { note("\(stale) Check the requirements again.") }
-                RecordedFindings(findings: evidence.findings, tone: evidence.passed ? .neutral : .warning)
+                RecordedFindings(findings: evidence.findings, tone: store.needsAttention(evidence) ? .warning : .neutral)
             } else if !requirements.isEmpty {
                 note("Requirements check not run yet.")
             }

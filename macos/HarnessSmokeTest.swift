@@ -187,6 +187,7 @@ struct HarnessSmokeTest {
         precondition(designScope.changed(to: "workspace-a"), "Returning to a workspace starts a fresh editor")
         try structuralPartNames()
         try gateFlow(app: app, root: root, step: step)
+        try requirementsFlow(app: app, root: root, step: step)
         #if !os(Linux)
         // These need the SolidCraft editor and worker the app bundles, which are built for a Mac.
         try designFlow(app: app, root: root, stlFixture: stlFixture)
@@ -314,6 +315,34 @@ struct HarnessSmokeTest {
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
         do { _ = try call() } catch HarnessError.refused(let summary, _, _) { return summary }
         preconditionFailure(expected)
+    }
+
+    /// What a requirements check says of a part whose only open requirement is one the hub cannot check: the
+    /// hub's words, and not that the requirements are not met.
+    static func requirementsFlow(app: URL, root: URL, step: URL) throws {
+        let data = root.appendingPathComponent("Requirement data")
+        let client = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                   root: data, tenant: "acme", actor: "mario", shop: nil)
+        try client.createPart("plate", name: "Plate")
+        let revision = try client.createRevision(part: "plate", artifacts: ["geometry": client.addArtifact(step, mediaType: "model/step")],
+                                                 material: "6061-T6", quantity: 1)
+        _ = try client.inspect(revision)
+        let request = root.appendingPathComponent("thread.txt")
+        try Data("- Tapped M6\n".utf8).write(to: request)
+        _ = try client.readIntake(part: "plate", artifact: client.storeFile(request, mediaType: "text/plain"))
+        let requirements = { WorkspaceState(json: try client.state()).requirements(for: "plate") }
+        guard let thread = try requirements().first?.id else { preconditionFailure("The request states a thread") }
+        _ = try client.confirmRequirement(thread, feature: nil)
+        let checked = try client.checkRequirements(revision)
+        let notice = InspectionNotice.requirementsChecked(checked)
+        let state = WorkspaceState(json: try client.state())
+        guard let check = state.latestEvidence("requirements.check", for: revision), let digest = check.report else {
+            preconditionFailure("The check is recorded with its report")
+        }
+        let report = try JSON.parse(Data(contentsOf: HarnessClient.artifactURL(root: data, tenant: "acme", digest: digest)))
+        precondition(!notice.passed && notice.title == checked.summary && notice.title.hasSuffix("the hub can check; 1 cannot be checked here.")
+                     && RequirementsVerdict(passed: check.passed, report: report) == .notChecked(1),
+                     "The notice says what the hub said: \(notice)")
     }
 
     /// A gate level that was passed reads as standing only while the hub says that it does.

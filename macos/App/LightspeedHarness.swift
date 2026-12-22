@@ -646,7 +646,7 @@ struct TopBar: View {
         let state = store.state
         let failing = state.parts.compactMap { state.latestRevision(of: $0) }.flatMap { revision in
             ["geometry.inspect", "requirements.check", "dfm.check"].compactMap { state.latestEvidence($0, for: revision.id) }
-        }.filter { !$0.passed }.count
+        }.filter(store.needsAttention).count
         return failing + state.questions.filter { $0.answer == nil }.count + state.requirements.filter { !$0.isConfirmed }.count
     }
 

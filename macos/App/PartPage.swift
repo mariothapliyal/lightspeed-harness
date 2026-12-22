@@ -484,7 +484,7 @@ private struct PartRail: View {
     private var findings: [(String, Tone, String)] {
         var result: [(String, Tone, String)] = []
         for evidence in store.state.latestEvidence(for: revision.id) {
-            let tone: Tone = evidence.passed ? .neutral : .warning
+            let tone: Tone = store.needsAttention(evidence) ? .warning : .neutral
             for finding in evidence.findings {
                 result.append((finding, tone, evidence.checkTitle))
             }

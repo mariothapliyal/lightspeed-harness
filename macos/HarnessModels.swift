@@ -1369,7 +1369,7 @@ struct DFMReport: Sendable, Equatable {
     var capableProfiles: [String] { profiles.filter(\.capable).map(\.id) }
 }
 
-/// What to tell the person once an inspection they asked for has run. An inspection that does not pass is
+/// What to tell the person once an inspection or check they asked for has run. One that does not pass is
 /// recorded and its command works, so the hub's verdict is read from the reply, never taken from success.
 struct InspectionNotice: Sendable, Equatable {
     let passed: Bool
@@ -1380,6 +1380,12 @@ struct InspectionNotice: Sendable, Equatable {
         passed = reply.checkPassed
         title = passed ? done : failed
         detail = passed ? next : (reply.findings.isEmpty ? reply.nextActions.first : reply.findings.joined(separator: " "))
+    }
+
+    /// A requirements check, in the hub's words: a part can hold a requirement it cannot check, which is
+    /// neither met nor not met.
+    static func requirementsChecked(_ reply: Reply) -> InspectionNotice {
+        InspectionNotice(reply, passed: reply.summary, failed: reply.summary)
     }
 
     static func inspected(_ reply: Reply) -> InspectionNotice {
