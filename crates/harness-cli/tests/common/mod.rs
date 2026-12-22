@@ -140,10 +140,9 @@ pub fn shop_with_machine(lsh: &Lsh, profile: &Value, capacity: &Value) {
     );
 }
 
-/// A released-ready workspace: the shop and its records, part "plate" with
-/// the STEP file the release fixture names, its geometry inspected, and
-/// mario named in the sourcing policy. Gives the revision.
-pub fn release_workspace(lsh: &Lsh) -> String {
+/// The shop the release fixtures need: its machine, tools, stock and
+/// workholding.
+pub fn shop_for_release(lsh: &Lsh) {
     let records = read_fixture("job-release-records.json");
     shop_with_machine(lsh, &records["machine_profile"], &records["capacity"]);
     for (what, list) in [
@@ -155,6 +154,13 @@ pub fn release_workspace(lsh: &Lsh) -> String {
             lsh.ok("shop", &["job", what, id, &path]);
         }
     }
+}
+
+/// A released-ready workspace: that shop, part "plate" with the STEP file
+/// the release fixture names, its geometry inspected, and mario named in the
+/// sourcing policy. Gives the revision.
+pub fn release_workspace(lsh: &Lsh) -> String {
+    shop_for_release(lsh);
     let revision = plate_revision(lsh, "6061-T6", &fixture("job-plate.step"), &[]);
     approvers(lsh, &["mario"]);
     lsh.ok("acme", &["inspect-geometry", &revision]);
@@ -179,11 +185,13 @@ pub fn plate_revision(
 ) -> String {
     lsh.ok("acme", &["create-part", "plate", "Plate"]);
     let store = |path: &Path| {
+        let mesh = path.extension().is_some_and(|found| found == "stl");
+        let media_type = if mesh { "model/stl" } else { "model/step" };
         let args = [
             "add-artifact",
             path.to_str().unwrap(),
             "--media-type",
-            "model/step",
+            media_type,
         ];
         lsh.ok("acme", &args)["artifacts"][0]
             .as_str()
@@ -193,6 +201,9 @@ pub fn plate_revision(
     let mut args = vec!["create-revision".to_owned(), "plate".to_owned()];
     for (role, path) in std::iter::once(&("geometry", geometry)).chain(others) {
         args.extend(["--artifact".to_owned(), format!("{role}={}", store(path))]);
+        if path.extension().is_some_and(|found| found == "stl") {
+            args.extend(["--unit".to_owned(), format!("{role}=mm")]);
+        }
     }
     for word in ["--material", material, "--quantity", "1"] {
         args.push(word.to_owned());

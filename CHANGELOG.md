@@ -16,6 +16,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - A long straight cut no longer leaves uncertain material that only more verification subdivisions would settle.
 - A rapid lift along a tilted tool is no longer refused because of rounding in the axis positions.
 - A machine qualification counts only for the controller settings and spindle nose it was recorded with. Before, a job file could turn off tool length compensation, claim straight-line rapids or lower the retract height and still pass on steps recorded for other settings. Steps already recorded keep counting for jobs with the settings they were made with.
+- Only an inspection of the part's own geometry file opens the release gate, and a cross-check that disagreed stands until one agrees. Before, the last inspection won, whatever file it was of.
 
 ### Storage and speed
 

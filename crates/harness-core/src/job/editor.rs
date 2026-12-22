@@ -2093,8 +2093,11 @@ fn target_section(draft: &Draft, findings: &mut Vec<Finding>) -> (Section, Optio
 /// section, so the person learns it before the job runs. Nothing is said
 /// when there is no size to compare; the gate says why.
 fn part_size_finding(env: &EditorEnv, job: &JobPart, target: &Target, findings: &mut Vec<Finding>) {
-    use crate::hub::{inspected_size, InspectedSize, INSPECT_CHECK};
-    let inspection = env.state.latest_check(&job.revision, INSPECT_CHECK);
+    use crate::hub::{inspected_size, InspectedSize};
+    let inspection = env
+        .state
+        .counted_inspection(&job.revision)
+        .map(|(_, found)| found);
     let InspectedSize::Size(part) = inspected_size(inspection, env.artifact) else {
         return;
     };

@@ -29,6 +29,7 @@ use crate::hub::{inspected_size, InspectedSize, INSPECT_CHECK};
 use crate::ids::{Digest, TenantId};
 use crate::result::ToolResult;
 use crate::shop::MachineProfile;
+use crate::state::GEOMETRY_ROLE;
 use crate::study::rfc3339;
 
 /// What the gate may use beside a read's own environment.
@@ -300,9 +301,7 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         },
     });
 
-    let latest = read
-        .state
-        .latest_check_with_id(&content.revision, INSPECT_CHECK);
+    let latest = read.state.counted_inspection(&content.revision);
     let facts = Facts {
         content,
         record,
@@ -885,8 +884,27 @@ fn failure_text(
         }
         GateFailure::GeometryNotPassed { .. } => {
             match &facts.inspection {
+                None if geometry_file(env.read.state, &content.revision).is_none() => format!(
+                    "Revision {} has no file in the role {GEOMETRY_ROLE}, so nothing says what the part is. Record a revision that has one.",
+                    content.revision
+                ),
+                None if env
+                    .read
+                    .state
+                    .latest_check(&content.revision, INSPECT_CHECK)
+                    .is_some() =>
+                {
+                    format!(
+                        "The geometry inspections of revision {} are of its other files, not the one in the role {GEOMETRY_ROLE}. Inspect its geometry.",
+                        content.revision
+                    )
+                }
                 None => format!(
                     "No geometry inspection is recorded for revision {}. Inspect its geometry.",
+                    content.revision
+                ),
+                Some((id, _)) if cross_checked(env.read.state, id) => format!(
+                    "The latest cross-check of revision {}'s geometry ({id}) did not pass, and it stands until a cross-check passes. Inspect the geometry again with a cross-check file, or record a revision with the right files.",
                     content.revision
                 ),
                 Some((id, _)) => format!(
@@ -958,6 +976,22 @@ fn failure_text(
     }
 }
 
+/// The revision's file that is the part.
+fn geometry_file<'a>(
+    state: &'a crate::state::TenantState,
+    revision: &Digest,
+) -> Option<&'a Digest> {
+    state.revisions.get(revision)?.artifacts.get(GEOMETRY_ROLE)
+}
+
+/// Whether an inspection compared the file with a second one.
+fn cross_checked(state: &crate::state::TenantState, inspection: &Digest) -> bool {
+    state
+        .evidence
+        .get(inspection)
+        .is_some_and(|found| found.inputs.len() > 1)
+}
+
 /// What the hub used for one condition, for the answer.
 fn condition_inputs(
     number: u8,
@@ -982,10 +1016,33 @@ fn condition_inputs(
                 "text": "A requirement no named person has confirmed counts as open. The hub records no conflicts between requirements, so they count as 0.",
             })
         }
-        2 => json!({
-            "evidence": facts.inspection.as_ref().map(|(id, _)| id),
-            "passed": facts.inspection.as_ref().map(|(_, passed)| passed),
-        }),
+        2 => {
+            let file = geometry_file(env.read.state, &content.revision);
+            let name = file
+                .and_then(|file| env.read.state.artifacts.get(file))
+                .and_then(|info| info.name.as_deref());
+            let cross_check = facts
+                .inspection
+                .as_ref()
+                .map(|(id, _)| cross_checked(env.read.state, id));
+            json!({
+                "evidence": facts.inspection.as_ref().map(|(id, _)| id),
+                "passed": facts.inspection.as_ref().map(|(_, passed)| passed),
+                "role": GEOMETRY_ROLE,
+                "file": file,
+                "file_name": name,
+                "cross_check": cross_check,
+                "text": format!(
+                    "Only inspections of the revision's file in the role {GEOMETRY_ROLE} count{}{}. A cross-check that failed stands until one passes.",
+                    name.map_or_else(String::new, |name| format!(", {name}")),
+                    match cross_check {
+                        Some(true) => ", measured by two methods",
+                        Some(false) => ", measured by one method only",
+                        None => "",
+                    }
+                ),
+            })
+        }
         3 => json!({"manifest": content.manifest}),
         4 => json!({
             "blocking": content.finding_counts.blocking,

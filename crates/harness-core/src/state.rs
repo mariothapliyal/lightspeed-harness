@@ -82,6 +82,9 @@ pub struct ArtifactInfo {
     pub name: Option<String>,
 }
 
+/// The role of a revision's file that is the part itself.
+pub const GEOMETRY_ROLE: &str = "geometry";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequirementRecord {
     pub content: RequirementContent,
@@ -687,6 +690,36 @@ impl TenantState {
             .rev()
             .filter_map(|id| self.evidence.get_key_value(id))
             .find(|(_, e)| &e.revision == revision && e.check == check)
+    }
+
+    /// The geometry inspection that counts for a revision, with its
+    /// identifier: the latest of its file in the role [`GEOMETRY_ROLE`].
+    /// An inspection of another file of the revision says nothing about the
+    /// part. A cross-check that failed stands until a cross-check passes, so
+    /// measuring by one method again does not undo a disagreement.
+    pub fn counted_inspection(&self, revision: &Digest) -> Option<(&Digest, &EvidenceContent)> {
+        let geometry = self.revisions.get(revision)?.artifacts.get(GEOMETRY_ROLE)?;
+        let mut latest = None;
+        for (id, found) in self
+            .evidence_order
+            .iter()
+            .rev()
+            .filter_map(|id| self.evidence.get_key_value(id))
+            .filter(|(_, e)| &e.revision == revision && e.check == crate::hub::INSPECT_CHECK)
+        {
+            // The files an inspection read are its inputs: the one measured,
+            // then the one it was compared with.
+            if latest.is_none() && found.inputs.first() == Some(geometry) {
+                latest = Some((id, found));
+            }
+            if found.inputs.len() > 1 && found.inputs.contains(geometry) {
+                if !found.passed {
+                    return Some((id, found));
+                }
+                break;
+            }
+        }
+        latest
     }
 
     /// Requirements of a part, in identifier order.

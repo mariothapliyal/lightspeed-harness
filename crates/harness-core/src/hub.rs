@@ -2561,13 +2561,15 @@ impl Hub {
             .get(&revision)
             .ok_or_else(|| Error::not_found("revision", &revision))?;
         let inspection = state
-            .latest_check(&revision, INSPECT_CHECK)
+            .counted_inspection(&revision)
+            .map(|(_, inspection)| inspection)
             .filter(|inspection| inspection.passed)
             .ok_or_else(|| {
                 Error::invalid(
                     "revision",
                     format!(
-                        "the latest geometry inspection of {revision} did not pass, or there is none; run inspect_geometry first"
+                        "the latest geometry inspection of {revision} did not pass, or there is none; run inspect_geometry on its file in the role {} first",
+                        crate::state::GEOMETRY_ROLE
                     ),
                 )
             })?;

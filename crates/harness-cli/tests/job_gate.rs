@@ -7,10 +7,10 @@
 mod common;
 
 use common::{
-    gate, import_and_run_file, needed, qualify_all, refused_for, release, release_job,
-    release_workspace, Lsh,
+    approvers, fixture, gate, import_and_run_file, needed, plate_revision, qualify_all,
+    refused_for, release, release_job, release_workspace, shop_for_release, Lsh,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 /// The release fixture's job, run, qualified, approved and shown to pass.
 fn passing(lsh: &Lsh) -> (String, String) {
@@ -101,4 +101,140 @@ fn a_rapid_that_may_hit_a_clamp_is_not_released_by_naming_another_rapid_motion()
     let named = clamp("clamp-straight", Some("interpolated"));
     assert_eq!(named.len(), 1, "{named:#?}");
     assert!(named[0].starts_with("Condition 6"), "{named:#?}");
+}
+
+/// A STEP file of a 42 by 30 by 10 mm plate, which the job does not make.
+fn other_plate(lsh: &Lsh) -> std::path::PathBuf {
+    let text = std::fs::read_to_string(fixture("job-plate.step")).unwrap();
+    let path = lsh.root.path().join("other-plate.step");
+    std::fs::write(&path, text.replace("20.", "21.")).unwrap();
+    path
+}
+
+/// An STL file of a box centred on the origin, as a second method measures it.
+fn box_stl(lsh: &Lsh, name: &str, size: [f64; 3]) -> std::path::PathBuf {
+    let corner = |bits: usize| -> String {
+        let at: Vec<String> = (0..3)
+            .map(|axis| {
+                let half = 0.5 * size[axis];
+                let side = if bits >> axis & 1 == 1 { half } else { -half };
+                side.to_string()
+            })
+            .collect();
+        at.join(" ")
+    };
+    // Each face as its corners in order, seen from outside.
+    let faces = [
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [0, 4, 6, 2],
+        [1, 3, 7, 5],
+    ];
+    let mut text = String::from("solid box\n");
+    for [a, b, c, d] in faces {
+        for triangle in [[a, b, c], [a, c, d]] {
+            text.push_str("facet normal 0 0 0\nouter loop\n");
+            for corner_of in triangle {
+                text.push_str(&format!("vertex {}\n", corner(corner_of)));
+            }
+            text.push_str("endloop\nendfacet\n");
+        }
+    }
+    text.push_str("endsolid box\n");
+    let path = lsh.root.path().join(name);
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// The state and text of one check before the gate.
+fn before_gate(gate: &Value, check: &str) -> (String, String) {
+    let found = gate["before_gate"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|found| found["check"] == check)
+        .unwrap_or_else(|| panic!("no check {check}"));
+    let text = |key: &str| found[key].as_str().unwrap().to_owned();
+    (text("state"), text("text"))
+}
+
+#[test]
+fn a_failed_cross_check_stands_until_a_cross_check_passes() {
+    let lsh = Lsh::new();
+    shop_for_release(&lsh);
+    let revision = plate_revision(
+        &lsh,
+        "6061-T6",
+        &fixture("job-plate.step"),
+        &[
+            ("scan", &box_stl(&lsh, "scan.stl", [42.0, 30.0, 10.0])),
+            ("mesh", &box_stl(&lsh, "mesh.stl", [40.0, 30.0, 10.0])),
+        ],
+    );
+    approvers(&lsh, &["mario"]);
+    let result = import_and_run_file(&lsh, &release_job("plate-op1", &revision));
+    qualify_all(&lsh, &result);
+    let inspect = |more: &[&str]| {
+        let mut args = vec!["inspect-geometry", &revision];
+        args.extend(more);
+        lsh.run("acme", &args).1["metadata"]["passed"] == true
+    };
+    assert!(!inspect(&["--cross-check", "scan"]));
+    // Measuring by one method again does not undo the disagreement, and
+    // neither does inspecting the other file.
+    assert!(inspect(&[]));
+    assert!(inspect(&["--role", "mesh"]));
+    let read = gate(&lsh, &result);
+    let lines = needed(&read);
+    assert!(
+        lines[0].contains("The latest cross-check of revision")
+            && lines[0].contains("it stands until a cross-check passes"),
+        "{lines:#?}"
+    );
+    assert_eq!(before_gate(&read, "part_size").0, "not_checked");
+    // The requirements check rests on the same inspection.
+    let (code, refused) = lsh.run("acme", &["check-requirements", &revision]);
+    assert_eq!(code, 1, "{refused:#}");
+
+    assert!(inspect(&["--cross-check", "mesh"]));
+    lsh.ok("acme", &["job", "approve", &result]);
+    let read = gate(&lsh, &result);
+    assert_eq!(read["passed"], true, "{:#?}", needed(&read));
+    let used = &read["conditions"][1]["inputs"];
+    assert_eq!(used["role"], "geometry");
+    assert_eq!(used["file_name"], "job-plate.step");
+    assert_eq!(used["cross_check"], true);
+}
+
+#[test]
+fn an_inspection_of_another_file_of_the_revision_does_not_count() {
+    let lsh = Lsh::new();
+    shop_for_release(&lsh);
+    let revision = plate_revision(
+        &lsh,
+        "6061-T6",
+        &other_plate(&lsh),
+        &[("fixture-model", &fixture("job-plate.step"))],
+    );
+    approvers(&lsh, &["mario"]);
+    let result = import_and_run_file(&lsh, &release_job("plate-op1", &revision));
+    qualify_all(&lsh, &result);
+    let model = ["inspect-geometry", &revision, "--role", "fixture-model"];
+    lsh.ok("acme", &model);
+    let lines = needed(&gate(&lsh, &result));
+    assert!(
+        lines[0].contains("are of its other files, not the one in the role geometry"),
+        "{lines:#?}"
+    );
+    // The part's own file, then the other again: the part's size decides.
+    lsh.ok("acme", &["inspect-geometry", &revision]);
+    lsh.ok("acme", &model);
+    lsh.ok("acme", &["job", "approve", &result]);
+    refused_for(
+        &lsh,
+        &result,
+        "Part size: The inspected part, 42 by 30 by 10 mm, does not fit",
+    );
 }
