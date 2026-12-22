@@ -150,7 +150,7 @@ Jobs live in the workspace tenant, beside the part revision they are for ([decis
 | **Recheck** | Workspace | The engine run again on a result's stored manifest, and whether every digest agreed | Appended; never changes the result |
 | **Finding acceptance** | Workspace | A named person accepts one blocking finding of one manifest, with a reason | Bound to the manifest digest and finding id, as the gate requires. An uncertain finding cannot be accepted. The reason must not be empty |
 | **Release approval** | Workspace | A named person approves one manifest and program | Bound to the manifest digest and program digest |
-| **Qualification step** | Workspace | One of the four steps for one shop machine and one machine profile id, version and digest, dialect and post version, with an evidence artifact | Steps in strict order 1 to 4, each once. Named person only. Each step is that person's attestation; the hub checks only that the evidence file is stored ([decision 17](#decisions-for-mario)) |
+| **Qualification step** | Workspace | One of the four steps for one shop machine, one machine profile id, version and digest, dialect and post version, one set of controller settings and one spindle nose outline, with an evidence artifact | Steps in strict order 1 to 4, each once. Named person only. Each step is that person's attestation; the hub checks only that the evidence file is stored ([decision 17](#decisions-for-mario)) |
 | **Release** | Workspace | The gate passed and the program was written to a file | Stores the program text, the release record, the evidence bundle and the setup sheet as artifacts, in the same commit. Recorded each time it is exported |
 | **Stock** | Shop | A blank: material, shape and size | Immutable. A changed blank is a new id |
 | **Fixture** | Shop | A piece of workholding: kind and description | Immutable, as for stock |
@@ -187,7 +187,7 @@ Artifacts stored with it: the resolved manifest (canonical JSON), the plan, the 
 | `job_pipeline_rechecked` | Result, the engine revision used, agreed, each digest that differed, and whether the engine revision differs from the result's. So a disagreement names its likely cause |
 | `job_finding_accepted` | Result it was read from, manifest digest, finding id, reason. The person and time are the event's |
 | `job_approved` | Result, manifest digest, program digest |
-| `job_qualification_recorded` | Shop machine, machine profile id, version and digest, dialect id, post version, step (1 to 4), evidence artifact, note |
+| `job_qualification_recorded` | Shop machine, machine profile id, version and digest, dialect id, post version, the digest of the controller settings (the dialect without its work coordinate) and of the spindle nose outline, step (1 to 4), evidence artifact, note. The two digests are absent in a step recorded before they were kept |
 | `job_released` | Result, release digest, program digest, and the artifacts for the program text, release record, evidence bundle and setup sheet; the shop tenant the release was judged against and the engine revision that exported it. No file path is recorded |
 
 The gate wants times as UTC text. The hub writes the event's time in RFC 3339 form.
@@ -246,7 +246,7 @@ A typed tool (in `manifest.tools`, not from the library) runs, but has no shop r
 | 3 | Manifest compiled and intact | The stored resolved manifest, compiled again by `release`, which also re-checks its canonical bytes |
 | 4 | Verification passed | The stored stage 5 and stage 8 reports, and every `job_finding_accepted` for this manifest digest |
 | 5 | Program decoded and matched | The program text made again by `post` from the stored manifest and plan, the stored agreement report and the stored stage 8 report. The gate re-hashes the text |
-| 6 | Machine and post qualified | `QualificationRecord` from the qualification steps recorded for this job's shop machine and this manifest's profile id, version and digest, dialect id and post version. A step recorded for another shop machine does not count |
+| 6 | Machine and post qualified | `QualificationRecord` from the qualification steps recorded for this job's shop machine and this manifest's profile id, version and digest, dialect id and post version, with the same controller settings (every dialect field but the work coordinate) and the same spindle nose outline. A step recorded for another shop machine does not count. A step from before the key held the settings counts only when its own result's manifest and job file have this job's (`crates/harness-core/src/job/qualified.rs`). The failure names each setting that differs |
 | 7 | Tool, stock and fixture records exist | `ShopInventoryRecords` from the shop: a library tool is included only if `check_job` passes for it on the job's machine at its expected station; stock and fixtures by id with their record digests |
 | 8 | Approvals | Every `job_approved` for this manifest and program digest. Autonomy is fixed at A1 ([decision 7](#decisions-for-mario)) |
 

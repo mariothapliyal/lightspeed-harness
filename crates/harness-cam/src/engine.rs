@@ -336,6 +336,10 @@ impl CamEngine for LocalCamEngine {
             machine_profile_digest: manifest
                 .machine_profile_digest()
                 .map_err(|error| invalid("job manifest", error))?,
+            controller_digest: manifest
+                .dialect
+                .settings_digest()
+                .map_err(|error| invalid("job manifest", error))?,
             machine_profile_id: manifest.machine_profile_id,
             machine_profile_version: manifest.machine_profile_version,
             dialect_id: manifest.dialect.dialect_id,

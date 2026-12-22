@@ -153,6 +153,11 @@ impl CamEngine for StandIn {
             machine_profile_version: version,
             dialect_id: "iso".into(),
             post_version: "1".into(),
+            // The other controller settings, "1" unless the manifest names some.
+            controller_digest: d(&format!(
+                "controller {}",
+                value["manifest"]["controller"].as_str().unwrap_or("1")
+            )),
         })
     }
 
@@ -2934,6 +2939,138 @@ fn a_qualification_counts_only_for_the_shop_machine_it_was_recorded_on_and_a_bar
     assert_eq!(allowed(&read, "qualify")["allowed"], false);
 }
 
+/// Runs job `id`, the sample with `change` made to its file.
+fn run_changed(hub: &Hub, revision: &Digest, id: &str, change: impl Fn(&mut Value)) -> Digest {
+    let mut file = wrap(
+        set_with(&manifest(revision), "/job_id", json!(id)),
+        one_tool(),
+    );
+    change(&mut file);
+    ok(import(hub, &file));
+    result_id(&ok(job(
+        hub,
+        JobCommand::Run {
+            job: job_id(id),
+            version: None,
+        },
+    )))
+}
+
+/// The steps a result's read counts, and why others were left out.
+fn counted(hub: &Hub, id: &Digest) -> (usize, Value) {
+    let qualification = read_result(hub, id).metadata["qualification"].clone();
+    let steps = qualification["steps"].as_array().unwrap();
+    (
+        steps.iter().filter(|s| s["recorded"] == true).count(),
+        qualification["not_counted_text"].clone(),
+    )
+}
+
+#[test]
+fn a_step_counts_only_for_the_controller_settings_and_spindle_nose_it_was_recorded_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    policy(&hub, &["mario"]);
+    let first = run_changed(&hub, &revision, "bracket-op1", |_| {});
+    let evidence = stored(&hub, "witnessed");
+    ok(qualify(&hub, &staff("acme"), &first, 1, &evidence));
+    ok(qualify(&hub, &staff("acme"), &first, 2, &evidence));
+
+    let same = run_changed(&hub, &revision, "same", |_| {});
+    assert_eq!(counted(&hub, &same), (2, Value::Null));
+    // The profile id, version and digest, dialect id and post version are the
+    // same words in each of these.
+    let controller = run_changed(&hub, &revision, "controller", |file| {
+        file["manifest"]["controller"] = json!("2");
+    });
+    let nose = run_changed(&hub, &revision, "nose", |file| {
+        file["spindle_nose_mm"][1]["radius_mm"] = json!(40.0);
+    });
+    for (other, what) in [
+        (&controller, "controller settings or spindle nose outline"),
+        (&nose, "spindle nose outline"),
+    ] {
+        assert_eq!(
+            counted(&hub, other),
+            (0, json!(format!("Steps recorded for the same profile and post do not count, because what the machine was qualified with differs: {what}.")))
+        );
+        refused(
+            &qualify(&hub, &staff("acme"), other, 3, &evidence),
+            "step 3 cannot be recorded before step 1",
+        );
+    }
+    for other in [&controller, &nose] {
+        ok(qualify(&hub, &staff("acme"), other, 1, &evidence));
+        assert_eq!(counted(&hub, other).0, 1);
+    }
+    // The first job's own steps go on where they were.
+    ok(qualify(&hub, &staff("acme"), &first, 3, &evidence));
+    let live = hub.state(&tenant("acme")).unwrap();
+    assert_eq!(Hub::open(dir.path()).state(&tenant("acme")).unwrap(), live);
+}
+
+#[test]
+fn a_step_from_before_the_key_held_the_settings_counts_only_where_its_own_result_agrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, revision) = ready(dir.path());
+    policy(&hub, &["mario"]);
+    let first = run_changed(&hub, &revision, "bracket-op1", |_| {});
+    let evidence = stored(&hub, "witnessed");
+    // As an earlier release wrote them: no digest of the settings.
+    let mut key = harness_core::job::QualificationKey::new(
+        "mill-1".into(),
+        engine
+            .profile(&serde_json::to_vec(&json!({"manifest": {}})).unwrap())
+            .unwrap(),
+        None,
+    );
+    key.controller_digest = None;
+    let written = serde_json::to_value(&key).unwrap();
+    assert_eq!(written.as_object().unwrap().len(), 6, "{written}");
+    for step in 1..=2 {
+        FsEventLog::new(dir.path())
+            .append(
+                &tenant("acme"),
+                &staff("acme").actor,
+                1_797_000_000_000,
+                EventKind::Job {
+                    record: JobEvent::JobQualificationRecorded {
+                        result: first.clone(),
+                        key: key.clone(),
+                        step,
+                        evidence: evidence.clone(),
+                        note: None,
+                    },
+                },
+            )
+            .unwrap();
+    }
+    let hub = hub_with(dir.path(), &engine);
+    let same = run_changed(&hub, &revision, "same", |_| {});
+    let other = run_changed(&hub, &revision, "other", |file| {
+        file["manifest"]["controller"] = json!("2");
+    });
+    assert_eq!(counted(&hub, &first), (2, Value::Null));
+    assert_eq!(counted(&hub, &same), (2, Value::Null));
+    assert_eq!(counted(&hub, &other).0, 0);
+    // The next step follows the old ones for the settings they were for, and
+    // starts again for others.
+    refused(
+        &qualify(&hub, &staff("acme"), &same, 2, &evidence),
+        "step 2 is already recorded for mill-1",
+    );
+    ok(qualify(&hub, &staff("acme"), &same, 3, &evidence));
+    refused(
+        &qualify(&hub, &staff("acme"), &other, 3, &evidence),
+        "step 3 cannot be recorded before step 1",
+    );
+    ok(qualify(&hub, &staff("acme"), &other, 1, &evidence));
+    assert_eq!(counted(&hub, &first).0, 3);
+    assert_eq!(counted(&hub, &other).0, 1);
+    let live = hub.state(&tenant("acme")).unwrap();
+    assert_eq!(Hub::open(dir.path()).state(&tenant("acme")).unwrap(), live);
+}
+
 #[test]
 fn a_hand_written_qualification_step_is_refused_on_replay_by_each_rule() {
     let dir = tempfile::tempdir().unwrap();
@@ -2945,7 +3082,7 @@ fn a_hand_written_qualification_step_is_refused_on_replay_by_each_rule() {
     let profile = engine
         .profile(&serde_json::to_vec(&json!({"manifest": {}})).unwrap())
         .unwrap();
-    let key = harness_core::job::QualificationKey::new("mill-1".into(), profile);
+    let key = harness_core::job::QualificationKey::new("mill-1".into(), profile, None);
     let step = |key: &harness_core::job::QualificationKey,
                 step: u8,
                 evidence: &Digest,

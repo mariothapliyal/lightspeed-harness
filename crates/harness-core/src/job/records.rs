@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::engine::{ProfileIdentity, Stage, Stopped};
 use super::forces::{self, MaterialForcesRecord, MaterialForcesSpec};
+use super::qualified;
 use super::reports::{Facts, FindingRow, ReportDigests, CODES, FINDING_STAGES, SEVERITIES};
 use super::setup::{self, SetupRecord, SetupSpec};
 use super::stock::{FixtureRecord, FixtureSpec, StockRecord, StockSpec};
@@ -412,10 +413,19 @@ pub struct QualificationKey {
     pub machine_profile_digest: Digest,
     pub dialect_id: String,
     pub post_version: String,
+    /// The digest of the whole controller dialect but its work coordinate:
+    /// tool length compensation, rapid motion, the safe retract height, the
+    /// decimals and any setting added later. None in a step recorded before
+    /// the key held it; [`super::qualified`] says when such a step counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_digest: Option<Digest>,
+    /// The digest of the job file's spindle nose outline, when it gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_nose_digest: Option<Digest>,
 }
 
 impl QualificationKey {
-    pub fn new(machine: String, profile: ProfileIdentity) -> Self {
+    pub fn new(machine: String, profile: ProfileIdentity, spindle_nose: Option<Digest>) -> Self {
         Self {
             machine,
             machine_profile_id: profile.machine_profile_id,
@@ -423,7 +433,30 @@ impl QualificationKey {
             machine_profile_digest: profile.machine_profile_digest,
             dialect_id: profile.dialect_id,
             post_version: profile.post_version,
+            controller_digest: Some(profile.controller_digest),
+            spindle_nose_digest: spindle_nose,
         }
+    }
+
+    /// Whether the key says which controller settings it is for.
+    pub fn has_settings(&self) -> bool {
+        self.controller_digest.is_some()
+    }
+
+    /// Whether two keys name the same machine, profile and post, whatever
+    /// their controller settings and spindle nose outline.
+    pub fn same_profile(&self, other: &Self) -> bool {
+        self.texts() == other.texts() && self.machine_profile_digest == other.machine_profile_digest
+    }
+
+    /// Whether a step recorded under this key counts for a job of key `job`.
+    /// A job file that gives no spindle nose outline names no library tool,
+    /// so it can never be exported, and there is no outline to compare.
+    pub fn covers(&self, job: &Self) -> bool {
+        self.same_profile(job)
+            && self.controller_digest == job.controller_digest
+            && (job.spindle_nose_digest.is_none()
+                || self.spindle_nose_digest == job.spindle_nose_digest)
     }
 
     fn texts(&self) -> [(&'static str, &str); 5] {
@@ -727,20 +760,19 @@ impl JobState {
             .filter(move |found| &found.manifest == manifest && &found.program == program)
     }
 
-    /// The qualification steps recorded for one key, in step order.
-    pub fn qualification_steps<'a>(
+    /// The qualification steps a record of `key` may follow: those that count
+    /// for it and, for a key that says its controller settings, those of
+    /// the same profile and post recorded before keys said them. Replay
+    /// cannot read which settings those had; the hub does before it records
+    /// a step, and the gate does before it counts one.
+    fn steps_before<'a>(
         &'a self,
         key: &'a QualificationKey,
     ) -> impl Iterator<Item = &'a QualificationStep> {
-        self.qualifications
-            .iter()
-            .filter(move |found| &found.key == key)
-    }
-
-    /// The next qualification step for a key, or none when all four are recorded.
-    pub fn next_step(&self, key: &QualificationKey) -> Option<u8> {
-        let done = self.qualification_steps(key).count();
-        (done < QUALIFICATION_STEPS.len()).then_some(done as u8 + 1)
+        self.qualifications.iter().filter(move |found| {
+            found.key.covers(key)
+                || (key.has_settings() && !found.key.has_settings() && found.key.same_profile(key))
+        })
     }
 
     /// The stock record a manifest names by its id. An id that does not
@@ -1257,28 +1289,22 @@ impl JobState {
             ));
         }
         if self
-            .qualification_steps(key)
-            .any(|found| found.step == step)
+            .qualifications
+            .iter()
+            .any(|found| &found.key == key && found.step == step)
         {
             return Err(Error::invalid(
                 "qualification step",
-                format!(
-                    "step {step} is already recorded for {} with this profile and post",
-                    key.machine
-                ),
+                qualified::already_recorded(step, &key.machine),
             ));
         }
-        match self.next_step(key) {
-            Some(next) if next == step => Ok(()),
+        let missing =
+            (1..step).find(|&before| !self.steps_before(key).any(|found| found.step == before));
+        match missing {
+            None => Ok(()),
             Some(next) => Err(Error::invalid(
                 "qualification step",
-                format!(
-                    "step {step} cannot be recorded before step {next}; the steps are recorded in order, 1 to 4"
-                ),
-            )),
-            None => Err(Error::invalid(
-                "qualification step",
-                "all four steps are already recorded",
+                qualified::out_of_order(step, next),
             )),
         }
     }

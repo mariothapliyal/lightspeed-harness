@@ -260,6 +260,11 @@ pub struct ProfileIdentity {
     pub machine_profile_digest: Digest,
     pub dialect_id: String,
     pub post_version: String,
+    /// The digest of every other controller setting the manifest declares,
+    /// and of the two above: the whole dialect but its work coordinate, which
+    /// each job chooses. What a controller does with them is proven only by
+    /// qualifying it, so a step counts for one set of them.
+    pub controller_digest: Digest,
 }
 
 /// The size of a run, worked out after compile and before verify.

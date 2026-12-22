@@ -13,8 +13,9 @@ use serde_json::{json, Map, Value};
 use super::engine::{
     CamEngine, GateEvidence, GateInput, GateOutcome, ManifestSummary, Program, Stage,
 };
+use super::qualified::{self, Qualified, QualifiedEnv};
 use super::reads::{self, ReadEnv};
-use super::records::{PipelineResult, QualificationKey, ResultRecord, ToolCheck};
+use super::records::{PipelineResult, ResultRecord, ToolCheck};
 use super::release::{
     AutonomyPolicy, FindingAcceptance, GateFailure, GeometryCheckEvidence, QualificationRecord,
     ReleaseApproval, RevisionClearanceEvidence, ShopInventoryRecords, CONDITIONS,
@@ -361,9 +362,23 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
     checks.push(stock_size_check(env, &facts));
     checks.push(part_size_check(read, &facts, &manifest));
 
-    let evidence = cam
-        .profile(&manifest)
-        .map(|identity| build_evidence(env, &facts, &version.library_tools, identity));
+    let evidence = cam.profile(&manifest).and_then(|identity| {
+        let steps = QualifiedEnv {
+            state,
+            cam,
+            artifact: read.artifact,
+        };
+        let qualified = machine
+            .map(|_| qualified::qualified(&steps, content, &manifest))
+            .transpose()?;
+        Ok(build_evidence(
+            env,
+            &facts,
+            &version.library_tools,
+            identity,
+            qualified.as_ref(),
+        ))
+    });
     let mut outcome = None;
     let not_run = match (&evidence, &posted) {
         (Err(error), _) => Some(format!(
@@ -726,6 +741,7 @@ fn build_evidence(
     facts: &Facts,
     tools: &[super::LibraryToolRef],
     identity: super::ProfileIdentity,
+    qualified: Option<&Qualified>,
 ) -> GateEvidence {
     let read = env.read;
     let state = read.state;
@@ -757,19 +773,11 @@ fn build_evidence(
             passed: false,
         },
     };
-    let mut steps: [Option<Digest>; 4] = Default::default();
-    if let Some(machine) = facts.machine {
-        let key = QualificationKey::new(machine.to_owned(), identity.clone());
-        for step in state.jobs.qualification_steps(&key) {
-            if let Some(slot) = usize::from(step.step)
-                .checked_sub(1)
-                .and_then(|index| steps.get_mut(index))
-            {
-                *slot = Some(step.evidence.clone());
-            }
-        }
-    }
-    let [step1, step2, step3, step4] = steps;
+    let step = |number: usize| {
+        qualified
+            .and_then(|found| found.steps.get(number - 1))
+            .map(|step| step.evidence.clone())
+    };
     let qualification = QualificationRecord {
         tenant: tenant.clone(),
         machine_profile_id: identity.machine_profile_id,
@@ -777,10 +785,10 @@ fn build_evidence(
         machine_profile_digest: identity.machine_profile_digest,
         dialect_id: identity.dialect_id,
         post_version: identity.post_version,
-        decoder_suite_evidence: step1,
-        air_cut_dry_run_evidence: step2,
-        soft_material_test_cut_evidence: step3,
-        test_part_inspection_evidence: step4,
+        decoder_suite_evidence: step(1),
+        air_cut_dry_run_evidence: step(2),
+        soft_material_test_cut_evidence: step(3),
+        test_part_inspection_evidence: step(4),
     };
     let mut shop_records = ShopInventoryRecords {
         tenant: tenant.clone(),
@@ -864,6 +872,7 @@ fn failure_text(
     env: &GateEnv,
     facts: &Facts,
     evidence: &GateEvidence,
+    qualification: &Value,
 ) -> String {
     let content = facts.content;
     match failure {
@@ -928,14 +937,21 @@ fn failure_text(
             .count();
             match facts.machine {
                 None => "The job names no shop machine, so no qualification counts for it.".to_owned(),
-                Some(machine) => format!(
-                    "{done} of 4 qualification steps are recorded for shop machine {machine} with profile {} version {} and post {} {}; step {} is next.",
-                    evidence.qualification.machine_profile_id,
-                    evidence.qualification.machine_profile_version,
-                    evidence.qualification.dialect_id,
-                    evidence.qualification.post_version,
-                    done + 1
-                ),
+                Some(machine) => {
+                    let mut text = format!(
+                        "{done} of 4 qualification steps are recorded for shop machine {machine} with profile {} version {} and post {} {}; step {} is next.",
+                        evidence.qualification.machine_profile_id,
+                        evidence.qualification.machine_profile_version,
+                        evidence.qualification.dialect_id,
+                        evidence.qualification.post_version,
+                        done + 1
+                    );
+                    if let Some(why) = qualification["not_counted_text"].as_str() {
+                        text.push(' ');
+                        text.push_str(why);
+                    }
+                    text
+                }
             }
         }
         _ => failure.text(),
@@ -1054,7 +1070,7 @@ pub fn answer(
                 .map(|failure| {
                     json!({
                         "kind": failure.kind(),
-                        "text": failure_text(failure, env, &facts, evidence),
+                        "text": failure_text(failure, env, &facts, evidence, &qualification),
                         "gate": failure,
                     })
                 })

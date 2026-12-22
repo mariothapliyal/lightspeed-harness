@@ -12,11 +12,12 @@ use super::{Context, Hub, Plan};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::EventKind;
-use crate::ids::{ActorId, TenantId};
+use crate::ids::{ActorId, Digest, TenantId};
+use crate::job::qualified::{self, QualifiedEnv};
 use crate::job::records::{not_named, ACCEPT_FINDING, APPROVE_RELEASE, RECORD_QUALIFICATION};
 use crate::job::{
-    CamEngine, FindingCounts, JobCommand, JobEvent, PipelineResult, QualificationKey,
-    QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
+    FindingCounts, JobCommand, JobEvent, PipelineResult, QUALIFICATION_STEPS,
+    QUALIFY_BEFORE_PHASE_5,
 };
 use crate::result::ToolResult;
 use crate::state::TenantState;
@@ -41,18 +42,6 @@ fn named(state: &TenantState, actor: &ActorId, action: &str) -> Result<()> {
     } else {
         Err(not_named(actor, action))
     }
-}
-
-/// The qualification key of a result: its job's shop machine, and the
-/// machine profile and post its stored manifest gives.
-pub(crate) fn qualification_key(
-    cam: &dyn CamEngine,
-    state: &TenantState,
-    content: &PipelineResult,
-    manifest: &[u8],
-) -> Result<QualificationKey> {
-    let machine = state.jobs.shop_machine(content)?.to_owned();
-    Ok(QualificationKey::new(machine, cam.profile(manifest)?))
 }
 
 /// What is still open on a result, in words, from its open finding counts.
@@ -177,7 +166,15 @@ impl Hub {
                 };
                 let content = &state.jobs.result(&result)?.content;
                 let manifest = self.stored_report(context, state, &content.manifest)?;
-                let key = qualification_key(cam, state, content, &manifest)?;
+                let artifact = |digest: &Digest| self.stored_report(context, state, digest);
+                let steps = QualifiedEnv {
+                    state,
+                    cam,
+                    artifact: &artifact,
+                };
+                let found = qualified::qualified(&steps, content, &manifest)?;
+                qualified::check_next(&found, step)?;
+                let key = found.key;
                 let title = usize::from(step)
                     .checked_sub(1)
                     .and_then(|index| QUALIFICATION_STEPS.get(index))

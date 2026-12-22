@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
 use super::engine::{CamEngine, ManifestSummary, Stage};
+use super::qualified::{self, QualifiedEnv};
 use super::records::{
     not_named_text, JobRecord, PipelineResult, ResultRecord, ToolCheck, ACCEPT_FINDING,
     APPROVE_RELEASE, RECORD_QUALIFICATION,
@@ -530,21 +531,28 @@ pub(crate) fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Value 
 /// The qualification steps recorded for a result's shop machine, machine
 /// profile and post: what they are keyed to, each step, and the next.
 pub(crate) fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Result<Value> {
-    let Some(machine) = env.state.jobs.machine_of(content)?.map(str::to_owned) else {
+    if env.state.jobs.machine_of(content)?.is_none() {
         return Ok(json!({
             "status": "no_machine",
             "status_text": "The job names no shop machine (a bare manifest), so there is no machine to qualify",
         }));
-    };
+    }
     let Some(cam) = env.cam else {
         return Ok(json!({
             "status": "unknown",
             "status_text": "This hub has no CAM engine, so the machine profile cannot be read",
         }));
     };
+    let steps = QualifiedEnv {
+        state: env.state,
+        cam,
+        artifact: env.artifact,
+    };
     // A manifest the engine cannot read leaves the rest of the read standing.
-    let profile = match (env.artifact)(&content.manifest).and_then(|bytes| cam.profile(&bytes)) {
-        Ok(profile) => profile,
+    let found = match (env.artifact)(&content.manifest)
+        .and_then(|bytes| qualified::qualified(&steps, content, &bytes))
+    {
+        Ok(found) => found,
         Err(error) => {
             return Ok(json!({
                 "status": "unknown",
@@ -552,14 +560,12 @@ pub(crate) fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Re
             }))
         }
     };
-    let key = super::QualificationKey::new(machine, profile);
-    let recorded: Vec<_> = env.state.jobs.qualification_steps(&key).collect();
     let steps: Vec<Value> = QUALIFICATION_STEPS
         .iter()
         .enumerate()
         .map(|(index, title)| {
             let number = index as u8 + 1;
-            let found = recorded.iter().find(|step| step.step == number);
+            let found = found.steps.iter().find(|step| step.step == number);
             json!({
                 "step": number,
                 "title": title,
@@ -571,16 +577,18 @@ pub(crate) fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Re
             })
         })
         .collect();
-    let next = env.state.jobs.next_step(&key);
+    let next = found.next_step();
     Ok(json!({
         "status": if next.is_none() { "qualified" } else { "incomplete" },
         "status_text": match next {
-            None => "All four steps are recorded for this shop machine, profile and post".to_owned(),
+            None => "All four steps are recorded for this shop machine, profile, post and controller settings".to_owned(),
             Some(step) => format!("{} of 4 steps recorded; step {step} is next", step - 1),
         },
-        "key": key,
+        "key": found.key,
         "steps": steps,
         "next_step": next,
+        // Why steps recorded for the same profile and post were left out.
+        "not_counted_text": found.differences_text(),
     }))
 }
 

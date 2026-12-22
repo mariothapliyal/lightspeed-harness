@@ -85,7 +85,7 @@ A machine profile and its post are untrusted until they pass, in order:
 3. Cutting a standard test part in soft material.
 4. Measuring that part and recording the result against the profile.
 
-Each step produces evidence stored against the profile version. A changed profile or post goes back to step 1.
+Each step produces evidence stored against the profile version, the post version, the controller settings and the spindle nose outline. A change to any of them goes back to step 1. The hub holds it to that: a job file that keeps the same names but, say, turns off tool length compensation or claims straight-line rapids does not inherit the steps.
 
 ## Feeds, speeds and tool life
 

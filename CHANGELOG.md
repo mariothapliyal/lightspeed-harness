@@ -15,6 +15,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - Pockets and contours cut with a library cutter, or any cutter with a diameter tolerance, a corner radius or a neck, are no longer refused at the end of each level: the cutter leads off the wall and lifts at feed before the rapid. Their programs have two more feed moves per level.
 - A long straight cut no longer leaves uncertain material that only more verification subdivisions would settle.
 - A rapid lift along a tilted tool is no longer refused because of rounding in the axis positions.
+- A machine qualification counts only for the controller settings and spindle nose it was recorded with. Before, a job file could turn off tool length compensation, claim straight-line rapids or lower the retract height and still pass on steps recorded for other settings. Steps already recorded keep counting for jobs with the settings they were made with.
 
 ### Storage and speed
 

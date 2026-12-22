@@ -1534,28 +1534,6 @@ fn job_section(
     (section, result)
 }
 
-/// What the editor says of a declared setup whose profile id and version a
-/// job version imported for the same machine also uses.
-enum Clash {
-    /// The qualification keys differ, so the steps are counted apart; only
-    /// the words name both the same.
-    Note(String),
-    /// The keys are the same but the spindle nose outline or the controller
-    /// settings differ, which the key does not hold: the steps recorded for
-    /// one would count for the other.
-    Problem(String),
-}
-
-/// The setup's spindle nose outline and its dialect without the work
-/// coordinate: the parts of a setup the qualification key does not hold.
-fn unkeyed_parts(value: &Value) -> Value {
-    let mut dialect = value.get("dialect").cloned().unwrap_or(Value::Null);
-    if let Value::Object(object) = &mut dialect {
-        object.remove("work_coordinate_code");
-    }
-    numbers_as_floats(&json!([value.get("spindle_nose_mm"), dialect]))
-}
-
 /// The qualification key's profile and post the engine gives `stored`'s
 /// manifest as it is, and with `chosen`'s setup in place of its own: the
 /// same function compile and the gate use, so the digest is compile's own.
@@ -1591,16 +1569,15 @@ fn keys_of(
     Some((theirs, ours))
 }
 
-/// What to say of a declared setup whose profile id and version a job
-/// version imported for the same machine uses with other values. The
-/// declare rule cannot see other tenants, so the editor says it. When the
-/// two give different qualification keys it is a note. When they give the
-/// same key, because only the nose outline or the controller settings
-/// differ, it is a problem: the steps recorded for one would count for a
-/// setup that was never qualified. Values that differ only in how they are
+/// The note on a declared setup whose profile id and version a job version
+/// imported for the same machine uses with other values, in the profile, the
+/// spindle limits, the controller settings or the spindle nose outline. The
+/// declare rule cannot see other tenants, so the editor says it. The
+/// qualification key holds all of these, so the steps are counted apart; only
+/// the words name both the same. Values that differ only in how they are
 /// written, such as a missing `pole_cone_deg` against `null`, give the same
-/// key and the same parts, and nothing is said.
-fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Result<Option<Clash>> {
+/// key, and nothing is said.
+fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Option<String> {
     let text = |value: &Value, key: &str| {
         value
             .get(key)
@@ -1612,9 +1589,7 @@ fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Result<Option<Clash>> {
         text(&chosen.value, "machine_profile_id"),
         text(&chosen.value, "machine_profile_version"),
     );
-    let chosen_unkeyed = unkeyed_parts(&chosen.value);
-    let mut note = None;
-    for stored in env.versions {
+    env.versions.iter().find_map(|stored| {
         // `setup_value_of` copies the machine and the profile id and
         // version from these, so a version that differs is passed over
         // before its setup is built.
@@ -1622,30 +1597,23 @@ fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Result<Option<Clash>> {
             || text(&stored.manifest, "machine_profile_id") != id
             || text(&stored.manifest, "machine_profile_version") != version
         {
-            continue;
+            return None;
         }
-        let Some((_, value)) = setup_value_of(stored) else {
-            continue;
-        };
-        if numbers_as_floats(&value) == chosen.meaning {
-            continue;
+        let (_, value) = setup_value_of(stored)?;
+        let meaning = numbers_as_floats(&value);
+        if meaning == chosen.meaning {
+            return None;
         }
-        let Some((theirs, ours)) = keys_of(env, stored, &chosen.value) else {
-            continue;
-        };
-        if theirs != ours {
-            note.get_or_insert_with(|| format!(
+        let (theirs, ours) = keys_of(env, stored, &chosen.value)?;
+        let same = theirs == ours
+            && meaning.get("spindle_nose_mm") == chosen.meaning.get("spindle_nose_mm");
+        (!same).then(|| {
+            format!(
                 "Version {} of job {} uses profile {id} version {version} with other values. Their qualification steps are counted apart, but the gate and the qualification words name both the same.",
                 stored.number, stored.job
-            ));
-        } else if unkeyed_parts(&value) != chosen_unkeyed {
-            return Ok(Some(Clash::Problem(format!(
-                "Version {} of job {} uses profile {id} version {version} with the same profile and spindle limits but another spindle nose outline or other controller settings. The qualification key holds neither, so the qualification steps recorded for that version would count for this setup. Declare this setup again with a new profile version.",
-                stored.number, stored.job
-            ))));
-        }
-    }
-    Ok(note.map(Clash::Note))
+            )
+        })
+    })
 }
 
 fn machine_section<'s>(
@@ -1750,11 +1718,7 @@ fn machine_section<'s>(
                     );
                 }
             }
-            match imported_clash(env, chosen)? {
-                Some(Clash::Note(note)) => help = Some(note),
-                Some(Clash::Problem(problem)) => reader.problem(Some("setup"), problem),
-                None => {}
-            }
+            help = imported_clash(env, chosen);
         }
     }
     let setup_field = Field::choice("setup", "Machine setup", setup_choices).action(Action::new(

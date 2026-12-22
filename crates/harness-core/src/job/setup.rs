@@ -923,9 +923,9 @@ pub fn spans(spec: &SetupSpec) -> Vec<(usize, &'static str, f64)> {
 }
 
 /// A setup declared earlier for the same machine with the same profile id
-/// and version and other values. The qualification key holds neither the
-/// nose outline nor the decimals, so this rule keeps one key to one meaning
-/// within the shop.
+/// and version and other values. The qualification key tells the two apart,
+/// but the gate's words name them by id and version only, so this rule keeps
+/// one name to one set of values within the shop.
 pub fn clash<'a>(
     setups: &'a BTreeMap<SetupId, SetupRecord>,
     machine: &str,

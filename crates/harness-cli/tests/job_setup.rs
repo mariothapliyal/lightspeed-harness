@@ -1015,12 +1015,10 @@ fn setup_problems(answer: &Value) -> Vec<String> {
 }
 
 #[test]
-fn a_declared_setup_with_the_key_of_an_imported_version_and_another_nose_or_decimals_is_a_problem()
-{
-    // The qualification key holds neither the nose outline nor the
-    // decimals, so the steps recorded for the imported version would count
-    // for the declared setup: a problem, not the note that says they are
-    // counted apart.
+fn a_declared_setup_named_as_an_imported_version_with_another_nose_or_decimals_gets_the_note() {
+    // The qualification key holds the nose outline and every controller
+    // setting, so the steps recorded for the imported version do not count
+    // for the declared setup, and only the shared name needs saying.
     for (case, change) in [
         (
             "another nose outline",
@@ -1047,18 +1045,11 @@ fn a_declared_setup_with_the_key_of_an_imported_version_and_another_nose_or_deci
         assert_eq!(code, 0, "{case}: {declared:#}");
         let probe = draft_from_nothing("probe", &revision, "shop:mill-1-setup-1", "");
         let answer = lsh.draft(&probe);
-        has_finding(
-            &answer,
-            "machine",
-            None,
-            Some("setup"),
-            "Version 1 of job job-face-plate-01 uses profile mill-3x-v1 version 1.0.0 with the same profile and spindle limits but another spindle nose outline or other controller settings. The qualification key holds neither, so the qualification steps recorded for that version would count for this setup. Declare this setup again with a new profile version.",
-        );
-        let setup = field(&section(&answer, "machine")["fields"], "setup");
+        assert!(setup_problems(&answer).is_empty(), "{case}: {answer:#}");
         assert_eq!(
-            setup.get("help"),
-            None,
-            "{case}: no note that says otherwise"
+            field(&section(&answer, "machine")["fields"], "setup")["help"],
+            "Version 1 of job job-face-plate-01 uses profile mill-3x-v1 version 1.0.0 with other values. Their qualification steps are counted apart, but the gate and the qualification words name both the same.",
+            "{case}"
         );
     }
 }

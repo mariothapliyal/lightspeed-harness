@@ -69,6 +69,22 @@ pub struct ControllerDialect {
     pub rapid_motion: RapidMotion,
 }
 
+impl ControllerDialect {
+    /// The digest of every setting but the work coordinate, which each job
+    /// chooses. A qualification step counts for one set of them: what a
+    /// controller does with them is proven only at the machine. It is taken
+    /// over the settings as they are stored, so one added later changes it
+    /// only for a manifest that gives it.
+    pub fn settings_digest(&self) -> Result<Digest, CompileError> {
+        let mut settings =
+            serde_json::to_value(self).map_err(|e| CompileError::Canonical(e.to_string()))?;
+        if let Some(object) = settings.as_object_mut() {
+            object.remove("work_coordinate_code");
+        }
+        canonical_digest(&settings)
+    }
+}
+
 /// How a controller moves its axes in a rapid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

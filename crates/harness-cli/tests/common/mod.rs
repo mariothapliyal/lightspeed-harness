@@ -139,3 +139,154 @@ pub fn shop_with_machine(lsh: &Lsh, profile: &Value, capacity: &Value) {
         ],
     );
 }
+
+/// A released-ready workspace: the shop and its records, part "plate" with
+/// the STEP file the release fixture names, its geometry inspected, and
+/// mario named in the sourcing policy. Gives the revision.
+pub fn release_workspace(lsh: &Lsh) -> String {
+    let records = read_fixture("job-release-records.json");
+    shop_with_machine(lsh, &records["machine_profile"], &records["capacity"]);
+    for (what, list) in [
+        ("declare-stock", &records["stock"]),
+        ("declare-fixture", &records["fixtures"]),
+    ] {
+        for (id, spec) in list.as_object().unwrap() {
+            let path = lsh.write(&format!("{id}.json"), spec);
+            lsh.ok("shop", &["job", what, id, &path]);
+        }
+    }
+    let revision = plate_revision(lsh, "6061-T6", &fixture("job-plate.step"), &[]);
+    approvers(lsh, &["mario"]);
+    lsh.ok("acme", &["inspect-geometry", &revision]);
+    revision
+}
+
+/// Names the people who may act as named persons in acme.
+pub fn approvers(lsh: &Lsh, people: &[&str]) {
+    let mut policy = read_fixture("job-release-records.json")["policy"].clone();
+    policy["approvers"] = json!(people);
+    let policy = lsh.write("policy.json", &policy);
+    lsh.ok("acme", &["offer", "policy", &policy]);
+}
+
+/// Part "plate" with one revision: `geometry` in that role, and each of
+/// `others` in its own.
+pub fn plate_revision(
+    lsh: &Lsh,
+    material: &str,
+    geometry: &Path,
+    others: &[(&str, &Path)],
+) -> String {
+    lsh.ok("acme", &["create-part", "plate", "Plate"]);
+    let store = |path: &Path| {
+        let args = [
+            "add-artifact",
+            path.to_str().unwrap(),
+            "--media-type",
+            "model/step",
+        ];
+        lsh.ok("acme", &args)["artifacts"][0]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut args = vec!["create-revision".to_owned(), "plate".to_owned()];
+    for (role, path) in std::iter::once(&("geometry", geometry)).chain(others) {
+        args.extend(["--artifact".to_owned(), format!("{role}={}", store(path))]);
+    }
+    for word in ["--material", material, "--quantity", "1"] {
+        args.push(word.to_owned());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    lsh.ok("acme", &args)["metadata"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// The release fixture as job `id` for `revision`.
+pub fn release_job(id: &str, revision: &str) -> Value {
+    let mut file = read_fixture("job-face-plate-release.json");
+    file["manifest"]["job_id"] = json!(id);
+    file["manifest"]["revision"] = json!(revision);
+    file
+}
+
+/// Imports a job file and runs it, whatever the run finds. Gives the result.
+pub fn import_and_run_file(lsh: &Lsh, file: &Value) -> String {
+    let path = lsh.write("job.json", file);
+    lsh.ok("acme", &["job", "import", &path]);
+    let job = file["manifest"]["job_id"].as_str().unwrap();
+    let (_, run) = lsh.run("acme", &["job", "run", job]);
+    assert_eq!(run["ok"], true, "{run:#}");
+    run["metadata"]["result"].as_str().unwrap().to_owned()
+}
+
+/// Records the four qualification steps through `result`.
+pub fn qualify_all(lsh: &Lsh, result: &str) {
+    for step in ["1", "2", "3", "4"] {
+        let path = lsh.write(&format!("step-{step}.json"), &json!({ "step": step }));
+        let args = ["add-artifact", &path, "--media-type", "application/json"];
+        let added = lsh.ok("acme", &args);
+        let evidence = added["artifacts"][0].as_str().unwrap();
+        let args = [
+            "job",
+            "qualify",
+            result,
+            "--step",
+            step,
+            "--evidence",
+            evidence,
+        ];
+        lsh.ok("acme", &args);
+    }
+}
+
+/// The gate's answer for a result, passed or not.
+pub fn gate(lsh: &Lsh, result: &str) -> Value {
+    let (_, answer) = lsh.run("acme", &["job", "gate", result]);
+    assert_eq!(answer["ok"], true, "{answer:#}");
+    answer["metadata"].clone()
+}
+
+/// What the gate says is still needed, one line per failure.
+pub fn needed(gate: &Value) -> Vec<String> {
+    gate["needed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Requires the gate to refuse `result` with exactly one failure, whose line
+/// holds `needle`, and export to refuse it with the same line.
+pub fn refused_for(lsh: &Lsh, result: &str, needle: &str) {
+    let lines = needed(&gate(lsh, result));
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains(needle), "{needle:?} not in {lines:#?}");
+    let out = lsh.root.path().join("refused.nc");
+    let args = ["job", "export", result, "--out", out.to_str().unwrap()];
+    let (code, refusal) = lsh.run("acme", &args);
+    assert_eq!(code, 1, "{refusal:#}");
+    assert_eq!(refusal["findings"], json!(lines));
+    assert!(!out.exists());
+}
+
+/// Exports a result whose gate passes, and gives the program and the
+/// released setup sheet.
+pub fn release(lsh: &Lsh, result: &str) -> (String, Value) {
+    let lines = needed(&gate(lsh, result));
+    assert!(lines.is_empty(), "{lines:#?}");
+    let out = lsh.root.path().join("released.nc");
+    lsh.ok(
+        "acme",
+        &["job", "export", result, "--out", out.to_str().unwrap()],
+    );
+    let sheet = lsh.ok("acme", &["job", "setup-sheet", result]);
+    assert_eq!(sheet["metadata"]["released"], true);
+    (
+        std::fs::read_to_string(out).unwrap(),
+        sheet["metadata"]["sheet"].clone(),
+    )
+}

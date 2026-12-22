@@ -122,6 +122,12 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         14,
         "77ba41c75cb480b85924999ba70be57865fc258643e922851a885ccafeac5d06",
     ),
+    // The profile a qualification step is keyed to carries a digest of every
+    // controller setting but the work coordinate. No output of a run changes.
+    (
+        15,
+        "620a40e3390bba24ddf0493d9f2fb0de18e24adfe9055f54caf8920f8900027e",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].
