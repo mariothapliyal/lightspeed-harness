@@ -791,9 +791,14 @@ impl Hub {
         let mut next_number = 0_usize;
         // The part revision each geometry stands for. Among revisions with
         // the same geometry: the one a parent line holds, then the latest
-        // revision of its part, then the lowest digest.
+        // revision of its part, then the lowest digest. A proposal nobody
+        // adopted stands for no part.
         let mut by_geometry: BTreeMap<&Digest, Vec<(&Digest, &RevisionContent)>> = BTreeMap::new();
-        for (revision, content) in &state.revisions {
+        for (revision, content) in state
+            .revisions
+            .iter()
+            .filter(|(revision, _)| state.not_adopted(revision).is_none())
+        {
             if let Some(geometry) = content.artifacts.get("geometry") {
                 by_geometry
                     .entry(geometry)

@@ -1230,10 +1230,10 @@ impl ProductState {
         wanted: impl Fn(&ProductId) -> bool,
     ) -> Vec<&ProductId> {
         // The part's revisions, taken once rather than looked up per line.
-        let Some(record) = tenant.parts.get(part) else {
+        let revisions: BTreeSet<&Digest> = tenant.named_revisions(part).collect();
+        if revisions.is_empty() {
             return Vec::new();
-        };
-        let revisions: BTreeSet<&Digest> = record.revisions.iter().collect();
+        }
         self.classed_products_where(
             wanted,
             |item| matches!(item, Item::PartRevision(digest) if revisions.contains(digest)),

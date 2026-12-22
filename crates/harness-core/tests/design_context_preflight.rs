@@ -2130,3 +2130,142 @@ fn production_does_not_count_a_requirements_check_older_than_the_requirements() 
     let live = hub.state(&staff.tenant).unwrap();
     assert_eq!(hub.verify(&staff.tenant).unwrap(), live);
 }
+
+#[test]
+fn a_proposal_nobody_adopted_is_no_line_no_offer_and_passes_no_gate() {
+    let (root, hub, _) = setup_hub();
+    let base = proposal_base(&hub);
+    let propose = |width: f64| {
+        digest(
+            &ok(design(
+                &hub,
+                "agent",
+                design_proposal(&base, width, BTreeMap::new()),
+            )),
+            "proposal",
+        )
+    };
+    let declined = propose(120.0);
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Decline {
+            proposal: declined.clone(),
+            reason: Some("Too wide: it fouls the door.".into()),
+        },
+    ));
+    let pending = propose(110.0);
+    let first = product_of(&hub, &base, "buy_custom");
+    let line_of = |plate: &Digest| {
+        json!([{
+            "designator": "P1", "item": { "part_revision": plate }, "route": "buy_custom",
+            "quantity": { "value": 1, "unit": "each" }, "placements": [{ "at": [0, 0, 0] }]
+        }])
+    };
+    let revise = |plate: &Digest| {
+        product(
+            &hub,
+            "agent",
+            ProductCommand::Revise {
+                product: box_id(),
+                parent: Some(first.clone()),
+                change: None,
+                lines: serde_json::from_value(line_of(plate)).unwrap(),
+            },
+        )
+    };
+    let offer_for = |plate: &Digest| {
+        product(
+            &hub,
+            "agent",
+            ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+                spec: serde_json::from_value(json!({
+                    "item": { "part_revision": plate }, "supplier": "cnc-co", "url": "https://example.com/plate",
+                    "price": { "minor_units": 5000, "currency": "NZD", "gst": "excluded" },
+                    "pack": { "value": 1, "unit": "each" }
+                }))
+                .unwrap(),
+                capture: b"<html>plate</html>".to_vec(),
+                capture_media_type: "text/html".into(),
+            }),
+        )
+    };
+    let before = seq(&hub);
+    for (plate, why) in [
+        (&declined, "was declined"),
+        (&pending, "waits for a named person"),
+    ] {
+        for refusal in [revise(plate), offer_for(plate)] {
+            refused(&refusal, why);
+            assert!(refusal.summary.contains(base.as_str()), "{refusal:#?}");
+        }
+    }
+    assert_eq!(seq(&hub), before);
+
+    // A line an earlier build recorded still reads; the gate names it, and
+    // where-used finds it.
+    let content = harness_core::product::ProductRevisionContent {
+        product: box_id(),
+        parent: Some(first.clone()),
+        lines: serde_json::from_value(line_of(&declined)).unwrap(),
+    };
+    let old = content.id().unwrap();
+    forge(
+        root.path(),
+        "agent",
+        harness_core::product::ProductEvent::RevisionCreated {
+            revision: old.clone(),
+            content,
+        },
+    )
+    .unwrap();
+    let key = format!("part:{declined}:not_adopted");
+    assert_eq!(missing(&hub, &old, Level::Concept), [key.clone()]);
+    refused(
+        &product(
+            &hub,
+            "mario",
+            ProductCommand::Gate(GateCommand::Pass {
+                revision: old,
+                level: Level::Concept,
+            }),
+        ),
+        &key,
+    );
+    let used = ok(product(
+        &hub,
+        "agent",
+        ProductCommand::WhereUsed {
+            target: harness_core::product::Target::Part(PartId::parse("plate").unwrap()),
+        },
+    ));
+    assert_eq!(used.metadata["direct"].as_array().unwrap().len(), 2);
+
+    // Adopted, the other is a revision of the part like any other.
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: pending.clone(),
+        },
+    ));
+    let latest = hub.state(&actor("mario").tenant).unwrap().products.products[&box_id()]
+        .revisions
+        .last()
+        .cloned();
+    let adopted = digest(
+        &ok(product(
+            &hub,
+            "agent",
+            ProductCommand::Revise {
+                product: box_id(),
+                parent: latest,
+                change: None,
+                lines: serde_json::from_value(line_of(&pending)).unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    ok(offer_for(&pending));
+    assert_eq!(missing(&hub, &adopted, Level::Concept), [""; 0]);
+}

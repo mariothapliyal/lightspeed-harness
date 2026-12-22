@@ -725,7 +725,13 @@ impl ProductState {
                 placement.validate()?;
             }
         }
-        self.require_item(&line.item, tenant)?;
+        self.require_usable(&line.item, tenant)
+            .map_err(|error| match error {
+                Error::Invalid { reason, .. } => {
+                    Error::invalid("line", format!("line {at}: {reason}"))
+                }
+                other => other,
+            })?;
         match &line.item {
             Item::PartRevision(_) | Item::External(_) | Item::Catalogue(_) => {}
             Item::ProductRevision(child) => {
@@ -741,6 +747,31 @@ impl ProductState {
                         format!("line {at} would make product {product} contain itself"),
                     ));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses an item a new line, offer or substitution may not name: one
+    /// that is not recorded, or a design proposal nobody adopted. A line
+    /// already in the log still reads; the `concept` gate reports it.
+    pub(crate) fn require_usable(&self, item: &Item, tenant: &TenantState) -> Result<()> {
+        self.require_item(item, tenant)?;
+        if let Item::PartRevision(revision) = item {
+            if let Some(why) = tenant
+                .not_adopted(revision)
+                .filter(|_| crate::rules::admitting())
+            {
+                let part = tenant.revisions.get(revision).map(|content| &content.part);
+                let current = part
+                    .and_then(|part| tenant.parts.get(part)?.revisions.last())
+                    .map_or_else(String::new, |current| {
+                        format!("; the part's current revision is {current}")
+                    });
+                return Err(Error::invalid(
+                    "item",
+                    format!("part revision {revision} is a design proposal that {why}, so nothing may be made or bought from it{current}"),
+                ));
             }
         }
         Ok(())
@@ -1249,15 +1280,16 @@ impl ProductState {
                 }
                 vec![item.clone()]
             }
-            Target::Part(part) => tenant
-                .parts
-                .get(part)
-                .ok_or_else(|| Error::not_found("part", part))?
-                .revisions
-                .iter()
-                .cloned()
-                .map(Item::PartRevision)
-                .collect(),
+            Target::Part(part) => {
+                if !tenant.parts.contains_key(part) {
+                    return Err(Error::not_found("part", part));
+                }
+                tenant
+                    .named_revisions(part)
+                    .cloned()
+                    .map(Item::PartRevision)
+                    .collect()
+            }
             Target::Product(product) => self
                 .product(product)?
                 .revisions

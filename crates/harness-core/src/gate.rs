@@ -39,8 +39,8 @@ use crate::verification::{
 ///
 /// Rules 1 judge the evidence of the levels below again, look into
 /// sub-assemblies, count the assumptions a result names, report every
-/// substitution in a unit that was measured, and hold a part requirements
-/// check to the requirements of now.
+/// substitution in a unit that was measured, hold a part requirements check
+/// to the requirements of now, and refuse a design proposal nobody adopted.
 pub const GATE_RULES: u32 = 1;
 
 /// Whether a gate rules number is that of the first rules, left out of a record.
@@ -756,6 +756,8 @@ impl ProductState {
         &self,
         content: &ProductRevisionContent,
         revision: &Digest,
+        tenant: &TenantState,
+        judge: Judge<'_>,
         out: &mut Collect,
     ) -> Result<()> {
         let confirmed = self.confirmed_requirements(&content.product);
@@ -796,6 +798,13 @@ impl ProductState {
             }
         }
         for part in &parts {
+            if let Some(why) = tenant.not_adopted(part).filter(|_| !judge.first_rules()) {
+                out.missing(
+                    format!("part:{part}:not_adopted"),
+                    format!("Part revision {} is a design proposal that {why}. Move the line to a revision of the part with product.update or product.revise.", part.short()),
+                );
+                continue;
+            }
             let submissions = made_by.get(part).map_or(&[][..], Vec::as_slice);
             if submissions.is_empty() {
                 out.met(
@@ -1321,7 +1330,7 @@ impl ProductState {
         let mut out = Collect::default();
         self.gate_assumptions(content, revision, judge, &mut out);
         match level {
-            Level::Concept => self.gate_concept(content, revision, &mut out)?,
+            Level::Concept => self.gate_concept(content, revision, tenant, judge, &mut out)?,
             Level::Prototype => self.gate_prototype(content, revision, tenant, judge, &mut out),
             Level::Pilot => self.gate_pilot(content, revision, tenant, judge, &mut out)?,
             Level::Production => self.gate_production(revision, tenant, judge, &mut out)?,

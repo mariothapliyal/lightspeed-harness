@@ -304,6 +304,39 @@ pub enum DesignCommand {
     },
 }
 
+impl crate::state::TenantState {
+    /// Why a part revision may not be used: it is a design proposal that no
+    /// named person adopted, and so is not a revision of its part. `None`
+    /// for every other revision.
+    pub(crate) fn not_adopted(&self, revision: &Digest) -> Option<&'static str> {
+        match &self.design_proposals.get(revision)?.decision {
+            Some((ProposalDecision::Adopted, _, _)) => None,
+            Some((ProposalDecision::Declined { .. }, _, _)) => Some("was declined"),
+            None => Some("waits for a named person to adopt it"),
+        }
+    }
+
+    /// Every revision of `part` a line may name: those of the part, and the
+    /// proposals for it, which an older log may hold in a line.
+    pub(crate) fn named_revisions<'a>(
+        &'a self,
+        part: &'a PartId,
+    ) -> impl Iterator<Item = &'a Digest> + 'a {
+        self.parts
+            .get(part)
+            .into_iter()
+            .flat_map(|record| &record.revisions)
+            .chain(
+                self.design_proposals
+                    .iter()
+                    .filter_map(move |(id, record)| {
+                        (&record.content.revision.part == part && self.not_adopted(id).is_some())
+                            .then_some(id)
+                    }),
+            )
+    }
+}
+
 /// The worker that rebuilt a submission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerId {

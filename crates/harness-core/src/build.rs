@@ -458,9 +458,7 @@ impl BuildState {
                         "a sub-assembly is built from its own lines; substitute those",
                     ));
                 }
-                if products.require_item(item, tenant).is_err() {
-                    return Err(Error::not_found("item", item.reference()));
-                }
+                products.require_usable(item, tenant)?;
                 nonblank("reason", reason)
             }
             BuildEvent::Finished { build } => {

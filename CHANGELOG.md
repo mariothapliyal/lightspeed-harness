@@ -89,6 +89,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - An open or rejected assumption on a sub-assembly stops the gates of every product that holds it. So does an open assumption that a result names.
 - `production` no longer counts a part requirements check made before the part's requirements or questions last changed.
 - `pilot` reports a substituted part in any unit that was measured, and a unit that failed what another passed. A measurement stops counting once its unit is changed.
+- A design proposal that was declined, or that nobody has adopted, can no longer be put in a product, priced or bought. Lines already recorded still read, and the `concept` gate names them.
 
 ### Signed acts
 

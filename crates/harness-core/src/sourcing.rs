@@ -566,7 +566,7 @@ impl SourcingState {
 
     /// An offer or estimate is for something that exists and can be bought.
     fn check_item(&self, item: &Item, products: &ProductState, tenant: &TenantState) -> Result<()> {
-        products.require_item(item, tenant)?;
+        products.require_usable(item, tenant)?;
         match item {
             Item::ProductRevision(_) => Err(Error::invalid(
                 "item",
