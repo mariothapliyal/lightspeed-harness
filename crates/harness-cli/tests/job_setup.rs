@@ -1191,3 +1191,23 @@ fn a_stored_version_without_pole_cone_deg_keeps_its_own_setup_in_a_new_version()
         "same job file as version 1 of job job-face-plate-01",
     );
 }
+
+#[test]
+fn a_mistyped_key_of_a_setup_is_a_problem() {
+    let lsh = Lsh::new();
+    shop(&lsh);
+    let mut draft = sample_setup();
+    draft["values"]["setup_id"] = json!("mill-1-setup-1");
+    // Dropped without a word, this declared a setup whose tool length
+    // compensation was whatever the form fills in.
+    draft["values"]["tool_length_comp"] = json!("false");
+    let answer = lsh.setup_form(&draft);
+    has_finding(
+        &answer,
+        "setup",
+        None,
+        None,
+        "No field here is named \"tool_length_comp\", so its value \"false\" would be left out.",
+    );
+    assert_eq!(lsh.declare_setup(&draft).0, 1);
+}

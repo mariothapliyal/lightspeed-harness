@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::editor::{
-    choice, entered, fact, numbers_as_floats, typed_number, with_fills, word, Choice, Column, Fact,
-    Field, Finding, Reader, Rows, Section,
+    choice, entered, fact, numbers_as_floats, typed_number, unknown_section_keys, with_fills, word,
+    Choice, Column, Fact, Field, Finding, Reader, Rows, Section,
 };
 use super::reads::quantity_text;
 use super::NosePoint;
@@ -1662,6 +1662,15 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
             spec_built = Some((setup_id.clone(), machine.name.clone(), spec));
         }
     }
+    let sections = vec![
+        setup_section,
+        profile_section,
+        axes_section,
+        spindle_section,
+        nose_section,
+        controller_section,
+    ];
+    unknown_section_keys(&draft.values, &sections, &mut findings);
     if findings.is_empty() {
         if let Some((setup, machine, spec)) = &spec_built {
             declare = Some(json!({"setup": setup, "machine": machine, "spec": spec}));
@@ -1690,14 +1699,6 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
         Some(id) => format!("Setup {id}: {ready_text}"),
         None => format!("New machine setup: {ready_text}"),
     };
-    let sections = vec![
-        setup_section,
-        profile_section,
-        axes_section,
-        spindle_section,
-        nose_section,
-        controller_section,
-    ];
     let words = json!({
         "title": "Declare a machine setup",
         "optional": "optional",

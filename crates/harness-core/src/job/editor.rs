@@ -830,6 +830,132 @@ impl<'a> Reader<'a> {
 
 /// A typed number: finite, with -0 read as 0. None when the text is not one.
 /// What was typed under `key`, trimmed; blank reads as nothing typed.
+/// Puts a problem in `findings` for each value under a key none of
+/// `fields` has. A mistyped key was dropped without a word, and the record
+/// made without what the person meant. A key in `idle` is a field that only
+/// another choice shows; those with a value are returned, since the app
+/// keeps what was typed when a choice changes.
+fn unknown_keys<'v>(
+    values: &'v BTreeMap<String, String>,
+    known: &BTreeSet<&str>,
+    idle: &BTreeSet<&str>,
+    (section, item): (&'static str, Option<usize>),
+    findings: &mut Vec<Finding>,
+) -> Vec<&'v str> {
+    let mut unused = Vec::new();
+    for key in values.keys() {
+        let Some(value) = entered(values, key) else {
+            continue;
+        };
+        if known.contains(key.as_str()) {
+            continue;
+        }
+        if idle.contains(key.as_str()) {
+            unused.push(key.as_str());
+            continue;
+        }
+        findings.push(Finding::on(
+            section,
+            item,
+            None,
+            format!("No field here is named \"{key}\", so its value \"{value}\" would be left out. Correct the name or remove it."),
+        ));
+    }
+    unused
+}
+
+/// [`unknown_keys`] for a draft whose sections are all fields of its own
+/// `values`; the problem goes on the first section.
+pub(super) fn unknown_section_keys(
+    values: &BTreeMap<String, String>,
+    sections: &[Section],
+    findings: &mut Vec<Finding>,
+) {
+    let Some(first) = sections.first() else {
+        return;
+    };
+    let known = sections
+        .iter()
+        .flat_map(|section| &section.fields)
+        .map(|field| field.key.as_str())
+        .collect();
+    unknown_keys(
+        values,
+        &known,
+        &BTreeSet::new(),
+        (first.key, None),
+        findings,
+    );
+}
+
+/// Checks every key of a job draft against the form the answer shows, and
+/// gives a note for each value a choice made unused.
+fn draft_keys(draft: &Draft, sections: &[Section], findings: &mut Vec<Finding>) -> Vec<String> {
+    let mut notes = Vec::new();
+    let known = sections
+        .iter()
+        .flat_map(|section| &section.fields)
+        .map(|field| field.key.as_str())
+        .collect();
+    let refinement = BTreeSet::from(["band", "max_cell"]);
+    let unused = unknown_keys(&draft.values, &known, &refinement, ("job", None), findings);
+    if !unused.is_empty() {
+        notes.push(format!(
+            "Stock and grid: {} not used, because {REFINE_LABEL} is off.",
+            is_or_are(&unused)
+        ));
+    }
+    // Every field an operation of any kind has.
+    let of_any_kind: Vec<Field> = STRATEGIES
+        .iter()
+        .flat_map(|(kind, _)| operation_fields(Some(kind), &[]).0)
+        .collect();
+    let of_any_kind: BTreeSet<&str> = of_any_kind.iter().map(|f| f.key.as_str()).collect();
+    for section in sections {
+        let items = match section.key {
+            "fixtures" => &draft.fixtures,
+            "tools" => &draft.tools,
+            "operations" => &draft.operations,
+            _ => continue,
+        };
+        let forms = section.list.iter().flat_map(|list| &list.items);
+        for (index, (item, form)) in items.iter().zip(forms).enumerate() {
+            let mut known: BTreeSet<&str> = form.fields.iter().map(|f| f.key.as_str()).collect();
+            if let Some(stamp) = &form.stamp {
+                known.extend(stamp.keys.values().map(String::as_str));
+            }
+            let idle = match section.key {
+                "operations" => &of_any_kind,
+                _ => &BTreeSet::new(),
+            };
+            let unused = unknown_keys(
+                &item.values,
+                &known,
+                idle,
+                (section.key, Some(index)),
+                findings,
+            );
+            // Before a kind is chosen, its fields are not shown yet.
+            if !unused.is_empty() && entered(&item.values, "kind").is_some() {
+                notes.push(format!(
+                    "{}: {} not used. Another kind of operation has it.",
+                    form.title,
+                    is_or_are(&unused)
+                ));
+            }
+        }
+    }
+    notes
+}
+
+/// "peck_depth is" or "peck_depth and retract are".
+fn is_or_are(keys: &[&str]) -> String {
+    match keys {
+        [one] => format!("{one} is"),
+        _ => format!("{} are", keys.join(" and ")),
+    }
+}
+
 pub(super) fn entered<'v>(values: &'v BTreeMap<String, String>, key: &str) -> Option<&'v str> {
     values
         .get(key)
@@ -3604,7 +3730,7 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
             ),
         ));
     }
-    let notes = match (notes, &draft.from) {
+    let mut notes = match (notes, &draft.from) {
         (Some(notes), _) => notes,
         (None, Some(from)) => source_notes(env, from)?,
         (None, None) => Vec::new(),
@@ -3636,6 +3762,7 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
         tools_form,
         operations_form,
     ];
+    notes.extend(draft_keys(draft, &sections, &mut findings));
 
     let mut job_file = None;
     let mut compiled = None;

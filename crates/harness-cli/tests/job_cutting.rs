@@ -834,6 +834,18 @@ fn the_force_data_form_comes_from_the_hub_and_declares_only_what_is_ready() {
         let (code, _) = lsh.declare_forces(&draft);
         assert_eq!(code, 1, "{key}={value}");
     }
+    // A mistyped key is a problem: the edge force would be left out.
+    let mut draft = forces_draft("al6061-maker");
+    draft["values"]["edge_force"] = json!("20");
+    let answer = lsh.material_form(&draft);
+    has_finding(
+        &answer,
+        "forces",
+        None,
+        None,
+        "No field here is named \"edge_force\"",
+    );
+    assert_eq!(lsh.declare_forces(&draft).0, 1);
     let before = lsh.shop_seq();
     let (code, declared) = lsh.declare_forces(&forces_draft("al6061-maker"));
     assert_eq!(code, 0, "{declared:#}");

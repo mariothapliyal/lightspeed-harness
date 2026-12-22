@@ -1169,3 +1169,65 @@ fn a_draft_whose_envelope_the_inspected_part_does_not_fit_says_so_on_the_envelop
     let answer = lsh.draft(&draft(&plate));
     assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
 }
+
+#[test]
+fn a_mistyped_key_is_a_problem_and_a_value_of_another_strategy_is_noted() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let (setup_id, material) = offered(&lsh, &revision);
+    let base = draft_from_nothing("job-new", &revision, &setup_id, &material);
+
+    // Each of these was dropped without a word: a hole drilled in one
+    // plunge, no deflection limit and no leftover check.
+    let mut typos = base.clone();
+    typos["values"]["check_left_over"] = json!("true");
+    typos["operations"][0]["values"]["peck_dept"] = json!("1");
+    typos["tools"][0]["values"]["statoin"] = json!("4");
+    typos["fixtures"][1]["values"]["allow_contact"] = json!("true");
+    let answer = lsh.draft(&typos);
+    assert_eq!(answer["metadata"]["ready"], false);
+    for (section, item, text) in [
+        (
+            "job",
+            None,
+            "No field here is named \"check_left_over\", so its value \"true\" would be left out.",
+        ),
+        ("operations", Some(0), "\"peck_dept\", so its value \"1\""),
+        ("tools", Some(0), "\"statoin\""),
+        ("fixtures", Some(1), "\"allow_contact\""),
+    ] {
+        has_finding(&answer, section, item, None, text);
+    }
+
+    // The app keeps what was typed for another strategy, and a blank or a
+    // stamp is nothing to say: only a value that is not used is noted.
+    let mut kept = base.clone();
+    let values = &mut kept["operations"][0]["values"];
+    values["peck_depth"] = json!("1");
+    values["direction"] = json!("climb");
+    values["passes"] = json!("");
+    values["feed_typed_for"] = json!("em10-a");
+    kept["values"]["band"] = json!("0.5");
+    kept["values"]["refine"] = json!("false");
+    let answer = lsh.draft(&kept);
+    let notes = answer["metadata"]["notes"].as_array().unwrap();
+    assert_eq!(
+        notes[notes.len() - 1],
+        "Operation 1: op1-face-top, face: direction and peck_depth are not used. Another kind of operation has it."
+    );
+    assert!(
+        notes[0]
+            .as_str()
+            .unwrap()
+            .starts_with("Stock and grid: band"),
+        "{notes:#?}"
+    );
+}
