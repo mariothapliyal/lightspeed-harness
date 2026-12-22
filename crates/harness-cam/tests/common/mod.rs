@@ -16,9 +16,9 @@ use harness_cam::{
     AutonomyLevel, AutonomyPolicy, ClearanceHeights, ControllerDialect, DataSourceKind,
     DeclaredBodyFrame, DialectFamily, FixtureDeclaration, GeometryCheckEvidence, JobManifest,
     MaterialCuttingDeclaration, OperationCuttingParams, OperationDeclaration, QualificationRecord,
-    RapidMotion, ReleaseApproval, RevisionClearanceEvidence, ShopInventoryRecords, SpindleLimits,
-    StockBlankShape, StockDeclaration, Strategy3Axis, TargetDeclaration, TargetRefinementSpec,
-    ToolDeclaration,
+    RapidMotion, ReleaseApproval, RevisionClearanceEvidence, SectionsFrom, ShopInventoryRecords,
+    SpindleLimits, StockBlankShape, StockDeclaration, Strategy3Axis, TargetDeclaration,
+    TargetRefinementSpec, ToolDeclaration,
 };
 
 pub fn digest_tag(tag: &[u8]) -> Digest {
@@ -123,6 +123,7 @@ pub fn flat_endmill(record_id: &str, tool_number: u32, diameter_mm: f64) -> Tool
                 poissons_ratio: 0.22,
             },
         ],
+        structural_sections_from: Some(SectionsFrom::Tip),
     }
 }
 

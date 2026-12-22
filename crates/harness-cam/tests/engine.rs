@@ -148,6 +148,7 @@ fn resolve(file: &Value) -> (Vec<u8>, JobFile) {
             station: spec.station,
             tool: state.engine_tool(&spec.assembly, &nose).unwrap(),
             structural_sections: spec.structural_sections.clone(),
+            structural_sections_from: spec.structural_sections_from,
         })
         .collect();
     let resolved = LocalCamEngine.resolve(&file.manifest, &tools).unwrap();

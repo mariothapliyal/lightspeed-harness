@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use super::reads::quantity_text;
 use super::records::{JobVersion, VersionIndex};
-use super::{check_import, CamEngine, JobFile, GRID_CAP, JOB_FILE_FORMAT};
+use super::{check_import, sections_order_unsaid, CamEngine, JobFile, GRID_CAP, JOB_FILE_FORMAT};
 use super::{MAX_JOB_FILE_BYTES, MAX_LIBRARY_TOOLS};
 use crate::canonical;
 use crate::error::{Error, Result};
@@ -2730,7 +2730,7 @@ fn tools_section(
                     })
                     .collect(),
                 max: MAX_DRAFT_ROWS,
-                help: Some("From the gauge line down. Needed only when an operation sets a deflection limit."),
+                help: Some("From the tip up to the holder face, so the lengths add up to the stick-out. Needed only when an operation sets a deflection limit."),
             }),
             stamp: None,
         });
@@ -3693,6 +3693,10 @@ fn compose(
                             })
                             .collect(),
                     );
+                    // The order matters only when there is one.
+                    if tool.sections.len() > 1 {
+                        object.insert("structural_sections_from".to_owned(), json!("tip"));
+                    }
                 }
             }
             value
@@ -3706,6 +3710,46 @@ fn compose(
         "manifest": manifest,
     });
     Ok((canonical::to_bytes(&file)?, file))
+}
+
+/// The section rows a new version takes from a stored tool, or why it takes
+/// none. Rows the form took from the gauge line down must not be read again
+/// as running from the tip up, so a list that does not say which it is has to
+/// be entered again.
+fn carried_sections(
+    tool: &super::LibraryToolSpec,
+) -> std::result::Result<Vec<Vec<String>>, String> {
+    let sections = &tool.structural_sections;
+    if sections_order_unsaid(sections, tool.structural_sections_from) {
+        let listed: Vec<String> = sections
+            .iter()
+            .map(|section| {
+                format!(
+                    "{} long and {} across",
+                    mm_text(section.length_mm.get()),
+                    mm_text(section.diameter_mm.get())
+                )
+            })
+            .collect();
+        return Err(format!(
+            "the structural sections of {} do not say which end they start from: the form used to ask for them from the gauge line down, and the check read them from the tip up. They are left out here. Enter them again from the tip up to the holder face. That version lists {}.",
+            tool.assembly,
+            listed.join(", then ")
+        ));
+    }
+    Ok(sections
+        .iter()
+        .map(|section| {
+            [
+                section.length_mm,
+                section.diameter_mm,
+                section.youngs_modulus_gpa,
+                section.poissons_ratio,
+            ]
+            .map(|number| format!("{}", number.get()))
+            .to_vec()
+        })
+        .collect())
 }
 
 /// Where an import refusal belongs, by what it names.
@@ -4282,13 +4326,9 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
         let mut item = DraftItem::default();
         put(&mut item.values, "assembly", tool.assembly.as_str());
         put(&mut item.values, "station", tool.station.to_string());
-        for section in &tool.structural_sections {
-            item.rows.push(vec![
-                format!("{}", section.length_mm.get()),
-                format!("{}", section.diameter_mm.get()),
-                format!("{}", section.youngs_modulus_gpa.get()),
-                format!("{}", section.poissons_ratio.get()),
-            ]);
+        match carried_sections(tool) {
+            Ok(rows) => item.rows = rows,
+            Err(left_out) => notes.push(format!("In version {}, {left_out}", source.number)),
         }
         draft.tools.push(item);
     }
@@ -4400,4 +4440,63 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
         draft.operations.push(item);
     }
     Ok((draft, notes))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// Versions stored before the order was fixed: import refuses to make one
+    /// now, so the reading of them is tested here.
+    #[test]
+    fn stored_sections_are_carried_over_only_when_they_say_which_end_they_start_from() {
+        let tool = |from: Value, lengths: &[(f64, f64)]| -> super::super::LibraryToolSpec {
+            let sections: Vec<Value> = lengths
+                .iter()
+                .map(|(length, diameter)| {
+                    json!({"length_mm": length, "diameter_mm": diameter,
+                           "youngs_modulus_gpa": 600.0, "poissons_ratio": 0.22})
+                })
+                .collect();
+            let mut spec = json!({"assembly": "em10-a", "station": 1,
+                                  "structural_sections": sections});
+            if !from.is_null() {
+                spec["structural_sections_from"] = from;
+            }
+            serde_json::from_value(spec).unwrap()
+        };
+        let two = [(16.0, 8.0), (19.0, 10.0)];
+        let left_out = carried_sections(&tool(Value::Null, &two)).unwrap_err();
+        assert!(
+            left_out.contains("do not say which end they start from"),
+            "{left_out}"
+        );
+        assert!(
+            left_out
+                .ends_with("lists 16 mm long and 8 mm across, then 19 mm long and 10 mm across."),
+            "{left_out}"
+        );
+        // One that says, one with a single section, and one that reads the
+        // same from both ends.
+        let row = |length: &str, diameter: &str| {
+            [length, diameter, "600", "0.22"]
+                .map(str::to_owned)
+                .to_vec()
+        };
+        assert_eq!(
+            carried_sections(&tool(json!("tip"), &two)).unwrap(),
+            [row("16", "8"), row("19", "10")]
+        );
+        assert_eq!(
+            carried_sections(&tool(Value::Null, &[(35.0, 8.0)])).unwrap(),
+            [row("35", "8")]
+        );
+        let even = [(10.0, 8.0), (15.0, 9.0), (10.0, 8.0)];
+        assert_eq!(
+            carried_sections(&tool(Value::Null, &even)).unwrap().len(),
+            3
+        );
+    }
 }

@@ -356,6 +356,7 @@ impl CamEngine for LocalCamEngine {
             let mut declared =
                 ToolDeclaration::from_library(&tool.record_id, tool.station, &tool.tool);
             declared.structural_sections = tool.structural_sections.iter().map(section).collect();
+            declared.structural_sections_from = tool.structural_sections_from;
             manifest.tools.push(declared);
         }
         // Canonical bytes, so their plain hash is the compiled manifest digest.

@@ -121,7 +121,7 @@ The engine has no progress report and no cancel. So:
   "machine": "example-mill",
   "spindle_nose_mm": [{"z_mm": 0, "radius_mm": 24}, {"z_mm": 20, "radius_mm": 24}],
   "library_tools": [
-    {"assembly": "em10-a", "station": 1, "structural_sections": [{"length_mm": 16, "diameter_mm": 8, "youngs_modulus_gpa": 600, "poissons_ratio": 0.22}]}
+    {"assembly": "em10-a", "station": 1, "structural_sections": [{"length_mm": 16, "diameter_mm": 8, "youngs_modulus_gpa": 600, "poissons_ratio": 0.22}, {"length_mm": 19, "diameter_mm": 10, "youngs_modulus_gpa": 600, "poissons_ratio": 0.22}], "structural_sections_from": "tip"}
   ],
   "manifest": { "tenant": "workspace", "job_id": "face-plate-01", "revision": "…", "tools": [], "operations": [ … ], … }
 }
@@ -132,7 +132,7 @@ The engine has no progress report and no cancel. So:
 | `format` | Exactly `lightspeed-job-1`. Any other field in the wrapper is refused |
 | `machine` | Required. A machine profile declared in the shop. Used for the tool check and the machine checks before the gate. It is not the manifest's `machine_profile`, which is a kinematics profile embedded in the manifest |
 | `spindle_nose_mm` | The spindle nose profile from the gauge line, as `ToolingState::engine_tool` needs. Required when `library_tools` is not empty. Its first point must be at z 0 |
-| `library_tools` | Each entry names a tool assembly and the station (tool number) the job expects. `structural_sections` is optional, because the library holds no stiffness. Without it, an operation with `max_deflection_mm` is refused at compile. At most a number of entries step A sets, so the import event stays small |
+| `library_tools` | Each entry names a tool assembly and the station (tool number) the job expects. `structural_sections` is optional, because the library holds no stiffness. Without it, an operation with `max_deflection_mm` is refused at compile. The sections run from the tip up to the holder face, so their lengths add up to the stick-out within 0.5 mm, or compile refuses. When they would read differently from the other end, the entry must say `"structural_sections_from": "tip"`, or the import is refused. Files stored before 2026-12-22 cannot say: the form then asked for the sections from the gauge line down, while the check read them from the tip, so what was meant is not known. Such a job still reads and runs, its deflection is that of the worse of the two orders, and a new version made from it leaves the sections out and lists them in a note for the person to enter again. At most a number of entries step A sets, so the import event stays small |
 | `manifest` | A `JobManifest`. Its `tenant` must be the importing tenant, its `job_id` must be a hub id (a to z, 0 to 9, `-`, `_`, up to 64), and its `revision` must be a revision recorded in that tenant. A library tool's record id in the manifest is its assembly id. Operations name library tools by assembly id; `manifest.tools` holds only typed tools |
 
 A bare `JobManifest` with no wrapper is also accepted ([decision 13](#decisions-for-mario)). It has no shop machine and no library tools, so it can run but can never export.

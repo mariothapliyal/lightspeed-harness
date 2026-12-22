@@ -196,6 +196,10 @@ pub struct OperationCuttingSummary {
     pub tip_deflection_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_cut: Option<WorstCut>,
+    /// The tool's sections do not say which end they start from, so the
+    /// deflection is that of the worse order.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub worse_section_order: bool,
 }
 
 /// Planned toolpath and cutting summary for one operation.
@@ -425,6 +429,7 @@ fn compute_cutting_summary(
         peak_forces: None,
         tip_deflection_mm: None,
         force_cut: None,
+        worse_section_order: false,
     };
     let mut most_removed = 0.0_f64;
     for side in &met.side {
@@ -516,10 +521,16 @@ fn compute_cutting_summary(
         summary.peak_forces,
         tool.declaration.structural_sections.is_empty(),
     ) {
-        summary.tip_deflection_mm = Some(
-            tip_deflection_with_shear_mm(peak.resultant_n, &tool.declaration.structural_sections)
-                .map_err(map_cut)?,
-        );
+        let mut sections = tool.declaration.structural_sections.clone();
+        let mut deflection_mm =
+            tip_deflection_with_shear_mm(peak.resultant_n, &sections).map_err(map_cut)?;
+        if tool.declaration.sections_order_unsaid() {
+            sections.reverse();
+            deflection_mm = deflection_mm
+                .max(tip_deflection_with_shear_mm(peak.resultant_n, &sections).map_err(map_cut)?);
+            summary.worse_section_order = true;
+        }
+        summary.tip_deflection_mm = Some(deflection_mm);
     }
     Ok(summary)
 }

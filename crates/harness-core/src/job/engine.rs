@@ -79,6 +79,22 @@ impl Stage {
     }
 }
 
+/// The end a tool's structural sections are listed from. There is one: the
+/// maths, the job file and the form all list them from the tip up. A list
+/// that does not say was written before this was fixed, when the form asked
+/// for them the other way round, so which end it starts from is not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionsFrom {
+    Tip,
+}
+
+/// Whether a list of sections could mean two tools: it does not say which end
+/// it starts from, and read from the other end it is another list.
+pub fn sections_order_unsaid<T: PartialEq>(sections: &[T], from: Option<SectionsFrom>) -> bool {
+    from.is_none() && !sections.iter().eq(sections.iter().rev())
+}
+
 /// One section of a tool for the deflection check, as `harness-cutting` takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +114,7 @@ pub struct LibraryTool {
     pub station: u32,
     pub tool: EngineTool,
     pub structural_sections: Vec<StructuralSection>,
+    pub structural_sections_from: Option<SectionsFrom>,
 }
 
 /// One linear axis of the manifest's kinematic profile.

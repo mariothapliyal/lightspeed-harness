@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use harness_core::canonical;
 use harness_core::ids::{Digest, TenantId};
+use harness_core::job::sections_order_unsaid;
+pub use harness_core::job::SectionsFrom;
 use harness_cutting::{CuttingError, MaterialToolSection};
 use harness_kinematics::{
     stock::{CylinderExtent, Stock, StockError, TargetRefinement},
@@ -236,7 +238,13 @@ pub struct ToolDeclaration {
     pub settings: ToolSettings,
     pub cutter_radial_tolerance_mm: [f64; 2],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The tool outside the holder as solid round sections, from the tip up to
+    /// the holder face, for the deflection check.
     pub structural_sections: Vec<MaterialToolSection>,
+    /// That the sections start from the tip. None on a manifest written before
+    /// the order was fixed: the check then takes the worse of the two orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structural_sections_from: Option<SectionsFrom>,
 }
 
 impl ToolDeclaration {
@@ -267,7 +275,24 @@ impl ToolDeclaration {
             settings: tool.assembly.settings(),
             cutter_radial_tolerance_mm: tool.cutter_radial_tolerance_mm,
             structural_sections: Vec::new(),
+            structural_sections_from: None,
         }
+    }
+
+    /// The distance from the tip to the holder face: how far the tool stands
+    /// out of its holder, at its measured length when it has one.
+    fn stick_out_mm(&self) -> f64 {
+        let nominal = self.holder.profile.first().map_or(0.0, |point| point.z_mm);
+        let seated = self
+            .settings
+            .measured_gauge_mm
+            .map_or(0.0, |measured| measured - self.gauge_length_mm);
+        nominal + seated
+    }
+
+    /// Whether the sections could be read from either end as another tool.
+    pub fn sections_order_unsaid(&self) -> bool {
+        sections_order_unsaid(&self.structural_sections, self.structural_sections_from)
     }
 }
 
@@ -576,6 +601,10 @@ pub(crate) fn check_identifier(field: &'static str, value: &str) -> Result<(), C
     }
     Ok(())
 }
+
+/// How far a tool's structural sections may add up from its stick-out: half a
+/// millimetre changes the bending of a 35 mm stick-out by about 4%.
+const SECTIONS_LENGTH_TOLERANCE_MM: f64 = 0.5;
 
 /// The largest stepover between two rings of a pocket or a contour, as a
 /// fraction of the cutter's certain floor diameter. The rings are rectangles
@@ -973,6 +1002,22 @@ impl JobManifest {
                     return Err(CompileError::Tool {
                         record_id: tool.record_id.clone(),
                         reason: "structural_sections require positive length_mm, diameter_mm, youngs_modulus_gpa and poissons_ratio in [0, 0.5)".into(),
+                    });
+                }
+            }
+            if !tool.structural_sections.is_empty() {
+                let total: f64 = tool.structural_sections.iter().map(|s| s.length_mm).sum();
+                let stick_out = tool.stick_out_mm();
+                if (total - stick_out).abs() > SECTIONS_LENGTH_TOLERANCE_MM {
+                    return Err(CompileError::Tool {
+                        record_id: tool.record_id.clone(),
+                        reason: format!(
+                            "its structural_sections are {} mm long together, and it stands {} mm \
+                             out of its holder. Bending grows with the cube of the length, so list \
+                             the whole of it, from the tip up to the holder face",
+                            crate::sheet::num(total),
+                            crate::sheet::num(stick_out),
+                        ),
                     });
                 }
             }

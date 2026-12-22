@@ -321,6 +321,7 @@
             "youngs_modulus_gpa": 600.0
           }
         ],
+        "structural_sections_from": "tip",
         "tool_number": 1
       }
     ],

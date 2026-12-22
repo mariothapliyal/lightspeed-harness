@@ -4,8 +4,9 @@ mod common;
 
 use harness_cam::{
     execute_cam_stages, plan_job, verify_plan, CompileError, DrillRetract, FindingCode,
-    FindingSeverity, JobManifest, MillingDirection, PlannedMoveKind, Strategy3Axis,
+    FindingSeverity, JobManifest, MillingDirection, PlannedMoveKind, SectionsFrom, Strategy3Axis,
 };
+use harness_cutting::MaterialToolSection;
 use harness_kinematics::{ProfilePoint, Vec3};
 
 use common::{flat_endmill, sample_facing_manifest};
@@ -844,4 +845,103 @@ fn the_checked_power_and_torque_include_the_declared_edge_force() {
     // 314.159 m/min = 0.019635 kW, and 3.75 N * 5 mm = 0.01875 N.m.
     assert!((power_kw - chip_kw - 0.019_635).abs() < 1e-6, "{power_kw}");
     assert!((torque_nm - chip_nm - 0.018_75).abs() < 1e-6, "{torque_nm}");
+}
+
+fn section(length_mm: f64, diameter_mm: f64) -> MaterialToolSection {
+    MaterialToolSection {
+        length_mm,
+        diameter_mm,
+        youngs_modulus_gpa: 600.0,
+        poissons_ratio: 0.22,
+    }
+}
+
+/// The sections run from the tip up to the holder face. The two orders of a
+/// 6 mm shank behind 8 mm of flutes bend by more than a factor of two apart,
+/// so a list that does not say which it is takes the worse.
+#[test]
+fn deflection_reads_the_sections_from_the_tip_and_takes_the_worse_order_when_unsaid() {
+    let found = |sections: [MaterialToolSection; 2], from: Option<SectionsFrom>| {
+        let mut manifest = sample_facing_manifest();
+        manifest.tools[0].structural_sections = sections.to_vec();
+        manifest.tools[0].structural_sections_from = from;
+        manifest.operations[0].cutting.max_deflection_mm = Some(0.02);
+        let compiled = manifest.compile().unwrap();
+        let plan = plan_job(&compiled).unwrap();
+        let summary = plan.operations[0].cutting_summary.clone();
+        let findings = verify_plan(&compiled, &plan).unwrap().findings;
+        (summary, findings)
+    };
+    let (flutes, shank) = (section(14.0, 8.0), section(16.0, 6.0));
+    let (right, findings) = found([flutes, shank], Some(SectionsFrom::Tip));
+    // By hand, bending and shear of a stepped cantilever loaded at its tip:
+    // F / (3 E) * (14^3 / I8 + (30^3 - 14^3) / I6), and F * L / (k G A).
+    let force = right.peak_forces.unwrap().resultant_n;
+    let inertia = |d: f64| std::f64::consts::PI * d.powi(4) / 64.0;
+    let area = |d: f64| std::f64::consts::PI * d * d / 4.0;
+    let bending = (2744.0 / inertia(8.0) + (27_000.0 - 2744.0) / inertia(6.0)) / 1.8e6;
+    let (g, kappa) = (600_000.0 / 2.44, 6.0 * 1.22 / 8.32);
+    let shear = (14.0 / area(8.0) + 16.0 / area(6.0)) / (kappa * g);
+    let by_hand = force * (bending + shear);
+    let deflection = right.tip_deflection_mm.unwrap();
+    assert!((deflection / by_hand - 1.0).abs() < 1e-9, "{deflection}");
+    assert!(!right.worse_section_order);
+    assert!(findings.is_empty(), "{findings:?}");
+
+    // Listed the other way round without a word, the worse order counts.
+    for sections in [[flutes, shank], [shank, flutes]] {
+        let (unsaid, _) = found(sections, None);
+        assert_eq!(unsaid.tip_deflection_mm, right.tip_deflection_mm);
+        assert!(unsaid.worse_section_order);
+    }
+    // And said wrongly, the other figure comes out: the order is what is read.
+    let (wrong, _) = found([shank, flutes], Some(SectionsFrom::Tip));
+    assert!(wrong.tip_deflection_mm.unwrap() < 0.7 * deflection);
+
+    // The finding says so when the order was a guess.
+    let mut manifest = sample_facing_manifest();
+    manifest.tools[0].structural_sections = vec![shank, flutes];
+    manifest.tools[0].structural_sections_from = None;
+    manifest.operations[0].cutting.max_deflection_mm = Some(0.001);
+    let compiled = manifest.compile().unwrap();
+    let findings = verify_plan(&compiled, &plan_job(&compiled).unwrap())
+        .unwrap()
+        .findings;
+    assert!(
+        findings[0]
+            .detail
+            .contains("do not say which end they start from"),
+        "{}",
+        findings[0].detail
+    );
+}
+
+/// A list that stops short of the holder bends far too little.
+#[test]
+fn compile_refuses_sections_that_do_not_reach_from_the_tip_to_the_holder() {
+    let compiled = |lengths: &[f64], measured: Option<f64>| {
+        let mut manifest = sample_facing_manifest();
+        let tool = &mut manifest.tools[0];
+        tool.structural_sections = lengths.iter().map(|l| section(*l, 8.0)).collect();
+        if let Some(measured) = measured {
+            tool.settings.measured_gauge_mm = Some(measured);
+            tool.settings.measured_tolerance_mm = Some(3.0);
+        }
+        manifest.compile().map(|_| ()).map_err(|e| e.to_string())
+    };
+    // The sample tool stands 30 mm out of its holder.
+    compiled(&[30.0], None).unwrap();
+    compiled(&[12.0, 18.4], None).unwrap();
+    for lengths in [&[1.0][..], &[16.0], &[30.0, 20.0]] {
+        let refused = compiled(lengths, None).unwrap_err();
+        assert!(
+            refused.contains("stands 30 mm out of its holder"),
+            "{refused}"
+        );
+    }
+    // Measured 2 mm longer than nominal, it stands out 2 mm more.
+    assert!(compiled(&[30.0], Some(52.0))
+        .unwrap_err()
+        .contains("32 mm out"));
+    compiled(&[32.0], Some(52.0)).unwrap();
 }

@@ -150,9 +150,12 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // checks are those of the metal the planned moves meet over the declared
     // stock, not the declared stepover, and moves straight down are checked
     // for power and torque.
+    // Structural sections run from the tip up to the holder face and must
+    // reach it. A list that does not say which end it starts from is checked
+    // in the worse of the two orders.
     (
         16,
-        "c7b028cc764ac23b58077e0a6e451f7287cf26c6a34290b16b667740529a7b59",
+        "0021593087169e73f26c9076ca05afae0c3b0c0a2447130bbdd3cfa10e38a9c3",
     ),
 ];
 

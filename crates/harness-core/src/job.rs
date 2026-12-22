@@ -40,9 +40,9 @@ pub mod stock;
 pub mod toolpath;
 
 pub use engine::{
-    AxisSpan, CamEngine, EngineRun, GateEvidence, GateInput, GateOutcome, LibraryTool,
-    ManifestSummary, OperationRef, ProfileIdentity, Program, Released, Stage, StockSize, Stopped,
-    StructuralSection, TypedTool, WorkEstimate,
+    sections_order_unsaid, AxisSpan, CamEngine, EngineRun, GateEvidence, GateInput, GateOutcome,
+    LibraryTool, ManifestSummary, OperationRef, ProfileIdentity, Program, Released, SectionsFrom,
+    Stage, StockSize, Stopped, StructuralSection, TypedTool, WorkEstimate,
 };
 pub use records::{
     library_digest, Acceptance, Approval, FindingCounts, JobEnv, JobEvent, JobRecord, JobState,
@@ -223,6 +223,11 @@ pub struct LibraryToolSpec {
     pub station: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub structural_sections: Vec<StructuralSection>,
+    /// Which end the sections start from: `tip`, with the last at the holder
+    /// face. None on a file written before the order was fixed; one whose
+    /// sections differ from end to end can no longer be imported without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structural_sections_from: Option<SectionsFrom>,
 }
 
 /// One point of a spindle nose outline: a height above the gauge line and
@@ -369,6 +374,16 @@ impl JobFile {
                 ));
             }
             check_tool_ref(&tool.assembly, tool.station, &mut assemblies)?;
+            if sections_order_unsaid(&tool.structural_sections, tool.structural_sections_from) {
+                return Err(Error::invalid(
+                    "library tools",
+                    format!(
+                        "{} has {} structural sections and does not say which end they start from; list them from the tip up to the holder face, and add \"structural_sections_from\": \"tip\"",
+                        tool.assembly,
+                        tool.structural_sections.len()
+                    ),
+                ));
+            }
             if !stations.insert(tool.station) {
                 return Err(Error::invalid(
                     "library tools",
@@ -406,6 +421,7 @@ impl JobFile {
                 station: spec.station,
                 tool,
                 structural_sections: spec.structural_sections.clone(),
+                structural_sections_from: spec.structural_sections_from,
             });
         }
         Ok(resolution)

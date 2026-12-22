@@ -1486,3 +1486,78 @@ fn a_version_recorded_without_its_index_is_read_and_a_wrong_index_fails_verify()
         "{refused:#}"
     );
 }
+
+/// Structural sections run one way everywhere: from the tip up to the holder
+/// face. The form says so, the recorded file says so, import refuses a list
+/// that does not, and lengths that do not reach the holder are a problem on
+/// the tool.
+#[test]
+fn tool_sections_run_from_the_tip_in_the_form_the_file_and_the_import() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let (setup_id, material) = offered(&lsh, &revision);
+    let mut draft = draft_from_nothing("job-two-sections", &revision, &setup_id, &material);
+    draft["tools"][0]["rows"] = json!([["16", "8", "600", "0.22"], ["19", "10", "600", "0.22"]]);
+    let answer = lsh.draft(&draft);
+    let help = section(&answer, "tools")["list"]["items"][0]["rows"]["help"]
+        .as_str()
+        .unwrap();
+    assert!(
+        help.starts_with("From the tip up to the holder face"),
+        "{help}"
+    );
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+
+    // Short of the holder: em10-a stands 35.01 mm out of it as measured.
+    let mut short = draft.clone();
+    short["tools"][0]["rows"] = json!([["16", "8", "600", "0.22"]]);
+    has_finding(
+        &lsh.draft(&short),
+        "tools",
+        Some(0),
+        None,
+        "16 mm long together, and it stands 35.01 mm out of its holder",
+    );
+
+    // Recorded, the file says which end the sections start from, and a new
+    // version takes them as they are.
+    let (code, recorded) = lsh.record(&draft);
+    assert_eq!(code, 0, "{recorded:#}");
+    let from = lsh.ok("acme", &["job", "draft", "--from", "job-two-sections"]);
+    assert_eq!(from["metadata"]["draft"]["tools"], draft["tools"]);
+
+    // A file that does not say is refused at import, and nothing is stored.
+    let mut file = read_fixture("job-face-plate.json");
+    file["manifest"]["job_id"] = json!("job-unsaid");
+    let steel = json!({"youngs_modulus_gpa": 600.0, "poissons_ratio": 0.22});
+    let mut sections = [steel.clone(), steel];
+    for (section, (length, diameter)) in sections.iter_mut().zip([(16.0, 8.0), (19.0, 10.0)]) {
+        section["length_mm"] = json!(length);
+        section["diameter_mm"] = json!(diameter);
+    }
+    file["library_tools"][0]["structural_sections"] = json!(sections);
+    let path = lsh.write("unsaid.json", &file);
+    let (code, refused) = lsh.run("acme", &["job", "import", &path]);
+    assert_eq!(code, 1, "{refused:#}");
+    let text = refused.to_string();
+    assert!(
+        text.contains("does not say which end they start from"),
+        "{text}"
+    );
+    assert!(text.contains("structural_sections_from"), "{text}");
+    file["library_tools"][0]["structural_sections_from"] = json!("tip");
+    let path = lsh.write("said.json", &file);
+    lsh.ok("acme", &["job", "import", &path]);
+    // There is no other end to list them from.
+    file["library_tools"][0]["structural_sections_from"] = json!("gauge_line");
+    let path = lsh.write("other-end.json", &file);
+    assert_eq!(lsh.run("acme", &["job", "import", &path]).0, 1);
+}

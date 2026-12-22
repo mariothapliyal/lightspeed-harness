@@ -841,7 +841,12 @@ fn check_operation_physics(
                 format!(
                     "predicted tool tip deflection ({defl_mm:.5} mm) exceeds declared max_deflection_mm ({max_defl_mm:.5} mm): {}",
                     of(op_plan.cutting_summary.force_cut)
-                ),
+                ) + if op_plan.cutting_summary.worse_section_order {
+                    ". The tool's structural sections do not say which end they start from, so \
+                     this is for the worse order; list them again from the tip up to the holder face"
+                } else {
+                    ""
+                },
             )?);
         }
     }

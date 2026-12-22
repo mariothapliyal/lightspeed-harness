@@ -25,7 +25,8 @@ pub fn second_moment_of_area_mm4(diameter_mm: f64) -> Result<f64, CuttingError> 
 /// treating the tool as a stepped cantilever held rigidly at the holder face
 /// (Euler-Bernoulli bending, one material). Sections run from the tip to the
 /// holder. Sections are not checked for order: a reversed list gives a
-/// plausible wrong answer.
+/// plausible wrong answer, so a caller must know which end its list starts
+/// from.
 ///
 /// Pass the force while a tooth is cutting, such as
 /// [`peak_tangential_force_n`](crate::peak_tangential_force_n) or a declared
