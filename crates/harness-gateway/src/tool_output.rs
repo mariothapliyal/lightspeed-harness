@@ -221,7 +221,8 @@ fn order_record() -> Value {
     let fulfillment = object(
         json!({"status": order_status(), "by": name(), "at_ms": unsigned(),
         "note": text(), "job": name(), "release_result": digest(), "carrier": text(),
-        "tracking_number": text(), "evidence_artifacts": array(digest()), "action_required": text()}),
+        "tracking_number": text(), "evidence_artifacts": array(digest()), "action_required": text(),
+        "without_evidence": text()}),
     );
     object(
         json!({"order": digest(), "content": intent(), "status": order_status(), "created_by": name(),
@@ -240,7 +241,8 @@ fn order_row() -> Value {
         "part": name(), "revision": digest(), "profile_name": text(), "material": text(), "quantity": count(),
         "status": order_status(), "evidence_level": evidence_level(), "price": price(), "lead_time": nullable(lead_time()),
         "created_at_ms": unsigned(), "updated_at_ms": unsigned(), "confirmed_at_ms": nullable(unsigned()),
-        "committed_ship_at_ms": nullable(unsigned()), "tracking": nullable(tracking), "action_required": nullable(text())}),
+        "committed_ship_at_ms": nullable(unsigned()), "tracking": nullable(tracking), "action_required": nullable(text()),
+        "without_evidence": nullable(text())}),
     )
 }
 

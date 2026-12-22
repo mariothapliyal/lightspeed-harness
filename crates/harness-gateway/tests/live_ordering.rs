@@ -186,6 +186,7 @@ fn advance_order(order: &Digest, status: OrderStatus) -> Command {
         tracking_number: None,
         evidence_artifacts: Vec::new(),
         action_required: None,
+        without_evidence: None,
     })
 }
 
@@ -506,7 +507,9 @@ fn queue_backfills_open_cam_snapshots_and_draft_reads_backfill_only_the_requeste
                 .iter()
                 .cloned()
                 .map(|entry| EventKind::Order {
-                    record: harness_core::order::OrderEvent::ShopQueueAdded { entry },
+                    record: harness_core::order::OrderEvent::ShopQueueAdded {
+                        entry: Box::new(entry),
+                    },
                 })
                 .collect(),
         )
@@ -1736,6 +1739,7 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
                     tracking_number: None,
                     evidence_artifacts: Vec::new(),
                     action_required: Some("Confirm 0.5 mm edge break is acceptable.".to_owned()),
+                    without_evidence: None,
                 })
             )
             .ok
@@ -1772,6 +1776,7 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
                     tracking_number: None,
                     evidence_artifacts: Vec::new(),
                     action_required: None,
+                    without_evidence: None,
                 })
             )
             .ok
@@ -1790,6 +1795,7 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
                     tracking_number: Some("NZP-99887766".to_owned()),
                     evidence_artifacts: Vec::new(),
                     action_required: None,
+                    without_evidence: Some("The report follows by email on Friday.".to_owned()),
                 })
             )
             .ok

@@ -544,6 +544,9 @@ pub struct FulfillmentUpdate {
     /// Structured guidance shown to the customer agent if an order is placed OnHold or needs attention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_required: Option<String>,
+    /// Why an order that asked for evidence was dispatched without any. The customer sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_evidence: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -582,6 +585,20 @@ impl OrderRecord {
                 OrderStatus::InProduction | OrderStatus::QualityCheck
             )
         })
+    }
+
+    /// Whether an evidence file is recorded on any milestone.
+    pub fn has_evidence(&self) -> bool {
+        self.fulfillment
+            .iter()
+            .any(|update| !update.evidence_artifacts.is_empty())
+    }
+
+    /// Why it was dispatched without the evidence it was ordered with.
+    pub fn without_evidence(&self) -> Option<&str> {
+        self.fulfillment
+            .iter()
+            .find_map(|update| update.without_evidence.as_deref())
     }
 
     pub fn service_tier(&self) -> ServiceTier {
@@ -633,6 +650,9 @@ pub struct ShopQueueEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promised_ship_at_ms: Option<u64>,
     pub status: OrderStatus,
+    /// What the customer asked to be sent with the parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_level: Option<EvidenceLevel>,
     pub queued_at_ms: u64,
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -724,10 +744,12 @@ pub enum OrderEvent {
         evidence_artifacts: Vec<Digest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         action_required: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        without_evidence: Option<String>,
     },
     /// Recorded in the shop tenant when an order is confirmed and enters production backlog.
     ShopQueueAdded {
-        entry: ShopQueueEntry,
+        entry: Box<ShopQueueEntry>,
     },
     /// Recorded in the shop tenant when a queued order advances or cancels.
     ShopQueueUpdated {
@@ -789,6 +811,8 @@ pub enum OrderCommand {
         tracking_number: Option<String>,
         evidence_artifacts: Vec<Digest>,
         action_required: Option<String>,
+        /// Why an order that asked for evidence is dispatched without any.
+        without_evidence: Option<String>,
     },
     /// Staff reads the shop's live production queue and committed backlog by profile.
     ShopQueue,
@@ -1001,6 +1025,7 @@ impl OrderState {
                 tracking_number,
                 evidence_artifacts,
                 action_required,
+                without_evidence,
                 ..
             } => {
                 if let Some(note) = note {
@@ -1020,6 +1045,9 @@ impl OrderState {
                 }
                 if let Some(action) = action_required {
                     statement("action_required", action)?;
+                }
+                if let Some(reason) = without_evidence {
+                    statement("without_evidence", reason)?;
                 }
                 Ok(())
             }
@@ -1257,6 +1285,7 @@ impl OrderState {
                 tracking_number,
                 evidence_artifacts,
                 action_required,
+                without_evidence,
             } => {
                 if let Some(record) = self.orders.get_mut(order) {
                     record.status = *status;
@@ -1273,6 +1302,7 @@ impl OrderState {
                         tracking_number: tracking_number.clone(),
                         evidence_artifacts: evidence_artifacts.clone(),
                         action_required: action_required.clone(),
+                        without_evidence: without_evidence.clone(),
                     });
                 }
             }
@@ -1280,7 +1310,7 @@ impl OrderState {
                 self.shop_queue
                     .entry(entry.customer.clone())
                     .or_default()
-                    .insert(entry.order.clone(), entry.clone());
+                    .insert(entry.order.clone(), entry.as_ref().clone());
             }
             OrderEvent::ShopQueueUpdated {
                 order,

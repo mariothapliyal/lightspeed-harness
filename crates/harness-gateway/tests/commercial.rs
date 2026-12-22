@@ -904,6 +904,7 @@ fn advance(order: &Digest, status: OrderStatus) -> Command {
         tracking_number: None,
         evidence_artifacts: Vec::new(),
         action_required: None,
+        without_evidence: None,
     })
 }
 
@@ -979,6 +980,114 @@ fn a_poll_of_one_status_learns_that_an_order_left_it() {
         .as_array()
         .unwrap()
         .is_empty());
+}
+
+/// Dispatches `order` with these files, this reason for having none, and this release.
+fn dispatch(
+    order: &Digest,
+    evidence: &[Digest],
+    reason: Option<&str>,
+    release: Option<Digest>,
+) -> Command {
+    Command::Order(OrderCommand::Advance {
+        order: order.clone(),
+        status: OrderStatus::Dispatched,
+        note: None,
+        job: None,
+        release_result: release,
+        carrier: None,
+        tracking_number: None,
+        evidence_artifacts: evidence.to_vec(),
+        action_required: None,
+        without_evidence: reason.map(str::to_owned),
+    })
+}
+
+/// An order for an inspection report does not leave without one unless staff
+/// say why, and the customer reads the reason.
+#[test]
+fn an_order_that_asked_for_evidence_is_not_dispatched_without_it_in_silence() {
+    let ordered = |level| {
+        let shop = Shop::new();
+        let quote = digest(
+            &ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+            "quote",
+        );
+        let order = digest(
+            &ok(shop.agent(
+                "acme",
+                Command::Order(OrderCommand::RecordIntent {
+                    quote,
+                    idempotency_key: "o".to_owned(),
+                    delivery: delivery(),
+                    evidence_level: level,
+                    repeat: false,
+                }),
+            )),
+            "order",
+        );
+        ok(shop.staff("acme", confirm(&order)));
+        ok(shop.staff("acme", advance(&order, OrderStatus::InProduction)));
+        (shop, order)
+    };
+    let (shop, order) = ordered(EvidenceLevel::InspectionReport);
+    // The shop's own queue says what is owed.
+    let queue = ok(shop.staff("shop", Command::Order(OrderCommand::ShopQueue)));
+    assert_eq!(
+        queue.metadata["entries"][0]["evidence_level"],
+        "inspection_report"
+    );
+    let answer = refused(shop.staff("acme", dispatch(&order, &[], None, None)));
+    assert!(
+        answer.summary.contains("inspection_report evidence"),
+        "{answer:#?}"
+    );
+    refused(shop.staff(
+        "acme",
+        dispatch(&order, &[], Some("Late."), Some(Digest::of(b"no release"))),
+    ));
+    ok(shop.staff(
+        "acme",
+        dispatch(
+            &order,
+            &[],
+            Some("The probe failed; the report follows."),
+            None,
+        ),
+    ));
+    let seen = ok(shop.agent(
+        "acme",
+        Command::Order(OrderCommand::Get {
+            order: order.clone(),
+        }),
+    ));
+    assert_eq!(
+        seen.findings,
+        ["Dispatched without the inspection_report evidence it was ordered with: The probe failed; the report follows."]
+    );
+    shop.verify();
+
+    // With a file it goes, and there is nothing to explain.
+    let (shop, order) = ordered(EvidenceLevel::FullTraceability);
+    let report = ok(shop.staff(
+        "acme",
+        Command::AddArtifact {
+            bytes: b"bore 20.004 mm".to_vec(),
+            media_type: "text/plain".to_owned(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    refused(shop.staff(
+        "acme",
+        dispatch(&order, std::slice::from_ref(&report), Some("None."), None),
+    ));
+    ok(shop.staff("acme", dispatch(&order, &[report], None, None)));
+
+    // An order for the finished part alone owes nothing.
+    let (shop, order) = ordered(EvidenceLevel::FinishedPartOnly);
+    ok(shop.staff("acme", dispatch(&order, &[], None, None)));
 }
 
 /// Sixty plates are 1,201 minutes on the mill: three days. Each expedite order

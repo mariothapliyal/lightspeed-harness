@@ -80,6 +80,9 @@ pub(super) enum Action {
         evidence_artifacts: Vec<String>,
         #[arg(long)]
         action_required: Option<String>,
+        /// Why an order that asked for evidence is dispatched without any. The customer sees it.
+        #[arg(long)]
+        without_evidence: Option<String>,
     },
     /// Inspect the shop's live production queue and committed backlog by profile (staff only).
     Queue,
@@ -178,6 +181,7 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
             tracking,
             evidence_artifacts,
             action_required,
+            without_evidence,
         } => OrderCommand::Advance {
             order: Digest::parse(&order)?,
             status: OrderStatus::parse(&status)?,
@@ -191,6 +195,7 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
                 .map(|d| Digest::parse(d))
                 .collect::<harness_core::Result<Vec<_>>>()?,
             action_required,
+            without_evidence,
         },
         Action::Queue => OrderCommand::ShopQueue,
         Action::JobDraft { order, customer } => OrderCommand::JobDraft {

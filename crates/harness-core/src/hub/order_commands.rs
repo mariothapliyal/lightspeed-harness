@@ -13,8 +13,8 @@ use crate::event::{EventKind, TenantLock};
 use crate::ids::{ActorId, Digest, JobId, PartId, TenantId};
 use crate::job::editor::{Draft, DraftItem, DRAFT_FORMAT, NEW_JOB_VALUES};
 use crate::order::{
-    nzd, validate_idempotency_key, MandateAsk, OrderCommand, OrderConfirmation, OrderEvent,
-    OrderIntentContent, OrderMandateContent, OrderRecord, OrderStatus, ShopJobBrief,
+    nzd, validate_idempotency_key, EvidenceLevel, MandateAsk, OrderCommand, OrderConfirmation,
+    OrderEvent, OrderIntentContent, OrderMandateContent, OrderRecord, OrderStatus, ShopJobBrief,
     ShopQueueEntry,
 };
 use crate::result::ToolResult;
@@ -135,6 +135,7 @@ fn order_summary_json(record: &OrderRecord) -> Result<serde_json::Value> {
             "at_ms": u.at_ms,
         }))),
         "action_required": latest.and_then(|u| u.action_required.as_deref()),
+        "without_evidence": record.without_evidence(),
     }))
 }
 
@@ -144,6 +145,12 @@ fn order_detail_result(summary: String, record: &OrderRecord) -> Result<ToolResu
         .meta("status", record.status.as_str())
         .meta("updated_at_ms", record.updated_at_ms)
         .meta("record", serde_json::to_value(record)?);
+    if let Some(reason) = record.without_evidence() {
+        result.findings.push(format!(
+            "Dispatched without the {} evidence it was ordered with: {reason}",
+            record.content.evidence_level.as_str()
+        ));
+    }
     if record.status == OrderStatus::OnHold {
         if let Some(action) = record
             .fulfillment
@@ -838,7 +845,9 @@ impl Hub {
                     )?;
                 }
                 plan.kinds.push(EventKind::Order {
-                    record: OrderEvent::ShopQueueAdded { entry },
+                    record: OrderEvent::ShopQueueAdded {
+                        entry: Box::new(entry),
+                    },
                 });
             }
         }
@@ -895,6 +904,7 @@ impl Hub {
             machining_micro_minutes_total: record.total_machining_micro_minutes(),
             promised_ship_at_ms: committed_ship_at_ms,
             status: OrderStatus::Confirmed,
+            evidence_level: Some(record.content.evidence_level),
             queued_at_ms: now_ms,
             updated_at_ms: now_ms,
             job_brief,
@@ -927,7 +937,7 @@ impl Hub {
                                     plan.add_artifact(state, bytes, "application/json", &file_name);
                             }
                             plan = plan.event(EventKind::Order {
-                                record: OrderEvent::ShopQueueAdded { entry: *entry },
+                                record: OrderEvent::ShopQueueAdded { entry },
                             });
                         }
                     }
@@ -1527,6 +1537,7 @@ impl Hub {
                 tracking_number,
                 evidence_artifacts,
                 action_required,
+                without_evidence,
             } => {
                 if context.role != Role::Staff || via_gateway {
                     return Ok((
@@ -1552,6 +1563,7 @@ impl Hub {
                             && last.tracking_number == tracking_number
                             && last.evidence_artifacts == evidence_artifacts
                             && last.action_required == action_required
+                            && last.without_evidence == without_evidence
                     })
                 {
                     let result = order_detail_result(
@@ -1599,6 +1611,44 @@ impl Hub {
                         return Err(Error::not_found("evidence artifact", digest));
                     }
                 }
+                if let Some(result) = &release_result {
+                    let released = |state: &TenantState| {
+                        state
+                            .jobs
+                            .releases
+                            .iter()
+                            .any(|release| &release.result == result)
+                    };
+                    if !released(state) && !shop.is_some_and(|(_, shop)| released(shop)) {
+                        return Err(Error::not_found("released job result", result));
+                    }
+                }
+                let level = record.content.evidence_level;
+                let owes_evidence = status == OrderStatus::Dispatched
+                    && level != EvidenceLevel::FinishedPartOnly
+                    && evidence_artifacts.is_empty()
+                    && !record.has_evidence();
+                if owes_evidence && without_evidence.is_none() {
+                    return Ok((
+                        refused(
+                            format!(
+                                "Order {order} was ordered with {} evidence, and no evidence file is recorded on it.",
+                                level.as_str()
+                            ),
+                            "Record the files with --evidence, or say why there are none with --without-evidence. The customer sees the reason.",
+                        ),
+                        None,
+                    ));
+                }
+                if !owes_evidence && without_evidence.is_some() {
+                    return Ok((
+                        refused(
+                            format!("Order {order} owes no evidence at this step, so there is nothing to explain."),
+                            "Leave out --without-evidence. It is for dispatching an order that asked for evidence and has none.",
+                        ),
+                        None,
+                    ));
+                }
                 let event = OrderEvent::FulfillmentAdvanced {
                     order: order.clone(),
                     status,
@@ -1609,6 +1659,7 @@ impl Hub {
                     tracking_number: tracking_number.clone(),
                     evidence_artifacts,
                     action_required,
+                    without_evidence,
                 };
                 crate::order::OrderState::check_limits(&event)?;
                 let mut result = ToolResult::success(format!(
@@ -1727,6 +1778,7 @@ impl Hub {
                 .meta("order", order.as_str())
                 .meta("customer", entry.customer.as_str())
                 .meta("profile_name", entry.profile_name.as_str())
+                .meta("evidence_level", serde_json::to_value(entry.evidence_level)?)
                 .meta("job_brief", serde_json::to_value(brief)?)
                 .meta("draft", draft_json);
                 Ok((Plan::new(result), None))

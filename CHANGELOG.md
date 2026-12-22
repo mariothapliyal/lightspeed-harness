@@ -18,6 +18,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - A quote is ordered once. A second order of it names the first and is refused, unless the caller says it is a repeat (`repeat`, or `lsh order intent --repeat`).
 - An order whose production has started cannot be cancelled by the customer or sent back to scheduled, and a cancelled order always says who cancelled it and why.
 - `order.list` with a status and a cursor also returns the orders that left that status (`changed_elsewhere`).
+- An order that asked for an inspection report or full traceability is not dispatched until an evidence file is recorded, or staff give a reason the customer reads (`lsh order advance --without-evidence`). The shop queue shows what each order asked for.
 
 ### Machining
 

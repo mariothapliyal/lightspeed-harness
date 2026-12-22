@@ -264,7 +264,9 @@ fn lsh_order_cli_lifecycle_and_live_serve_http_flags() {
                 "--tracking",
                 "CLI-TRACK-42",
                 "--note",
-                "Dispatched with inspection sheet",
+                "Dispatched by courier",
+                "--without-evidence",
+                "The inspection sheet follows by email",
             ]);
             c
         })["metadata"]["status"],
