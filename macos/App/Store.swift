@@ -267,10 +267,21 @@ final class WorkspaceStore: ObservableObject {
     var executable: URL? { Bundle.main.url(forAuxiliaryExecutable: "lsh") }
 
     var client: HarnessClient? {
-        executable.map { HarnessClient(executable: $0, root: dataRoot, tenant: tenant, actor: actor, shop: shopTenant) }
+        executable.map {
+            HarnessClient(executable: $0, root: dataRoot, tenant: tenant, actor: actor, shop: shopTenant,
+                          signer: signer(registeredIn: state))
+        }
     }
 
-    var shopClient: HarnessClient? { client?.with(tenant: shopTenant) }
+    var shopClient: HarnessClient? { client?.with(tenant: shopTenant, signer: signer(registeredIn: shopState)) }
+
+    /// This Mac's signing key for the actor, when the tenant holds it as the
+    /// actor's key: then every command is signed, asking for Touch ID.
+    private func signer(registeredIn state: WorkspaceState) -> (any ActSigner)? {
+        guard let key = SigningKeys.enclaveKey(actor: actor),
+              state.personKeys[actor] == key.publicKeyHex else { return nil }
+        return key
+    }
 
     var isBusy: Bool { !busy.isEmpty }
 

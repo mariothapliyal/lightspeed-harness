@@ -145,6 +145,7 @@ mod tests {
             },
             prev: Digest::zero(),
             run: None,
+            signed: None,
         }
     }
 

@@ -70,7 +70,7 @@ impl Hub {
         // The gate runs the engine, so it reads a copy: the file locks keep
         // the log still, and readers of the tenant do not wait on the engine.
         let (state, head) = self.snapshot(&context.tenant)?;
-        if via_gateway && state.products.sourcing.is_approver(&context.actor) {
+        if via_gateway && state.products.sourcing.is_declared(&context.actor) {
             return Ok(Self::gateway_approver_refusal(
                 &context.tenant,
                 &context.actor,

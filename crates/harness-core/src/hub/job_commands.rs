@@ -330,7 +330,7 @@ impl Hub {
             return Ok(no_engine());
         };
         let state = self.state(&context.tenant)?;
-        if via_gateway && state.products.sourcing.is_approver(&context.actor) {
+        if via_gateway && state.products.sourcing.is_declared(&context.actor) {
             return Ok(Self::gateway_approver_refusal(
                 &context.tenant,
                 &context.actor,
@@ -433,7 +433,7 @@ impl Hub {
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state_now = self.loaded(&mut cached, &context.tenant)?;
-        if via_gateway && state_now.products.sourcing.is_approver(&context.actor) {
+        if via_gateway && state_now.products.sourcing.is_declared(&context.actor) {
             return Ok(Self::gateway_approver_refusal(
                 &context.tenant,
                 &context.actor,
@@ -597,7 +597,7 @@ impl Hub {
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state_now = self.loaded(&mut cached, &context.tenant)?;
-        if via_gateway && state_now.products.sourcing.is_approver(&context.actor) {
+        if via_gateway && state_now.products.sourcing.is_declared(&context.actor) {
             return Ok(Self::gateway_approver_refusal(
                 &context.tenant,
                 &context.actor,

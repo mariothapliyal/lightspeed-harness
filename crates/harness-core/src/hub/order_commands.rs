@@ -479,7 +479,7 @@ impl Hub {
             }
             if via_gateway
                 && context.role == Role::Staff
-                && state.products.sourcing.is_approver(&context.actor)
+                && state.products.sourcing.is_declared(&context.actor)
             {
                 return Ok(Self::gateway_approver_refusal(
                     &context.tenant,

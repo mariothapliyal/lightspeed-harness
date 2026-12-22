@@ -743,6 +743,8 @@ struct WorkspaceState: Sendable, Equatable {
     let machineProfiles: [String: String]
     let priceBook: String?
     let products: ProductsModel
+    /// Each person's registered signing key, as uncompressed SEC1 hex (decision 0004).
+    let personKeys: [String: String]
     /// The newest evidence id for each revision and check, built once when the state is read.
     private let latestByCheck: [String: String]
     private let partsByID: [String: PartRecord]
@@ -756,6 +758,7 @@ struct WorkspaceState: Sendable, Equatable {
     init(json: JSON) {
         seq = json["seq"]?.int ?? 0
         products = ProductsModel(json: json["products"] ?? .null)
+        personKeys = (json["person_keys"]?["current"]?.object ?? [:]).compactMapValues { $0["public_key"]?.string }
         let submissions = json["products"]?["designs"]?["submissions"]?.object ?? [:]
         var sources: [String: DesignSourceRecord] = [:]
         for (_, record) in submissions.sorted(by: {
@@ -1857,6 +1860,8 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
     /// The digest of the entry before this one, as the hub chains them.
     let prev: String
     let kind: JSON
+    /// The digest of the key that signed this entry, when its person has one (decision 0004).
+    let signedBy: String?
 
     var id: Int { seq }
 
@@ -1869,6 +1874,7 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         type = kind["type"]?.string ?? "event"
         digest = json["digest"]?.string ?? ""
         prev = json["prev"]?.string ?? ""
+        signedBy = json["signed"]?["key"]?.string
     }
 
     var category: Category {
@@ -1907,6 +1913,12 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "quote_recorded": return "Recorded a quote on \(kind["content"]?["profile_name"]?.string ?? "the shop")"
         case "product": return productTitle
         case "job": return jobTitle
+        case "person_key":
+            let record = kind["record"] ?? .null
+            let person = record["person"]?.string ?? ""
+            let key = Format.short(record["key"]?.string ?? "")
+            return record["kind"]?.string == "revoked" ? "Revoked \(person)'s signing key \(key)"
+                : "Registered signing key \(key) for \(person)"
         default: return type.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }

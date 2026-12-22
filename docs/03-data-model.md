@@ -1,7 +1,7 @@
 ---
 title: "Harness: data model"
 status: Current
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # Data model
@@ -25,7 +25,8 @@ The data model is the product. Models and machines will change; the record of wh
 | **Release record** | Permission to run a program on a machine. | Lists the evidence and approvals it relied on. |
 | **Run record** | What the machine did. | Comes from MHS readings, not from the plan. |
 | **Inspection record** | What was measured on the finished part. | Linked to the revision and the run. |
-| **Event** | Anything that happened. | Append-only. |
+| **Event** | Anything that happened. | Append-only. An entry in the name of a person with a signing key carries their signature ([decision 0004](decisions/0004-named-person-identity.md)). |
+| **Person key** | A named person's P-256 public key, registered or revoked. | Registered by the person, signed with it. While it is current, every entry in their name must be signed with it. |
 
 The Quoting-engine already has `Claim` and `PartRecord` with source and conflict handling. These records extend that idea from quoting to the whole job.
 

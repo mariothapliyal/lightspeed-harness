@@ -144,6 +144,12 @@ pub struct TenantState {
     pub design_proposals: BTreeMap<Digest, ProposalRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub design_requests: BTreeMap<Digest, DesignRequest>,
+    /// The keys that sign named people's acts (decision 0004).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::person_key::PersonKeys::is_empty"
+    )]
+    pub person_keys: crate::person_key::PersonKeys,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -269,6 +275,7 @@ impl TenantState {
             EventKind::Tooling { record } => ToolingState::check_limits(record)?,
             EventKind::Job { record } => JobState::check_limits(record)?,
             EventKind::Order { record } => OrderState::check_limits(record)?,
+            EventKind::PersonKey { .. } => {}
             EventKind::Auth { record } => match record {
                 crate::auth::AuthEvent::TokenIssued { client_name, .. } => {
                     crate::auth::validate_client_name(client_name.as_deref())?;
@@ -605,6 +612,7 @@ impl TenantState {
             EventKind::Job { record } => self.jobs.check(record, &self.job_env())?,
             EventKind::Order { record } => self.orders.check(record, &self.quotes)?,
             EventKind::Auth { record } => self.auth.check(record)?,
+            EventKind::PersonKey { record } => self.person_keys.check(record)?,
         }
         Ok(())
     }
@@ -820,6 +828,14 @@ impl TenantState {
                 ));
             }
         }
+        crate::person_key::check_signed(
+            &self.person_keys,
+            &body.tenant,
+            &body.actor,
+            &body.kind,
+            body.signed.as_ref(),
+            body.seq,
+        )?;
         crate::rules::under(crate::rules::Rules::Replay, || {
             self.apply_entry(
                 &body.kind,
@@ -857,6 +873,10 @@ impl TenantState {
         if let EventKind::Product { record } = kind {
             // Who signed it decides what an agent may do: design autonomy.
             self.products.check_actor(record, actor, self)?;
+        }
+        if let EventKind::PersonKey { record } = kind {
+            self.person_keys
+                .check_actor(record, actor, &self.products.sourcing)?;
         }
         if matches!(kind, EventKind::DesignAdopted { .. }) {
             self.products
@@ -1092,6 +1112,10 @@ impl TenantState {
             }
             EventKind::Order { record } => self.orders.apply(record, actor, at_ms, seq)?,
             EventKind::Auth { record } => self.auth.apply(record, actor, at_ms)?,
+            EventKind::PersonKey { record } => {
+                self.person_keys.apply(record, seq);
+                self.products.sourcing.keyed = self.person_keys.current.keys().cloned().collect();
+            }
         }
         Ok(())
     }

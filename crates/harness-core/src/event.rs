@@ -192,6 +192,10 @@ pub enum EventKind {
     Auth {
         record: crate::auth::AuthEvent,
     },
+    /// A named person's signing key registered or revoked (decision 0004).
+    PersonKey {
+        record: crate::person_key::PersonKeyEvent,
+    },
 }
 
 /// The run attempt associated with a command's events.
@@ -216,6 +220,10 @@ pub struct EventBody {
     pub prev: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunLink>,
+    /// The signature of a person with a registered key over the command
+    /// that wrote this entry (see [`crate::person_key`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<crate::person_key::ActSignature>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +239,14 @@ pub struct Event {
 struct Head {
     seq: u64,
     digest: Digest,
+}
+
+/// What an entry carries besides its kind: the run it belongs to and the
+/// signature of the person who wrote it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Attached<'a> {
+    pub(crate) run: Option<&'a RunLink>,
+    pub(crate) signed: Option<&'a crate::person_key::ActSignature>,
 }
 
 /// Reads one line of the log, with its line break, as entry `seq` of
@@ -803,7 +819,7 @@ impl FsEventLog {
     ) -> Result<Vec<Event>> {
         let lock = self.lock_tenant(tenant)?;
         Ok(self
-            .append_all_locked(&lock, actor, at_ms, base_seq, None, kinds)?
+            .append_all_locked(&lock, actor, at_ms, base_seq, Attached::default(), kinds)?
             .0)
     }
 
@@ -851,9 +867,10 @@ impl FsEventLog {
         actor: &ActorId,
         at_ms: u64,
         base_seq: Option<u64>,
-        run: Option<&RunLink>,
+        attached: Attached<'_>,
         kinds: Vec<EventKind>,
     ) -> Result<(Vec<Event>, LogPosition)> {
+        let Attached { run, signed } = attached;
         let tenant = &lock.tenant;
         if lock.dir != self.root.join(tenant.as_str()) {
             return Err(Error::invalid(
@@ -911,6 +928,7 @@ impl FsEventLog {
                 kind,
                 prev: head.digest,
                 run: run.cloned(),
+                signed: signed.cloned(),
             };
             let (digest, mut line) = line::encode(&body)?;
             let event = Event { digest, body };
@@ -1325,12 +1343,26 @@ mod tests {
             .lock_tenant(&tenant())
             .unwrap();
         let actor = ActorId::parse("library").unwrap();
-        let refused = log.append_all_locked(&wrong, &actor, 9, None, None, vec![part_created("d")]);
+        let refused = log.append_all_locked(
+            &wrong,
+            &actor,
+            9,
+            None,
+            Attached::default(),
+            vec![part_created("d")],
+        );
         assert!(matches!(refused, Err(Error::Invalid { .. })), "{refused:?}");
         assert_eq!(log.read(&tenant()).unwrap().len(), 3);
         let right = log.lock_tenant(&tenant()).unwrap();
         let (appended, _) = log
-            .append_all_locked(&right, &actor, 9, None, None, vec![part_created("d")])
+            .append_all_locked(
+                &right,
+                &actor,
+                9,
+                None,
+                Attached::default(),
+                vec![part_created("d")],
+            )
             .unwrap();
         assert_eq!(appended[0].body.seq, 4);
     }

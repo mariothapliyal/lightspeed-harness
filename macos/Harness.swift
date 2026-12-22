@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Dispatch
 import Foundation
@@ -493,6 +494,58 @@ enum Lsh {
     }
 }
 
+/// Signs a named person's acts (decision 0004): ECDSA over P-256 with
+/// SHA-256, the curve the Secure Enclave holds.
+protocol ActSigner: Sendable {
+    /// The SEC1 public key, uncompressed, in lower-case hex.
+    var publicKeyHex: String { get }
+    /// A DER signature over `message`. A key that asks the person first
+    /// shows `reason`.
+    func sign(_ message: Data, reason: String) throws -> Data
+}
+
+/// A P-256 key held in memory: for the smoke test, and for a person who
+/// keeps their key outside the Secure Enclave.
+struct SoftwareActSigner: ActSigner {
+    let rawKey: Data
+
+    init(rawKey: Data) { self.rawKey = rawKey }
+    init() { rawKey = P256.Signing.PrivateKey().rawRepresentation }
+
+    var publicKeyHex: String {
+        (try? P256.Signing.PrivateKey(rawRepresentation: rawKey)).map { Format.hexString($0.publicKey.x963Representation) } ?? ""
+    }
+
+    func sign(_ message: Data, reason: String) throws -> Data {
+        try P256.Signing.PrivateKey(rawRepresentation: rawKey).signature(for: message).derRepresentation
+    }
+}
+
+enum Hex {
+    /// The bytes of lower- or upper-case hex, or nil when it is not hex.
+    static func decode(_ text: String) -> Data? {
+        let digits = Array(text.utf8)
+        guard digits.count % 2 == 0 else { return nil }
+        var bytes = Data(capacity: digits.count / 2)
+        var index = 0
+        while index < digits.count {
+            guard let high = value(digits[index]), let low = value(digits[index + 1]) else { return nil }
+            bytes.append(high << 4 | low)
+            index += 2
+        }
+        return bytes
+    }
+
+    private static func value(_ digit: UInt8) -> UInt8? {
+        switch digit {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"): digit - UInt8(ascii: "0")
+        case UInt8(ascii: "a")...UInt8(ascii: "f"): digit - UInt8(ascii: "a") + 10
+        case UInt8(ascii: "A")...UInt8(ascii: "F"): digit - UInt8(ascii: "A") + 10
+        default: nil
+        }
+    }
+}
+
 /// Runs `lsh` for one tenant and actor. Every call passes its identity on the
 /// command line, so nothing depends on the caller's environment.
 struct HarnessClient: Sendable {
@@ -506,6 +559,10 @@ struct HarnessClient: Sendable {
     /// inspection sets one.
     var timeoutSeconds: Double? = nil
     var cancelToken: ProcessCancelToken? = nil
+    /// Signs every command when the actor's key is registered in this
+    /// tenant (decision 0004): `lsh` names what to sign, the key signs it,
+    /// and `lsh` runs the command with the signature.
+    var signer: (any ActSigner)? = nil
 
     /// Where the hub keeps a stored file: `<root>/<tenant>/artifacts/<first two characters>/<digest>`.
     nonisolated static func artifactURL(root: URL, tenant: String, digest: String) -> URL {
@@ -513,11 +570,31 @@ struct HarnessClient: Sendable {
             .appendingPathComponent(String(digest.prefix(2))).appendingPathComponent(digest)
     }
 
-    func with(tenant: String, actor: String? = nil) -> HarnessClient {
+    /// The same client for another tenant or actor. A key is registered
+    /// per tenant and belongs to one person, so the signer is given again.
+    func with(tenant: String, actor: String? = nil, signer: (any ActSigner)? = nil) -> HarnessClient {
         HarnessClient(
             executable: executable, root: root, tenant: tenant, actor: actor ?? self.actor, shop: shop,
-            timeoutSeconds: timeoutSeconds, cancelToken: cancelToken
+            timeoutSeconds: timeoutSeconds, cancelToken: cancelToken, signer: signer
         )
+    }
+
+    // MARK: Signing keys
+
+    /// Registers `signer`'s key as the actor's in this tenant, signed with it.
+    func registerPersonKey(_ signer: any ActSigner) throws -> Reply {
+        try with(tenant: tenant, signer: signer)
+            .command(["person", "register-key"], [.value("public-key", signer.publicKeyHex)])
+    }
+
+    /// The tenant's registered keys: each person's public key, in hex.
+    func personKeys() throws -> [String: String] {
+        let reply = try command(["person", "keys"])
+        var keys: [String: String] = [:]
+        for entry in reply.metadata["keys"]?.array ?? [] {
+            if let person = entry["person"]?.string, let key = entry["public_key"]?.string { keys[person] = key }
+        }
+        return keys
     }
 
     // MARK: Parts, files and revisions
@@ -810,7 +887,32 @@ struct HarnessClient: Sendable {
         return incomplete
     }
 
+    /// Runs `lsh`, signing what it writes when there is a signer. `lsh`
+    /// first names what to sign (a read runs as it is); the signed command
+    /// is asked for once more if another writer moved the log in between.
     private func execute(_ arguments: [String]) throws -> (JSON, Int32, String) {
+        guard let signer else { return try unsigned(arguments) }
+        var attempt = 0
+        while true {
+            attempt += 1
+            let asked = try unsigned([LshOption.flag("signing-request").argument] + arguments)
+            guard asked.1 == 0, let metadata = asked.0["metadata"],
+                  let message = metadata["signing_message_hex"]?.string.flatMap(Hex.decode),
+                  let seq = metadata["signed_seq"]?.int else {
+                return asked
+            }
+            let kind = metadata["command_kind"]?.string ?? "this command"
+            let signature = try signer.sign(message, reason: "sign \(kind) as \(actor)")
+            let signed = try unsigned([LshOption.value("signature", Format.hexString(signature)).argument,
+                                       LshOption.value("signed-seq", String(seq)).argument] + arguments)
+            let moved = signed.0["ok"]?.bool == false
+                && (signed.0["summary"]?.string ?? "").contains("sign the command again")
+            if moved && attempt < 2 { continue }
+            return signed
+        }
+    }
+
+    private func unsigned(_ arguments: [String]) throws -> (JSON, Int32, String) {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         var identity: [LshOption] = [.value("root", root.path), .value("tenant", tenant), .value("actor", actor)]
         if let shop { identity.append(.value("shop", shop)) }

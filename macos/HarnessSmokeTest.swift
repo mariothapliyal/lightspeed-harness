@@ -45,6 +45,10 @@ struct HarnessSmokeTest {
         try hubCacheRules()
         let gateLine = Data(#"{"seq":1,"kind":{"type":"product","record":{"record":{"gate_event":"passed"}}}}"#.utf8)
         precondition(LedgerEvent(line: gateLine)?.title == "Product: passed", "A gate event reads as a sentence in Activity")
+        let keyLine = Data(#"{"seq":3,"kind":{"type":"person_key","record":{"kind":"registered","person":"mario","key":"abcdef0123456789"}},"signed":{"key":"abcdef0123456789"}}"#.utf8)
+        precondition(LedgerEvent(line: keyLine)?.title == "Registered signing key \(Format.short("abcdef0123456789")) for mario"
+                     && LedgerEvent(line: keyLine)?.signedBy == "abcdef0123456789"
+                     && LedgerEvent(line: gateLine)?.signedBy == nil, "A key event reads as a sentence and its signature is read")
         let raised = Data(#"{"seq":2,"kind":{"type":"question_raised"}}"#.utf8)
         precondition(LedgerEvent(line: raised)?.category == .requirements, "A raised question files under Requirements with its answer")
         precondition(!LedgerEvent.Category.allCases.map(\.rawValue).contains("Shop"),
@@ -146,6 +150,7 @@ struct HarnessSmokeTest {
                      "An open mesh should return a failed inspection report, not a refusal")
 
         try workspaceFlow(app: app, root: root, step: step)
+        try signingFlow(app: app, root: root)
         try jobFlow(app: app, root: root, fixtures: jobFixtures)
         try releaseFlow(app: app, root: root, fixtures: jobFixtures)
         try jobEditorModelRules()
@@ -222,6 +227,43 @@ struct HarnessSmokeTest {
         }
         precondition(fm.fileExists(atPath: candidate.appendingPathComponent("old-app").path))
         print("Mac updater: validated release selection, checksum, bundle, atomic replacement and relaunch rollback.")
+    }
+
+    /// Decision 0004 through the client: a key registered with a signature by
+    /// itself, a refused unsigned change, a change signed through
+    /// `--signing-request`, and the registered key read back. A software key
+    /// stands in for the Secure Enclave, which CI Macs do not have.
+    static func signingFlow(app: URL, root: URL) throws {
+        precondition(Hex.decode("00ff7Fa0") == Data([0x00, 0xff, 0x7f, 0xa0]) && Hex.decode("abc") == nil
+                     && Hex.decode("zz") == nil && Hex.decode("") == Data(), "Hex reads both cases and refuses odd or bad digits")
+        let unsigned = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                     root: root.appendingPathComponent("Signing data"), tenant: "acme", actor: "mario", shop: nil)
+        let policyFile = root.appendingPathComponent("signing-policy.json")
+        try JSONEncoder().encode(JSON.object([
+            "offer_validity_days": .number(30), "gst_basis_points": .number(1500), "approvers": .array([.string("mario")])
+        ])).write(to: policyFile)
+        _ = try unsigned.declareSourcingPolicy(policyFile)
+        let key = SoftwareActSigner()
+        precondition(key.publicKeyHex.count == 130 && key.publicKeyHex.hasPrefix("04"), "A public key is uncompressed SEC1 hex")
+        let registered = try unsigned.registerPersonKey(key)
+        precondition(registered.summary.contains("Registered key"), registered.summary)
+        let keys = try unsigned.personKeys()
+        precondition(keys["mario"] == key.publicKeyHex, "The registered key reads back as mario's: \(keys)")
+        let summary = try refusal("An unsigned change by a person with a key is refused") {
+            try unsigned.command(["create-part"], positionals: ["plate", "Plate"])
+        }
+        precondition(summary.contains("must be signed"), summary)
+        let signed = unsigned.with(tenant: "acme", signer: key)
+        _ = try signed.command(["create-part"], positionals: ["plate", "Plate"])
+        let state = WorkspaceState(json: try signed.state())
+        precondition(state.parts.contains { $0.id == "plate" } && state.personKeys["mario"] == key.publicKeyHex,
+                     "The signed change is recorded, and the state names mario's key")
+        let other = SoftwareActSigner()
+        let wrong = try refusal("A change signed with another key is refused") {
+            try unsigned.with(tenant: "acme", signer: other).command(["create-part"], positionals: ["lid", "Lid"])
+        }
+        precondition(wrong.contains("does not match"), wrong)
+        _ = try signed.verify()
     }
 
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {

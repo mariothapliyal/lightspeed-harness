@@ -263,6 +263,7 @@ struct ActivityPage: View {
                     KeyValueRow(key: "Sequence", value: "#\(event.seq)")
                     KeyValueRow(key: "Recorded", value: event.date.formatted(date: .abbreviated, time: .standard))
                     KeyValueRow(key: "Actor", value: event.actor)
+                    KeyValueRow(key: "Signed", value: event.signedBy.map { "With key \(Format.short($0))" } ?? "Not signed")
                     KeyValueRow(key: "Type", value: event.type)
                     HStack {
                         Text("Digest").font(Typeface.caption).foregroundStyle(Palette.secondary)
@@ -332,6 +333,7 @@ private struct GeneralSettings: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(!changed || !valid)
             }
+            SigningKeySection()
         }
         .formStyle(.grouped)
         .onAppear {
@@ -351,6 +353,60 @@ private struct GeneralSettings: View {
         actor = draftActor
         shop = draftShop
         Task { await store.reloadForSettings() }
+    }
+}
+
+/// This Mac's Secure Enclave key for the actor, and whether the workspace
+/// holds it as theirs (decision 0004).
+private struct SigningKeySection: View {
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var key: EnclaveActSigner?
+
+    var body: some View {
+        Section {
+            if !SigningKeys.isAvailable {
+                Text("This Mac has no Secure Enclave. Sign with lsh --sign-key and a key file instead.")
+                    .foregroundStyle(.secondary)
+            } else if let key {
+                LabeledContent("This Mac’s key") {
+                    Text(key.shortDigest).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                }
+                LabeledContent("In \(store.tenant)", value: registered(key) ? "Registered" : "Not registered")
+                if !registered(key) {
+                    Button("Register in \(store.tenant)") { register(key) }
+                        .disabled(store.isBusy)
+                }
+            } else {
+                Button("Create signing key") { create() }
+            }
+        } header: {
+            Text("Signing key")
+        } footer: {
+            Text("Once your key is registered, every change in your name is signed with it, and each asks for Touch ID or your login password. Only an approver named in the sourcing policy registers a key, and the key never leaves this Mac.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .onAppear { key = SigningKeys.enclaveKey(actor: store.actor) }
+    }
+
+    private func registered(_ key: EnclaveActSigner) -> Bool {
+        store.state.personKeys[store.actor] == key.publicKeyHex
+    }
+
+    private func create() {
+        do {
+            key = try SigningKeys.create(actor: store.actor)
+        } catch {
+            store.banner = Banner(error: error)
+        }
+    }
+
+    private func register(_ key: EnclaveActSigner) {
+        Task {
+            _ = await store.perform("signing-key", "Registering your signing key…",
+                                    success: "Your signing key is registered.") { client in
+                try client.registerPersonKey(key)
+            }
+        }
     }
 }
 

@@ -21,6 +21,7 @@ clap = { version = "4", features = ["derive", "env"] }
 serde = "1"
 # float_roundtrip: a recorded number must read back bit for bit, or its event no longer matches its digest.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "pem", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 # Only its constants: the flags that open a worker's output without following a link or waiting on a pipe.

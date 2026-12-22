@@ -28,6 +28,12 @@ What changed for people and agents that use the harness. Each pull request adds 
 - Trial sign-ups are limited per client address, and each trial token's calls and storage are limited.
 - On Linux, workers can run in a sandbox (`"sandbox": "linux"`); `lsh serve-http` refuses a worker with no sandbox unless given `--allow-unsandboxed-workers`.
 
+### Signed acts
+
+- A named person can register a signing key (`lsh person register-key`). From then on every change in their name must be signed with it: `lsh --sign-key`, or `--signing-request` then `--signature` for a signer outside `lsh`. The log stores each signature and replay checks it again.
+- Once any approver has a key, an approver without one is not treated as a named person until they register one.
+- The Mac app can make a signing key in the Secure Enclave (Settings, General) and signs each change with Touch ID once it is registered. Activity shows which key signed an entry.
+
 ### Mac app
 
 - The activity feed and Design tab read every segment of a tenant's log, so they keep seeing new events after the log passes 16 MiB.

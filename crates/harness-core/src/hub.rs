@@ -43,6 +43,8 @@ use crate::tooling::ToolingCommand;
 use crate::units::LengthUnit;
 use crate::verification::VerificationCommand;
 
+pub use person_keys::{Signed, SigningRequest};
+
 mod assembly_commands;
 mod auth_commands;
 mod design_commands;
@@ -54,6 +56,7 @@ mod job_export;
 mod job_record_commands;
 mod job_setup;
 mod order_commands;
+mod person_keys;
 mod shop_commands;
 mod shop_index;
 mod trial_tokens;
@@ -234,6 +237,19 @@ pub enum Command {
         b: Digest,
     },
     GetCapabilities,
+    /// A declared approver registers the key that signs their acts from
+    /// now on (decision 0004). Signed with that key.
+    RegisterPersonKey {
+        /// The SEC1 P-256 public key in hex, compressed or not.
+        public_key: String,
+    },
+    /// A person's key stops signing their acts.
+    RevokePersonKey {
+        person: ActorId,
+        key: Digest,
+    },
+    /// The tenant's registered signing keys.
+    PersonKeys,
     /// A command of tool management.
     Tooling(ToolingCommand),
     /// A command of machining jobs.
@@ -395,6 +411,9 @@ impl Command {
         Self::GetQuote { .. } => "get_quote",
         Self::CompareQuotes { .. } => "compare_quotes",
         Self::GetCapabilities => "get_capabilities",
+        Self::RegisterPersonKey { .. } => "person.register_key",
+        Self::RevokePersonKey { .. } => "person.revoke_key",
+        Self::PersonKeys => "person.keys",
     }
 
     /// Canonical action digest of this command's kind and arguments.
@@ -423,6 +442,7 @@ impl Command {
                 | Self::RequestQuote { .. }
                 | Self::SubmitQuote { .. }
                 | Self::GetCapabilities
+                | Self::PersonKeys
         )
     }
 
@@ -1040,7 +1060,7 @@ impl Hub {
             .loaded(&mut cached, tenant)?
             .products
             .sourcing
-            .is_approver(actor))
+            .is_declared(actor))
     }
 
     /// Reads run starts, outcomes and approval timestamps from one committed tenant log.
@@ -1502,11 +1522,27 @@ impl Hub {
         let entry = cached
             .as_mut()
             .ok_or_else(|| Error::not_found("tenant", &context.tenant))?;
+        // A person with a key signs what is written in their name: the
+        // signature the caller gave, for this tenant's newest entry.
+        let signed = person_keys::held_signature(
+            &context.tenant,
+            &context.actor,
+            &entry.state,
+            plan.kinds.first(),
+        )?;
         // Every event must pass against the state the earlier ones leave
         // behind, before anything is written.
         let mut trial = TenantState::clone(&entry.state);
         for kind in &plan.kinds {
             TenantState::check_limits(kind)?;
+            crate::person_key::check_signed(
+                &trial.person_keys,
+                &context.tenant,
+                &context.actor,
+                kind,
+                signed.as_ref(),
+                trial.seq + 1,
+            )?;
             trial.apply_entry(
                 kind,
                 &context.actor,
@@ -1584,7 +1620,10 @@ impl Hub {
             &context.actor,
             at_ms,
             Some(entry.state.seq),
-            context.run.as_ref(),
+            crate::event::Attached {
+                run: context.run.as_ref(),
+                signed: signed.as_ref(),
+            },
             plan.kinds,
         );
         let (events, end) = match appended {
@@ -1622,7 +1661,7 @@ impl Hub {
         // Judged on the state planned on: the commit refuses if it changed.
         if via_gateway
             && context.role == Role::Staff
-            && state.products.sourcing.is_approver(&context.actor)
+            && state.products.sourcing.is_declared(&context.actor)
         {
             return Ok(Plan::new(Self::gateway_approver_refusal(
                 &context.tenant,
@@ -2033,6 +2072,13 @@ impl Hub {
                 self.plan_compare_quotes(state, shop, &a, &b, now_ms)?
             }
             Command::GetCapabilities => self.plan_capabilities(shop)?,
+            Command::RegisterPersonKey { public_key } => {
+                person_keys::plan_register(context, state, &public_key)?
+            }
+            Command::RevokePersonKey { person, key } => {
+                person_keys::plan_revoke(context, state, person, key)?
+            }
+            Command::PersonKeys => person_keys::plan_list(state),
             Command::Order(command) => {
                 self.plan_order(context, state, shop, command, now_ms, via_gateway)?
             }

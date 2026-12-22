@@ -35,6 +35,7 @@ The build status of every area is kept in one file, [status.toml](status.toml), 
 | [Design tab](23-design-tab.md) | partly built | Steps D1-D4.4: SolidCraft editor, saves through the hub, proposals, inboxes, design requests | Steps D4.5 and D4.6 | not stated |
 | [Live ordering and agent conversion](24-live-ordering-and-agent-conversion.md) | built | Orders, mandates, lead times, the shop queue and fulfillment over serve-mcp and serve-http; per-address connection limits and a header deadline | - | pending |
 | [Preflight, onboarding and physics quotes](25-preflight-onboarding-and-physics-quotes.md) | built | Stateless preflight, atomic quote submission, trial onboarding with per-address sign-up and per-token call and storage limits, thin-wall physics DFM and pricing | - | pending |
+| [Signed acts](decisions/0004-named-person-identity.md) | built | Person keys; every entry by a person with a key signed and checked on replay; lsh --sign-key and --signing-request; Mac Secure Enclave signing | SSH keys and hardware keys other than the Secure Enclave | approved |
 | [Agent-first codebase](26-agent-first-codebase.md) | partly built | Steps 1-12: status file, AGENTS.md map, one check command, docs checks, command catalogue, recipes, glossary | Steps 13-17: generated clients, Swift checks on Linux, smaller documents, fewer hand-kept lists, .mailmap | pending |
 
 <!-- status:end -->

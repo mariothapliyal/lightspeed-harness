@@ -172,6 +172,15 @@ prs = [119, 124]
 updated = "2026-12-22"
 
 [[area]]
+name = "Signed acts"
+doc = "docs/decisions/0004-named-person-identity.md"
+state = "built"
+built = "Person keys; every entry by a person with a key signed and checked on replay; lsh --sign-key and --signing-request; Mac Secure Enclave signing"
+not_built = "SSH keys and hardware keys other than the Secure Enclave"
+decisions = "approved"
+updated = "2026-12-22"
+
+[[area]]
 name = "Agent-first codebase"
 doc = "docs/26-agent-first-codebase.md"
 state = "partly built"

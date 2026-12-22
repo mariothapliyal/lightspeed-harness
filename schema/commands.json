@@ -2943,6 +2943,9 @@
       "get_quote",
       "compare_quotes",
       "get_capabilities",
+      "person.register_key",
+      "person.revoke_key",
+      "person.keys",
       "tooling.define_cutter",
       "tooling.define_holder",
       "tooling.assemble",
@@ -6658,6 +6661,46 @@
         "name": "auth"
       },
       {
+        "about": "Register and revoke the keys that sign a named person's acts",
+        "commands": [
+          {
+            "about": "Register the key that signs your acts from now on; sign it with that key",
+            "arguments": [
+              {
+                "flag": "--public-key",
+                "help": "The SEC1 P-256 public key in hex. Defaults to the public half of --sign-key",
+                "id": "public_key",
+                "takes_value": true
+              }
+            ],
+            "name": "register-key"
+          },
+          {
+            "about": "Revoke a person's key: your own, or, signed with your key, another approver's",
+            "arguments": [
+              {
+                "id": "person",
+                "positional": true,
+                "required": true,
+                "takes_value": true
+              },
+              {
+                "id": "key",
+                "positional": true,
+                "required": true,
+                "takes_value": true
+              }
+            ],
+            "name": "revoke-key"
+          },
+          {
+            "about": "List the tenant's signing keys",
+            "name": "keys"
+          }
+        ],
+        "name": "person"
+      },
+      {
         "about": "Serve MCP tools over stdio for the configured tenant and actor, as a customer",
         "arguments": [
           {
@@ -6838,6 +6881,31 @@
         "flag": "--link",
         "help": "Link a hub command to an open attempt as RUN/STEP/ATTEMPT",
         "id": "link",
+        "takes_value": true
+      },
+      {
+        "env": "LSH_SIGN_KEY",
+        "flag": "--sign-key",
+        "help": "Sign the command with this P-256 private key (PEM), as a person with a registered key",
+        "id": "sign_key",
+        "takes_value": true
+      },
+      {
+        "flag": "--signing-request",
+        "help": "Print what to sign for this command and run nothing that writes",
+        "id": "signing_request",
+        "takes_value": false
+      },
+      {
+        "flag": "--signature",
+        "help": "A signature made outside lsh (DER, hex) over the message --signing-request printed",
+        "id": "signature",
+        "takes_value": true
+      },
+      {
+        "flag": "--signed-seq",
+        "help": "The log entry --signing-request named, which the signature was made at",
+        "id": "signed_seq",
         "takes_value": true
       }
     ]

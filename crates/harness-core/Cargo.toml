@@ -12,6 +12,7 @@ harness-kinematics = { path = "../harness-kinematics" }
 num-bigint = "0.4"
 num-rational = "0.4"
 num-traits = "0.2"
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a recorded number must read back bit for bit, or its event no longer matches its digest.
 serde_json = { version = "1", features = ["float_roundtrip"] }

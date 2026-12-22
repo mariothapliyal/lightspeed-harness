@@ -68,6 +68,7 @@ pub mod job;
 pub mod ledger;
 pub mod lots;
 pub mod order;
+pub mod person_key;
 pub mod product;
 pub mod requirement;
 pub mod research;

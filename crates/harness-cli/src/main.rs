@@ -8,6 +8,7 @@ mod order;
 mod run_ledger;
 #[cfg(target_os = "linux")]
 mod sandbox_linux;
+mod sign;
 mod tooling;
 mod worker;
 
@@ -34,7 +35,7 @@ use harness_core::product::{Item, Line, ProductCommand, Target};
 use harness_core::requirement::{
     Measure, QuestionContent, RequirementContent, RequirementKind, Source,
 };
-use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
+use harness_core::research::stock_model::{stock_trial_command, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::shop::ServiceTier;
 use harness_core::sourcing::SourcingCommand;
@@ -76,8 +77,35 @@ struct Cli {
     /// Link a hub command to an open attempt as RUN/STEP/ATTEMPT.
     #[arg(long, global = true, value_name = "RUN/STEP/ATTEMPT")]
     link: Option<String>,
+    /// Sign the command with this P-256 private key (PEM), as a person with a registered key.
+    #[arg(long, env = "LSH_SIGN_KEY", global = true, value_name = "PATH")]
+    sign_key: Option<PathBuf>,
+    /// Print what to sign for this command and run nothing that writes.
+    #[arg(long, global = true)]
+    signing_request: bool,
+    /// A signature made outside lsh (DER, hex) over the message --signing-request printed.
+    #[arg(long, global = true, value_name = "HEX")]
+    signature: Option<String>,
+    /// The log entry --signing-request named, which the signature was made at.
+    #[arg(long, global = true, value_name = "SEQ")]
+    signed_seq: Option<u64>,
     #[command(subcommand)]
     action: Action,
+}
+
+/// A named person's signing key (decision 0004).
+#[derive(Subcommand)]
+enum Person {
+    /// Register the key that signs your acts from now on; sign it with that key.
+    RegisterKey {
+        /// The SEC1 P-256 public key in hex. Defaults to the public half of --sign-key.
+        #[arg(long)]
+        public_key: Option<String>,
+    },
+    /// Revoke a person's key: your own, or, signed with your key, another approver's.
+    RevokeKey { person: String, key: String },
+    /// List the tenant's signing keys.
+    Keys,
 }
 
 #[derive(Subcommand)]
@@ -260,6 +288,9 @@ enum Action {
     /// Manage hub-backed gateway bearer credentials (issue, revoke, list; zero-downtime).
     #[command(subcommand)]
     Auth(auth::Action),
+    /// Register and revoke the keys that sign a named person's acts.
+    #[command(subcommand)]
+    Person(Person),
     /// Serve MCP tools over stdio for the configured tenant and actor, as a customer.
     ServeMcp {
         /// Serve as Lightspeed staff, which adds the product development tools.
@@ -2348,6 +2379,19 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             content: serde_json::from_slice(&read_bounded("price book", &file, MAX_CONFIG_BYTES)?)?,
         },
         Action::GetCapabilities => Command::GetCapabilities,
+        Action::Person(Person::RegisterKey { public_key }) => Command::RegisterPersonKey {
+            public_key: public_key.ok_or_else(|| {
+                Error::invalid(
+                    "--public-key",
+                    "give the public key, or --sign-key to register its public half",
+                )
+            })?,
+        },
+        Action::Person(Person::RevokeKey { person, key }) => Command::RevokePersonKey {
+            person: ActorId::parse(&person)?,
+            key: Digest::parse(&key)?,
+        },
+        Action::Person(Person::Keys) => Command::PersonKeys,
         Action::CheckDfm { revision } => Command::CheckDfm {
             revision: Digest::parse(&revision)?,
         },
@@ -2422,7 +2466,12 @@ const NOT_PASSED: u8 = 3;
 /// Reads a job editor draft and, only when the hub says it is ready, imports
 /// the job file it composed, byte for byte, through `job.import` and its own
 /// checks. A draft that is not ready records nothing.
-fn record_draft(hub: &Hub, context: &Context, command: Command) -> harness_core::ToolResult {
+fn record_draft(
+    hub: &Hub,
+    context: &Context,
+    signer: &sign::Signer,
+    command: Command,
+) -> harness_core::ToolResult {
     use harness_core::job::editor::{NOT_READY, NOT_READY_HINT};
     let draft = hub.execute(context, command);
     if !draft.ok {
@@ -2434,7 +2483,8 @@ fn record_draft(hub: &Hub, context: &Context, command: Command) -> harness_core:
         .get("job_file")
         .and_then(serde_json::Value::as_str)
     {
-        Some(text) if ready => hub.execute(
+        Some(text) if ready => signer.execute(
+            hub,
             context,
             Command::Job(harness_core::job::JobCommand::Import {
                 bytes: text.as_bytes().to_vec(),
@@ -2447,7 +2497,12 @@ fn record_draft(hub: &Hub, context: &Context, command: Command) -> harness_core:
 /// Reads a setup draft and, only when the hub says it is ready, declares
 /// exactly the setup the answer names through `job.declare_setup`, which
 /// runs every check again. A draft that is not ready declares nothing.
-fn declare_setup(hub: &Hub, context: &Context, command: Command) -> harness_core::ToolResult {
+fn declare_setup(
+    hub: &Hub,
+    context: &Context,
+    signer: &sign::Signer,
+    command: Command,
+) -> harness_core::ToolResult {
     use harness_core::job::setup::{SetupSpec, NOT_READY, NOT_READY_HINT};
     /// The arguments of `job.declare_setup`, as the form's answer gives them.
     #[derive(serde::Deserialize)]
@@ -2460,6 +2515,7 @@ fn declare_setup(hub: &Hub, context: &Context, command: Command) -> harness_core
     declare_from_form(
         hub,
         context,
+        signer,
         command,
         "setup",
         (NOT_READY, NOT_READY_HINT),
@@ -2484,6 +2540,7 @@ fn declare_setup(hub: &Hub, context: &Context, command: Command) -> harness_core
 fn declare_material_forces(
     hub: &Hub,
     context: &Context,
+    signer: &sign::Signer,
     command: Command,
 ) -> harness_core::ToolResult {
     use harness_core::job::forces::{MaterialForcesSpec, NOT_READY, NOT_READY_HINT};
@@ -2497,6 +2554,7 @@ fn declare_material_forces(
     declare_from_form(
         hub,
         context,
+        signer,
         command,
         "force data",
         (NOT_READY, NOT_READY_HINT),
@@ -2513,6 +2571,7 @@ fn declare_material_forces(
 fn declare_from_form<D: serde::de::DeserializeOwned>(
     hub: &Hub,
     context: &Context,
+    signer: &sign::Signer,
     command: Command,
     noun: &str,
     (text, hint): (&str, &str),
@@ -2529,7 +2588,7 @@ fn declare_from_form<D: serde::de::DeserializeOwned>(
         .filter(|_| ready)
         .map(D::deserialize);
     match declare {
-        Some(Ok(declare)) => hub.execute(context, build(declare)),
+        Some(Ok(declare)) => signer.execute(hub, context, build(declare)),
         Some(Err(error)) => harness_core::ToolResult::refusal(
             format!("The hub's {noun} could not be read back: {error}. Nothing was declared."),
             "This is a fault in the hub. Ask a person to look at it; do not retry.",
@@ -2569,6 +2628,18 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         )
     {
         return Err(Error::invalid("run link", "cannot be set for a server"));
+    }
+    let signer = sign::Signer::from_flags(
+        cli.sign_key.as_deref(),
+        cli.signature.clone(),
+        cli.signed_seq,
+        cli.signing_request,
+    )?;
+    let mut cli = cli;
+    if let Action::Person(Person::RegisterKey { public_key }) = &mut cli.action {
+        if public_key.is_none() {
+            *public_key = signer.public_key();
+        }
     }
     let root = cli
         .root
@@ -2783,7 +2854,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     };
     match request(cli.action, &context.actor).map_err(bad_input)? {
         Request::Command(command) => {
-            let result = hub.execute(&context, *command);
+            let result = signer.execute(&hub, &context, *command);
             let code = if !result.ok {
                 REFUSED
             } else if result.metadata.get("passed") == Some(&serde_json::Value::Bool(false)) {
@@ -2791,6 +2862,12 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             } else {
                 0
             };
+            Ok((serde_json::to_value(result)?, code))
+        }
+        Request::Export(command, _) if signer.only_asks() => {
+            // Only what to sign is printed: the file is not touched.
+            let result = signer.execute(&hub, &context, *command);
+            let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
         Request::Export(command, out) => {
@@ -2807,7 +2884,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                     Error::invalid("--out", format!("{} cannot be written: {error}", out.display()))
                 })?;
             let is_job_export = matches!(*command, Command::Job(harness_core::job::JobCommand::Export { .. }));
-            let mut result = hub.execute(&context, *command);
+            let mut result = signer.execute(&hub, &context, *command);
             let mut code = if result.ok { 0 } else { REFUSED };
             if !result.ok && !existed {
                 let _ = std::fs::remove_file(&out);
@@ -2851,17 +2928,17 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             Ok((serde_json::to_value(result)?, code))
         }
         Request::RecordDraft(command) => {
-            let result = record_draft(&hub, &context, *command);
+            let result = record_draft(&hub, &context, &signer, *command);
             let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
         Request::DeclareSetup(command) => {
-            let result = declare_setup(&hub, &context, *command);
+            let result = declare_setup(&hub, &context, &signer, *command);
             let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
         Request::DeclareMaterialForces(command) => {
-            let result = declare_material_forces(&hub, &context, *command);
+            let result = declare_material_forces(&hub, &context, &signer, *command);
             let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
@@ -2870,7 +2947,8 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             arm,
             input,
         } => {
-            let result = record_stock_trial(&hub, &context, experiment, arm, &input)?;
+            let command = stock_trial_command(&hub, &context, experiment, arm, &input)?;
+            let result = signer.execute(&hub, &context, command);
             let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
