@@ -783,6 +783,28 @@ fn the_register_on_the_sheet_puts_every_axis_where_the_plan_has_it() {
         }
         assert!(compared > 90, "{compared}");
     }
+    // With no compensation the one tool's length is in Z, and nothing is added.
+    let mut manifest = library_manifest(fixture_revision());
+    manifest.dialect.use_tool_length_comp = false;
+    let (resolved, plan_bytes, plan) = planned(&job_file(&manifest));
+    let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+    let register = &sheet["work_zero"]["register"];
+    assert_eq!(
+        register["text"],
+        "G54 X 0 Y 0 Z -14.99 mm, with em10-a in the spindle, 75.01 mm from the gauge line to its tip"
+    );
+    for mv in plan.operations[0]
+        .moves
+        .iter()
+        .filter(|mv| !mv.machine_retract)
+    {
+        let z = register["values"][2]["value"].as_f64().unwrap() + mv.end_part_tip_mm.2;
+        assert!(
+            (z - mv.end_joints.linear_mm[2]).abs() < 1e-9,
+            "{}",
+            mv.index
+        );
+    }
     // An axis that runs the other way has no one register value.
     let mut manifest = library_manifest(fixture_revision());
     manifest.machine_profile.linear[0].direction = Vec3(1.0, 0.0, 0.0);

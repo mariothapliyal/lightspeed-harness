@@ -305,3 +305,83 @@ fn a_part_in_another_material_than_the_stock_is_not_released() {
         "Part material: The part's revision is to be made of 316L, and stock record stock-al6061-40x30x12 is 6061-T6.",
     );
 }
+
+/// The value of a labelled row of a sheet's header.
+fn header<'a>(sheet: &'a Value, label: &str) -> &'a str {
+    sheet["header"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == label)
+        .unwrap_or_else(|| panic!("no header row {label}"))["value"]
+        .as_str()
+        .unwrap()
+}
+
+/// The checks at the machine that hold `needle`.
+fn at_the_machine(sheet: &Value, needle: &str) -> usize {
+    sheet["at_the_machine"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|line| line.as_str().unwrap().contains(needle))
+        .count()
+}
+
+#[test]
+fn the_released_sheet_says_how_the_program_takes_tool_length_and_where_it_moves_first() {
+    let lsh = Lsh::new();
+    let (revision, result) = passing(&lsh);
+    let (program, sheet) = release(&lsh, &result);
+    // With compensation: each tool's own H, as the program calls it.
+    let offsets: Vec<&str> = program
+        .lines()
+        .filter(|line| line.starts_with("G43"))
+        .collect();
+    assert_eq!(offsets, ["G43 H1"]);
+    assert_eq!(sheet["tools"][0]["length_comp"]["text"], "G43 H1");
+    assert!(header(&sheet, "Tool length").starts_with("Compensated: G43"));
+    assert_eq!(
+        at_the_machine(
+            &sheet,
+            "Each tool's length offset is in the controller: H1 is 75.01 mm, for em10-a."
+        ),
+        1
+    );
+    // The first move, where the program goes after a tool change, and how
+    // its rapids were checked.
+    let first = program
+        .lines()
+        .find(|line| line.starts_with("G53"))
+        .unwrap();
+    assert_eq!(first, "G53 G00 Z118.0000");
+    assert!(header(&sheet, "Safe retract height").contains("G53 G00 Z118,"));
+    assert!(header(&sheet, "Home position").starts_with("X 0 Y 0 Z 35 mm in part coordinates"));
+    assert!(header(&sheet, "Rapid moves").contains("each axis at its own rate"));
+
+    // Without it: no G43 in the program, and the sheet says what to do instead.
+    let mut file = release_job("no-comp", &revision);
+    file["manifest"]["dialect"]["use_tool_length_comp"] = json!(false);
+    file["manifest"]["dialect"]["rapid_motion"] = json!("interpolated");
+    let result = import_and_run_file(&lsh, &file);
+    qualify_all(&lsh, &result);
+    lsh.ok("acme", &["job", "approve", &result]);
+    let (program, sheet) = release(&lsh, &result);
+    assert!(!program.contains("G43"), "{program}");
+    assert_eq!(
+        sheet["tools"][0]["length_comp"]["text"],
+        "No tool length compensation: set the work offset Z with this tool's tip"
+    );
+    assert!(header(&sheet, "Tool length").starts_with(
+        "NONE. No tool length compensation: set the work offset Z with this tool's tip (em10-a, station 1)."
+    ));
+    assert_eq!(
+        at_the_machine(&sheet, "NO TOOL LENGTH COMPENSATION: G54 Z was set"),
+        1
+    );
+    assert!(sheet["work_zero"]["register"]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("G54 X 0 Y 0 Z -14.99 mm, with em10-a in the spindle"));
+    assert!(header(&sheet, "Rapid moves").contains("a straight line only"));
+}

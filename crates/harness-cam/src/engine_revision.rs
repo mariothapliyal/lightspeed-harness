@@ -124,11 +124,12 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     ),
     // The profile a qualification step is keyed to carries a digest of every
     // controller setting but the work coordinate. The setup sheet prints what
-    // the controller's work offset register must hold. No output of a run
-    // changes.
+    // the controller's work offset register must hold, how the program takes
+    // tool length, the safe retract height, the rapid setting and the home
+    // position. No output of a run changes.
     (
         15,
-        "d61fa2510b7928c41c8ceaf95e036b64f5851a22732593568752a2d720169cf6",
+        "342fd0222c9f464208e239b466e0aeb6cafffdd8533102e4fcefa7c5822dc50b",
     ),
 ];
 

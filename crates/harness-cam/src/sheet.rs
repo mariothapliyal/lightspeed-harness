@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::manifest::{
     tool_relative_direction, DataSourceKind, DeclaredBodyFrame, DrillRetract, FixtureDeclaration,
     JobManifest, MillingDirection, OperationDeclaration, StockBlankShape, Strategy3Axis,
+    ToolDeclaration,
 };
 use crate::plan::{PlannedJob, PlannedOperation};
 
@@ -133,7 +134,9 @@ fn frame_note(manifest: &JobManifest) -> String {
 /// With every rotary at zero the tip is at `gauge line - H + q`, for axis
 /// positions `q` that move the tool along +X, +Y and +Z, and the part point
 /// `p` at `origin + p`. The controller moves to `register + p + H`, so the
-/// register is `origin - gauge line` on each axis.
+/// register is `origin - gauge line` on each axis. With no tool length
+/// compensation it moves to `register + p`, so Z holds the one tool's length
+/// too.
 fn register(manifest: &JobManifest) -> std::result::Result<[f64; 3], String> {
     let origin = point(manifest.work_offset.origin_mm);
     let gauge = point(manifest.machine_profile.spindle_nose_mm);
@@ -158,7 +161,124 @@ fn register(manifest: &JobManifest) -> std::result::Result<[f64; 3], String> {
         }
         values[index] = origin[index] - gauge[index];
     }
+    if let Some(tool) = uncompensated(manifest) {
+        values[2] += length(tool);
+    }
     Ok(values)
+}
+
+/// A tool's length as the plan takes it: measured, or declared when it was
+/// never measured.
+fn length(tool: &ToolDeclaration) -> f64 {
+    tool.settings
+        .measured_gauge_mm
+        .unwrap_or(tool.gauge_length_mm)
+}
+
+/// The one tool of a job whose program does not use tool length
+/// compensation, or none when it does. Compile refuses a second tool there.
+fn uncompensated(manifest: &JobManifest) -> Option<&ToolDeclaration> {
+    if manifest.dialect.use_tool_length_comp {
+        return None;
+    }
+    let used = &manifest.operations.first()?.tool_record_id;
+    manifest.tools.iter().find(|tool| &tool.record_id == used)
+}
+
+/// What the program needs of the controller and the person setting it up,
+/// that no other section says: how tool length is taken, the height it
+/// retracts to, how rapids are taken to move and where it starts. Rows for
+/// the top of the sheet, and lines for the checks at the machine.
+fn controller(manifest: &JobManifest) -> Value {
+    let dialect = &manifest.dialect;
+    let code = &dialect.work_coordinate_code;
+    let number = |value: f64| posted(value, dialect.linear_decimals);
+    let (length_row, length_check) = match uncompensated(manifest) {
+        Some(tool) => (
+            format!(
+                "NONE. No tool length compensation: set the work offset Z with this tool's tip ({}, station {}). The program has no G43.",
+                tool.record_id, tool.tool_number
+            ),
+            format!(
+                "NO TOOL LENGTH COMPENSATION: {code} Z was set with the tip of {}, the tool in the spindle, and set again if that tool was changed or moved in its holder.",
+                tool.record_id
+            ),
+        ),
+        None => {
+            let mut used: Vec<&ToolDeclaration> = manifest
+                .tools
+                .iter()
+                .filter(|tool| {
+                    manifest
+                        .operations
+                        .iter()
+                        .any(|op| op.tool_record_id == tool.record_id)
+                })
+                .collect();
+            used.sort_by_key(|tool| tool.tool_number);
+            let offsets: Vec<String> = used
+                .iter()
+                .map(|tool| {
+                    format!(
+                        "H{} is {} mm, for {}",
+                        tool.tool_number,
+                        number(length(tool)),
+                        tool.record_id
+                    )
+                })
+                .collect();
+            (
+                "Compensated: G43 with each tool's own H, the same number as its station".to_owned(),
+                format!(
+                    "Each tool's length offset is in the controller: {}.",
+                    offsets.join("; ")
+                ),
+            )
+        }
+    };
+    let mut rows = vec![row("Tool length", length_row)];
+    if let Some(z) = dialect.safe_retract_machine_z_mm {
+        rows.push(row(
+            "Safe retract height",
+            format!(
+                "Machine Z {0} mm. The program's first move is G53 G00 Z{0}, from wherever the spindle stands, and it goes there before every spindle stop, tool change and the end",
+                number(z)
+            ),
+        ));
+    }
+    rows.push(row(
+        "Rapid moves",
+        if dialect.rapid_motion.is_independent() {
+            "Checked for a controller that moves each axis at its own rate: the tool may pass anywhere in the box between the ends of a G00"
+        } else {
+            "Checked for a straight line only: the controller must move the axes together in a G00, so they start and stop at once"
+        },
+    ));
+    rows.push(row(
+        "Home position",
+        format!(
+            "{} in part coordinates: after each tool change the tool goes over it at the safe height, then straight down to it",
+            point_text(point(manifest.home_position_part_mm))
+        ),
+    ));
+    json!({"rows": rows, "at_the_machine": [length_check]})
+}
+
+/// How the program takes one tool's length, as the tools table prints it.
+fn length_comp(manifest: &JobManifest, tool: &ToolDeclaration) -> Value {
+    if manifest.dialect.use_tool_length_comp {
+        json!({
+            "used": true,
+            "short": format!("G43 H{}", tool.tool_number),
+            "text": format!("G43 H{}", tool.tool_number),
+        })
+    } else {
+        json!({
+            "used": false,
+            "short": "No G43",
+            "text": "No tool length compensation: set the work offset Z with this tool's tip",
+        })
+    }
 }
 
 /// The register for the sheet: its values, their words and what they assume.
@@ -168,16 +288,28 @@ fn register_value(manifest: &JobManifest) -> Value {
     match register(manifest) {
         Ok(values) => {
             let number = |value: f64| posted(value, dialect.linear_decimals);
+            let mut text = format!(
+                "{code} X {} Y {} Z {} mm",
+                number(values[0]),
+                number(values[1]),
+                number(values[2])
+            );
+            let tool = match uncompensated(manifest) {
+                Some(tool) => {
+                    text.push_str(&format!(
+                        ", with {} in the spindle, {} mm from the gauge line to its tip",
+                        tool.record_id,
+                        number(length(tool))
+                    ));
+                    "the tool in the spindle is the one named, at that length, with no tool length offset in force"
+                }
+                None => "each tool length offset H is that tool's length from the gauge line to its tip, entered as a positive number",
+            };
             json!({
                 "code": code,
                 "values": values.map(mm),
-                "text": format!(
-                    "{code} X {} Y {} Z {} mm",
-                    number(values[0]),
-                    number(values[1]),
-                    number(values[2])
-                ),
-                "assumes": "The controller reads each axis position as the setup declares its travel; each tool length offset H is that tool's length from the gauge line to its tip, entered as a positive number; and no other shift, such as G52, G92 or an external offset, is in force.",
+                "text": text,
+                "assumes": format!("The controller reads each axis position as the setup declares its travel; {tool}; and no other shift, such as G52, G92 or an external offset, is in force."),
             })
         }
         Err(why) => json!({
@@ -629,6 +761,7 @@ pub(crate) fn sheet(resolved: &[u8], manifest: &JobManifest, plan: &PlannedJob) 
                 "gauge_length": mm(tool.gauge_length_mm),
                 "measured_gauge_length": tool.settings.measured_gauge_mm.map(mm),
                 "cutting_length": mm(tool.cutter.cutting_length_mm),
+                "length_comp": length_comp(manifest, tool),
             })
         })
         .collect();
@@ -662,6 +795,7 @@ pub(crate) fn sheet(resolved: &[u8], manifest: &JobManifest, plan: &PlannedJob) 
             "post_version": manifest.dialect.post_version,
             "work_coordinate_code": manifest.dialect.work_coordinate_code,
         },
+        "controller": controller(manifest),
         "stock": stock,
         "cutting_material": manifest.material_cutting.as_ref().map(|material| material.name.as_str()),
         "work_zero": work_zero,

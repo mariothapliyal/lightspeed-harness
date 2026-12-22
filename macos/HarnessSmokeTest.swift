@@ -2622,7 +2622,11 @@ struct HarnessSmokeTest {
                      && sheet.tools[0].statusAtRun == "In service" && sheet.tools[0].changed == false
                      && sheet.operations.count == 1 && sheet.operations[0].id == "op1-face-top" && sheet.operations[0].station == "T1"
                      && sheet.operations[0].settings.contains { $0.label == "Step-down" && $0.value == "1 mm in 2 passes (at most 1 mm)" }
-                     && sheet.atTheMachine.count == 5 && sheet.footer.contains { $0.label == "Result" && $0.value == passedID }
+                     && sheet.atTheMachine.count == 6
+                     && sheet.atTheMachine.contains("Each tool's length offset is in the controller: H1 is 75.01 mm, for em10-a.")
+                     && sheet.tools[0].lengthComp == "G43 H1"
+                     && sheet.header.contains { $0.label == "Safe retract height" && $0.value.hasPrefix("Machine Z 118 mm") }
+                     && sheet.footer.contains { $0.label == "Result" && $0.value == passedID }
                      && sheet.sheetDigest.count == 64 && sheet.findings.isEmpty,
                      "The setup sheet is the hub's, worded and numbered by it: \(sheetReply.metadata.prettyText)")
         // The toolpath of the clean result, read through the client from the stored plan.

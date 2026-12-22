@@ -146,6 +146,7 @@ fn tool_row(env: &ReadEnv, engine: &Value, at_run: Option<&LibraryEntry>) -> Val
         "diameter": engine["diameter"],
         "flutes": engine["flutes"],
         "cutting_length": engine["cutting_length"],
+        "length_comp": engine["length_comp"],
     });
     let Some(entry) = at_run else {
         row["source"] = json!("typed");
@@ -334,6 +335,9 @@ pub fn build(
         row("Work offset", header["work_coordinate_code"].clone()),
         row("Release", release_text.as_str()),
     ];
+    // What the program needs of the controller, in the engine's words.
+    let controller = &engine["controller"];
+    header_rows.extend(controller["rows"].as_array().into_iter().flatten().cloned());
     if let Some(release) = release {
         header_rows.push(row("Released at", rfc3339(release.at_ms)));
         header_rows.push(row("Released by", release.by.as_str()));
@@ -445,6 +449,14 @@ pub fn build(
     ];
     let not_checked = super::requirements::read(env.state, content, env.artifact).not_checked;
     let mut at_the_machine: Vec<String> = AT_THE_MACHINE.iter().map(ToString::to_string).collect();
+    at_the_machine.extend(
+        controller["at_the_machine"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned),
+    );
     at_the_machine.extend(
         not_checked.iter().map(|found| {
             format!("Check this requirement of the part; the hub could not: {found}.")

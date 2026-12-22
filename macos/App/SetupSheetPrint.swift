@@ -176,7 +176,8 @@ struct SetupSheetDocument {
                   case false?: changed = "No. \(tool.changedText)"
                   case nil: changed = tool.changedText
                   }
-                  return [tool.station, "\(tool.id)\n\(tool.cutterText)\n\(tool.sourceText)",
+                  let station = tool.lengthComp.isEmpty ? tool.station : "\(tool.station)\n\(tool.lengthComp)"
+                  return [station, "\(tool.id)\n\(tool.cutterText)\n\(tool.sourceText)",
                           "\(tool.holder)\n\(tool.stickOut)", tool.declaredGauge,
                           "\(tool.measuredAtRun)\n\(tool.statusAtRun)", "\(tool.measuredNow)\n\(tool.statusNow)", changed]
               },
