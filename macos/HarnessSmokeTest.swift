@@ -3464,6 +3464,12 @@ struct HarnessSmokeTest {
         }
         try? FileManager.default.removeItem(at: headURL)
 
+        // The Design tab's Python check: the build machine has the Command Line Tools, so it finds Python;
+        // the message a person sees otherwise names the fix.
+        precondition(DesignPython.problem() == nil, "This Mac has the Command Line Tools, so the Design tab's Python runs")
+        precondition(DesignPython.missingMessage.contains("xcode-select --install"),
+                     "The message names the command that installs Python")
+
         // A log of more than one segment: entries go on in `<name>.1.jsonl`, one chain across both.
         let segmentURL = root.appendingPathComponent("incremental-events.1.jsonl")
         try Data((line1 + line2).utf8).write(to: logURL)

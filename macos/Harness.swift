@@ -44,6 +44,31 @@ enum DesignLogWatch {
     }
 }
 
+/// The Design tab runs SolidCraft's worker with the Mac's own `/usr/bin/python3`. Without Apple's
+/// Command Line Tools (or Xcode) that program is only a stub, which opens a system install dialog and
+/// fails. This says so before the tab runs it, in words a person can act on.
+enum DesignPython {
+    static let program = URL(fileURLWithPath: "/usr/bin/python3")
+
+    static let missingMessage = """
+        The Design tab needs Python 3 from Apple's Command Line Tools, and this Mac does not have them. \
+        Install them with xcode-select --install in Terminal, then open the design again.
+        """
+
+    /// Nil when `/usr/bin/python3` will run; otherwise the message to show.
+    static func problem() -> String? {
+        guard let found = try? Lsh.run(URL(fileURLWithPath: "/usr/bin/xcode-select"), ["-p"], timeoutSeconds: 10),
+              found.exited, found.status == 0,
+              let developer = String(data: found.stdout, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !developer.isEmpty,
+              FileManager.default.isExecutableFile(atPath: developer + "/usr/bin/python3") else {
+            return missingMessage
+        }
+        return nil
+    }
+}
+
 struct Inspection: Decodable, Sendable {
     struct Measurements: Decodable, Sendable {
         let volume_mm3: Double
@@ -531,13 +556,14 @@ struct HarnessClient: Sendable {
             return nil
         }
         guard !source.parameters.isEmpty else { return text }
+        if let problem = DesignPython.problem() { throw HarnessError.message(problem) }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: directory) }
         try data.write(to: directory.appendingPathComponent("design.json"))
         try JSONEncoder().encode(source.parameters).write(to: directory.appendingPathComponent("parameters.json"))
-        let result = try Lsh.run(URL(fileURLWithPath: "/usr/bin/python3"),
+        let result = try Lsh.run(DesignPython.program,
                                  [worker.appendingPathComponent("solidcraft_worker.py").path,
                                   worker.appendingPathComponent("solidcraft-cli").path, directory.path, "--materialize"],
                                  in: directory, timeoutSeconds: 130)
@@ -606,6 +632,7 @@ struct HarnessClient: Sendable {
     func submitDesign(_ text: String, outputs: [String: String], baseRevisions: [String: String],
                       materials: [String: String],
                       parameters: [String: JSON] = [:], worker: URL) throws -> Reply {
+        if let problem = DesignPython.problem() { throw HarnessError.message(problem) }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -624,7 +651,7 @@ struct HarnessClient: Sendable {
         let declaration = directory.appendingPathComponent("worker.json")
         try JSONSerialization.data(withJSONObject: [
             "name": "solidcraft", "version": "0.68.0", "sandbox": "none", "timeout_seconds": 280,
-            "command": ["/usr/bin/python3", worker.appendingPathComponent("solidcraft_worker.py").path,
+            "command": [DesignPython.program.path, worker.appendingPathComponent("solidcraft_worker.py").path,
                         worker.appendingPathComponent("solidcraft-cli").path]
         ]).write(to: declaration)
         return try command(["design", "submit"], [.value("source", source.path),

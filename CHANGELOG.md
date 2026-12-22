@@ -21,6 +21,11 @@ What changed for people and agents that use the harness. Each pull request adds 
 - The shop queue keeps a cache of each customer's orders, so a shop read does not replay every customer.
 - Commands are planned on a copy of the state and committed under the lock only if nothing changed meanwhile.
 
+### Mac app
+
+- The activity feed and Design tab read every segment of a tenant's log, so they keep seeing new events after the log passes 16 MiB.
+- The Design tab says plainly that it needs Apple's Command Line Tools for Python, and how to install them, instead of failing behind a system dialog.
+
 ### Agents and contributors
 
 - `AGENTS.md` is a map; build status lives in `docs/status.toml`.
