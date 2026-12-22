@@ -6,7 +6,7 @@ last_updated_utc: "2026-12-22"
 
 # Agent-first codebase
 
-Most changes to this repository are made by AI agents. This plan makes the repository easy for an agent to understand, change and check, without reading a changelog first. It is part 4 of the December 2026 review. Steps 1 to 12 are built with this plan. Steps 13 to 17 are planned: some wait for a decision, and the Swift ones for a Mac. The plan is not final until Mario approves it.
+Most changes to this repository are made by AI agents. This plan makes the repository easy for an agent to understand, change and check, without reading a changelog first. It is part 4 of the December 2026 review. Steps 1 to 12 and 14 are built. Steps 13 and 15 to 17 are planned: some wait for a decision. The plan is not final until Mario approves it.
 
 ## The problem
 
@@ -124,9 +124,15 @@ The docs check keeps their file paths true.
 
 Derive JSON Schema for every command's input and result from the Rust types, add them to the catalogue, and generate the Swift models and a typed Python client from it. CI fails when generated code is stale. The Mac app reads about 530 JSON keys through about 1,300 hand-written lookups with forgiving defaults, so this is the biggest remaining drift risk. It touches most of `macos/HarnessModels.swift`, which cannot be built on Linux, so it needs a Mac to land safely.
 
-### 14. Swift checks on Linux (not started)
+### 14. Swift checks on Linux (built)
 
-Move the non-UI Swift (models, decoding, the `lsh` client) into a Swift package that builds and tests on Linux, so a cloud agent can check most of a Mac change. Needs a Swift toolchain in CI and in the agent environment.
+`bash scripts/check_swift.sh` checks the Mac app without a Mac, in about two minutes: it parses every Swift file, builds the client and the models (`macos/Harness.swift`, `macos/HarnessModels.swift`), and runs their smoke test (`macos/HarnessSmokeTest.swift`) against a Linux `lsh`. `--fast` stops after the types, in a few seconds. The `swift` workflow runs it on every pull request with a pinned toolchain.
+
+- Apple's modules that the client uses (CryptoKit, Darwin, CoreGraphics, UniformTypeIdentifiers) are stood in for by small files in `scripts/swift_on_linux/`, with real SHA-256 and P-256. They are never part of the app.
+- What needs the app itself, its store, views and updater, is in `macos/HarnessAppTest.swift` and runs only on a Mac. So do the Design tab's flows, which need the bundled editor and worker, and a few checks marked `#if !os(Linux)`.
+- The types in `macos/App/` are not checked: that needs SwiftUI. Only the Mac app workflow builds them.
+
+On its first run it found two compile errors that until then only a Mac could have shown.
 
 ### 15. Smaller documents and test files (not started)
 
@@ -153,5 +159,5 @@ A `.mailmap` so each person's commits show under one name. It needs the owner to
 
 ## Limits
 
-- Nothing under `macos/` was built here: this is Linux. `scripts/check_clients.py` reads the Swift source as text.
+- `scripts/check_clients.py` reads the Swift source as text. `scripts/check_swift.sh` builds the client, not the screens.
 - The catalogue lists commands and arguments; it does not yet describe what each command returns, beyond the shared result shape.

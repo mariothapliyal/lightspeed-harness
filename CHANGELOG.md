@@ -16,6 +16,8 @@ What changed for people and agents that use the harness. Each pull request adds 
 ### Storage and speed
 
 - Event logs roll over into segments of 16 MiB; the hash chain links segments.
+- Nothing is ever cut from a log. What a stopped writer left is moved to a file beside it, and an old `events.head` (a restored backup, a sync tool) is refused instead of hiding the entries after it; `lsh verify --restore-head` brings them back.
+- `lsh verify` works out each R&D conclusion again from its trials.
 - Digests are taken over the stored JSON, with a format version, so a log written by a newer `lsh` is refused rather than misread.
 - Size and text limits are checked when a command arrives, not when an old log is replayed.
 - The shop queue keeps a cache of each customer's orders, so a shop read does not replay every customer.
@@ -36,9 +38,10 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Signed acts
 
-- A named person can register a signing key (`lsh person register-key`). From then on every change in their name must be signed with it: `lsh --sign-key`, or `--signing-request` then `--signature` for a signer outside `lsh`. The log stores each signature and replay checks it again.
-- Once any approver has a key, an approver without one is not treated as a named person until they register one.
-- The Mac app can make a signing key in the Secure Enclave (Settings, General) and signs each change with Touch ID once it is registered. Activity shows which key signed an entry.
+- An approver can register a signing key (`lsh person new-key`, then `lsh person register-key`). From then on nothing is written in an approver's name without their signature over exactly what is written: sign with `lsh --sign-key`, or `--sign-with-caller` for a program that holds the key. The log stores each signature, and reading the log checks it again.
+- Later keys are admitted by someone who already signs, so nobody can register a key in another approver's name. A first key comes with a recovery key, or an explicit `--no-recovery`.
+- Agents may go on writing while a person signs, and a job run is not done again.
+- The Mac app can make a signing key in the Secure Enclave (Settings, General), save a recovery key, add and revoke keys, and signs with Touch ID. Activity shows which key signed an entry.
 
 ### Mac app
 
@@ -57,8 +60,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - The setup sheet names the frame a fixture's converted corners are in, such as machine coordinates. Before, their column was headed as the work offset's frame, which they are not.
 - The app shows what others write to the workspace or the shop within a second or so, on every page. Before, it followed only design changes, so an inspection, a job run or a new price made elsewhere stayed hidden until you ran a command.
 - Revising a machine or the price book keeps every declared field the form does not show, such as wall limits, lead times and physics pricing, and lists them. Before, a revision deleted them.
-- A signing key belongs to the name it was made for. Settings says when the registered key is on another Mac, warns a sole approver before they register, and can revoke a key.
-- One thing you ask for asks for Touch ID once, however many commands it takes, and drawing a part never asks.
+- One thing you ask for asks for Touch ID once, however many commands it takes, and says what it does. Drawing a part never asks.
 - The unit picker for an STL file names each unit in words. Before, micrometres showed as "MM" beside "MM".
 - The activity feed and Design tab read every segment of a tenant's log, so they keep seeing new events after the log passes 16 MiB.
 - The Design tab says plainly that it needs Apple's Command Line Tools for Python, and how to install them, instead of failing behind a system dialog.
@@ -66,6 +68,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 ### Agents and contributors
 
 - `AGENTS.md` is a map; build status lives in `docs/status.toml`.
+- `bash scripts/check_swift.sh` checks the Mac app's Swift on Linux and runs its client's smoke test against `lsh`, with no Mac.
 - `bash scripts/check.sh` runs what CI runs, also on the Python 3.9 of Apple's Command Line Tools.
 - `lsh commands` lists every command, flag, hub command and gateway tool; `schema/commands.json` is its checked-in copy.
 - Recipes, a glossary and decision records are in `docs/`.

@@ -1,0 +1,33 @@
+name: swift
+on:
+  pull_request:
+  push:
+    branches: [main]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  # Parses all of the Mac app's Swift and runs its client smoke test, without a
+  # Mac. The Mac app workflow builds the app itself and runs the rest.
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SWIFT_TARBALL: swift-6.2-RELEASE-ubuntu24.04.tar.gz
+      SWIFT_TARBALL_SHA256: 8e3d63a3371caad495e694414b9b9a22c5f68c6473077406c7296472a41bc077
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p harness-cli --locked
+      - name: Fetch the pinned Swift toolchain
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$SWIFT_TARBALL" \
+            "https://download.swift.org/swift-6.2-release/ubuntu2404/swift-6.2-RELEASE/$SWIFT_TARBALL"
+          echo "$SWIFT_TARBALL_SHA256  $RUNNER_TEMP/$SWIFT_TARBALL" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/swift"
+          tar -xzf "$RUNNER_TEMP/$SWIFT_TARBALL" -C "$RUNNER_TEMP/swift" --strip-components=1
+          echo "SWIFTC=$RUNNER_TEMP/swift/usr/bin/swiftc" >> "$GITHUB_ENV"
+      - run: bash scripts/check_swift.sh

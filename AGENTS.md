@@ -47,7 +47,7 @@ How a change flows: a caller (`lsh`, the gateway, the Mac app through `lsh`, a P
 - A stored event is read forever: never rename or remove a field of one. The golden workspace tests (`crates/harness-core/tests/golden.rs`) fail if old logs stop reading.
 - Tests come with the change and fail without it.
 - Any change to `crates/harness-cam`, `crates/harness-cutting` or `crates/harness-kinematics` source needs a new engine revision in `crates/harness-cam/src/engine_revision.rs`; the failing test `engine_revision_names_the_source` prints the digest.
-- The Mac app (`macos/`) has six interface themes. **Studio is the primary theme and the default: every UI change must be built, checked and polished in Studio, light and dark.** The other five (Drawing sheet, Workstation, Inspection report, Field console, Watch station) are secondary; they share Studio's screens and differ only in `ThemeSpec` tokens, navigation shell and viewport style, so keep new screens shared rather than per-theme. Engineering UI stays sober: no glow, colour only for meaning. For changes under `macos/`, run `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
+- The Mac app (`macos/`) has six interface themes. **Studio is the primary theme and the default: every UI change must be built, checked and polished in Studio, light and dark.** The other five (Drawing sheet, Workstation, Inspection report, Field console, Watch station) are secondary; they share Studio's screens and differ only in `ThemeSpec` tokens, navigation shell and viewport style, so keep new screens shared rather than per-theme. Engineering UI stays sober: no glow, colour only for meaning. For changes under `macos/`, run `bash scripts/check_swift.sh` anywhere, and on a Mac `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
 - Changes land through pull requests. Before pushing, run `bash scripts/check.sh` (it runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, the docs and status checks and their tests, and the command catalogue check). For changes under `python/`, run `bash scripts/check.sh --python`, which also builds `lsh` and runs `python3 -m unittest discover -t . -s tests` from `python/`.
 
 ## Checking a change
@@ -57,6 +57,7 @@ How a change flows: a caller (`lsh`, the gateway, the Mac app through `lsh`, a P
 | `bash scripts/check.sh` | What the `rust` and `docs` workflows run on Linux, in the same order |
 | `bash scripts/check.sh --fast harness-cam` | Format, clippy and tests of one crate, for quick feedback while working |
 | `bash scripts/check.sh --python` | Also builds `lsh` and runs the Python suite (the `python` workflow's first job) |
+| `bash scripts/check_swift.sh` | Without a Mac: parses all the Swift, builds the Mac app's client and models, and runs their smoke test against `lsh`. `--fast` only checks types |
 | `cargo test -p harness-core --test golden` | One test file |
 | `cargo test -p harness-cli --test job -- gate` | Tests in one file whose names contain a word |
 

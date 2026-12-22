@@ -57,6 +57,16 @@ python3 -m unittest tests.test_hub.Timeout
 
 `LSH_BIN` points the tests at another `lsh` (`python/tests/support.py`). Tests of a pinned engine skip unless its `LSH_*_TEST_BIN` variable is set ([add a worker](add-a-worker.md)).
 
+## The Mac app's Swift, without a Mac
+
+```bash
+cargo build -p harness-cli
+bash scripts/check_swift.sh --fast
+bash scripts/check_swift.sh
+```
+
+It needs Swift 6 for Linux (`SWIFTC` names the compiler when it is not on the `PATH`). It covers the client and the models, not the screens in `macos/App/`.
+
 ## Docs
 
 ```bash
@@ -81,4 +91,4 @@ bash scripts/check.sh --fast harness-core
 bash scripts/check.sh --python
 ```
 
-`bash scripts/check.sh` runs what the `rust` and `docs` workflows run on Linux, in the same order, and stops at the first failure. `--fast <crate>` runs format, clippy and tests of that crate only, for quick feedback. `--python` also builds `lsh` and runs the Python suite. Run the full check once before you push; it does not run the macOS job, the Mac app or the pinned-engine jobs. CI itself is `.github/workflows/rust.yml`, `.github/workflows/python.yml`, `.github/workflows/docs.yml` and `.github/workflows/mac-app.yml`.
+`bash scripts/check.sh` runs what the `rust` and `docs` workflows run on Linux, in the same order, and stops at the first failure. `--fast <crate>` runs format, clippy and tests of that crate only, for quick feedback. `--python` also builds `lsh` and runs the Python suite. Run the full check once before you push; it does not run the macOS job, the Mac app or the pinned-engine jobs. CI itself is `.github/workflows/rust.yml`, `.github/workflows/python.yml`, `.github/workflows/docs.yml`, `.github/workflows/swift.yml` and `.github/workflows/mac-app.yml`.

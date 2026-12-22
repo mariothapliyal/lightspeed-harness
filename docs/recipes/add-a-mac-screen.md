@@ -27,7 +27,7 @@ The Mac app (`macos/`) is SwiftUI. It holds no rules of its own: every number, c
 
 ## Tests to add
 
-The smoke test `macos/HarnessSmokeTest.swift` is compiled with `macos/Harness.swift`, `macos/HarnessModels.swift` and `macos/App/MacUpdate.swift` only, and runs against the packaged app and `lsh`. It does not compile the views. So:
+The smoke test has two halves. `macos/HarnessSmokeTest.swift` covers the client and the models against `lsh`; it runs on Linux too, with `bash scripts/check_swift.sh`, so put a check there when you can. `macos/HarnessAppTest.swift` covers the app's store, a few views and the updater, and runs only on a Mac, against the packaged app. So:
 
 - Add a rules function for the model, like `toolpathRules()`, and call it from the list at the top of the file.
 - For a new command, add steps to the flow that drives it against the real `lsh`, such as `jobFlow` or `releaseFlow`.
