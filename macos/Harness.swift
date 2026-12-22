@@ -670,7 +670,7 @@ struct HarnessClient: Sendable {
     func designAgentProposal(part: String, requestID: String, afterSeq: Int) throws -> String? {
         var cursor = afterSeq
         while true {
-            let reply = try designMCP("design.changes", ["part": .string(part), "after_seq": .number(Double(cursor))])
+            let reply = try command(["design", "changes"], [.value("part", part), .value("after-seq", String(cursor))])
             guard let page = DesignChangePage(metadata: reply.metadata, afterSeq: cursor),
                   let changes = reply.metadata["changes"]?.array else { throw incomplete }
             if let proposal = changes.compactMap({ change -> String? in

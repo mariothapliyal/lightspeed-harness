@@ -1020,16 +1020,25 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         customer(
             "design.changes",
-            "Read tenant design changes after a sequence cursor. Start at 0, then send next_seq with the same part filter.",
+            "Read tenant design changes. Start with after_seq 0, then pass next_cursor as cursor with the same part filter.",
             &[
                 ("part", name(), false),
-                ("after_seq", json!({"type": "integer", "minimum": 0}), true),
+                ("after_seq", json!({"type": "integer", "const": 0}), false),
+                ("cursor", text(), false),
             ],
-            |a, _| design(DesignCommand::Changes {
-                part: a.maybe_text("part")?.map(PartId::parse).transpose().map_err(invalid)?,
-                after_seq: a.value("after_seq")?.as_u64()
-                    .ok_or_else(|| invalid("Argument \"after_seq\" must be a non-negative integer"))?,
-            }),
+            |a, _| {
+                let cursor = a.maybe_text("cursor")?;
+                match (a.0.get("after_seq"), cursor) {
+                    (None, None) => return Err(invalid("Missing argument: give after_seq 0 or cursor")),
+                    (Some(seq), None) if seq.as_u64() == Some(0) => {}
+                    (None, Some(_)) => {}
+                    _ => return Err(invalid("Start with after_seq 0, or resume with next_cursor as cursor and the same part filter; do not send a numeric continuation.")),
+                }
+                design(DesignCommand::ChangesCursor {
+                    part: a.maybe_text("part")?.map(PartId::parse).transpose().map_err(invalid)?,
+                    cursor: cursor.map(str::to_owned),
+                })
+            },
         ),
         staff(
             "interface.define",

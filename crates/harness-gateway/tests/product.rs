@@ -1375,6 +1375,17 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
             .map(|change| change["kind"].as_str().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(kinds, ["revision", "proposal", "decline"]);
+        let cursor = &feed["metadata"]["next_cursor"];
+        assert!(cursor.is_string());
+        let resumed = call_design("design.changes", json!({"part": "plate", "cursor": cursor}));
+        assert_eq!(resumed["ok"], true, "{resumed:#}");
+        assert_eq!(resumed["metadata"]["changes"], json!([]));
+        let unfiltered = call_design("design.changes", json!({"cursor": cursor}));
+        assert_eq!(unfiltered["ok"], false, "{unfiltered:#}");
+        assert!(unfiltered["summary"]
+            .as_str()
+            .unwrap()
+            .contains("part filter"));
 
         let (status, filed) = request(
             address,

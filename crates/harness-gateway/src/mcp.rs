@@ -533,7 +533,8 @@ fn handle_scoped_request(
                 if matches!(scope, Scope::Workspace(_))
                     && name == "design.changes"
                     && arguments.get("part").is_none()
-                    && arguments["after_seq"].as_u64().is_some_and(|seq| seq > 0)
+                    && (arguments.get("cursor").is_some()
+                        || arguments["after_seq"].as_u64().is_some_and(|seq| seq > 0))
                 {
                     return Ok(Some(error(
                         id,
