@@ -471,7 +471,7 @@ impl Stock {
     /// This does not model tool-centre-point compensation or verify travel.
     /// Every removal comes from an endpoint pose, also on a straight line where
     /// the verifier removes the whole slot: recorded stock trials compare
-    /// sweeps by their subdivisions, so this result must not change.
+    /// sweeps of one subdivision count, so they keep to one rule.
     pub fn cut_sweep(
         &self,
         machine: &Machine,
