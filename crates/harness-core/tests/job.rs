@@ -5093,9 +5093,49 @@ fn a_requirement_the_hub_cannot_check_is_named_to_whoever_approves_and_runs_the_
     );
 }
 
-/// A check reads the requirements and whether a question is open. An answer
-/// changes neither, so checking again would say the same. What an answer can
-/// change, an approval and a quote, is judged by them.
+/// A question the check did not know of, raised and answered since, leaves the
+/// check as it was. One that was open when it ran is in what it says, so the
+/// answer undoes it.
+#[test]
+fn a_question_open_when_the_check_ran_undoes_it_once_answered() {
+    let case = Case::sample();
+    let ask = |text: &str| {
+        let raised = ok(case.hub.execute(
+            &staff("acme"),
+            Command::RaiseQuestion {
+                content: serde_json::from_value(json!({"part": "bracket", "text": text,
+                    "source": {"from": "stated", "by": "mario", "text": "the drawing"}}))
+                .unwrap(),
+            },
+        ));
+        Digest::parse(raised.metadata["question"].as_str().unwrap()).unwrap()
+    };
+    let answer = |question: &Digest| {
+        ok(case.hub.execute(
+            &staff("acme"),
+            Command::AnswerQuestion {
+                question: question.clone(),
+                answer: "The top".into(),
+            },
+        ));
+    };
+    requires(&case.hub, json!({"kind": "material", "spec": "6061-T6"}));
+    let open_then = ask("Which face is A?");
+    check_requirements(&case);
+    answer(&open_then);
+    let (state, text) = requirements_met(&case);
+    assert_eq!(state, "failed", "{text}");
+    assert!(
+        text.contains(&format!("question {} was answered", open_then.short())),
+        "{text}"
+    );
+    check_requirements(&case);
+    assert_eq!(requirements_met(&case).0, "passed");
+    answer(&ask("Which face is B?"));
+    assert_eq!(requirements_met(&case).0, "passed");
+}
+
+/// While a question is open, condition 1 names it and the check is not read.
 #[test]
 fn an_open_question_holds_the_requirements_and_its_answer_lets_them_count() {
     let case = Case::sample();

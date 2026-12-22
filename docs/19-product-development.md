@@ -463,7 +463,7 @@ One rule holds for every gate, matrix, study, view and hint (`crates/harness-cor
 | A hub check of cost, lead time or structure | The offers, quotes, policy or structural record it read changed or expired | `verification.check` |
 | A measurement | A line of the unit it was taken on was substituted after it was recorded | Measure the unit as it is now |
 | A result that names an assumption | The assumption was answered differently. While it is open the result does not pass `pilot`, and the matrix does not say "all verified" | Answer it |
-| A part's requirements check | A requirement of the part was added or confirmed, a question was raised or answered, or the part was inspected again, since it ran | `check_requirements` |
+| A part's requirements check | Since it ran, a requirement of the part was added, confirmed or withdrawn, a question that was open then was answered, one raised since is still open, or another geometry inspection counts than the one it read | `check_requirements` |
 
 A pass records the number of the gate rules it was judged by (`rules` in its basis). Replay judges it by those, so a new rule never makes an older pass unreadable. Whether it still stands is judged by the rules of now.
 
