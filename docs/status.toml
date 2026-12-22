@@ -41,7 +41,7 @@ name = "Advise and quote (phase 2)"
 doc = "docs/08-customer-agents.md"
 state = "built"
 built = "DFM against declared shop capability (size, material, holes, thin sections, inside corners), options, revision-bound quotes over MCP and HTTP"
-not_built = "DFM of slots and pockets narrower than a tool, walls taller than a tool reaches and fillets along a floor; prices for threads, finishes and inspection"
+not_built = "DFM of slots and pockets narrower than a tool, holes and pockets at the bottom of a deeper pocket, walls taller than a tool reaches and fillets along a floor; prices for threads, finishes, tolerances and inspection"
 decisions = "not stated"
 updated = "2026-12-22"
 

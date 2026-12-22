@@ -122,17 +122,44 @@ fn not_priced(check: &RequirementsCheck) -> Vec<String> {
     not_checked.chain(drawn).collect()
 }
 
+/// The thin sections a machine is not checked for, because it declares no limit
+/// for them.
+fn unlimited_sections(profile: &MachineProfile) -> Option<&'static str> {
+    let ratio = profile.max_thin_aspect_ratio.is_some();
+    let walls = ratio || profile.min_wall_thickness_mm.is_some();
+    let floors = ratio || profile.min_floor_thickness_mm.is_some();
+    match (walls, floors) {
+        (true, true) => None,
+        (true, false) => Some("thin floors"),
+        (false, true) => Some("thin walls"),
+        (false, false) => Some("thin walls and floors"),
+    }
+}
+
 /// What a DFM check takes as given and leaves unchecked. A quote repeats it.
-fn dfm_assumptions(allowance: Option<f64>) -> Vec<String> {
-    vec![
+fn dfm_assumptions(allowance: Option<f64>, profiles: &Profiles) -> Vec<String> {
+    let mut assumptions = vec![
         "Uses the inspected X/Y/Z orientation; workholding, setup access and toolpaths are not verified.".to_owned(),
-        "Checked against the declared tools: size, material, holes, and inside corners that only a tool along them can cut. Not checked: slots and pockets narrower than a tool, walls taller than a tool reaches, fillets along a floor or an open side, and sharp corners where a flat wall meets a round one.".to_owned(),
+        "Checked against the declared tools: size, material, holes, and inside corners that only a tool along them can cut. Not checked: slots and pockets narrower than a tool, walls taller than a tool reaches, whether a tool gets down to a hole or a pocket at the bottom of a deeper pocket, fillets along a floor or an open side, and sharp corners where a flat wall meets a round one.".to_owned(),
         "Adjacent coaxial sections of the same diameter are measured as one bore. Straight through bores assume access from both faces; stepped and blind bores require full reach.".to_owned(),
         match allowance {
             Some(mm) => format!("The price book specifies {mm} mm of stock allowance per side."),
             None => "No price book is declared; travel was checked against the bare bounding box, not stock.".to_owned(),
         },
-    ]
+    ];
+    let mut unlimited: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (name, profile) in profiles {
+        if let Some(sections) = unlimited_sections(profile) {
+            unlimited.entry(sections).or_default().push(name);
+        }
+    }
+    assumptions.extend(unlimited.into_iter().map(|(sections, machines)| {
+        format!(
+            "Not checked: {sections} on {}, with no limit declared for them.",
+            machines.join(", ")
+        )
+    }));
+    assumptions
 }
 
 fn inspection_required(state: &TenantState, revision: &Digest) -> Plan {
@@ -370,7 +397,7 @@ impl Hub {
             .map(|digest| self.price_book(tenant, digest))
             .transpose()?
             .map(|book| book.stock_allowance_mm_per_side);
-        let assumptions = dfm_assumptions(allowance);
+        let assumptions = dfm_assumptions(allowance, &profiles);
         let mut report = DfmReport {
             revision: revision.clone(),
             inspection: inspection.id()?,
@@ -1296,7 +1323,7 @@ impl Hub {
         }
 
         // DFM evidence.
-        let dfm_assumptions = dfm_assumptions(Some(book.stock_allowance_mm_per_side));
+        let dfm_assumptions = dfm_assumptions(Some(book.stock_allowance_mm_per_side), &profiles);
         let dfm_report = DfmReport {
             revision: rev_digest.clone(),
             inspection: inspect_evidence_id,

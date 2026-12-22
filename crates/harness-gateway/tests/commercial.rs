@@ -1744,15 +1744,48 @@ fn a_pocket_corner_no_declared_tool_can_cut_is_not_quoted() {
     }
 }
 
-/// What the check does not look at, the quote says.
+/// What the check does not look at, the quote says, thin sections included on a
+/// machine that declares no limit for them.
 #[test]
 fn a_quote_says_which_shapes_were_not_checked() {
-    let shop = Shop::new();
-    let quote = ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard)));
-    assert!(
-        assumptions(&quote).contains("Not checked: slots and pockets narrower than a tool"),
-        "{quote:#?}"
-    );
+    let limits = |wall, floor, ratio| MachineProfile {
+        min_wall_thickness_mm: wall,
+        min_floor_thickness_mm: floor,
+        max_thin_aspect_ratio: ratio,
+        ..mill()
+    };
+    for (profile, sections) in [
+        (mill(), Some("thin walls and floors")),
+        (limits(Some(1.0), None, None), Some("thin floors")),
+        (limits(None, Some(1.0), None), Some("thin walls")),
+        (limits(Some(1.0), Some(1.0), None), None),
+        (limits(None, None, Some(20.0)), None),
+    ] {
+        let shop = Shop::with(profile, price_book());
+        shop.create_plate();
+        let revision = shop.checked_revision(Some(1), None);
+        for quote in [
+            ok(shop.quote(&revision, None)),
+            ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+        ] {
+            let said = assumptions(&quote);
+            for shape in [
+                "Not checked: slots and pockets narrower than a tool",
+                "a hole or a pocket at the bottom of a deeper pocket",
+            ] {
+                assert!(said.contains(shape), "{shape}: {said}");
+            }
+            match sections {
+                Some(sections) => assert!(
+                    said.contains(&format!(
+                        "Not checked: {sections} on mill, with no limit declared for them."
+                    )),
+                    "{said}"
+                ),
+                None => assert!(!said.contains("no limit declared"), "{said}"),
+            }
+        }
+    }
 }
 
 /// A 20 mm hole 30 mm deep in a block 70 mm thick. Drilled through, it would be
