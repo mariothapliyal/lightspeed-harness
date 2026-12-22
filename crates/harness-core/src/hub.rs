@@ -268,8 +268,19 @@ macro_rules! command_kinds {
                 || crate::auth::COMMAND_KINDS.contains(&name)
         }
 
-        #[cfg(test)]
-        const IMPLEMENTED_KINDS: &'static [&'static str] = &[$($name),+];
+        /// The hub's own command names, beside each domain's `COMMAND_KINDS`.
+        const OWN_KINDS: &'static [&'static str] = &[$($name),+];
+
+        /// Every hub command name, the hub's own first, then each domain's.
+        pub fn all_kinds() -> impl Iterator<Item = &'static str> {
+            Self::OWN_KINDS
+                .iter()
+                .chain(crate::tooling::COMMAND_KINDS)
+                .chain(crate::job::COMMAND_KINDS)
+                .chain(crate::order::COMMAND_KINDS)
+                .chain(crate::auth::COMMAND_KINDS)
+                .copied()
+        }
     };
 }
 
@@ -528,15 +539,15 @@ mod tests {
     #[test]
     fn every_implemented_command_kind_is_known_and_unique() {
         let mut seen = BTreeSet::new();
-        for &kind in Command::IMPLEMENTED_KINDS
-            .iter()
-            .chain(crate::tooling::COMMAND_KINDS)
-            .chain(crate::job::COMMAND_KINDS)
-            .chain(crate::order::COMMAND_KINDS)
-        {
+        for kind in Command::all_kinds() {
             assert!(Command::is_known_kind(kind));
             assert!(seen.insert(kind), "duplicate command kind {kind}");
         }
+        let domains = crate::tooling::COMMAND_KINDS.len()
+            + crate::job::COMMAND_KINDS.len()
+            + crate::order::COMMAND_KINDS.len()
+            + crate::auth::COMMAND_KINDS.len();
+        assert_eq!(seen.len(), Command::OWN_KINDS.len() + domains);
     }
 
     #[test]

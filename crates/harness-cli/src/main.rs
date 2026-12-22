@@ -1,6 +1,7 @@
 //! `lsh`: a command-line client for the harness hub. Prints each result as JSON.
 
 mod auth;
+mod command_catalogue;
 mod job;
 mod job_check;
 mod order;
@@ -299,6 +300,9 @@ enum Action {
     State,
     /// Rebuild the state from the log and check every stored artifact.
     Verify,
+    /// Print, as JSON, every lsh command and flag, every hub command name and
+    /// every gateway tool with its input schema. Reads no data.
+    Commands,
 }
 
 #[derive(Subcommand)]
@@ -2370,6 +2374,12 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Offer(action) => return offer(action),
         Action::State => return Ok(Request::Query(Query::State)),
         Action::Verify => return Ok(Request::Query(Query::Verify)),
+        Action::Commands => {
+            return Err(Error::invalid(
+                "lsh commands",
+                "is answered before any data is read",
+            ))
+        }
     })))
 }
 
@@ -2512,6 +2522,10 @@ fn not_ready(form: &harness_core::ToolResult, text: &str, hint: &str) -> harness
 }
 
 fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
+    if matches!(cli.action, Action::Commands) {
+        let tree = <Cli as clap::CommandFactory>::command();
+        return Ok(Some((command_catalogue::catalogue(&tree), 0)));
+    }
     let link = cli
         .link
         .as_deref()

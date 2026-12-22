@@ -22,24 +22,6 @@ pub const MAX_TOPIC_LEN: usize = 64;
 pub const MAX_TRACKING_LEN: usize = 128;
 pub const MAX_EVIDENCE_ARTIFACTS: usize = 32;
 
-/// Command kinds implemented by the ordering subsystem, registered in
-/// [`crate::hub::Command::is_known_kind`].
-pub const COMMAND_KINDS: &[&str] = &[
-    "order.declare_mandate",
-    "order.mandate",
-    "order.intent",
-    "order.confirm",
-    "order.cancel",
-    "order.get",
-    "order.list",
-    "order.advance",
-    "order.queue",
-    "order.job_draft",
-    "handoff.request",
-    "handoff.list",
-    "handoff.resolve",
-];
-
 /// Evidence & traceability level requested by the customer on an order.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -743,25 +725,25 @@ pub enum OrderCommand {
     ResolveHandoff { handoff: Digest, resolution: String },
 }
 
-impl OrderCommand {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::DeclareMandate { .. } => "order.declare_mandate",
-            Self::GetMandate => "order.mandate",
-            Self::RecordIntent { .. } => "order.intent",
-            Self::Confirm { .. } => "order.confirm",
-            Self::Cancel { .. } => "order.cancel",
-            Self::Get { .. } => "order.get",
-            Self::List { .. } => "order.list",
-            Self::Advance { .. } => "order.advance",
-            Self::ShopQueue => "order.queue",
-            Self::JobDraft { .. } => "order.job_draft",
-            Self::RequestHandoff { .. } => "handoff.request",
-            Self::ListHandoffs { .. } => "handoff.list",
-            Self::ResolveHandoff { .. } => "handoff.resolve",
-        }
+command_names! {
+    OrderCommand {
+        Self::DeclareMandate { .. } => "order.declare_mandate",
+        Self::GetMandate => "order.mandate",
+        Self::RecordIntent { .. } => "order.intent",
+        Self::Confirm { .. } => "order.confirm",
+        Self::Cancel { .. } => "order.cancel",
+        Self::Get { .. } => "order.get",
+        Self::List { .. } => "order.list",
+        Self::Advance { .. } => "order.advance",
+        Self::ShopQueue => "order.queue",
+        Self::JobDraft { .. } => "order.job_draft",
+        Self::RequestHandoff { .. } => "handoff.request",
+        Self::ListHandoffs { .. } => "handoff.list",
+        Self::ResolveHandoff { .. } => "handoff.resolve",
     }
+}
 
+impl OrderCommand {
     pub fn is_read_only(&self) -> bool {
         matches!(
             self,

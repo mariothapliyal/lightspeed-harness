@@ -159,34 +159,34 @@ pub enum JobCommand {
     },
 }
 
-impl JobCommand {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::Import { .. } => "job.import",
-            Self::Run { .. } => "job.run",
-            Self::Recheck { .. } => "job.recheck",
-            Self::List => "job.list",
-            Self::Show { .. } => "job.show",
-            Self::ShowResult { .. } => "job.result",
-            Self::SetupSheet { .. } => "job.setup_sheet",
-            Self::Toolpath { .. } => "job.toolpath",
-            Self::Gate { .. } => "job.gate",
-            Self::AcceptFinding { .. } => "job.accept_finding",
-            Self::Approve { .. } => "job.approve",
-            Self::Qualify { .. } => "job.qualify",
-            Self::DeclareStock { .. } => "job.declare_stock",
-            Self::DeclareFixture { .. } => "job.declare_fixture",
-            Self::ShopRecords => "job.shop_records",
-            Self::Export { .. } => "job.export",
-            Self::Draft { .. } => "job.draft",
-            Self::DraftFrom { .. } => "job.draft_from",
-            Self::SetupForm { .. } => "job.setup_form",
-            Self::DeclareSetup { .. } => "job.declare_setup",
-            Self::MaterialForm { .. } => "job.material_form",
-            Self::DeclareMaterialForces { .. } => "job.declare_material_forces",
-        }
+command_names! {
+    JobCommand {
+        Self::Import { .. } => "job.import",
+        Self::Run { .. } => "job.run",
+        Self::Recheck { .. } => "job.recheck",
+        Self::List => "job.list",
+        Self::Show { .. } => "job.show",
+        Self::ShowResult { .. } => "job.result",
+        Self::SetupSheet { .. } => "job.setup_sheet",
+        Self::Toolpath { .. } => "job.toolpath",
+        Self::Gate { .. } => "job.gate",
+        Self::AcceptFinding { .. } => "job.accept_finding",
+        Self::Approve { .. } => "job.approve",
+        Self::Qualify { .. } => "job.qualify",
+        Self::DeclareStock { .. } => "job.declare_stock",
+        Self::DeclareFixture { .. } => "job.declare_fixture",
+        Self::ShopRecords => "job.shop_records",
+        Self::Export { .. } => "job.export",
+        Self::Draft { .. } => "job.draft",
+        Self::DraftFrom { .. } => "job.draft_from",
+        Self::SetupForm { .. } => "job.setup_form",
+        Self::DeclareSetup { .. } => "job.declare_setup",
+        Self::MaterialForm { .. } => "job.material_form",
+        Self::DeclareMaterialForces { .. } => "job.declare_material_forces",
     }
+}
 
+impl JobCommand {
     /// Whether the command reads the shop's records.
     pub fn reads_shop(&self) -> bool {
         matches!(
@@ -204,32 +204,6 @@ impl JobCommand {
         )
     }
 }
-
-/// Every hub command name of jobs, for the router's name list.
-pub const COMMAND_KINDS: &[&str] = &[
-    "job.import",
-    "job.run",
-    "job.recheck",
-    "job.list",
-    "job.show",
-    "job.result",
-    "job.setup_sheet",
-    "job.toolpath",
-    "job.gate",
-    "job.accept_finding",
-    "job.approve",
-    "job.qualify",
-    "job.declare_stock",
-    "job.declare_fixture",
-    "job.shop_records",
-    "job.export",
-    "job.draft",
-    "job.draft_from",
-    "job.setup_form",
-    "job.declare_setup",
-    "job.material_form",
-    "job.declare_material_forces",
-];
 
 /// The refusal text when no shop tenant is configured.
 pub const NO_SHOP: &str = "No shop is set, so the tool library, stock and fixtures cannot be checked. Set the shop tenant, then run the job again.";

@@ -615,51 +615,27 @@ pub enum ToolingCommand {
     Overview,
 }
 
-impl ToolingCommand {
-    /// The command's stable name.
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::DefineCutter { .. } => "tooling.define_cutter",
-            Self::DefineHolder { .. } => "tooling.define_holder",
-            Self::Assemble { .. } => "tooling.assemble",
-            Self::Measure { .. } => "tooling.measure",
-            Self::Dismantle { .. } => "tooling.dismantle",
-            Self::DeclareCapacity { .. } => "tooling.declare_capacity",
-            Self::Load { .. } => "tooling.load",
-            Self::Unload { .. } => "tooling.unload",
-            Self::SetLife { .. } => "tooling.set_life",
-            Self::RecordUse { .. } => "tooling.record_use",
-            Self::SetStatus { .. } => "tooling.set_status",
-            Self::RecordCuttingData { .. } => "tooling.record_cutting_data",
-            Self::CuttingData { .. } => "tooling.cutting_data",
-            Self::Show { .. } => "tooling.show",
-            Self::Find { .. } => "tooling.find",
-            Self::CheckJob { .. } => "tooling.check_job",
-            Self::Overview => "tooling.overview",
-        }
+command_names! {
+    ToolingCommand {
+        Self::DefineCutter { .. } => "tooling.define_cutter",
+        Self::DefineHolder { .. } => "tooling.define_holder",
+        Self::Assemble { .. } => "tooling.assemble",
+        Self::Measure { .. } => "tooling.measure",
+        Self::Dismantle { .. } => "tooling.dismantle",
+        Self::DeclareCapacity { .. } => "tooling.declare_capacity",
+        Self::Load { .. } => "tooling.load",
+        Self::Unload { .. } => "tooling.unload",
+        Self::SetLife { .. } => "tooling.set_life",
+        Self::RecordUse { .. } => "tooling.record_use",
+        Self::SetStatus { .. } => "tooling.set_status",
+        Self::RecordCuttingData { .. } => "tooling.record_cutting_data",
+        Self::CuttingData { .. } => "tooling.cutting_data",
+        Self::Show { .. } => "tooling.show",
+        Self::Find { .. } => "tooling.find",
+        Self::CheckJob { .. } => "tooling.check_job",
+        Self::Overview => "tooling.overview",
     }
 }
-
-/// Every hub command name of tool management, for the router's name list.
-pub const COMMAND_KINDS: &[&str] = &[
-    "tooling.define_cutter",
-    "tooling.define_holder",
-    "tooling.assemble",
-    "tooling.measure",
-    "tooling.dismantle",
-    "tooling.declare_capacity",
-    "tooling.load",
-    "tooling.unload",
-    "tooling.set_life",
-    "tooling.record_use",
-    "tooling.set_status",
-    "tooling.record_cutting_data",
-    "tooling.cutting_data",
-    "tooling.show",
-    "tooling.find",
-    "tooling.check_job",
-    "tooling.overview",
-];
 
 /// Minutes and a count, in words.
 fn amounts(minutes: Option<Number>, count: Option<u32>) -> String {

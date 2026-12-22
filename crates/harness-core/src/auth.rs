@@ -13,7 +13,6 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, TenantId};
 use crate::state::MAX_STATEMENT_LEN;
 
-pub const COMMAND_KINDS: &[&str] = &["auth.issue_token", "auth.revoke_token", "auth.list_tokens"];
 /// Default TTL for proprietary trial tokens (24 hours).
 pub const DEFAULT_TRIAL_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Minimum permitted TTL for self-registered trial tokens (60 seconds).
@@ -170,15 +169,15 @@ pub enum AuthCommand {
     },
 }
 
-impl AuthCommand {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::IssueToken { .. } => "auth.issue_token",
-            Self::RevokeToken { .. } => "auth.revoke_token",
-            Self::ListTokens { .. } => "auth.list_tokens",
-        }
+command_names! {
+    AuthCommand {
+        Self::IssueToken { .. } => "auth.issue_token",
+        Self::RevokeToken { .. } => "auth.revoke_token",
+        Self::ListTokens { .. } => "auth.list_tokens",
     }
+}
 
+impl AuthCommand {
     pub fn is_read_only(&self) -> bool {
         matches!(self, Self::ListTokens { .. })
     }

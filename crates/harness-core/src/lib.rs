@@ -28,6 +28,26 @@
 //!
 //! Every record belongs to one tenant. Nothing is edited in place.
 
+/// Writes a domain's command names once. `kind()` on the command type and
+/// the domain's `COMMAND_KINDS` list both come from the same
+/// `pattern => "name"` list, so a name cannot be added to one and missed in
+/// the other. The hub's router reads `COMMAND_KINDS`.
+macro_rules! command_names {
+    ($command:ty { $($variant:pat => $name:literal),+ $(,)? }) => {
+        impl $command {
+            /// The command's stable name.
+            pub fn kind(&self) -> &'static str {
+                match self {
+                    $($variant => $name,)+
+                }
+            }
+        }
+
+        /// Every hub command name of this domain, for the router's name list.
+        pub const COMMAND_KINDS: &[&str] = &[$($name),+];
+    };
+}
+
 pub mod artifact;
 pub mod assembly;
 pub mod auth;
