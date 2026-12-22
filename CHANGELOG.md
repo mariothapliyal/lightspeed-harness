@@ -7,6 +7,8 @@ What changed for people and agents that use the harness. Each pull request adds 
 ### Quotes and orders
 
 - Physics pricing charges each hole once, and an expedite price multiplies the whole job, material included. Before, a hole was charged by the minute and again by its drilling, and material was left out of the multiplier. Quotes already given keep their price.
+- Expedite orders wait for the expedite orders before them. Before, five rush orders on one machine were all promised the same day.
+- A price book can state the shop's clock (`utc_offset_minutes`), so a promised date is a weekday where the shop is. A quote covers at most 1,000,000 parts and 2,600 working days.
 
 ### Machining
 

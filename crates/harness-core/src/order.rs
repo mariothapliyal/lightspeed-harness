@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, JobId, PartId, SetupId, TenantId};
-use crate::shop::{LeadTimeEstimate, PriceBreakdown, ServiceTier};
+use crate::shop::{LeadTimeEstimate, PriceBreakdown, QueueAhead, ServiceTier};
 use crate::state::{check_text, nonblank, statement, MAX_FIELD_LEN};
 
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -786,6 +786,22 @@ impl OrderState {
             .fold(0_u64, |acc, entry| {
                 acc.saturating_add(entry.machining_micro_minutes_total)
             })
+    }
+
+    /// Committed work on `profile_name` that a new order waits behind, by tier.
+    pub fn queue_ahead(&self, profile_name: &str) -> QueueAhead {
+        let mut ahead = QueueAhead::default();
+        for entry in self
+            .queue_entries()
+            .filter(|entry| entry.profile_name == profile_name && entry.status.occupies_queue())
+        {
+            let slot = match entry.service_tier {
+                ServiceTier::Expedite => &mut ahead.expedite,
+                ServiceTier::Standard => &mut ahead.standard,
+            };
+            *slot = slot.saturating_add(entry.machining_micro_minutes_total);
+        }
+        ahead
     }
 
     /// Active queue load summed by machine profile name (in micro-minutes).

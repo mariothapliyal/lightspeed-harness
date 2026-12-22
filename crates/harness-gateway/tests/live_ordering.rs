@@ -96,6 +96,7 @@ fn setup_hub(root: &Path, clock: Arc<AtomicU64>) -> Hub {
             default_material_lead_days: 2,
             material_lead_days: BTreeMap::from([(AL.to_owned(), 0)]),
             queue_buffer_business_days: 1,
+            utc_offset_minutes: None,
             expedite: Some(ExpediteOption {
                 price_multiplier_basis_points: 13_500,
                 handling_business_days: 1,
@@ -576,8 +577,8 @@ fn fixed_clock_identical_order_digests_get_independent_queue_entries() {
     let first = staff("first", "mario");
     let second = staff("second", "mario");
     let staff = staff("shop", "mario");
-    let (quote_a, order) = record_plate_intent(&hub, &first, 60, ServiceTier::Expedite);
-    let (quote_b, order_b) = record_plate_intent(&hub, &second, 60, ServiceTier::Expedite);
+    let (quote_a, order) = record_plate_intent(&hub, &first, 1, ServiceTier::Expedite);
+    let (quote_b, order_b) = record_plate_intent(&hub, &second, 1, ServiceTier::Expedite);
     assert_eq!(quote_a, quote_b);
     assert_eq!(order, order_b);
     for customer in [&first, &second] {
@@ -1858,6 +1859,7 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
             default_material_lead_days: 2,
             material_lead_days: BTreeMap::from([(AL.to_owned(), 0)]),
             queue_buffer_business_days: 1,
+            utc_offset_minutes: None,
             expedite: Some(ExpediteOption {
                 price_multiplier_basis_points: 13_500,
                 handling_business_days: 1,

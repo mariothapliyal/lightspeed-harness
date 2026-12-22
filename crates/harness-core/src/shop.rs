@@ -12,6 +12,10 @@ use crate::ids::{Digest, SetupId, TenantId};
 
 pub const DFM_CHECK: &str = "dfm.check";
 pub(crate) const DAY_MS: u64 = 86_400_000;
+/// The most parts one quote covers. A larger run is a conversation, not a quote.
+pub const MAX_QUOTE_QUANTITY: u32 = 1_000_000;
+/// The most working days a quote promises (about ten years).
+pub const MAX_LEAD_BUSINESS_DAYS: u32 = 2_600;
 pub(crate) const MICRO: u128 = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,7 +111,8 @@ pub struct ExpediteOption {
     pub price_multiplier_basis_points: u32,
     /// Baseline handling business days for expedite orders.
     pub handling_business_days: u32,
-    /// Fraction of existing machine queue bypassed by expedite orders, in basis points (0..=10000).
+    /// Fraction of the queued standard work that expedite orders go ahead of, in basis
+    /// points (0..=10000). Expedite work already queued is never bypassed.
     #[serde(default)]
     pub queue_bypass_basis_points: u32,
 }
@@ -126,9 +131,15 @@ pub struct LeadTimeSchedule {
     /// Material-specific stock lead days (0 means stocked on shelf).
     #[serde(default)]
     pub material_lead_days: BTreeMap<String, u32>,
-    /// Scheduling buffer in business days.
+    /// Scheduling buffer in business days, added to every standard order. It does not wait
+    /// for work to be queued: the first small order would then push every quote given in a
+    /// quiet shop past its days.
     #[serde(default)]
     pub queue_buffer_business_days: u32,
+    /// The shop's clock, in minutes ahead of UTC (720 or 780 in New Zealand). Working days
+    /// are counted on its calendar; without it, on UTC's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utc_offset_minutes: Option<i32>,
     /// Optional expedite service tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expedite: Option<ExpediteOption>,
@@ -164,6 +175,15 @@ impl LeadTimeSchedule {
                 "material_lead_days keys must be non-empty and values at most 365",
             ));
         }
+        if self
+            .utc_offset_minutes
+            .is_some_and(|minutes| !(-720..=840).contains(&minutes))
+        {
+            return Err(Error::invalid(
+                "lead time schedule",
+                "utc_offset_minutes must be between -720 and 840",
+            ));
+        }
         if let Some(exp) = &self.expedite {
             if exp.price_multiplier_basis_points < 10_000
                 || exp.price_multiplier_basis_points > 100_000
@@ -195,6 +215,33 @@ impl LeadTimeSchedule {
             .copied()
             .unwrap_or(self.default_material_lead_days)
     }
+
+    /// `days` working days after `start_ms`, on the shop's calendar.
+    pub fn ship_at_ms(&self, start_ms: u64, days: u32) -> Option<u64> {
+        let offset_ms = i64::from(self.utc_offset_minutes.unwrap_or(0)) * 60_000;
+        add_business_days_utc_ms(start_ms.checked_add_signed(offset_ms)?, days)?
+            .checked_add_signed(-offset_ms)
+    }
+
+    /// Whose weekdays the lead time counts, for a quote's assumptions.
+    pub(crate) fn calendar(&self) -> String {
+        match self.utc_offset_minutes {
+            None | Some(0) => "UTC weekdays".to_owned(),
+            Some(minutes) => format!(
+                "weekdays on the shop's clock, UTC{}{:02}:{:02}",
+                if minutes < 0 { '-' } else { '+' },
+                minutes.abs() / 60,
+                minutes.abs() % 60
+            ),
+        }
+    }
+}
+
+/// Committed work ahead of a new order on one machine, in micro-minutes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueAhead {
+    pub expedite: u64,
+    pub standard: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,7 +316,7 @@ pub fn add_business_days_utc_ms(start_ms: u64, business_days: u32) -> Option<u64
 pub fn estimate_lead_time(
     schedule: &LeadTimeSchedule,
     material: &str,
-    queue_micro_minutes: u64,
+    queue: QueueAhead,
     machining_micro_minutes_per_part: u64,
     quantity: u32,
     tier: ServiceTier,
@@ -296,9 +343,11 @@ pub fn estimate_lead_time(
         .ok_or_else(|| Error::invalid("lead time", "machining time is out of range"))?;
     let job_machining_micro_minutes = u64::try_from(job_micro_u128)
         .map_err(|_| Error::invalid("lead time", "machining time is out of range"))?;
-    let effective_queue_u128 = u128::from(queue_micro_minutes)
+    // Expedite orders go ahead of standard work only: they wait for each other.
+    let effective_queue_u128 = u128::from(queue.standard)
         .checked_mul(u128::from(10_000 - bypass_bps))
         .and_then(|v| v.checked_div(10_000))
+        .and_then(|v| v.checked_add(u128::from(queue.expedite)))
         .ok_or_else(|| Error::invalid("lead time", "queue time is out of range"))?;
     let effective_queue_micro = u64::try_from(effective_queue_u128)
         .map_err(|_| Error::invalid("lead time", "queue time is out of range"))?;
@@ -326,7 +375,14 @@ pub fn estimate_lead_time(
         .and_then(|d| d.checked_add(queue_buffer_business_days))
         .ok_or_else(|| Error::invalid("lead time", "total business days overflowed"))?
         .max(1);
-    let estimated_ship_at_ms = add_business_days_utc_ms(created_at_ms, total_business_days)
+    if total_business_days > MAX_LEAD_BUSINESS_DAYS {
+        return Err(Error::invalid(
+            "lead time",
+            format!("this job needs {total_business_days} working days, more than the {MAX_LEAD_BUSINESS_DAYS} a quote can promise; ask for fewer parts"),
+        ));
+    }
+    let estimated_ship_at_ms = schedule
+        .ship_at_ms(created_at_ms, total_business_days)
         .ok_or_else(|| Error::invalid("lead time", "estimated ship timestamp overflowed"))?;
     Ok(LeadTimeEstimate {
         service_tier: tier,
@@ -1551,6 +1607,7 @@ mod pricing_tests {
                 default_material_lead_days: 0,
                 material_lead_days: BTreeMap::new(),
                 queue_buffer_business_days: 0,
+                utc_offset_minutes: None,
                 expedite: Some(ExpediteOption {
                     price_multiplier_basis_points: 13_500,
                     handling_business_days: 1,
@@ -1668,6 +1725,7 @@ mod lead_time_and_remediation_tests {
             default_material_lead_days: 2,
             material_lead_days: BTreeMap::from([("6061-T6".to_owned(), 0)]),
             queue_buffer_business_days: 1,
+            utc_offset_minutes: None,
             expedite: Some(ExpediteOption {
                 price_multiplier_basis_points: 13_500,
                 handling_business_days: 1,
@@ -1681,7 +1739,7 @@ mod lead_time_and_remediation_tests {
         let standard_empty = estimate_lead_time(
             &schedule,
             "6061-T6",
-            0,
+            QueueAhead::default(),
             60 * MICRO as u64,
             1,
             ServiceTier::Standard,
@@ -1692,10 +1750,14 @@ mod lead_time_and_remediation_tests {
         assert_eq!(standard_empty.total_business_days, 4);
 
         // Add 16 hours (960 min) of existing shop backlog => 960 + 60 = 1020 min => ceil(1020/480) = 3 prod days!
+        let busy = QueueAhead {
+            expedite: 0,
+            standard: 960 * MICRO as u64,
+        };
         let standard_busy = estimate_lead_time(
             &schedule,
             "6061-T6",
-            960 * MICRO as u64,
+            busy,
             60 * MICRO as u64,
             1,
             ServiceTier::Standard,
@@ -1709,7 +1771,7 @@ mod lead_time_and_remediation_tests {
         let expedite = estimate_lead_time(
             &schedule,
             "6061-T6",
-            960 * MICRO as u64,
+            busy,
             60 * MICRO as u64,
             1,
             ServiceTier::Expedite,
@@ -1720,6 +1782,85 @@ mod lead_time_and_remediation_tests {
         assert_eq!(expedite.production_business_days, 1);
         assert_eq!(expedite.total_business_days, 2);
         assert!(expedite.estimated_ship_at_ms < standard_busy.estimated_ship_at_ms);
+
+        // Expedite work already queued is waited for, whatever the bypass.
+        let behind = estimate_lead_time(
+            &schedule,
+            "6061-T6",
+            QueueAhead {
+                expedite: 960 * MICRO as u64,
+                standard: 960 * MICRO as u64,
+            },
+            60 * MICRO as u64,
+            1,
+            ServiceTier::Expedite,
+            now,
+        )
+        .unwrap();
+        assert_eq!(behind.production_business_days, 3);
+    }
+
+    #[test]
+    fn working_days_are_counted_on_the_shops_calendar() {
+        let schedule = |utc_offset_minutes| LeadTimeSchedule {
+            handling_business_days: 4,
+            available_hours_per_business_day: 8.0,
+            default_material_lead_days: 0,
+            material_lead_days: BTreeMap::new(),
+            queue_buffer_business_days: 0,
+            utc_offset_minutes,
+            expedite: None,
+        };
+        let hour = 3_600_000;
+        // Monday 5 January 1970, 23:30 UTC is Tuesday 12:30 in Auckland (UTC+13).
+        let start = 4 * DAY_MS + 23 * hour + hour / 2;
+        // Four working days on UTC's calendar is Friday 23:30 UTC: Saturday there.
+        assert_eq!(
+            schedule(None).ship_at_ms(start, 4),
+            Some(start + 4 * DAY_MS)
+        );
+        // On the shop's, Tuesday and four working days is the next Monday.
+        assert_eq!(
+            schedule(Some(780)).ship_at_ms(start, 4),
+            Some(start + 6 * DAY_MS)
+        );
+        assert_eq!(
+            schedule(Some(780)).calendar(),
+            "weekdays on the shop's clock, UTC+13:00"
+        );
+        assert!(schedule(Some(780)).validate().is_ok());
+        assert!(schedule(Some(900)).validate().is_err());
+    }
+
+    #[test]
+    fn a_lead_time_past_ten_years_is_refused_and_not_promised() {
+        let schedule = LeadTimeSchedule {
+            handling_business_days: 0,
+            available_hours_per_business_day: 8.0,
+            default_material_lead_days: 0,
+            material_lead_days: BTreeMap::new(),
+            queue_buffer_business_days: 0,
+            utc_offset_minutes: None,
+            expedite: None,
+        };
+        let days = |quantity| {
+            estimate_lead_time(
+                &schedule,
+                "steel",
+                QueueAhead::default(),
+                480 * MICRO as u64,
+                quantity,
+                ServiceTier::Standard,
+                0,
+            )
+            .map(|estimate| estimate.total_business_days)
+        };
+        assert_eq!(
+            days(MAX_LEAD_BUSINESS_DAYS).unwrap(),
+            MAX_LEAD_BUSINESS_DAYS
+        );
+        let refused = days(MAX_LEAD_BUSINESS_DAYS + 1).unwrap_err().to_string();
+        assert!(refused.contains("2601 working days"), "{refused}");
     }
 
     #[test]

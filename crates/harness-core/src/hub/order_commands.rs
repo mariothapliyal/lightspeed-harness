@@ -1193,9 +1193,7 @@ impl Hub {
                         estimate_lead_time(
                             schedule,
                             &record.content.material,
-                            shop_state
-                                .orders
-                                .active_queue_micro_minutes(&record.content.profile_name),
+                            shop_state.orders.queue_ahead(&record.content.profile_name),
                             record.content.price.machining_micro_minutes_per_part,
                             record.content.quantity,
                             record.service_tier(),

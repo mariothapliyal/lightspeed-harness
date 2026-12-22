@@ -59,8 +59,9 @@ intent_recorded -> confirmed -> scheduled -> in_production -> quality_check -> d
 - `handling_business_days`: baseline shop intake, setup and pack days
 - `available_hours_per_business_day`: spindle hours available per business day
 - `default_material_lead_days` and per-material `material_lead_days`
-- `queue_buffer_business_days`: scheduling buffer added when queue load is present
-- Optional `expedite: Option<ExpediteOption>` (`price_multiplier_basis_points`, `handling_business_days`, `queue_bypass_basis_points`)
+- `queue_buffer_business_days`: scheduling buffer added to every standard order, busy or quiet, so that the first small order taken does not push the quotes given in a quiet shop past their days
+- Optional `utc_offset_minutes`: the shop's clock, in minutes ahead of UTC (720 in New Zealand, 780 in daylight time). Working days are counted on its calendar. Without it they are UTC weekdays, and a date promised in the New Zealand morning can fall on a Saturday there. Daylight time is not followed; staff declare the new offset
+- Optional `expedite: Option<ExpediteOption>` (`price_multiplier_basis_points` on the whole job total, `handling_business_days`, and `queue_bypass_basis_points`, the share of queued standard work an expedite order goes ahead of). Expedite orders never go ahead of each other
 
 A quote estimates a ship date without reserving capacity. Confirmation recomputes the estimate using the current UTC day and live backlog under the shop lock. If the ship date would be later than on the intent, request a fresh quote and create a new intent before confirming.
 
@@ -69,7 +70,7 @@ The live backlog is the shop queue brought up to date with every customer's orde
 - **Measured.** With four customers of 10,000 events each, `lsh get-capabilities` from a small tenant took a median 0.106 s before and 0.003 s after, in a release build; the first read after the change, which writes the file, took 0.107 s. `lsh order queue` in the shop took 0.106 s before and 0.003 s after.
 - **What it no longer sees.** A shop read no longer finds damage in a customer log whose newest event has not changed. That customer's own commands and `lsh verify` still find it. Before, such damage made the shop refuse every confirmation as "the shop backlog could not be verified".
 
-When `quote.request` runs (with `service_tier: "standard"` or `"expedite"`), the hub reads the shop tenant's live `active_queue_micro_minutes` for the chosen machine profile, computes total production days from `(effective_queue + job_spindle_time) / available_hours_per_business_day`, adds material and handling days, and advances over UTC weekdays in O(1) calendar math (`add_business_days_utc_ms`). The resulting `LeadTimeEstimate` (breakdown in business days, `queue_micro_minutes`, `job_micro_minutes`, `estimated_ship_at_ms`, and `service_tier`) is cryptographically bound into `QuoteContent`. All quote totals and breakdowns report NZD ex GST first with incl GST alongside.
+When `quote.request` runs (with `service_tier: "standard"` or `"expedite"`), the hub reads the shop tenant's live work ahead (`OrderState::queue_ahead`) for the chosen machine profile, computes total production days from `(effective_queue + job_spindle_time) / available_hours_per_business_day`, adds material and handling days, and advances over the shop's weekdays in O(1) calendar math (`LeadTimeSchedule::ship_at_ms`). The resulting `LeadTimeEstimate` (breakdown in business days, `queue_micro_minutes`, `job_micro_minutes`, `estimated_ship_at_ms`, and `service_tier`) is cryptographically bound into `QuoteContent`. All quote totals and breakdowns report NZD ex GST first with incl GST alongside.
 
 ## Structured 3D DFM self-healing
 

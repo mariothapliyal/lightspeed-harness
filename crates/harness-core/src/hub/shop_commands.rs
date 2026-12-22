@@ -20,8 +20,8 @@ use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::shop::{
     estimate_lead_time, price, price_with_tier, profile_check, required_reach, DfmFinding,
-    DfmIssue, DfmReport, MachineProfile, PartShape, PriceBook, PriceBreakdown, PriceDelta,
-    ProfileCheck, QuoteContent, ServiceTier, DAY_MS, DFM_CHECK,
+    DfmIssue, DfmReport, LeadTimeSchedule, MachineProfile, PartShape, PriceBook, PriceBreakdown,
+    PriceDelta, ProfileCheck, QuoteContent, ServiceTier, DAY_MS, DFM_CHECK, MAX_QUOTE_QUANTITY,
 };
 use crate::state::TenantState;
 use crate::units::LengthUnit;
@@ -59,6 +59,15 @@ pub(super) fn profile_required() -> Plan {
         "The shop has no declared machine profiles.",
         "Ask shop staff to run declare_machine_profile.",
     )
+}
+
+fn too_many(quantity: u32) -> Option<Plan> {
+    (quantity > MAX_QUOTE_QUANTITY).then(|| {
+        refused(
+            format!("A quote covers at most {MAX_QUOTE_QUANTITY} parts, not {quantity}."),
+            "Ask for fewer parts, or run handoff.request so a person can plan a larger run.",
+        )
+    })
 }
 
 fn price_book_required() -> Plan {
@@ -496,6 +505,9 @@ impl Hub {
                 "Supply a positive quantity or declare it on the revision.",
             ));
         };
+        if let Some(refusal) = too_many(qty) {
+            return Ok(refusal);
+        }
         if state.requirements_of(&content.part).any(|(_, record)| {
             matches!(record.content.requirement, RequirementKind::Quantity { count } if count != qty)
         }) {
@@ -555,11 +567,11 @@ impl Hub {
             .lead_time
             .as_ref()
             .map(|schedule| {
-                let queue_micro = shop.orders.active_queue_micro_minutes(profile_name);
+                let queue = shop.orders.queue_ahead(profile_name);
                 estimate_lead_time(
                     schedule,
                     material,
-                    queue_micro,
+                    queue,
                     price.machining_micro_minutes_per_part,
                     qty,
                     tier,
@@ -587,13 +599,14 @@ impl Hub {
         }
         if let Some(lt) = &lead_time {
             assumptions.push(format!(
-                "Lead time ({} tier): {} business day(s) including {} handling, {} material, {} production (live queue + job machining), {} buffer; UTC weekdays.",
+                "Lead time ({} tier): {} business day(s) including {} handling, {} material, {} production (live queue + job machining), {} buffer; {}.",
                 lt.service_tier.as_str(),
                 lt.total_business_days,
                 lt.handling_business_days,
                 lt.material_lead_days,
                 lt.production_business_days,
                 lt.queue_buffer_business_days,
+                book.lead_time.as_ref().map(LeadTimeSchedule::calendar).unwrap_or_default(),
             ));
         }
         let content = QuoteContent {
@@ -742,12 +755,11 @@ impl Hub {
                     if let Some((profile_name, priced)) = best {
                         let lead_time = match &book.lead_time {
                             Some(schedule) => {
-                                let queue_micro =
-                                    shop.orders.active_queue_micro_minutes(&profile_name);
+                                let queue = shop.orders.queue_ahead(&profile_name);
                                 Some(estimate_lead_time(
                                     schedule,
                                     material,
-                                    queue_micro,
+                                    queue,
                                     priced.machining_micro_minutes_per_part,
                                     quantity,
                                     tier,
@@ -808,6 +820,9 @@ impl Hub {
                 "Preflight requires a positive quantity.",
                 "Supply a quantity of at least 1.",
             ));
+        }
+        if let Some(refusal) = too_many(quantity) {
+            return Ok(refusal);
         }
         if material.trim().is_empty() {
             return Ok(refused(
@@ -948,6 +963,9 @@ impl Hub {
                 "Supply a quantity of at least 1.",
             ));
         }
+        if let Some(refusal) = too_many(quantity) {
+            return Ok(refusal);
+        }
         if material.trim().is_empty() {
             return Ok(refused(
                 "The quote needs a material name.",
@@ -1083,11 +1101,11 @@ impl Hub {
 
         let lead_time = match &book.lead_time {
             Some(schedule) => {
-                let queue_micro = shop.orders.active_queue_micro_minutes(&profile_name);
+                let queue = shop.orders.queue_ahead(&profile_name);
                 Some(estimate_lead_time(
                     schedule,
                     &material,
-                    queue_micro,
+                    queue,
                     price_breakdown.machining_micro_minutes_per_part,
                     quantity,
                     tier,
@@ -1255,13 +1273,14 @@ impl Hub {
         }
         if let Some(lt) = &lead_time {
             quote_assumptions.push(format!(
-                "Lead time ({} tier): {} business day(s) including {} handling, {} material, {} production (live queue + job machining), {} buffer; UTC weekdays.",
+                "Lead time ({} tier): {} business day(s) including {} handling, {} material, {} production (live queue + job machining), {} buffer; {}.",
                 lt.service_tier.as_str(),
                 lt.total_business_days,
                 lt.handling_business_days,
                 lt.material_lead_days,
                 lt.production_business_days,
                 lt.queue_buffer_business_days,
+                book.lead_time.as_ref().map(LeadTimeSchedule::calendar).unwrap_or_default(),
             ));
         }
         let quote_content = QuoteContent {

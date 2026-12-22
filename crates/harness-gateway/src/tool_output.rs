@@ -338,7 +338,7 @@ fn metadata(tool: &str) -> Option<Value> {
             "setup_id": name()}))), "materials": array(text()), "active_queue_micro_minutes_by_profile": map(unsigned()),
             "lead_time_schedule": object(json!({"handling_business_days": unsigned(), "available_hours_per_business_day": number(),
                 "default_material_lead_days": unsigned(), "material_lead_days": map(unsigned()), "queue_buffer_business_days": unsigned(),
-                "expedite": object(json!({"price_multiplier_basis_points": unsigned(), "handling_business_days": unsigned(),
+                "utc_offset_minutes": integer(), "expedite": object(json!({"price_multiplier_basis_points": unsigned(), "handling_business_days": unsigned(),
                     "queue_bypass_basis_points": unsigned()}))}))})
         }
         "part.create" => json!({"part": name()}),
