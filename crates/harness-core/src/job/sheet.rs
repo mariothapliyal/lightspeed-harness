@@ -20,8 +20,9 @@ use serde_json::{json, Value};
 
 use super::engine::{CamEngine, ManifestSummary, Stage};
 use super::reads::{mm, quantity_text, ReadEnv};
-use super::records::LibraryEntry;
+use super::records::{LibraryEntry, PipelineResult};
 use super::release::ShopInventoryRecords;
+use super::release_gate::accepted_here;
 use super::stock::size_agreement;
 use super::{library_changes, library_entry, NO_SHOP};
 use crate::canonical;
@@ -232,6 +233,45 @@ fn row(label: &str, value: impl Into<Value>) -> Value {
     json!({"label": label, "value": value.into()})
 }
 
+/// Each finding of a result that a named person accepted: where it is, what
+/// it says, who accepted it and why. The reason may tell the operator what
+/// to watch.
+fn accepted_findings(env: &ReadEnv, content: &PipelineResult) -> Result<Vec<Value>> {
+    let accepted: Vec<_> = accepted_here(env.state, content).collect();
+    if accepted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let summary: Value = env.read(&content.summary)?;
+    let details = &summary["reports"]["finding_details"];
+    Ok(accepted
+        .into_iter()
+        .filter_map(|given| {
+            let finding = content.findings.iter().find(|f| f.id == given.finding)?;
+            let place = match &finding.operation {
+                Some(operation) => format!("Operation {operation}"),
+                None => "The whole job".to_owned(),
+            };
+            let detail = details[given.finding.as_str()].as_str();
+            let what = detail.map_or_else(|| finding.code.replace('_', " "), str::to_owned);
+            Some(json!({
+                "finding": given.finding,
+                "operation": finding.operation,
+                "code": finding.code,
+                "detail": detail,
+                "by": given.by,
+                "at_ms": given.at_ms,
+                "reason": given.reason,
+                "text": format!(
+                    "{place}: {}. Accepted by {}: \"{}\"",
+                    what.trim_end_matches('.'),
+                    given.by,
+                    given.reason
+                ),
+            }))
+        })
+        .collect())
+}
+
 /// `job.setup_sheet`: the setup sheet of one pipeline result. After release,
 /// the sheet stored by the latest export of it; before, one built now.
 pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<ToolResult> {
@@ -355,6 +395,11 @@ pub fn build(
         header_rows.push(row("Released by", release.by.as_str()));
         header_rows.push(row("Approved by", release.approved_text()));
         header_rows.push(row("Shop records from", release.shop.as_str()));
+    }
+    // What the operator should know about a run that did not pass clean.
+    let accepted = accepted_findings(env, content)?;
+    for found in &accepted {
+        header_rows.push(row("Accepted finding", found["text"].clone()));
     }
     let mut stock = engine["stock"].clone();
     let stock_id = stock["record_id"].as_str().unwrap_or_default().to_owned();
@@ -495,6 +540,8 @@ pub fn build(
         "tools_changed": changed,
         "operations": engine["operations"],
         "time": engine["time"],
+        // Each finding of the run a named person accepted, and why.
+        "accepted_findings": accepted,
         // The part's requirements no check of the hub covers.
         "requirements_not_checked": not_checked,
         "at_the_machine": at_the_machine,

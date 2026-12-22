@@ -513,6 +513,16 @@ fn the_records_the_gate_reads_are_made_and_read_through_lsh_and_lsh_verify_passe
         .contains("blocking spindle_power_exceeded"));
     let (_, read) = lsh.run("acme", &["job", "result", &weak]);
     assert_eq!(read["metadata"]["findings"][0]["acceptance"]["by"], "mario");
+    // The setup sheet says it in the engine's words, with who and why.
+    let page = lsh.ok("acme", &["job", "setup-sheet", &weak]);
+    let sheet = &page["metadata"]["sheet"];
+    assert_eq!(
+        sheet["accepted_findings"][0]["text"],
+        format!(
+            "Operation op1-face-top: {}. Accepted by mario: \"A finishing pass at low load; checked by hand.\"",
+            read["metadata"]["findings"][0]["detail"].as_str().unwrap()
+        )
+    );
     refused(
         &lsh,
         "acme",

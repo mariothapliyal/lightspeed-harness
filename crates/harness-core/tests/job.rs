@@ -4653,6 +4653,42 @@ fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_
         .all(|entry| entry["action"] != "inspect_geometry"));
 }
 
+#[test]
+fn the_released_sheet_says_what_finding_was_accepted_by_whom_and_why() {
+    let case = Case::new(with_key("outcome", json!("findings")), stock_spec());
+    // Not accepted yet: nothing to say, and nothing to release.
+    let before = ok(sheet(&case.hub, &case.id));
+    assert_eq!(before.metadata["sheet"]["accepted_findings"], json!([]));
+    let finding = hub_finding(&case.hub, &case.id);
+    ok(accept(
+        &case.hub,
+        &staff("acme"),
+        &case.id,
+        &finding,
+        "Watch the load meter; stop above 90 percent.",
+    ));
+    ok(approve_again(&case));
+    ok(export(&case.hub, &case.id));
+    let page = ok(sheet(&case.hub, &case.id)).metadata["sheet"].clone();
+    assert_eq!(page["released"], true);
+    let found = &page["accepted_findings"][0];
+    assert_eq!(found["finding"], json!(finding));
+    assert_eq!(found["by"], "mario");
+    let text = found["text"].as_str().unwrap();
+    assert!(
+        text.ends_with("Accepted by mario: \"Watch the load meter; stop above 90 percent.\""),
+        "{text}"
+    );
+    assert!(
+        page["header"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"label": "Accepted finding", "value": text})),
+        "{:#}",
+        page["header"]
+    );
+}
+
 /// A requirement of part bracket, confirmed by mario.
 fn requires(hub: &Hub, requirement: Value) -> Digest {
     let added = ok(hub.execute(
