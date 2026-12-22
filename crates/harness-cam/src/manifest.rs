@@ -577,19 +577,20 @@ pub(crate) fn check_identifier(field: &'static str, value: &str) -> Result<(), C
     Ok(())
 }
 
-/// The largest pocket stepover, as a fraction of the cutter's certain floor
-/// diameter. The pocket rings are rectangles with square corners. Two rings
+/// The largest stepover between two rings of a pocket or a contour, as a
+/// fraction of the cutter's certain floor diameter. The rings are rectangles
+/// with square corners. Two rings
 /// a stepover `s` apart leave a corner point uncut when it is farther than the
 /// floor radius `r` from both: from the inner ring's corner along the
 /// diagonal, a point at `t` is `t * sqrt(2)` from that corner and `s - t` from
 /// both sides of the outer ring. Such a point exists exactly when
 /// `s > r * (1 + 1 / sqrt(2))`, about `0.8536` of the diameter, so 0.85 leaves
 /// none.
-pub const POCKET_RING_STEPOVER_FRACTION: f64 = 0.85;
+pub const RING_STEPOVER_FRACTION: f64 = 0.85;
 
 /// Rounding room above the stepover cap: a nanometre, far inside the gap
 /// between 0.85 and 0.8536 of any real cutter's diameter.
-const POCKET_RING_STEPOVER_SLACK_MM: f64 = 1e-6;
+const RING_STEPOVER_SLACK_MM: f64 = 1e-6;
 
 /// The direction the tool moves relative to the work when a linear axis
 /// moves positive: its own direction on the head, the reverse on the table.
@@ -1225,6 +1226,29 @@ fn validate_operation(
     let diam = tool.declaration.nominal_diameter_mm;
     let r_outer = tool.max_cutter_radius_mm + tool.declaration.cutter_radial_tolerance_mm[1];
 
+    // The flat the cutter is certain to have at its tip.
+    let floor_diameter =
+        2.0 * (tool.tip_radius_mm - tool.declaration.cutter_radial_tolerance_mm[0]);
+    // Rounded down, so the number shown is always accepted.
+    let rounded_down = |mm: f64| crate::sheet::num((mm * 1000.0).floor() / 1000.0);
+    // The rings are rectangles with square corners, so material between two
+    // rings is cut only within the floor radius of either: see
+    // RING_STEPOVER_FRACTION.
+    let ring_stepover = |what: &str, stepover_mm: f64| {
+        let cap = RING_STEPOVER_FRACTION * floor_diameter;
+        if stepover_mm <= cap + RING_STEPOVER_SLACK_MM {
+            return Ok(());
+        }
+        Err(bad(format!(
+            "{what} stepover_mm ({}) is above {RING_STEPOVER_FRACTION} times the cutter's certain \
+             floor diameter ({} mm), so the square-cornered rings would leave uncut pins at their \
+             corners; use at most {} mm",
+            crate::sheet::num(stepover_mm),
+            crate::sheet::num(floor_diameter),
+            rounded_down(cap),
+        )))
+    };
+
     match &op.strategy {
         Strategy3Axis::Face {
             min_xy_mm,
@@ -1258,6 +1282,17 @@ fn validate_operation(
                     "facing stepover_mm must be positive and strictly less than tool nominal_diameter_mm"
                         .into(),
                 ));
+            }
+            // Straight passes farther apart than the flat of the cutter leave
+            // a ridge as high as its corner radius between them.
+            if *stepover_mm > floor_diameter + RING_STEPOVER_SLACK_MM {
+                return Err(bad(format!(
+                    "facing stepover_mm ({}) is above the cutter's certain floor diameter ({} \
+                     mm), so ridges would stand between the passes; use at most {} mm",
+                    crate::sheet::num(*stepover_mm),
+                    crate::sheet::num(floor_diameter),
+                    rounded_down(floor_diameter),
+                )));
             }
             if !non_negative_finite(*overhang_mm) {
                 return Err(bad("overhang_mm must be finite and >= 0".into()));
@@ -1317,23 +1352,7 @@ fn validate_operation(
                         .into(),
                 ));
             }
-            // The rings are rectangles with square corners, so material
-            // between two rings is cut only within the floor radius of
-            // either: see POCKET_RING_STEPOVER_FRACTION.
-            let floor_diameter =
-                2.0 * (tool.tip_radius_mm - tool.declaration.cutter_radial_tolerance_mm[0]);
-            let cap = POCKET_RING_STEPOVER_FRACTION * floor_diameter;
-            if *stepover_mm > cap + POCKET_RING_STEPOVER_SLACK_MM {
-                // Rounded down, so the number shown is always accepted.
-                let at_most = crate::sheet::num((cap * 1000.0).floor() / 1000.0);
-                return Err(bad(format!(
-                    "pocket stepover_mm ({}) is above {POCKET_RING_STEPOVER_FRACTION} times the \
-                     cutter's certain floor diameter ({} mm), so the square-cornered rings would \
-                     leave uncut pins at their corners; use at most {at_most} mm",
-                    crate::sheet::num(*stepover_mm),
-                    crate::sheet::num(floor_diameter),
-                )));
-            }
+            ring_stepover("pocket", *stepover_mm)?;
         }
         Strategy3Axis::ContourRect {
             boss_min_xy_mm,
@@ -1387,6 +1406,10 @@ fn validate_operation(
                     "contour stepover_mm must be positive and strictly less than tool nominal_diameter_mm"
                         .into(),
                 ));
+            }
+            // One pass has no second ring to leave a pin against.
+            if *radial_offset_passes > 1 {
+                ring_stepover("contour", *stepover_mm)?;
             }
         }
         Strategy3Axis::Drill {

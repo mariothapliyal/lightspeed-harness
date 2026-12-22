@@ -736,3 +736,85 @@ fn compile_refuses_a_control_point_above_the_tip() {
         harness_kinematics::ControlPoint::OnAxis { z_mm: 0.0 };
     manifest.compile().unwrap();
 }
+
+/// A contour's rings have the same square corners as a pocket's.
+#[test]
+fn contour_rings_above_the_stepover_cap_would_leave_pins_and_are_refused() {
+    let contour = |stepover_mm: f64, passes: u32| {
+        let mut manifest = sample_facing_manifest();
+        manifest.fixtures.clear();
+        manifest.operations[0].strategy = Strategy3Axis::ContourRect {
+            boss_min_xy_mm: [20.0, 20.0],
+            boss_max_xy_mm: [40.0, 40.0],
+            bottom_z_mm: 11.0,
+            max_stepdown_mm: 1.0,
+            radial_offset_passes: passes,
+            stepover_mm,
+            radial_stock_to_leave_mm: 0.0,
+            axial_stock_to_leave_mm: 0.0,
+            direction: MillingDirection::Climb,
+        };
+        manifest
+    };
+    // At the cap, 0.85 of the 10 mm cutter, two rings 5 and 13.5 mm outside
+    // the boss leave nothing between them.
+    let at_cap = plan_job(&contour(8.5, 2).compile().unwrap()).unwrap();
+    let feeds: Vec<(Vec3, Vec3)> = at_cap.operations[0]
+        .moves
+        .iter()
+        .filter(|m| m.kind == PlannedMoveKind::FeedCut)
+        .map(|m| (m.start_part_tip_mm, m.end_part_tip_mm))
+        .collect();
+    // Only the boss stands: a point outside it is always within the radius.
+    let outside = |p: &(f64, f64)| p.0 < 20.0 || p.0 > 40.0 || p.1 < 20.0 || p.1 > 40.0;
+    let standing = |radius: f64| {
+        uncut_points(&feeds, 11.0, radius, (6.5, 6.5), (53.5, 53.5))
+            .into_iter()
+            .filter(outside)
+            .count()
+    };
+    assert_eq!(standing(5.0), 0);
+    // For a cutter whose 0.9 they are, pins stand.
+    assert!(standing(8.5 / 1.8) > 0);
+    match contour(9.0, 2).compile() {
+        Err(CompileError::Operation { reason, .. }) => {
+            assert!(reason.starts_with("contour stepover_mm (9)"), "{reason}");
+            assert!(reason.contains("use at most 8.5 mm"), "{reason}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // One pass has no second ring.
+    contour(9.0, 1).compile().unwrap();
+}
+
+/// Passes farther apart than the flat of the cutter leave ridges.
+#[test]
+fn a_face_stepover_above_the_flat_of_the_cutter_is_refused() {
+    let mut manifest = sample_facing_manifest();
+    // 2 mm corners on the 10 mm cutter: a 6 mm flat.
+    manifest.tools[0].cutter.segment.profile = vec![
+        ProfilePoint {
+            z_mm: 0.0,
+            radius_mm: 3.0,
+        },
+        ProfilePoint {
+            z_mm: 2.0,
+            radius_mm: 5.0,
+        },
+        ProfilePoint {
+            z_mm: 16.0,
+            radius_mm: 5.0,
+        },
+    ];
+    let with_stepover = |stepover: f64| {
+        let mut manifest = manifest.clone();
+        if let Strategy3Axis::Face { stepover_mm, .. } = &mut manifest.operations[0].strategy {
+            *stepover_mm = stepover;
+        }
+        manifest.compile()
+    };
+    with_stepover(6.0).unwrap();
+    let refused = with_stepover(6.1).unwrap_err().to_string();
+    assert!(refused.contains("ridges"), "{refused}");
+    assert!(refused.contains("use at most 6 mm"), "{refused}");
+}

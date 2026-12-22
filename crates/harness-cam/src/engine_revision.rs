@@ -142,10 +142,11 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // that move the tool another way than their words say. The reader
     // refuses a position or feed with no decimal point.
     // A plunge or drill feed above the cutting feed is no longer a finding. Compile refuses a control point
-    // above the tip.
+    // above the tip. It caps the stepover of a contour with more than one
+    // pass as a pocket's, and a face's at the flat of the cutter.
     (
         16,
-        "10d61952914c8b97a934f7c4a0caaf4927730474ca3a83ab01e696b28889deda",
+        "ab2944f4ec66157f4d43df0a274fb8535e8ca472e6f629579f92dc9995517625",
     ),
 ];
 

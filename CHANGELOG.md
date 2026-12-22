@@ -46,7 +46,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - A program is not released for a part whose own requirements check failed, is missing or is out of date, or from stock of another material than the part's revision names. Requirements the hub cannot check, such as a thread or a finish, are named to the approver and on the setup sheet.
 - The ISO post refuses a work offset that turns the part's axes, and a rotary axis away from zero; the independent reader refuses both too. Before, a turned offset was posted as a plain shift, so the program cut in the wrong place.
 - More than one tool in a job needs tool length compensation, or the job is refused.
-- Pocket stepover is capped at 0.85 of the smallest certain floor diameter.
+- Pocket stepover is capped at 0.85 of the smallest certain floor diameter, and so is that of a contour with more than one pass. A face's is capped at the flat of the cutter.
 - Programs retract to a declared machine-coordinate safe height (`G53 G00 Z`) before a tool change, a spindle stop and the end, and the reader checks it.
 - Rapid moves are checked over the whole box they may sweep, with the declared rapid motion of the controller.
 - The independent reader keeps its own axis model and move timing.
