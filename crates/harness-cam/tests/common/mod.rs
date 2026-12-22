@@ -1,6 +1,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod controller;
+pub mod rng;
 
 use std::collections::BTreeMap;
 

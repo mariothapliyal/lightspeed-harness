@@ -16,9 +16,9 @@
 use harness_core::canonical;
 use harness_core::ids::Digest;
 use harness_cutting::{
-    cutting_power_kw, edge_power_kw, mean_tangential_force_n, peak_cutting_forces_n,
-    spindle_torque_n_m, tip_deflection_with_shear_mm, tooth_passing_frequency_hz, CutMetrics,
-    CuttingError, MillingCut, PeakCuttingForces, SpecificCuttingForce,
+    cutting_power_kw, edge_power_kw, peak_cutting_forces_n, tip_deflection_with_shear_mm,
+    tooth_passing_frequency_hz, torque_at_power_n_m, AxialCut, CutMetrics, CuttingError,
+    MillingCut, PeakCuttingForces, SpecificCuttingForce,
 };
 use harness_kinematics::{
     stock::Stock,
@@ -28,6 +28,7 @@ use harness_kinematics::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::engagement::{MetalLeft, MetalMet};
 use crate::manifest::{
     CompiledManifest, CompiledTool, DrillRetract, MaterialCuttingDeclaration, MillingDirection,
     OperationDeclaration, StockBlankShape, Strategy3Axis,
@@ -113,24 +114,88 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Cutting physics summary for one planned operation, derived from `harness-cutting`.
+/// The cut a power, torque or deflection figure is for.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorstCut {
+    /// Sideways through metal this wide and this deep.
+    Side {
+        radial_mm: f64,
+        axial_mm: f64,
+        move_index: usize,
+    },
+    /// Straight down into metal, over this share of the cutter's end.
+    Down {
+        share: f64,
+        feed_mm_min: f64,
+        move_index: usize,
+    },
+}
+
+impl std::fmt::Display for WorstCut {
+    /// The cut in words, with where its size comes from.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let num = crate::sheet::num;
+        match *self {
+            Self::Side {
+                radial_mm,
+                axial_mm,
+                move_index,
+            } => write!(
+                f,
+                "move {move_index} cuts metal {} mm wide and {} mm deep",
+                num(radial_mm),
+                num(axial_mm)
+            )?,
+            Self::Down {
+                share,
+                feed_mm_min,
+                move_index,
+            } => write!(
+                f,
+                "move {move_index} goes straight down into metal under {}% of the cutter at {} \
+                 mm/min",
+                num(100.0 * share),
+                num(feed_mm_min)
+            )?,
+        }
+        f.write_str(", worked out from the toolpath over the declared stock")
+    }
+}
+
+/// Cutting physics summary for one planned operation, derived from
+/// `harness-cutting`. The widths and depths are those of the metal the
+/// planned moves meet (`engagement.rs`), not the declared stepover.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OperationCuttingSummary {
     pub axial_passes: u32,
     pub actual_stepdown_mm: f64,
+    /// The widest sideways cut any move makes. None when no move cuts
+    /// sideways through metal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_radial_engagement_mm: Option<f64>,
+    /// The deepest sideways cut any move makes. None on a plan stored before
+    /// it was worked out, whose figures rest on the declared stepover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_axial_engagement_mm: Option<f64>,
     pub tooth_passing_frequency_hz: f64,
+    /// Of the sideways cut that takes the most power.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<CutMetrics>,
+    /// The most power any cut takes, and the torque that goes with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutting_power_kw: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spindle_torque_nm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_cut: Option<WorstCut>,
+    /// Of the sideways cut that loads the tool the most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_forces: Option<PeakCuttingForces>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tip_deflection_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_cut: Option<WorstCut>,
 }
 
 /// Planned toolpath and cutting summary for one operation.
@@ -175,6 +240,12 @@ pub fn plan_job(compiled: &CompiledManifest) -> Result<PlannedJob, PlanError> {
     let manifest = compiled.manifest();
     let mut planned_ops = Vec::with_capacity(manifest.operations.len());
     let mut total_time_s = 0.0_f64;
+    let narrowest_mm = manifest
+        .tools
+        .iter()
+        .map(|tool| tool.nominal_diameter_mm)
+        .fold(f64::INFINITY, f64::min);
+    let mut metal = MetalLeft::new(&manifest.stock.shape, narrowest_mm);
 
     for (at, op) in manifest.operations.iter().enumerate() {
         let tool =
@@ -193,7 +264,7 @@ pub fn plan_job(compiled: &CompiledManifest) -> Result<PlannedJob, PlanError> {
             .map(|next| next.declaration.tool_number);
         let retract = next_tool != Some(tool.declaration.tool_number);
 
-        let planned = plan_single_operation(compiled, op, tool, retract)?;
+        let planned = plan_single_operation(compiled, op, tool, retract, &mut metal)?;
         for mv in &planned.moves {
             total_time_s += mv.duration_s;
         }
@@ -311,50 +382,74 @@ fn equal_z_levels(top_z_mm: f64, bottom_z_mm: f64, max_stepdown_mm: f64) -> (Vec
     (levels, step)
 }
 
+/// The angle between a tool's cutting lips and its axis: half the point
+/// angle of a drill, 90 for a tool with a flat at its tip.
+fn lip_angle_deg(tool: &CompiledTool) -> f64 {
+    let profile = &tool.assembly.segments()[0].profile;
+    match profile.as_slice() {
+        [tip, next, ..] if tip.radius_mm <= 0.0 && next.z_mm > tip.z_mm => next
+            .radius_mm
+            .atan2(next.z_mm - tip.z_mm)
+            .to_degrees()
+            .clamp(1.0, 90.0),
+        _ => 90.0,
+    }
+}
+
 fn compute_cutting_summary(
     op: &OperationDeclaration,
     tool: &CompiledTool,
     material: Option<&MaterialCuttingDeclaration>,
     axial_passes: u32,
     actual_stepdown_mm: f64,
-    max_radial_engagement_mm: Option<f64>,
+    met: &MetalMet,
 ) -> Result<OperationCuttingSummary, PlanError> {
-    let tpf = tooth_passing_frequency_hz(tool.declaration.flutes, op.cutting.spindle_rpm).map_err(
-        |source| PlanError::CuttingPhysics {
-            op_id: op.id.clone(),
-            source,
-        },
-    )?;
-
-    let Some(radial_mm) = max_radial_engagement_mm else {
-        return Ok(OperationCuttingSummary {
-            axial_passes,
-            actual_stepdown_mm,
-            max_radial_engagement_mm: None,
-            tooth_passing_frequency_hz: tpf,
-            metrics: None,
-            cutting_power_kw: None,
-            spindle_torque_nm: None,
-            peak_forces: None,
-            tip_deflection_mm: None,
-        });
-    };
-
-    let cut = MillingCut {
-        tool_diameter_mm: tool.declaration.nominal_diameter_mm,
-        flutes: tool.declaration.flutes,
-        spindle_rpm: op.cutting.spindle_rpm,
-        feed_mm_min: op.cutting.feed_mm_min,
-        radial_engagement_mm: radial_mm,
-        axial_depth_mm: actual_stepdown_mm,
-    };
     let map_cut = |source: CuttingError| PlanError::CuttingPhysics {
         op_id: op.id.clone(),
         source,
     };
-    let metrics = cut.metrics().map_err(map_cut)?;
-
-    let (power, torque, peak, deflection) = if let Some(mat) = material {
+    let diameter_mm = tool.declaration.nominal_diameter_mm;
+    let flutes = tool.declaration.flutes;
+    let spindle_rpm = op.cutting.spindle_rpm;
+    let mut summary = OperationCuttingSummary {
+        axial_passes,
+        actual_stepdown_mm,
+        max_radial_engagement_mm: met.widest_mm(),
+        max_axial_engagement_mm: met.deepest_mm(),
+        tooth_passing_frequency_hz: tooth_passing_frequency_hz(flutes, spindle_rpm)
+            .map_err(map_cut)?,
+        metrics: None,
+        cutting_power_kw: None,
+        spindle_torque_nm: None,
+        power_cut: None,
+        peak_forces: None,
+        tip_deflection_mm: None,
+        force_cut: None,
+    };
+    let mut most_removed = 0.0_f64;
+    for side in &met.side {
+        let cut = MillingCut {
+            tool_diameter_mm: diameter_mm,
+            flutes,
+            spindle_rpm,
+            feed_mm_min: op.cutting.feed_mm_min,
+            radial_engagement_mm: side.radial_mm,
+            axial_depth_mm: side.axial_mm,
+        };
+        let here = WorstCut::Side {
+            radial_mm: side.radial_mm,
+            axial_mm: side.axial_mm,
+            move_index: side.move_index,
+        };
+        let metrics = cut.metrics().map_err(map_cut)?;
+        let Some(mat) = material else {
+            // With no material data the largest removal rate stands for it.
+            if metrics.material_removal_rate_cm3_min > most_removed {
+                most_removed = metrics.material_removal_rate_cm3_min;
+                summary.metrics = Some(metrics);
+            }
+            continue;
+        };
         let kc_mean = SpecificCuttingForce::kienzle(
             mat.kc1_1_n_mm2,
             mat.kienzle_mc,
@@ -367,11 +462,12 @@ fn compute_cutting_summary(
             edge_power_kw(&cut, mat.edge_force_n_per_mm.unwrap_or(0.0)).map_err(map_cut)?;
         let power_kw = edge_kw
             + cutting_power_kw(metrics.material_removal_rate_cm3_min, kc_mean).map_err(map_cut)?;
-        let f_mean =
-            mean_tangential_force_n(power_kw, metrics.surface_speed_m_min).map_err(map_cut)?;
-        let torque_nm =
-            spindle_torque_n_m(f_mean, tool.declaration.nominal_diameter_mm).map_err(map_cut)?;
-        let peak_forces = peak_cutting_forces_n(
+        if summary.cutting_power_kw.is_none_or(|most| power_kw > most) {
+            summary.metrics = Some(metrics);
+            summary.cutting_power_kw = Some(power_kw);
+            summary.power_cut = Some(here);
+        }
+        let peak = peak_cutting_forces_n(
             &cut,
             mat.kc1_1_n_mm2,
             mat.kienzle_mc,
@@ -379,33 +475,53 @@ fn compute_cutting_summary(
             mat.edge_force_n_per_mm,
         )
         .map_err(map_cut)?;
-        let defl = if tool.declaration.structural_sections.is_empty() {
-            None
-        } else {
-            Some(
-                tip_deflection_with_shear_mm(
-                    peak_forces.resultant_n,
-                    &tool.declaration.structural_sections,
-                )
+        if summary
+            .peak_forces
+            .is_none_or(|most| peak.resultant_n > most.resultant_n)
+        {
+            summary.peak_forces = Some(peak);
+            summary.force_cut = Some(here);
+        }
+    }
+    if let Some(mat) = material {
+        for down in &met.down {
+            let power_kw = down.share
+                * AxialCut {
+                    tool_diameter_mm: diameter_mm,
+                    flutes,
+                    spindle_rpm,
+                    feed_mm_min: down.feed_mm_min,
+                    lip_angle_deg: lip_angle_deg(tool),
+                }
+                .power_kw(mat.kc1_1_n_mm2, mat.kienzle_mc)
+                .map_err(map_cut)?;
+            if summary.cutting_power_kw.is_none_or(|most| power_kw > most) {
+                summary.cutting_power_kw = Some(power_kw);
+                summary.power_cut = Some(WorstCut::Down {
+                    share: down.share,
+                    feed_mm_min: down.feed_mm_min,
+                    move_index: down.move_index,
+                });
+            }
+        }
+    }
+    // One spindle speed for the whole operation, so the most power is also
+    // the most torque.
+    summary.spindle_torque_nm = summary
+        .cutting_power_kw
+        .map(|power_kw| torque_at_power_n_m(power_kw, spindle_rpm))
+        .transpose()
+        .map_err(map_cut)?;
+    if let (Some(peak), false) = (
+        summary.peak_forces,
+        tool.declaration.structural_sections.is_empty(),
+    ) {
+        summary.tip_deflection_mm = Some(
+            tip_deflection_with_shear_mm(peak.resultant_n, &tool.declaration.structural_sections)
                 .map_err(map_cut)?,
-            )
-        };
-        (Some(power_kw), Some(torque_nm), Some(peak_forces), defl)
-    } else {
-        (None, None, None, None)
-    };
-
-    Ok(OperationCuttingSummary {
-        axial_passes,
-        actual_stepdown_mm,
-        max_radial_engagement_mm: Some(radial_mm),
-        tooth_passing_frequency_hz: tpf,
-        metrics: Some(metrics),
-        cutting_power_kw: power,
-        spindle_torque_nm: torque,
-        peak_forces: peak,
-        tip_deflection_mm: deflection,
-    })
+        );
+    }
+    Ok(summary)
 }
 
 /// The gap a lead-off opens between the cutter and the wall it has just cut,
@@ -517,6 +633,7 @@ fn plan_single_operation(
     op: &OperationDeclaration,
     tool: &CompiledTool,
     retract: bool,
+    metal: &mut MetalLeft,
 ) -> Result<PlannedOperation, PlanError> {
     let manifest = compiled.manifest();
     let home = manifest.home_position_part_mm;
@@ -535,7 +652,7 @@ fn plan_single_operation(
     })?;
 
     let mut waypoints = Vec::new();
-    let summary = match &op.strategy {
+    let (axial_passes, actual_stepdown_mm) = match &op.strategy {
         Strategy3Axis::Face {
             min_xy_mm,
             max_xy_mm,
@@ -617,15 +734,7 @@ fn plan_single_operation(
                 push_lift(&mut waypoints, compiled, op, tool, end, [0.0; 2]);
             }
 
-            let max_ae = actual_ae.min(tool.declaration.nominal_diameter_mm);
-            compute_cutting_summary(
-                op,
-                tool,
-                manifest.material_cutting.as_ref(),
-                z_levels.len() as u32,
-                actual_ap,
-                Some(max_ae),
-            )?
+            (z_levels.len() as u32, actual_ap)
         }
         Strategy3Axis::PocketRect {
             min_xy_mm,
@@ -742,20 +851,7 @@ fn plan_single_operation(
                 push_lift(&mut waypoints, compiled, op, tool, end, to_middle);
             }
 
-            // Initial spine/ring in a solid pocket slots at full cutter diameter.
-            let max_ae = if r_max > 1e-12 {
-                Some(tool.declaration.nominal_diameter_mm)
-            } else {
-                None
-            };
-            compute_cutting_summary(
-                op,
-                tool,
-                manifest.material_cutting.as_ref(),
-                z_levels.len() as u32,
-                actual_ap,
-                max_ae,
-            )?
+            (z_levels.len() as u32, actual_ap)
         }
         Strategy3Axis::ContourRect {
             boss_min_xy_mm,
@@ -851,14 +947,7 @@ fn plan_single_operation(
                 }
             }
 
-            compute_cutting_summary(
-                op,
-                tool,
-                manifest.material_cutting.as_ref(),
-                z_levels.len() as u32,
-                actual_ap,
-                Some(*stepover_mm),
-            )?
+            (z_levels.len() as u32, actual_ap)
         }
         Strategy3Axis::Drill {
             holes_xy_mm,
@@ -928,14 +1017,7 @@ fn plan_single_operation(
                 });
             }
 
-            compute_cutting_summary(
-                op,
-                tool,
-                manifest.material_cutting.as_ref(),
-                z_pecks.len() as u32,
-                actual_peck,
-                None,
-            )?
+            (z_pecks.len() as u32, actual_peck)
         }
     };
 
@@ -1029,6 +1111,16 @@ fn plan_single_operation(
             op_id: op.id.clone(),
         });
     }
+
+    let met = metal.follow(&moves, tool);
+    let summary = compute_cutting_summary(
+        op,
+        tool,
+        manifest.material_cutting.as_ref(),
+        axial_passes,
+        actual_stepdown_mm,
+        &met,
+    )?;
 
     Ok(PlannedOperation {
         operation_id: op.id.clone(),

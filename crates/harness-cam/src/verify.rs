@@ -782,6 +782,14 @@ fn check_operation_physics(
         }
     }
 
+    // Which cut the figure is for, and how its size was found.
+    let of = |cut: Option<crate::plan::WorstCut>| {
+        cut.map_or_else(
+            || "worked out from the declared stepover".to_owned(),
+            |cut| cut.to_string(),
+        )
+    };
+
     if let Some(power_kw) = op_plan.cutting_summary.cutting_power_kw {
         if power_kw > manifest.spindle_limits.max_power_kw {
             findings.push(make_finding(
@@ -792,8 +800,9 @@ fn check_operation_physics(
                 Some(&op_plan.operation_id),
                 None,
                 format!(
-                    "cutting power ({power_kw:.4} kW) exceeds declared spindle max_power_kw ({:.4} kW)",
-                    manifest.spindle_limits.max_power_kw
+                    "cutting power ({power_kw:.4} kW) exceeds declared spindle max_power_kw ({:.4} kW): {}",
+                    manifest.spindle_limits.max_power_kw,
+                    of(op_plan.cutting_summary.power_cut)
                 ),
             )?);
         }
@@ -809,8 +818,9 @@ fn check_operation_physics(
                 Some(&op_plan.operation_id),
                 None,
                 format!(
-                    "spindle torque ({torque_nm:.4} N*m) exceeds declared spindle max_torque_nm ({:.4} N*m)",
-                    manifest.spindle_limits.max_torque_nm
+                    "spindle torque ({torque_nm:.4} N*m) exceeds declared spindle max_torque_nm ({:.4} N*m): {}",
+                    manifest.spindle_limits.max_torque_nm,
+                    of(op_plan.cutting_summary.power_cut)
                 ),
             )?);
         }
@@ -829,7 +839,8 @@ fn check_operation_physics(
                 Some(&op_plan.operation_id),
                 None,
                 format!(
-                    "predicted tool tip deflection ({defl_mm:.5} mm) exceeds declared max_deflection_mm ({max_defl_mm:.5} mm)"
+                    "predicted tool tip deflection ({defl_mm:.5} mm) exceeds declared max_deflection_mm ({max_defl_mm:.5} mm): {}",
+                    of(op_plan.cutting_summary.force_cut)
                 ),
             )?);
         }

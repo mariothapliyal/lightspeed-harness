@@ -22,6 +22,7 @@
 //!    force or bypass option.
 
 pub mod decode;
+mod engagement;
 pub mod engine;
 pub mod engine_revision;
 pub mod gate;
@@ -55,7 +56,7 @@ pub use manifest::{
 };
 pub use plan::{
     move_bound, plan_job, OperationCuttingSummary, PlanError, PlannedJob, PlannedMove,
-    PlannedMoveKind, PlannedOperation,
+    PlannedMoveKind, PlannedOperation, WorstCut,
 };
 pub use post::{post_program, PostError, PostedProgram};
 pub use verify::{

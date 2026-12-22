@@ -146,9 +146,13 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // pass as a pocket's, and a face's at the flat of the cutter.
     // Power and torque take in the edge force a material declares, and the
     // peak force prices every tooth at its own chip.
+    // The width and depth of cut behind the power, torque and deflection
+    // checks are those of the metal the planned moves meet over the declared
+    // stock, not the declared stepover, and moves straight down are checked
+    // for power and torque.
     (
         16,
-        "930da3754702e9795bc0043d14f691b1f174fcb6563283b2d7b19c1f3c25bb27",
+        "c7b028cc764ac23b58077e0a6e451f7287cf26c6a34290b16b667740529a7b59",
     ),
 ];
 
