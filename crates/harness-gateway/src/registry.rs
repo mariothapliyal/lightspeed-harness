@@ -1258,6 +1258,11 @@ fn registry() -> &'static [Tool] {
                         }),
                         false,
                     ),
+                    (
+                        "repeat",
+                        json!({"type": "boolean", "description": "Order the same quote again on purpose. Without it a second order of one quote is refused."}),
+                        false,
+                    ),
                 ],
                 |a, _| {
                     let delivery: DeliveryDetails =
@@ -1273,6 +1278,7 @@ fn registry() -> &'static [Tool] {
                         quote: a.digest("quote")?,
                         idempotency_key: a.idempotency_key()?,
                         delivery,
+                        repeat: a.maybe_bool("repeat")?.unwrap_or(false),
                         evidence_level,
                     }))
                 },

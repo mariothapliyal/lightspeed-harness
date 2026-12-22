@@ -165,6 +165,7 @@ fn record_plate_intent(
                 notes: None,
             },
             evidence_level: EvidenceLevel::FinishedPartOnly,
+            repeat: false,
         }),
     );
     assert!(intent.ok, "{intent:#?}");
@@ -1421,6 +1422,9 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
             Command::Order(OrderCommand::DeclareMandate {
                 content: OrderMandateContent {
                     max_order_ex_gst_cents: 500_000,
+                    max_total_ex_gst_cents: None,
+                    total_period_days: None,
+                    max_open_orders: None,
                     max_quantity: Some(250),
                     allowed_materials: Some(BTreeSet::from([AL.to_owned()])),
                     allowed_actors: None,
@@ -1893,6 +1897,9 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
             Command::Order(OrderCommand::DeclareMandate {
                 content: OrderMandateContent {
                     max_order_ex_gst_cents: 500_000,
+                    max_total_ex_gst_cents: None,
+                    total_period_days: None,
+                    max_open_orders: None,
                     max_quantity: Some(100),
                     allowed_materials: None,
                     allowed_actors: None,

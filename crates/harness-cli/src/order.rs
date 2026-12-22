@@ -37,6 +37,9 @@ pub(super) enum Action {
         /// finished_part_only, inspection_report or full_traceability.
         #[arg(long, default_value = "finished_part_only")]
         evidence_level: String,
+        /// Order the same quote again on purpose.
+        #[arg(long)]
+        repeat: bool,
     },
     /// Confirm a recorded order intent (named-person confirmation on the hub).
     Confirm { order: String },
@@ -132,6 +135,7 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
             reference,
             notes,
             evidence_level,
+            repeat,
         } => OrderCommand::RecordIntent {
             quote: Digest::parse(&quote)?,
             idempotency_key,
@@ -143,6 +147,7 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
                 notes,
             },
             evidence_level: EvidenceLevel::parse(&evidence_level)?,
+            repeat,
         },
         Action::Confirm { order } => OrderCommand::Confirm {
             order: Digest::parse(&order)?,

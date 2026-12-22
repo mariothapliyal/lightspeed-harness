@@ -110,7 +110,7 @@ The quote stores assumptions, creation and expiry times, lead-time estimate, and
 The gateway supports bound tenant/actor identities for MCP stdio, optional static bearer-token files for HTTP, append-only hub-backed credentials (`lsh auth issue|revoke|list`) with expiry and zero-restart revocation, and opt-in proprietary trial onboarding (`--allow-trial-registration`) for isolated `$0`-mandate trial tenants ([3-turn preflight, onboarding and physics quotes](25-preflight-onboarding-and-physics-quotes.md)). Spending mandates are built ([live ordering and agent conversion](24-live-ordering-and-agent-conversion.md#spending-mandates-and-order-lifecycle)):
 
 - Every new tenant (including self-registered trial tenants) defaults to manual confirmation (`$0` autonomous limit). An agent can still preflight, quote and record `order.intent`, then escalate via `handoff.request` for a person to run `lsh order confirm`.
-- Staff can declare a tenant's `OrderMandate` (`lsh order declare-mandate`) bounding value ex GST, quantity, allowed materials, allowed actors, minimum evidence level and expiry. Within that mandate, `order.confirm` commits autonomously and records the mandate hash and actor.
+- Staff can declare a tenant's `OrderMandate` (`lsh order declare-mandate`) bounding each order's value ex GST, and optionally the total over a period, the number of open orders, quantity, allowed materials, allowed actors, minimum evidence level and expiry. A mandate without a total says so. Within that mandate, `order.confirm` commits autonomously and records the mandate hash and actor.
 - Interactive human browser OAuth consent screens and payment settlement are not built yet.
 
 Delegated customer identity has not been built or tested in the Quoting-engine.

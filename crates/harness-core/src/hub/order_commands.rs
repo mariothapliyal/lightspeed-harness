@@ -13,8 +13,9 @@ use crate::event::{EventKind, TenantLock};
 use crate::ids::{ActorId, Digest, JobId, PartId, TenantId};
 use crate::job::editor::{Draft, DraftItem, DRAFT_FORMAT, NEW_JOB_VALUES};
 use crate::order::{
-    evaluate_mandate, validate_idempotency_key, OrderCommand, OrderConfirmation, OrderEvent,
-    OrderIntentContent, OrderRecord, OrderStatus, ShopJobBrief, ShopQueueEntry,
+    nzd, validate_idempotency_key, MandateAsk, OrderCommand, OrderConfirmation, OrderEvent,
+    OrderIntentContent, OrderMandateContent, OrderRecord, OrderStatus, ShopJobBrief,
+    ShopQueueEntry,
 };
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
@@ -68,17 +69,45 @@ fn refused(summary: impl Into<String>, hint: &str) -> Plan {
     Plan::new(ToolResult::refusal(summary, hint))
 }
 
-fn format_nzd(ex_gst_cents: i64, incl_gst_cents: i64) -> String {
-    let fmt = |c: i64| {
-        let sign = if c < 0 { "-" } else { "" };
-        let abs = c.unsigned_abs();
-        format!("{sign}${}.{:02}", abs / 100, abs % 100)
-    };
-    format!(
-        "{} ex GST ({} incl GST)",
-        fmt(ex_gst_cents),
-        fmt(incl_gst_cents)
+/// What the tenant's mandate is asked about a recorded order.
+fn ask<'a>(actor: &'a ActorId, record: &'a OrderRecord) -> MandateAsk<'a> {
+    MandateAsk {
+        actor,
+        total: record.content.price.total,
+        quantity: record.content.quantity,
+        material: &record.content.material,
+        evidence_level: record.content.evidence_level,
+        order: Some(&record.order),
+    }
+}
+
+fn already_ordered(quote: &Digest, ordered: &OrderRecord) -> Plan {
+    let result = ToolResult::refusal(
+        format!(
+            "Quote {quote} is already ordered: order {} is {}.",
+            ordered.order,
+            ordered.status.as_str()
+        ),
+        if ordered.confirmation.is_some() {
+            "Run order.get to follow that order. To buy the same parts again on purpose, send repeat: true with a new idempotency key."
+        } else {
+            "Confirm or cancel that order. To buy the same parts twice on purpose, send repeat: true with a new idempotency key."
+        },
     )
+    .meta("order", ordered.order.as_str())
+    .meta("status", ordered.status.as_str());
+    Plan::new(result)
+}
+
+/// Said of a mandate that limits each order and nothing else.
+fn no_total(content: &OrderMandateContent, limit: &str) -> Option<String> {
+    content.max_total_ex_gst_cents.is_none().then(|| {
+        let open = match content.max_open_orders {
+            Some(open) => format!("with at most {open} open at once"),
+            None => "any number of them".to_owned(),
+        };
+        format!("This mandate has no total: an agent may confirm orders of up to {limit} each, {open}. Staff can limit the total with max_total_ex_gst_cents and total_period_days.")
+    })
 }
 
 fn order_summary_json(record: &OrderRecord) -> Result<serde_json::Value> {
@@ -379,6 +408,57 @@ impl Hub {
             draft_artifact: Some(draft_digest),
         };
         Ok((Some(brief), Some((file_name, draft_bytes))))
+    }
+
+    /// An amount ex GST with incl GST alongside, at the shop's rate. Without a
+    /// shop's price book the rate is not known, and it says so.
+    fn with_gst(&self, shop: ShopRef<'_>, ex_gst_cents: u64) -> Result<String> {
+        Ok(match self.gst_basis_points(shop)? {
+            Some(rate) => crate::sourcing::ex_incl_text(ex_gst_cents, rate),
+            None => format!(
+                "{} ex GST (GST rate not declared)",
+                crate::sourcing::dollars_text(ex_gst_cents)
+            ),
+        })
+    }
+
+    fn gst_basis_points(&self, shop: ShopRef<'_>) -> Result<Option<u32>> {
+        let Some((tenant, state)) = shop else {
+            return Ok(None);
+        };
+        state
+            .price_book
+            .as_ref()
+            .map(|digest| Ok(self.price_book(tenant, digest)?.gst_basis_points))
+            .transpose()
+    }
+
+    /// What has been spent under the tenant's mandates and what is left.
+    fn spending(
+        &self,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        content: &OrderMandateContent,
+        now_ms: u64,
+    ) -> Result<serde_json::Value> {
+        let spent = state.orders.mandate_spend(None, now_ms);
+        let rate = self.gst_basis_points(shop)?;
+        let remaining = content.max_total_ex_gst_cents.map(|limit| {
+            let left = limit.saturating_sub(u64::try_from(spent.ex_gst_cents).unwrap_or(0));
+            json!({
+                "ex_gst_cents": left,
+                "incl_gst_cents": rate.and_then(|rate| crate::sourcing::incl_gst(left, rate)),
+            })
+        });
+        Ok(json!({
+            "period_days": content.total_period_days,
+            "spent": spent,
+            "remaining": remaining,
+            "open_orders": spent.open_orders,
+            "open_orders_left": content
+                .max_open_orders
+                .map(|limit| limit.saturating_sub(spent.open_orders)),
+        }))
     }
 
     /// Executes an ordering command that may synchronize the shop's live
@@ -891,22 +971,24 @@ impl Hub {
                 }
                 content.validate()?;
                 let mandate = content.id()?;
-                let summary = if content.active && content.max_order_ex_gst_cents > 0 {
+                let limit = self.with_gst(shop, content.max_order_ex_gst_cents)?;
+                let autonomous = content.active && content.max_order_ex_gst_cents > 0;
+                let summary = if autonomous {
                     format!(
-                        "Declared spending mandate {mandate}: autonomous confirmation up to {} cents ex GST.",
-                        content.max_order_ex_gst_cents
+                        "Declared spending mandate {mandate}: autonomous confirmation up to {limit} an order."
                     )
                 } else {
                     format!(
                         "Declared spending mandate {mandate}: manual person confirmation required for every order."
                     )
                 };
-                let plan = Plan::new(
-                    ToolResult::success(summary)
-                        .meta("mandate", mandate.as_str())
-                        .meta("record", serde_json::to_value(&content)?),
-                )
-                .event(EventKind::Order {
+                let mut result = ToolResult::success(summary)
+                    .meta("mandate", mandate.as_str())
+                    .meta("record", serde_json::to_value(&content)?);
+                if autonomous {
+                    result.findings.extend(no_total(&content, &limit));
+                }
+                let plan = Plan::new(result).event(EventKind::Order {
                     record: OrderEvent::MandateDeclared { mandate, content },
                 });
                 Ok((plan, None))
@@ -921,20 +1003,26 @@ impl Hub {
                         let active_now = record.content.active
                             && !expired
                             && record.content.max_order_ex_gst_cents > 0;
+                        let limit =
+                            self.with_gst(shop, record.content.max_order_ex_gst_cents)?;
                         let summary = if active_now {
                             format!(
-                                "Active spending mandate {} allows autonomous confirmation up to {} cents ex GST.",
+                                "Active spending mandate {} allows autonomous confirmation up to {limit} an order.",
                                 record.mandate.short(),
-                                record.content.max_order_ex_gst_cents
                             )
                         } else {
                             "Manual confirmation required: autonomous confirmation is disabled, expired, or set to 0 cents ex GST.".to_owned()
                         };
-                        ToolResult::success(summary)
+                        let mut result = ToolResult::success(summary)
                             .meta("autonomous_enabled", active_now)
                             .meta("expired", expired)
                             .meta("mandate", record.mandate.as_str())
                             .meta("record", serde_json::to_value(record)?)
+                            .meta("spending", self.spending(state, shop, &record.content, now_ms)?);
+                        if active_now {
+                            result.findings.extend(no_total(&record.content, &limit));
+                        }
+                        result
                     }
                     None => ToolResult::success(
                         "No spending mandate is declared for this tenant (default limit: 0 cents ex GST; manual person confirmation required for every order).",
@@ -950,6 +1038,7 @@ impl Hub {
                 idempotency_key,
                 delivery,
                 evidence_level,
+                repeat,
             } => {
                 validate_idempotency_key(&idempotency_key)?;
                 delivery.validate()?;
@@ -959,16 +1048,11 @@ impl Hub {
                         if existing.content.quote == quote
                             && existing.content.delivery == delivery
                             && existing.content.evidence_level == evidence_level
+                            && existing.content.repeat == repeat
                         {
-                            let eval = evaluate_mandate(
-                                state.orders.mandate.as_ref(),
-                                &context.actor,
-                                existing.content.price.total.ex_gst_cents,
-                                existing.content.quantity,
-                                &existing.content.material,
-                                existing.content.evidence_level,
-                                now_ms,
-                            );
+                            let eval = state
+                                .orders
+                                .evaluate_mandate(&ask(&context.actor, existing), now_ms);
                             let mut result = order_detail_result(
                                 format!(
                                     "Idempotent replay: order {} already recorded for key {:?} (status: {}).",
@@ -1007,6 +1091,15 @@ impl Hub {
                 let Some(quote_content) = state.quotes.get(&quote) else {
                     return Err(Error::not_found("quote", &quote));
                 };
+                // A placed order is named first: its quote may be void by now, and a
+                // client told only that would buy the same parts on a fresh one.
+                let ordered = state
+                    .orders
+                    .order_of_quote(&quote, None)
+                    .filter(|_| !repeat);
+                if let Some(placed) = ordered.filter(|order| order.confirmation.is_some()) {
+                    return Ok((already_ordered(&quote, placed), None));
+                }
                 let standing = quote_standing(state, shop, quote_content, now_ms)?;
                 if !standing.is_valid() {
                     return Ok((
@@ -1030,6 +1123,9 @@ impl Hub {
                         return Ok((Plan::new(result), None));
                     }
                 }
+                if let Some(waiting) = ordered {
+                    return Ok((already_ordered(&quote, waiting), None));
+                }
                 let revision = state
                     .revisions
                     .get(&quote_content.revision)
@@ -1051,19 +1147,22 @@ impl Hub {
                     lead_time: quote_content.lead_time.clone(),
                     delivery,
                     evidence_level,
+                    repeat,
                 };
                 content.validate()?;
                 let order = content.id()?;
-                let eval = evaluate_mandate(
-                    state.orders.mandate.as_ref(),
-                    &context.actor,
-                    content.price.total.ex_gst_cents,
-                    content.quantity,
-                    &material,
-                    evidence_level,
+                let eval = state.orders.evaluate_mandate(
+                    &MandateAsk {
+                        actor: &context.actor,
+                        total: content.price.total,
+                        quantity: content.quantity,
+                        material: &material,
+                        evidence_level,
+                        order: None,
+                    },
                     now_ms,
                 );
-                let price_text = format_nzd(
+                let price_text = nzd(
                     content.price.total.ex_gst_cents,
                     content.price.total.incl_gst_cents,
                 );
@@ -1161,17 +1260,19 @@ impl Hub {
                         None,
                     ));
                 }
+                // Two intents on one quote can be older than the rule on repeats.
+                if let Some(ordered) = state
+                    .orders
+                    .order_of_quote(&record.content.quote, Some(&order))
+                    .filter(|other| other.confirmation.is_some() && !record.content.repeat)
+                {
+                    return Ok((already_ordered(&record.content.quote, ordered), None));
+                }
                 // Through the gateway (or as a customer), autonomous confirmation MUST be covered by a valid mandate.
                 let via_mandate = if via_gateway || context.role != Role::Staff {
-                    let eval = evaluate_mandate(
-                        state.orders.mandate.as_ref(),
-                        &context.actor,
-                        record.content.price.total.ex_gst_cents,
-                        record.content.quantity,
-                        &record.content.material,
-                        record.content.evidence_level,
-                        now_ms,
-                    );
+                    let eval = state
+                        .orders
+                        .evaluate_mandate(&ask(&context.actor, record), now_ms);
                     if !eval.covered {
                         let mut refusal = ToolResult::refusal(
                             format!(
@@ -1216,7 +1317,7 @@ impl Hub {
                     committed_ship_at_ms,
                     lead_time: lead_time.clone(),
                 };
-                let price_text = format_nzd(
+                let price_text = nzd(
                     record.content.price.total.ex_gst_cents,
                     record.content.price.total.incl_gst_cents,
                 );
@@ -1325,7 +1426,7 @@ impl Hub {
                     .orders
                     .get(&order)
                     .ok_or_else(|| Error::not_found("order", &order))?;
-                let price_text = format_nzd(
+                let price_text = nzd(
                     record.content.price.total.ex_gst_cents,
                     record.content.price.total.incl_gst_cents,
                 );

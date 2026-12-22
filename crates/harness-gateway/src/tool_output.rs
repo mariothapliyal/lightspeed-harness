@@ -206,7 +206,7 @@ fn intent() -> Value {
         json!({"idempotency_key": field::idempotency_key(), "quote": digest(), "part": name(),
         "revision": digest(), "shop": name(), "profile_name": text(), "material": text(),
         "quantity": count(), "price": price(), "lead_time": lead_time(), "delivery": delivery_schema(true),
-        "evidence_level": evidence_level()}),
+        "evidence_level": evidence_level(), "repeat": flag()}),
     )
 }
 
@@ -294,13 +294,17 @@ fn metadata(tool: &str) -> Option<Value> {
         }
         "mandate.get" => {
             let terms = object(
-                json!({"max_order_ex_gst_cents": unsigned(), "max_quantity": count(),
+                json!({"max_order_ex_gst_cents": unsigned(), "max_total_ex_gst_cents": unsigned(),
+                "total_period_days": count(), "max_open_orders": count(), "max_quantity": count(),
                 "allowed_materials": array(text()), "allowed_actors": array(name()), "min_evidence_level": evidence_level(),
                 "expires_at_ms": unsigned(), "active": flag(), "note": text()}),
             );
             json!({"autonomous_enabled": flag(), "expired": flag(), "mandate": digest(),
                 "max_order_ex_gst_cents": unsigned(), "record": object(json!({"mandate": digest(), "content": terms,
-                    "declared_by": name(), "declared_at_ms": unsigned()}))})
+                    "declared_by": name(), "declared_at_ms": unsigned()})),
+                "spending": object(json!({"period_days": nullable(count()), "spent": money(),
+                    "remaining": nullable(object(json!({"ex_gst_cents": unsigned(), "incl_gst_cents": nullable(unsigned())}))),
+                    "open_orders": unsigned(), "open_orders_left": nullable(unsigned())}))})
         }
         "order.intent" => {
             json!({"order": digest(), "status": order_status(), "idempotent_replay": flag(),

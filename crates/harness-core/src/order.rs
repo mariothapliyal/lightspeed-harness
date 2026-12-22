@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, JobId, PartId, SetupId, TenantId};
-use crate::shop::{LeadTimeEstimate, PriceBreakdown, QueueAhead, ServiceTier};
+use crate::shop::{Amount, LeadTimeEstimate, PriceBreakdown, QueueAhead, ServiceTier, DAY_MS};
 use crate::state::{check_text, nonblank, statement, MAX_FIELD_LEN};
 
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -113,6 +113,9 @@ impl DeliveryDetails {
     }
 }
 
+/// The longest period a mandate's total runs over.
+pub const MAX_TOTAL_PERIOD_DAYS: u32 = 366;
+
 /// Pre-agreed autonomous ordering limits declared for a tenant by an authorised
 /// person. A tenant without a declared mandate defaults to $0 (every order
 /// requires a person to confirm via `lsh order confirm`).
@@ -122,6 +125,18 @@ pub struct OrderMandateContent {
     /// Maximum single-order value ex GST in NZD cents that an agent may
     /// autonomously confirm. `0` means manual person confirmation for every order.
     pub max_order_ex_gst_cents: u64,
+    /// The most an agent may confirm in all, ex GST in NZD cents, over the
+    /// last `total_period_days`. Without it only each order is limited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_ex_gst_cents: Option<u64>,
+    /// The rolling period of `max_total_ex_gst_cents`, in days. The two are
+    /// declared together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_period_days: Option<u32>,
+    /// The most orders confirmed under a mandate that may be open at once:
+    /// confirmed, and not yet dispatched or cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_open_orders: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_quantity: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,6 +167,22 @@ impl OrderMandateContent {
             return Err(Error::invalid(
                 "order mandate",
                 "max_quantity must be positive when set",
+            ));
+        }
+        match (self.max_total_ex_gst_cents, self.total_period_days) {
+            (None, None) => {}
+            (Some(_), Some(days)) if (1..=MAX_TOTAL_PERIOD_DAYS).contains(&days) => {}
+            _ => {
+                return Err(Error::invalid(
+                    "order mandate",
+                    format!("declare max_total_ex_gst_cents and total_period_days together, the period from 1 to {MAX_TOTAL_PERIOD_DAYS} days"),
+                ))
+            }
+        }
+        if self.max_open_orders == Some(0) {
+            return Err(Error::invalid(
+                "order mandate",
+                "max_open_orders must be positive when set",
             ));
         }
         if let Some(materials) = &self.allowed_materials {
@@ -197,16 +228,61 @@ pub struct MandateEvaluation {
     pub reasons: Vec<String>,
 }
 
+/// The order a mandate is asked about.
+pub struct MandateAsk<'a> {
+    pub actor: &'a ActorId,
+    pub total: Amount,
+    pub quantity: u32,
+    pub material: &'a str,
+    pub evidence_level: EvidenceLevel,
+    /// The order itself, when it is recorded, so that it is not counted twice.
+    pub order: Option<&'a Digest>,
+}
+
+/// What has been confirmed under a tenant's mandates, whichever was in force.
+/// Declaring a new mandate does not start the count again; a cancelled order
+/// does not count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MandateSpend {
+    pub ex_gst_cents: i64,
+    pub gst_cents: i64,
+    pub incl_gst_cents: i64,
+    /// Orders confirmed under a mandate and not yet dispatched or cancelled.
+    #[serde(skip)]
+    pub open_orders: u32,
+}
+
+/// "$47.08 ex GST ($54.14 incl GST)".
+pub(crate) fn nzd(ex_gst_cents: i64, incl_gst_cents: i64) -> String {
+    let dollars = |cents: i64| {
+        let sign = if cents < 0 { "-" } else { "" };
+        format!(
+            "{sign}{}",
+            crate::sourcing::dollars_text(cents.unsigned_abs())
+        )
+    };
+    format!(
+        "{} ex GST ({} incl GST)",
+        dollars(ex_gst_cents),
+        dollars(incl_gst_cents)
+    )
+}
+
 impl OrderMandateRecord {
-    pub fn evaluate(
+    fn evaluate(
         &self,
-        actor: &ActorId,
-        total_ex_gst_cents: i64,
-        quantity: u32,
-        material: &str,
-        evidence_level: EvidenceLevel,
+        ask: &MandateAsk<'_>,
+        spent: MandateSpend,
         now_ms: u64,
     ) -> MandateEvaluation {
+        let MandateAsk {
+            actor,
+            quantity,
+            material,
+            evidence_level,
+            ..
+        } = *ask;
+        let total_ex_gst_cents = ask.total.ex_gst_cents;
         let mut reasons = Vec::new();
         if !self.content.active {
             reasons.push("The tenant's spending mandate is paused/inactive.".to_owned());
@@ -223,6 +299,26 @@ impl OrderMandateRecord {
                 "Order total ({total_ex_gst_cents} cents ex GST) exceeds the mandate limit of {} cents ex GST.",
                 self.content.max_order_ex_gst_cents
             ));
+        }
+        if let (Some(limit), Some(days)) = (
+            self.content.max_total_ex_gst_cents,
+            self.content.total_period_days,
+        ) {
+            let after = spent.ex_gst_cents.saturating_add(total_ex_gst_cents);
+            if u64::try_from(after).is_err() || after as u64 > limit {
+                reasons.push(format!(
+                    "{} is already confirmed under the mandate in the last {days} day(s). This order would bring it to {after} cents ex GST, over the mandate's total of {limit} cents ex GST.",
+                    nzd(spent.ex_gst_cents, spent.incl_gst_cents)
+                ));
+            }
+        }
+        if let Some(limit) = self.content.max_open_orders {
+            if spent.open_orders >= limit {
+                reasons.push(format!(
+                    "{} order(s) confirmed under the mandate are still open, and it allows {limit} at once.",
+                    spent.open_orders
+                ));
+            }
         }
         if let Some(max_qty) = self.content.max_quantity {
             if quantity > max_qty {
@@ -267,37 +363,6 @@ impl OrderMandateRecord {
             mandate: Some(self.mandate.clone()),
             reasons,
         }
-    }
-}
-
-/// Evaluates an optional mandate record; absence of a mandate defaults to manual
-/// confirmation ($0 autonomous limit).
-pub fn evaluate_mandate(
-    mandate: Option<&OrderMandateRecord>,
-    actor: &ActorId,
-    total_ex_gst_cents: i64,
-    quantity: u32,
-    material: &str,
-    evidence_level: EvidenceLevel,
-    now_ms: u64,
-) -> MandateEvaluation {
-    match mandate {
-        Some(record) => record.evaluate(
-            actor,
-            total_ex_gst_cents,
-            quantity,
-            material,
-            evidence_level,
-            now_ms,
-        ),
-        None => MandateEvaluation {
-            covered: false,
-            mandate: None,
-            reasons: vec![
-                "No autonomous spending mandate is declared for this tenant (default limit: 0 cents ex GST; manual confirmation required)."
-                    .to_owned(),
-            ],
-        },
     }
 }
 
@@ -409,6 +474,9 @@ pub struct OrderIntentContent {
     pub lead_time: Option<LeadTimeEstimate>,
     pub delivery: DeliveryDetails,
     pub evidence_level: EvidenceLevel,
+    /// Another order of a quote that is already ordered, on purpose.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat: bool,
 }
 
 impl OrderIntentContent {
@@ -684,6 +752,9 @@ pub enum OrderCommand {
         idempotency_key: String,
         delivery: DeliveryDetails,
         evidence_level: EvidenceLevel,
+        /// Orders the same quote again on purpose. Without it a second order
+        /// of one quote is refused.
+        repeat: bool,
     },
     /// Confirm a recorded order intent (autonomously under mandate via gateway, or directly as staff via CLI).
     Confirm { order: Digest },
@@ -745,7 +816,13 @@ command_names! {
 
 impl OrderCommand {
     pub fn reads_shop(&self) -> bool {
-        matches!(self, Self::RecordIntent { .. } | Self::Confirm { .. })
+        matches!(
+            self,
+            Self::RecordIntent { .. }
+                | Self::Confirm { .. }
+                | Self::DeclareMandate { .. }
+                | Self::GetMandate
+        )
     }
 }
 
@@ -777,6 +854,65 @@ impl OrderState {
             && self.shop_queue.is_empty()
             && self.queue_intents.is_empty()
             && self.handoffs.is_empty()
+    }
+
+    /// What has been confirmed under a mandate, leaving out `except`: over the
+    /// mandate's period when it has one, else in all.
+    pub fn mandate_spend(&self, except: Option<&Digest>, now_ms: u64) -> MandateSpend {
+        let since = self
+            .mandate
+            .as_ref()
+            .and_then(|record| record.content.total_period_days)
+            .map(|days| now_ms.saturating_sub(u64::from(days) * DAY_MS));
+        let mut spend = MandateSpend::default();
+        for record in self.orders.values() {
+            let Some(confirmation) = record.confirmation.as_ref().filter(|confirmation| {
+                confirmation.via_mandate.is_some()
+                    && record.status != OrderStatus::Cancelled
+                    && Some(&record.order) != except
+            }) else {
+                continue;
+            };
+            if record.status.occupies_queue() {
+                spend.open_orders += 1;
+            }
+            if since.is_none_or(|since| confirmation.confirmed_at_ms > since) {
+                let total = record.content.price.total;
+                spend.ex_gst_cents = spend.ex_gst_cents.saturating_add(total.ex_gst_cents);
+                spend.gst_cents = spend.gst_cents.saturating_add(total.gst_cents);
+                spend.incl_gst_cents = spend.incl_gst_cents.saturating_add(total.incl_gst_cents);
+            }
+        }
+        spend
+    }
+
+    /// Whether the tenant's mandate covers an order now. Without a mandate
+    /// every order waits for a person.
+    pub fn evaluate_mandate(&self, ask: &MandateAsk<'_>, now_ms: u64) -> MandateEvaluation {
+        match &self.mandate {
+            Some(record) => record.evaluate(ask, self.mandate_spend(ask.order, now_ms), now_ms),
+            None => MandateEvaluation {
+                covered: false,
+                mandate: None,
+                reasons: vec![
+                    "No autonomous spending mandate is declared for this tenant (default limit: 0 cents ex GST; manual confirmation required)."
+                        .to_owned(),
+                ],
+            },
+        }
+    }
+
+    /// Another order of the same quote that still stands, the confirmed one
+    /// first.
+    pub fn order_of_quote(&self, quote: &Digest, except: Option<&Digest>) -> Option<&OrderRecord> {
+        self.orders
+            .values()
+            .filter(|record| {
+                &record.content.quote == quote
+                    && record.status != OrderStatus::Cancelled
+                    && Some(&record.order) != except
+            })
+            .min_by_key(|record| record.confirmation.is_none())
     }
 
     /// Total committed machining load (in micro-minutes) currently occupying `profile_name`.

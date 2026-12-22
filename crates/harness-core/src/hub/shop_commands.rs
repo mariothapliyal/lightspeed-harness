@@ -15,7 +15,7 @@ use crate::event::EventKind;
 use crate::evidence::EvidenceContent;
 use crate::geometry::GeometryInput;
 use crate::ids::{Digest, PartId, TenantId};
-use crate::order::{evaluate_mandate, EvidenceLevel, OrderStatus};
+use crate::order::{EvidenceLevel, MandateAsk, OrderStatus};
 use crate::requirement::RequirementKind;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
@@ -1366,13 +1366,15 @@ impl Hub {
                 content: Box::new(quote_content.clone()),
             });
         }
-        let mandate_eval = evaluate_mandate(
-            state.orders.mandate.as_ref(),
-            &context.actor,
-            quote_content.price.total.ex_gst_cents,
-            quantity,
-            &material,
-            EvidenceLevel::FinishedPartOnly,
+        let mandate_eval = state.orders.evaluate_mandate(
+            &MandateAsk {
+                actor: &context.actor,
+                total: quote_content.price.total,
+                quantity,
+                material: &material,
+                evidence_level: EvidenceLevel::FinishedPartOnly,
+                order: None,
+            },
             now_ms,
         );
         let mut result = quote_result(&quote_id, &quote_content, &Standing::valid())?

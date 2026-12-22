@@ -444,6 +444,11 @@ pub(crate) fn ex_incl_text(cents_ex_gst: u64, basis_points: u32) -> String {
     }
 }
 
+/// An amount ex GST, with GST at `basis_points` added.
+pub(crate) fn incl_gst(cents_ex_gst: u64, basis_points: u32) -> Option<u64> {
+    amount(u128::from(cents_ex_gst), Gst::Excluded, basis_points).map(|both| both.incl_gst_cents)
+}
+
 pub(crate) fn dollars_text(cents: u64) -> String {
     let plain = dollars(cents);
     let (whole, fraction) = plain.split_once('.').unwrap_or((plain.as_str(), "00"));

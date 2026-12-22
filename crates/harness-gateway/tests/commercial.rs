@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harness_core::order::{DeliveryDetails, DeliveryMethod, EvidenceLevel, OrderCommand};
+use harness_core::order::{
+    DeliveryDetails, DeliveryMethod, EvidenceLevel, OrderCommand, OrderMandateContent,
+};
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
 use harness_core::shop::{
     CuttingTool, ExpediteOption, LeadTimeSchedule, MachineProfile, MaterialPrice, PriceBook,
@@ -213,7 +215,50 @@ fn intent(quote: &Digest, key: &str) -> Command {
         idempotency_key: key.to_owned(),
         delivery: delivery(),
         evidence_level: EvidenceLevel::FinishedPartOnly,
+        repeat: false,
     })
+}
+
+/// The same quote ordered again on purpose.
+fn intent_again(quote: &Digest, key: &str) -> Command {
+    let Command::Order(OrderCommand::RecordIntent {
+        quote,
+        idempotency_key,
+        delivery,
+        evidence_level,
+        ..
+    }) = intent(quote, key)
+    else {
+        unreachable!("intent records an intent")
+    };
+    Command::Order(OrderCommand::RecordIntent {
+        quote,
+        idempotency_key,
+        delivery,
+        evidence_level,
+        repeat: true,
+    })
+}
+
+fn declare(content: OrderMandateContent) -> Command {
+    Command::Order(OrderCommand::DeclareMandate { content })
+}
+
+/// An agent may confirm orders of up to $50.00 ex GST, with no other limit.
+fn fifty_dollars_an_order() -> OrderMandateContent {
+    OrderMandateContent {
+        max_order_ex_gst_cents: 5000,
+        max_total_ex_gst_cents: None,
+        total_period_days: None,
+        max_open_orders: None,
+        max_quantity: None,
+        allowed_materials: None,
+        allowed_actors: None,
+        min_evidence_level: None,
+        expires_at_ms: None,
+        active: true,
+        note: None,
+    }
 }
 
 fn confirm(order: &Digest) -> Command {
@@ -679,6 +724,173 @@ fn a_submission_that_changes_the_part_names_the_quotes_and_orders_it_ends() {
     );
     let answer = refused(shop.staff("acme", confirm(&order)));
     assert!(answer.summary.contains("newer revision"), "{answer:#?}");
+}
+
+/// A client that makes a new key on every retry does not buy twice. Someone who
+/// means to buy again says so.
+#[test]
+fn a_quote_is_ordered_once_unless_the_caller_says_it_is_a_repeat() {
+    let shop = Shop::new();
+    ok(shop.staff("acme", declare(fifty_dollars_an_order())));
+    let quote = digest(
+        &ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+        "quote",
+    );
+    let first = digest(&ok(shop.agent("acme", intent(&quote, "one"))), "order");
+    for _ in ["while it waits", "once it is confirmed"] {
+        let answer = refused(shop.agent("acme", intent(&quote, "two")));
+        assert_eq!(answer.metadata["order"], first.as_str());
+        assert!(answer.recovery_hint.unwrap().contains("repeat: true"));
+        ok(shop.agent("acme", confirm(&first)));
+    }
+    // The same key is the same order, and never becomes a repeat.
+    let replay = ok(shop.agent("acme", intent(&quote, "one")));
+    assert_eq!(replay.metadata["idempotent_replay"], true);
+    refused(shop.agent("acme", intent_again(&quote, "one")));
+    let again = digest(
+        &ok(shop.agent("acme", intent_again(&quote, "two"))),
+        "order",
+    );
+    ok(shop.agent("acme", confirm(&again)));
+    // A cancelled order leaves its quote free.
+    for order in [&first, &again] {
+        ok(shop.agent(
+            "acme",
+            Command::Order(OrderCommand::Cancel {
+                order: order.clone(),
+                reason: "Not needed.".to_owned(),
+            }),
+        ));
+    }
+    ok(shop.agent("acme", intent(&quote, "three")));
+    shop.verify();
+}
+
+/// Ten agents at once, each with an order inside the per-order limit, cannot
+/// take the tenant past its total, and a new mandate does not start it again.
+#[test]
+fn a_mandates_total_holds_against_split_and_parallel_orders() {
+    let shop = Shop::new();
+    // $47.08 an order: four fit in $200.00 ex GST.
+    let terms = OrderMandateContent {
+        max_total_ex_gst_cents: Some(20_000),
+        total_period_days: Some(30),
+        ..fifty_dollars_an_order()
+    };
+    ok(shop.staff("acme", declare(terms.clone())));
+    let quote = digest(
+        &ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+        "quote",
+    );
+    let orders: Vec<Digest> = (0..10)
+        .map(|n| {
+            digest(
+                &ok(shop.agent("acme", intent_again(&quote, &format!("o{n}")))),
+                "order",
+            )
+        })
+        .collect();
+    let answers: Vec<ToolResult> = std::thread::scope(|scope| {
+        let calls: Vec<_> = orders
+            .iter()
+            .map(|order| scope.spawn(|| shop.agent("acme", confirm(order))))
+            .collect();
+        calls.into_iter().map(|call| call.join().unwrap()).collect()
+    });
+    let (confirmed, stopped): (Vec<_>, Vec<_>) = answers.into_iter().partition(|a| a.ok);
+    assert_eq!(confirmed.len(), 4);
+    assert_eq!(stopped.len(), 6);
+    assert_eq!(
+        stopped[0].findings,
+        ["$188.32 ex GST ($216.56 incl GST) is already confirmed under the mandate in the last 30 day(s). This order would bring it to 23540 cents ex GST, over the mandate's total of 20000 cents ex GST."]
+    );
+    let mandate = || Command::Order(OrderCommand::GetMandate);
+    let seen = ok(shop.agent("acme", mandate()));
+    assert!(seen.findings.is_empty(), "{seen:#?}");
+    let spending = &seen.metadata["spending"];
+    assert_eq!(spending["spent"]["ex_gst_cents"], 18_832);
+    assert_eq!(spending["spent"]["incl_gst_cents"], 21_656);
+    assert_eq!(spending["remaining"]["ex_gst_cents"], 1168);
+    assert_eq!(spending["remaining"]["incl_gst_cents"], 1343);
+    assert_eq!(spending["open_orders"], 4);
+
+    // Declaring other terms does not give the money back.
+    ok(shop.staff(
+        "acme",
+        declare(OrderMandateContent {
+            note: Some("Again".to_owned()),
+            ..terms
+        }),
+    ));
+    let waiting = stopped
+        .iter()
+        .map(|answer| digest(answer, "order"))
+        .next()
+        .unwrap();
+    refused(shop.agent("acme", confirm(&waiting)));
+    // The period rolls: 31 days on there is room again, in a new quote.
+    shop.wait(31 * DAY);
+    let fresh = digest(
+        &ok(shop.agent("acme", submit("later", 1, ServiceTier::Standard))),
+        "quote",
+    );
+    let order = digest(&ok(shop.agent("acme", intent(&fresh, "later"))), "order");
+    ok(shop.agent("acme", confirm(&order)));
+    shop.verify();
+}
+
+#[test]
+fn a_mandate_can_limit_open_orders_and_says_when_it_has_no_total() {
+    let shop = Shop::new();
+    let declared = ok(shop.staff("acme", declare(fifty_dollars_an_order())));
+    let seen = ok(shop.agent("acme", Command::Order(OrderCommand::GetMandate)));
+    for answer in [&declared, &seen] {
+        assert!(
+            answer.findings[0].contains(
+                "no total: an agent may confirm orders of up to $50.00 ex GST ($57.50 incl GST) each, any number of them"
+            ),
+            "{answer:#?}"
+        );
+    }
+    ok(shop.staff(
+        "acme",
+        declare(OrderMandateContent {
+            max_open_orders: Some(1),
+            ..fifty_dollars_an_order()
+        }),
+    ));
+    let quote = digest(
+        &ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+        "quote",
+    );
+    let orders: Vec<Digest> = ["one", "two"]
+        .map(|key| digest(&ok(shop.agent("acme", intent_again(&quote, key))), "order"))
+        .into();
+    ok(shop.agent("acme", confirm(&orders[0])));
+    let stopped = refused(shop.agent("acme", confirm(&orders[1])));
+    assert!(
+        stopped.findings[0].contains("it allows 1 at once"),
+        "{stopped:#?}"
+    );
+    // A person confirms it all the same.
+    ok(shop.staff("acme", confirm(&orders[1])));
+
+    for terms in [
+        OrderMandateContent {
+            max_total_ex_gst_cents: Some(20_000),
+            ..fifty_dollars_an_order()
+        },
+        OrderMandateContent {
+            total_period_days: Some(30),
+            ..fifty_dollars_an_order()
+        },
+        OrderMandateContent {
+            max_open_orders: Some(0),
+            ..fifty_dollars_an_order()
+        },
+    ] {
+        refused(shop.staff("acme", declare(terms)));
+    }
 }
 
 /// Sixty plates are 1,201 minutes on the mill: three days. Each expedite order

@@ -14,6 +14,8 @@ What changed for people and agents that use the harness. Each pull request adds 
 - A quote is void once the part's requirements or questions change, and `quote.get` says why it is void. Before, a tolerance added after the price was ordered at the old price.
 - A quote promises working days from the day it is confirmed, so it can be ordered for as long as it is valid. Before, any quote with a lead time was refused after the next midnight UTC, which is 1 pm in New Zealand. Only a backlog that has grown past the quoted days stops it, and `quote.get` and `order.intent` now say so before you confirm.
 - `quote.submit` for the same file at another quantity or tier keeps the quotes already given. When a changed file does void quotes, or stop an order waiting for approval, the reply names them.
+- A spending mandate can limit the total an agent confirms over a period (`max_total_ex_gst_cents` with `total_period_days`) and how many orders are open at once (`max_open_orders`). `mandate.get` shows what is spent and what remains, and a mandate with no total says so. Before, a limit of $50 an order had no other limit.
+- A quote is ordered once. A second order of it names the first and is refused, unless the caller says it is a repeat (`repeat`, or `lsh order intent --repeat`).
 
 ### Machining
 
