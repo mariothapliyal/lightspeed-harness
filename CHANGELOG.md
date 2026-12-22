@@ -12,6 +12,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 - Programs retract to a declared machine-coordinate safe height (`G53 G00 Z`) before a tool change, a spindle stop and the end, and the reader checks it.
 - Rapid moves are checked over the whole box they may sweep, with the declared rapid motion of the controller.
 - The independent reader keeps its own axis model and move timing.
+- Pockets and contours cut with a library cutter, or any cutter with a diameter tolerance, a corner radius or a neck, are no longer refused at the end of each level: the cutter leads off the wall and lifts at feed before the rapid. Their programs have two more feed moves per level.
 - A long straight cut no longer leaves uncertain material that only more verification subdivisions would settle.
 - A rapid lift along a tilted tool is no longer refused because of rounding in the axis positions.
 

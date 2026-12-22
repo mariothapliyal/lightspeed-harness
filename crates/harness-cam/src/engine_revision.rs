@@ -114,10 +114,13 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // refused for binary64 rounding of the joint positions. A straight cut with
     // the tool along Z removes its whole slot, however few its subdivisions,
     // also on a table or head that turns about Z, so the possible stock volume
-    // of a run can be smaller than before.
+    // of a run can be smaller than before. A milling cutter leaves each finished
+    // level at feed, off the wall and up to the retract plane, before the rapid;
+    // one that ends clear of the blank still lifts in a rapid. Plans of drills
+    // and of such faces are unchanged.
     (
         14,
-        "bedd6f559cec2352a95fe89dc540839a5b040bcaef0650c63a6d7f86e32305f5",
+        "409467ad3feee3a3f59543c6da7f219719472dc96d784171d13453dfad299d6d",
     ),
 ];
 

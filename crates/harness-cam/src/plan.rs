@@ -9,7 +9,9 @@
 //! Rapid moves are strictly separated into vertical Z rapids and safe-plane XY
 //! rapids (`Z >= clearance_z_mm`) so dog-leg rapid interpolation on a real
 //! controller stays inside the clearance plane and axial retracts out of cuts
-//! stay collinear with the tool axis.
+//! stay collinear with the tool axis. A milling cutter leaves a finished level
+//! at feed: off the wall it has just cut, then up to the retract plane
+//! ([`push_lift`]).
 
 use harness_core::canonical;
 use harness_core::ids::Digest;
@@ -19,6 +21,7 @@ use harness_cutting::{
     PeakCuttingForces, SpecificCuttingForce,
 };
 use harness_kinematics::{
+    stock::Stock,
     verify::{MotionMode, MoveKind},
     JointPose, ToolPose, Vec3,
 };
@@ -27,7 +30,7 @@ use thiserror::Error;
 
 use crate::manifest::{
     CompiledManifest, CompiledTool, DrillRetract, MaterialCuttingDeclaration, MillingDirection,
-    OperationDeclaration, Strategy3Axis,
+    OperationDeclaration, StockBlankShape, Strategy3Axis,
 };
 use crate::motion::{compute_move_duration_s, joints_differ, solve_part_pose, MotionSolveError};
 
@@ -241,8 +244,8 @@ pub fn move_bound(compiled: &CompiledManifest) -> f64 {
                     let levels = steps(top - bottom_z_mm, *max_stepdown_mm);
                     let intervals = steps(max_xy_mm[1] - min_xy_mm[1], *stepover_mm);
                     // Per level: two rapids in, the retract, the plunge, two
-                    // moves per pass and the rapid out.
-                    levels * (2.0 * (intervals + 1.0) + 5.0)
+                    // moves per pass, and at most three out (`push_lift`).
+                    levels * (2.0 * (intervals + 1.0) + 7.0)
                 }
                 Strategy3Axis::PocketRect {
                     min_xy_mm,
@@ -260,7 +263,8 @@ pub fn move_bound(compiled: &CompiledManifest) -> f64 {
                     // The rings' half-width is at most half the pocket's span.
                     let half = 0.5 * (max_xy_mm[0] - min_xy_mm[0]).max(max_xy_mm[1] - min_xy_mm[1]);
                     let rings = steps(half.max(0.0), *stepover_mm);
-                    levels * (5.0 * rings + 6.0)
+                    // Five moves per ring, the spine, four in and three out.
+                    levels * (5.0 * rings + 8.0)
                 }
                 Strategy3Axis::ContourRect {
                     bottom_z_mm,
@@ -273,7 +277,7 @@ pub fn move_bound(compiled: &CompiledManifest) -> f64 {
                         top - (bottom_z_mm + axial_stock_to_leave_mm),
                         *max_stepdown_mm,
                     );
-                    levels * f64::from(*radial_offset_passes) * 9.0
+                    levels * f64::from(*radial_offset_passes) * 11.0
                 }
                 Strategy3Axis::Drill {
                     holes_xy_mm,
@@ -405,6 +409,110 @@ fn compute_cutting_summary(
     })
 }
 
+/// The gap a lead-off opens between the cutter and the wall it has just cut,
+/// beyond what the cutter's radial tolerance could take up.
+const LEAD_OFF_CLEARANCE_MM: f64 = 0.2;
+
+/// How far, in X and in Y, a cutter can lead diagonally into the corner of two
+/// slots it has just cut at right angles. A disc of radius `r` stays inside the
+/// two slots up to `r * (1 - 1 / sqrt(2))`, whatever they leave standing beyond
+/// the corner. Half of that also keeps a gap to what stands there. The least
+/// radius of the cutting length is used, so it holds at every height.
+fn corner_room_mm(tool: &CompiledTool) -> f64 {
+    let [inward_mm, _] = tool.declaration.cutter_radial_tolerance_mm;
+    let least_radius_mm = tool.assembly.segments()[0]
+        .profile
+        .iter()
+        .filter(|point| point.z_mm <= tool.assembly.cutting_length_mm())
+        .fold(tool.tip_radius_mm, |least, point| {
+            least.min(point.radius_mm)
+        });
+    let in_both_slots = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    (0.5 * in_both_slots * (least_radius_mm - inward_mm)).max(0.0)
+}
+
+/// Whether the cutter, at its largest radius, stands outside the blank's outer
+/// box in X or Y by at least `gap_mm`, so that nothing beside or below it can
+/// be stock.
+fn clear_of_blank(
+    compiled: &CompiledManifest,
+    tool: &CompiledTool,
+    tip: Vec3,
+    gap_mm: f64,
+) -> bool {
+    let outer = match &compiled.manifest().stock.shape {
+        StockBlankShape::Box { outer, .. } => *outer,
+        StockBlankShape::RoundBar {
+            origin_mm,
+            axis,
+            outer,
+            ..
+        } => match Stock::round_bar_envelope(*origin_mm, *axis, *outer) {
+            Ok(outer) => outer,
+            Err(_) => return false,
+        },
+    };
+    let [_, outward_mm] = tool.declaration.cutter_radial_tolerance_mm;
+    let reach = tool.max_cutter_radius_mm + outward_mm + gap_mm;
+    let [min, max] = outer;
+    tip.0 + reach <= min.0
+        || tip.0 - reach >= max.0
+        || tip.1 + reach <= min.1
+        || tip.1 - reach >= max.1
+}
+
+/// Takes a milling cutter from the end of a level, at `end`, up to the
+/// clearance plane.
+///
+/// The cutter still stands on the floor and against the wall it has just cut.
+/// Its real radius is known only within its tolerance, so a rapid straight up
+/// from there could rub, and verification refuses it. So the cutter leads off
+/// at feed, then lifts at feed to the retract plane, above the top of the
+/// operation, and only then goes up in a rapid.
+///
+/// `room_mm` is how far it may move in X and in Y, with the sign of the way to
+/// go, inside what this level has already cleared. It leads by both radial
+/// tolerances and [`LEAD_OFF_CLEARANCE_MM`] on each axis, or as far as the room
+/// goes. Less than one posted unit is no move. With no room it lifts at feed
+/// where it stands. A cutter already clear of the blank has nothing to leave
+/// and goes up in one rapid.
+fn push_lift(
+    waypoints: &mut Vec<Waypoint>,
+    compiled: &CompiledManifest,
+    op: &OperationDeclaration,
+    tool: &CompiledTool,
+    end: Vec3,
+    room_mm: [f64; 2],
+) {
+    let unit = 10_f64.powi(-i32::from(compiled.manifest().dialect.linear_decimals));
+    let mut from = end;
+    if !clear_of_blank(compiled, tool, end, unit) {
+        let [inward_mm, outward_mm] = tool.declaration.cutter_radial_tolerance_mm;
+        let lead_mm = inward_mm + outward_mm + LEAD_OFF_CLEARANCE_MM;
+        let [dx, dy] = room_mm.map(|room| {
+            let lead = room.clamp(-lead_mm, lead_mm);
+            if lead.abs() < unit {
+                0.0
+            } else {
+                lead
+            }
+        });
+        from = Vec3(end.0 + dx, end.1 + dy, op.heights.retract_z_mm);
+        for tip_mm in [Vec3(from.0, from.1, end.2), from] {
+            waypoints.push(Waypoint {
+                kind: PlannedMoveKind::FeedCut,
+                tip_mm,
+                feed_mm_min: Some(op.cutting.feed_mm_min),
+            });
+        }
+    }
+    waypoints.push(Waypoint {
+        kind: PlannedMoveKind::RapidTraverse,
+        tip_mm: Vec3(from.0, from.1, op.heights.clearance_z_mm),
+        feed_mm_min: None,
+    });
+}
+
 fn plan_single_operation(
     compiled: &CompiledManifest,
     op: &OperationDeclaration,
@@ -504,11 +612,10 @@ fn plan_single_operation(
                 } else {
                     x_lo
                 };
-                waypoints.push(Waypoint {
-                    kind: PlannedMoveKind::RapidTraverse,
-                    tip_mm: Vec3(end_x, max_xy_mm[1], op.heights.clearance_z_mm),
-                    feed_mm_min: None,
-                });
+                // The floor has no wall to lead off, and beyond the area there
+                // may be a clamp, so the cutter does not move sideways.
+                let end = Vec3(end_x, max_xy_mm[1], z_cut);
+                push_lift(&mut waypoints, compiled, op, tool, end, [0.0; 2]);
             }
 
             let max_ae = actual_ae.min(tool.declaration.nominal_diameter_mm);
@@ -629,11 +736,11 @@ fn plan_single_operation(
                     }
                 }
 
-                waypoints.push(Waypoint {
-                    kind: PlannedMoveKind::RapidTraverse,
-                    tip_mm: Vec3(last_xy.0, last_xy.1, op.heights.clearance_z_mm),
-                    feed_mm_min: None,
-                });
+                // Every ring ends at the corner of high X and low Y. The whole
+                // level is cut, and the middle is farthest from every wall.
+                let end = Vec3(last_xy.0, last_xy.1, z_cut);
+                let to_middle = [cx - last_xy.0, cy - last_xy.1];
+                push_lift(&mut waypoints, compiled, op, tool, end, to_middle);
             }
 
             // Initial spine/ring in a solid pocket slots at full cutter diameter.
@@ -730,11 +837,17 @@ fn plan_single_operation(
                     }
 
                     if pass_idx == 0 {
-                        waypoints.push(Waypoint {
-                            kind: PlannedMoveKind::RapidTraverse,
-                            tip_mm: Vec3(x0, y0, op.heights.clearance_z_mm),
-                            feed_mm_min: None,
-                        });
+                        // At this corner the cutter meets the walls of its own
+                        // slot, away from the boss, and leads towards the boss.
+                        let room = corner_room_mm(tool);
+                        push_lift(
+                            &mut waypoints,
+                            compiled,
+                            op,
+                            tool,
+                            Vec3(x0, y0, z_cut),
+                            [room, room],
+                        );
                     }
                 }
             }
