@@ -538,6 +538,64 @@ fn a_later_failed_cross_check_withdraws_an_earlier_pass() {
     assert!(itself.summary.contains("same file"), "{}", itself.summary);
 }
 
+/// Another file measured against the part's own, and agreeing, says nothing
+/// against the inspection of the part's own file: that one still counts.
+#[test]
+fn an_agreeing_cross_check_of_another_file_leaves_the_parts_inspection_standing() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let cx = context("acme", "agent");
+    let part = PartId::parse("plate").unwrap();
+    ok(hub.execute(
+        &cx,
+        Command::CreatePart {
+            part: part.clone(),
+            name: "Plate".to_owned(),
+        },
+    ));
+    let step = add(&hub, &cx, fixture("plate_with_hole.step"), "model/step");
+    let stl = add(&hub, &cx, fixture("plate_with_hole.stl"), "model/stl");
+    let revision = digest(
+        &ok(hub.execute(
+            &cx,
+            Command::CreateRevision {
+                part,
+                parent: None,
+                artifacts: BTreeMap::from([
+                    ("geometry".to_owned(), step),
+                    ("mesh".to_owned(), stl),
+                ]),
+                material: None,
+                quantity: None,
+                units: BTreeMap::from([("mesh".to_owned(), LengthUnit::Millimetre)]),
+            },
+        )),
+        "revision",
+    );
+    let inspect = |role: &str, against: Option<&str>| {
+        let result = ok(hub.execute(
+            &cx,
+            Command::InspectGeometry {
+                revision: revision.clone(),
+                role: role.to_owned(),
+                cross_check: against.map(str::to_owned),
+            },
+        ));
+        assert_eq!(result.metadata["passed"], Value::Bool(true), "{result:#?}");
+    };
+    inspect("geometry", None);
+    inspect("mesh", Some("geometry"));
+    ok(hub.execute(
+        &cx,
+        Command::CheckRequirements {
+            revision: revision.clone(),
+        },
+    ));
+    let state = hub.state(&cx.tenant).unwrap();
+    let (_, counted) = state.counted_inspection(&revision).unwrap();
+    assert_eq!(counted.inputs.len(), 1);
+}
+
 #[test]
 fn two_files_read_by_one_method_are_not_a_cross_check() {
     let dir = tempfile::tempdir().unwrap();

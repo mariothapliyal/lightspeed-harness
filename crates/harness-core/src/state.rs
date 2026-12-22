@@ -759,6 +759,8 @@ impl TenantState {
     pub fn counted_inspection(&self, revision: &Digest) -> Option<(&Digest, &EvidenceContent)> {
         let geometry = self.revisions.get(revision)?.artifacts.get(GEOMETRY_ROLE)?;
         let mut latest = None;
+        // Whether a cross-check that agreed was seen: it settles older ones.
+        let mut settled = false;
         for (id, found) in self
             .evidence_order
             .iter()
@@ -768,13 +770,18 @@ impl TenantState {
         {
             // The files an inspection read are its inputs: the one measured,
             // then the one it was compared with.
+            let compared = found.inputs.len() > 1 && found.inputs.contains(geometry);
+            if compared && !found.passed {
+                if settled {
+                    continue;
+                }
+                return Some((id, found));
+            }
+            settled |= compared;
             if latest.is_none() && found.inputs.first() == Some(geometry) {
                 latest = Some((id, found));
             }
-            if found.inputs.len() > 1 && found.inputs.contains(geometry) {
-                if !found.passed {
-                    return Some((id, found));
-                }
+            if settled && latest.is_some() {
                 break;
             }
         }

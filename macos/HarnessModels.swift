@@ -1183,16 +1183,22 @@ struct WorkspaceState: Sendable, Equatable {
     private static func countedInspections(_ json: JSON, order: [String], evidence: [String: EvidenceRecord],
                                            revisions: [String: RevisionRecord]) -> [String: String] {
         var counted: [String: String] = [:]
-        var settled = Set<String>()
+        var settled = Set<String>(), done = Set<String>()
         for id in order.reversed() {
-            guard let record = evidence[id], record.check == "geometry.inspect", !settled.contains(record.revision),
+            guard let record = evidence[id], record.check == "geometry.inspect", !done.contains(record.revision),
                   let geometry = revisions[record.revision]?.artifacts["geometry"] else { continue }
             let inputs = json["evidence"]?[id]?["inputs"]?.strings ?? []
-            if counted[record.revision] == nil, inputs.first == geometry { counted[record.revision] = id }
-            if inputs.count > 1, inputs.contains(geometry) {
-                if !record.passed { counted[record.revision] = id }
-                settled.insert(record.revision)
+            let compared = inputs.count > 1 && inputs.contains(geometry)
+            if compared, !record.passed {
+                // A later cross-check that agreed settles it; otherwise it stands.
+                if settled.contains(record.revision) { continue }
+                counted[record.revision] = id
+                done.insert(record.revision)
+                continue
             }
+            if compared { settled.insert(record.revision) }
+            if counted[record.revision] == nil, inputs.first == geometry { counted[record.revision] = id }
+            if settled.contains(record.revision), counted[record.revision] != nil { done.insert(record.revision) }
         }
         return counted
     }

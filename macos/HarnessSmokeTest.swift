@@ -1634,12 +1634,14 @@ struct HarnessSmokeTest {
             return WorkspaceState(json: .object([
                 "revisions": .object(["r": .object(["part": .string("p"), "artifacts": .object(["geometry": .string("g")])])]),
                 "evidence": .object(["own": record(["g"], true), "fixture": record(["f"], true),
-                                     "clash": record(["g", "f"], false), "agreed": record(["g", "f"], true)]),
+                                     "clash": record(["g", "f"], false), "agreed": record(["g", "f"], true),
+                                     "turned": record(["f", "g"], true)]),
                 "evidence_order": .array(order.map(JSON.string))
             ])).latestEvidence("geometry.inspect", for: "r")?.id
         }
         precondition(counted(["own", "fixture"]) == "own" && counted(["fixture"]) == "fixture"
-                     && counted(["clash", "own"]) == "clash" && counted(["clash", "agreed", "own"]) == "own",
+                     && counted(["clash", "own"]) == "clash" && counted(["clash", "agreed", "own"]) == "own"
+                     && counted(["own", "turned"]) == "own" && counted(["clash", "own", "turned"]) == "own",
                      "The inspection that counts is the hub's")
         let render = try workspace.render(revision)
         precondition(render.count == 64, "A render should be stored by digest")
