@@ -292,7 +292,7 @@ struct STLUnitPicker: View {
     @Binding var selection: STLUnit?
 
     var body: some View {
-        Segmented(options: [(STLUnit?.none, "—")] + STLUnit.allCases.map { (Optional($0), $0.label.uppercased()) },
+        Segmented(options: [(STLUnit?.none, "—")] + STLUnit.choices.map { (Optional($0), $0.name) },
                   selection: $selection)
     }
 }

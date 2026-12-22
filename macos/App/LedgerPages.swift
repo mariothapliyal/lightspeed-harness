@@ -361,51 +361,163 @@ private struct GeneralSettings: View {
 /// holds it as theirs (decision 0004).
 private struct SigningKeySection: View {
     @EnvironmentObject private var store: WorkspaceStore
-    @State private var key: EnclaveActSigner?
+    @State private var loaded: EnclaveActSigner?
+    @State private var asking: Question?
+    /// What went wrong, shown here: the main window's banner may be behind this one.
+    @State private var failure: String?
+
+    private enum Question: Identifiable {
+        case registerAlone(String)
+        case revoke(person: String, digest: String)
+
+        var id: String {
+            switch self {
+            case .registerAlone: "register"
+            case .revoke(let person, let digest): "revoke-\(person)-\(digest)"
+            }
+        }
+    }
+
+    /// The key made for the actor shown now, never one loaded for the name before it was changed.
+    private var key: EnclaveActSigner? { loaded?.actor == store.actor ? loaded : nil }
+
+    private var state: SigningKeyState {
+        .of(local: key, registered: store.state.personKeys[store.actor], known: store.state.knownKeys)
+    }
 
     var body: some View {
         Section {
             if !SigningKeys.isAvailable {
                 Text("This Mac has no Secure Enclave. Sign with lsh --sign-key and a key file instead.")
                     .foregroundStyle(.secondary)
-            } else if let key {
-                LabeledContent("This Mac’s key") {
-                    Text(key.shortDigest).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                }
-                LabeledContent("In \(store.tenant)", value: registered(key) ? "Registered" : "Not registered")
-                if !registered(key) {
-                    Button("Register in \(store.tenant)") { register(key) }
-                        .disabled(store.isBusy)
-                }
             } else {
-                Button("Create signing key") { create() }
+                if let key { row("This Mac’s key", key.keyDigest) }
+                switch state {
+                case .noKey:
+                    Button("Create signing key") { create() }
+                case .unregistered:
+                    LabeledContent("In \(store.tenant)", value: "Not registered")
+                    Button("Register in \(store.tenant)") { register() }.disabled(store.isBusy)
+                case .registered:
+                    LabeledContent("In \(store.tenant)", value: "Registered")
+                    if let key {
+                        Button("Revoke this key…", role: .destructive) { asking = .revoke(person: store.actor, digest: key.keyDigest) }
+                            .disabled(store.isBusy)
+                    }
+                case .revoked:
+                    LabeledContent("In \(store.tenant)", value: "Revoked")
+                    Button("Make a new key") { replace() }
+                case .elsewhere(let digest):
+                    row("Registered key", digest)
+                    Text("Your registered key is not on this Mac, so nothing can be recorded in your name from here. Use the Mac that has it, or ask another approver to revoke it here in their Settings; then register a new one.")
+                        .foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let failure {
+                Text(failure).foregroundStyle(Palette.critical).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            if state == .registered {
+                // A lost key is revoked by another approver who signs with their own.
+                ForEach(store.state.personKeys.keys.filter { $0 != store.actor }.sorted(), id: \.self) { person in
+                    if let digest = digest(of: person) {
+                        LabeledContent("\(person)’s key") {
+                            HStack {
+                                Text(digest.prefix(12)).font(.system(.body, design: .monospaced))
+                                Button("Revoke…") { asking = .revoke(person: person, digest: digest) }.disabled(store.isBusy)
+                            }
+                        }
+                    }
+                }
             }
         } header: {
             Text("Signing key")
         } footer: {
-            Text("Once your key is registered, every change in your name is signed with it, and each asks for Touch ID or your login password. Only an approver named in the sourcing policy registers a key, and the key never leaves this Mac.")
+            Text("Once your key is registered, every change in your name is signed with it, and each thing you ask for asks for Touch ID or your login password. Only an approver named in the sourcing policy registers a key, and the key never leaves this Mac.")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        .onAppear { key = SigningKeys.enclaveKey(actor: store.actor) }
+        .task(id: store.actor) {
+            loaded = SigningKeys.enclaveKey(actor: store.actor)
+            failure = nil
+        }
+        .confirmationDialog(title, isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }), presenting: asking) { question in
+            switch question {
+            case .registerAlone: Button("Register anyway", role: .destructive) { send() }
+            case .revoke(let person, let digest): Button("Revoke", role: .destructive) { revoke(person, digest: digest) }
+            }
+        } message: { question in
+            switch question {
+            case .registerAlone(let warning): Text(warning)
+            case .revoke(let person, _):
+                Text(person == store.actor
+                     ? "Changes in your name stop being signed, and you cannot approve anything until you register a new key while other approvers have one. This key cannot be registered again."
+                     : "\(person) cannot approve anything until they register a new key. Do this when their key is lost.")
+            }
+        }
     }
 
-    private func registered(_ key: EnclaveActSigner) -> Bool {
-        store.state.personKeys[store.actor] == key.publicKeyHex
+    private var title: String {
+        if case .registerAlone = asking { return "Register the only approver’s key?" }
+        return "Revoke this key?"
+    }
+
+    private func row(_ label: String, _ digest: String) -> some View {
+        LabeledContent(label) {
+            Text(digest.prefix(12)).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+        }
+    }
+
+    private func digest(of person: String) -> String? {
+        store.state.personKeys[person].flatMap(SigningKeyState.digest(of:))
     }
 
     private func create() {
         do {
-            key = try SigningKeys.create(actor: store.actor)
+            loaded = try SigningKeys.create(actor: store.actor)
+            failure = nil
         } catch {
-            store.banner = Banner(error: error)
+            failure = error.localizedDescription
         }
     }
 
-    private func register(_ key: EnclaveActSigner) {
+    private func replace() {
+        do {
+            try SigningKeys.removeRevoked(actor: store.actor)
+            loaded = nil
+        } catch {
+            failure = error.localizedDescription
+            return
+        }
+        create()
+    }
+
+    private func register() {
+        let approvers = store.state.products.policy?["approvers"]?.strings ?? []
+        if let warning = SigningKeyState.warning(actor: store.actor, approvers: approvers) {
+            asking = .registerAlone(warning)
+        } else {
+            send()
+        }
+    }
+
+    private func send() {
+        guard let key else { return }
+        run("Registering your signing key…", success: "Your signing key is registered.") { client in
+            try client.registerPersonKey(key.forOneAction())
+        }
+    }
+
+    private func revoke(_ person: String, digest: String) {
+        run("Revoking \(person)’s key…", success: "\(person)’s key is revoked.") { client in
+            try client.revokePersonKey(person, digest: digest)
+        }
+    }
+
+    private func run(_ message: String, success: String, _ work: @escaping @Sendable (HarnessClient) throws -> Reply) {
+        failure = nil
         Task {
-            _ = await store.perform("signing-key", "Registering your signing key…",
-                                    success: "Your signing key is registered.") { client in
-                try client.registerPersonKey(key)
+            let done: Reply? = await store.perform("signing-key", message, success: success, work)
+            if done == nil, let shown = store.failureBanner {
+                failure = ([shown.title, shown.detail].compactMap { $0 } + shown.findings).joined(separator: "\n")
             }
         }
     }

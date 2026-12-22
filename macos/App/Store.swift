@@ -281,7 +281,8 @@ final class WorkspaceStore: ObservableObject {
     var shopClient: HarnessClient? { client?.with(tenant: shopTenant, signer: signer(registeredIn: shopState)) }
 
     /// This Mac's signing key for the actor, when the tenant holds it as the
-    /// actor's key: then every command is signed, asking for Touch ID.
+    /// actor's key: then every command is signed, asking for Touch ID once
+    /// for each thing the person asks for.
     private func signer(registeredIn state: WorkspaceState) -> (any ActSigner)? {
         guard let key = SigningKeys.enclaveKey(actor: actor),
               state.personKeys[actor] == key.publicKeyHex else { return nil }
@@ -789,7 +790,9 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func render(_ revision: RevisionRecord, geometry: String) async {
-        guard let client else {
+        // A drawing is made to be looked at, not a change the person asked for, so it is not made in
+        // their name and never asks for their key.
+        guard let client = client?.with(tenant: tenant, actor: HarnessClient.appActor) else {
             rendering.remove(geometry)
             renderGate.failed(geometry, seq: state.seq)
             return
@@ -830,7 +833,7 @@ final class WorkspaceStore: ObservableObject {
         changesState: Bool = true,
         _ work: @escaping @Sendable (HarnessClient) throws -> T
     ) async -> T? {
-        guard let runner = identity ?? client else {
+        guard let runner = (identity ?? client)?.forOneAction else {
             banner = .missingHarness
             commandFailure = banner
             return nil

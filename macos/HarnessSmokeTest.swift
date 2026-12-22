@@ -256,7 +256,18 @@ struct HarnessSmokeTest {
             "offer_validity_days": .number(30), "gst_basis_points": .number(1500), "approvers": .array([.string("mario")])
         ])).write(to: policyFile)
         _ = try unsigned.declareSourcingPolicy(policyFile)
-        let key = SoftwareActSigner()
+        let key = SoftwareActSigner(actor: "mario")
+        precondition(SigningKeyState.of(local: nil, registered: nil, known: []) == .noKey
+                     && SigningKeyState.of(local: key, registered: nil, known: []) == .unregistered
+                     && SigningKeyState.of(local: key, registered: key.publicKeyHex, known: [key.keyDigest]) == .registered
+                     && SigningKeyState.of(local: key, registered: nil, known: [key.keyDigest]) == .revoked,
+                     "Settings offers what fits the key here and what the log says")
+        precondition(SigningKeyState.warning(actor: "mario", approvers: ["mario"])?.contains("second approver") == true
+                     && SigningKeyState.warning(actor: "mario", approvers: ["bob", "mario"]) == nil,
+                     "A sole approver is told what a lost Mac means before registering")
+        precondition(Set(STLUnit.choices) == Set(STLUnit.allCases) && Set(STLUnit.choices.map(\.name)).count == STLUnit.allCases.count
+                     && !STLUnit.choices.contains { $0.name.contains("\u{39C}") || $0.name.contains("µ") },
+                     "Every STL unit has a name that cannot be read as another")
         precondition(key.publicKeyHex.count == 130 && key.publicKeyHex.hasPrefix("04"), "A public key is uncompressed SEC1 hex")
         let registered = try unsigned.registerPersonKey(key)
         precondition(registered.summary.contains("Registered key"), registered.summary)
@@ -271,12 +282,30 @@ struct HarnessSmokeTest {
         let state = WorkspaceState(json: try signed.state())
         precondition(state.parts.contains { $0.id == "plate" } && state.personKeys["mario"] == key.publicKeyHex,
                      "The signed change is recorded, and the state names mario's key")
-        let other = SoftwareActSigner()
+        // Drawing a part to show it is nobody's act: it runs as the app, unsigned.
+        let drawing = signed.with(tenant: "acme", actor: HarnessClient.appActor)
+        _ = try drawing.command(["create-part"], positionals: ["shown", "Shown"])
+        // A key made under one name signs for no other, before anything is sent.
+        do {
+            _ = try unsigned.with(tenant: "acme", signer: SoftwareActSigner(actor: "mariot"))
+                .command(["create-part"], positionals: ["other", "Other"])
+            preconditionFailure("A key made for mariot must not sign for mario")
+        } catch HarnessError.message(let text) {
+            precondition(text.contains("mariot’s"), text)
+        }
+        let other = SoftwareActSigner(actor: "mario")
+        precondition(SigningKeyState.of(local: other, registered: state.personKeys["mario"], known: state.knownKeys) == .elsewhere(key.keyDigest)
+                     && state.knownKeys == [key.keyDigest], "A registered key that is not on this Mac is named")
         let wrong = try refusal("A change signed with another key is refused") {
             try unsigned.with(tenant: "acme", signer: other).command(["create-part"], positionals: ["lid", "Lid"])
         }
         precondition(wrong.contains("does not match"), wrong)
-        _ = try signed.verify()
+        // The person revokes their own key: they act unsigned again, and the old key is spent.
+        _ = try signed.revokePersonKey("mario", digest: key.keyDigest)
+        let after = WorkspaceState(json: try unsigned.state())
+        precondition(after.personKeys.isEmpty && SigningKeyState.of(local: key, registered: nil, known: after.knownKeys) == .revoked,
+                     "A revoked key reads as revoked")
+        _ = try unsigned.verify()
     }
 
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
@@ -1280,6 +1309,20 @@ struct HarnessSmokeTest {
         precondition(revised.x == "1016" && revised.tools.first?.diameter == "1.5875",
                      "Editor fields are written in full, without grouping: \(revised.x) \(revised.tools.first?.diameter ?? "")")
         precondition(revised.profile == machine, "Revising a machine without edits declares the same machine: \(String(describing: revised.profile))")
+        // A field the form does not show is kept, at every level, when a machine or the book is revised.
+        for (what, text, revise) in [
+            ("machine", #"{"name":"m","travel_mm":[300,200,150],"materials":["6061-T6"],"tools":[{"diameter_mm":6,"reach_mm":24,"later":"x"}],"min_wall_thickness_mm":2,"max_thin_aspect_ratio":12.5,"setup_id":"vise"}"#,
+             { (data: Data) in try JSONEncoder().encode(ProfileDraft(profile: try JSONDecoder().decode(MachineProfile.self, from: data)).profile) }),
+            ("price book", #"{"materials":{"6061-T6":{"density_kg_m3":2700,"price_per_kg_cents":1250,"removal_rate_mm3_min":8000,"later":true}},"machine_rate_cents_per_hour":{"m":9500},"setup_cents":4500,"per_hole_minutes":0.5,"stock_allowance_mm_per_side":1.5,"gst_basis_points":1500,"validity_days":14,"lead_time":{"handling_business_days":2,"expedite":{"queue_bypass_basis_points":10000}},"physics_pricing":{"drilling_feed_mm_per_min":120}}"#,
+             { (data: Data) in try JSONEncoder().encode(BookDraft(book: try JSONDecoder().decode(PriceBook.self, from: data), profiles: ["m"]).book) })
+        ] as [(String, String, (Data) throws -> Data)] {
+            let declared = Data(text.utf8)
+            let again = try? revise(declared)
+            precondition(again.flatMap { try? JSON.parse($0) } == (try? JSON.parse(declared)),
+                         "Revising a \(what) keeps every declared field: \(again.map { String(decoding: $0, as: UTF8.self) } ?? "nil")")
+        }
+        precondition(KeptFields.text(["min_wall_thickness_mm": .number(2), "lead_time": .object([:])]) == ["Lead time", "Min wall thickness mm: 2"],
+                     "The kept fields read as words")
         var halfTool = revised
         halfTool.tools.append(.init(diameter: "6", reach: ""))
         precondition(halfTool.profile == nil && halfTool.problems.contains { $0.contains("tool") },

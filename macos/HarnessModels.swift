@@ -829,6 +829,8 @@ struct WorkspaceState: Sendable, Equatable {
     let products: ProductsModel
     /// Each person's registered signing key, as uncompressed SEC1 hex (decision 0004).
     let personKeys: [String: String]
+    /// The digest of every signing key ever registered, revoked ones too: none is registered twice.
+    let knownKeys: Set<String>
     /// The newest evidence id for each revision and check, built once when the state is read.
     private let latestByCheck: [String: String]
     private let partsByID: [String: PartRecord]
@@ -843,6 +845,7 @@ struct WorkspaceState: Sendable, Equatable {
         seq = json["seq"]?.int ?? 0
         products = ProductsModel(json: json["products"] ?? .null)
         personKeys = (json["person_keys"]?["current"]?.object ?? [:]).compactMapValues { $0["public_key"]?.string }
+        knownKeys = Set((json["person_keys"]?["known"]?.object ?? [:]).keys)
         let submissions = json["products"]?["designs"]?["submissions"]?.object ?? [:]
         var sources: [String: DesignSourceRecord] = [:]
         for (_, record) in submissions.sorted(by: {
@@ -1720,25 +1723,107 @@ enum ColorMath {
 
 // MARK: - Shop declarations
 
-struct MachineProfile: Identifiable, Sendable, Equatable, Codable {
-    struct Tool: Sendable, Equatable, Codable, Hashable {
+/// The fields of a declared record that the app has no editor for. A declaration replaces the
+/// whole record, so a revision that left them out would delete them: they are read, carried
+/// through the editor and written back as the shop holds them.
+enum KeptFields {
+    private struct Name: CodingKey {
+        let stringValue: String
+        let intValue: Int? = nil
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
+    static func read<Known: CodingKey & CaseIterable>(_ decoder: Decoder, besides known: Known.Type) throws -> [String: JSON] {
+        let names = Set(known.allCases.map(\.stringValue))
+        let container = try decoder.container(keyedBy: Name.self)
+        var kept: [String: JSON] = [:]
+        for key in container.allKeys where !names.contains(key.stringValue) {
+            kept[key.stringValue] = try container.decode(JSON.self, forKey: key)
+        }
+        return kept
+    }
+
+    static func write(_ kept: [String: JSON], to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: Name.self)
+        for (name, value) in kept { try container.encode(value, forKey: Name(stringValue: name)) }
+    }
+
+    /// The kept fields for a person to read, such as "Min wall thickness mm: 2" and "Lead time".
+    static func text(_ kept: [String: JSON]) -> [String] {
+        kept.sorted { $0.key < $1.key }.map { name, value in
+            let words = name.replacingOccurrences(of: "_", with: " ")
+            let title = words.prefix(1).uppercased() + words.dropFirst()
+            if let number = value.double { return "\(title): \(Format.exact(number))" }
+            if let text = value.string { return "\(title): \(text)" }
+            return title
+        }
+    }
+}
+
+struct MachineProfile: Identifiable, Sendable, Equatable {
+    struct Tool: Sendable, Equatable {
         var diameter_mm: Double
         var reach_mm: Double
+        var kept: [String: JSON] = [:]
     }
 
     var name: String
     var travel_mm: [Double]
     var materials: [String]
     var tools: [Tool]
+    /// Declared fields the app has no editor for (`KeptFields`).
+    var kept: [String: JSON] = [:]
 
     var id: String { name }
 }
 
-struct PriceBook: Sendable, Equatable, Codable {
-    struct Material: Sendable, Equatable, Codable {
+extension MachineProfile: Codable {
+    private enum Field: String, CodingKey, CaseIterable { case name, travel_mm, materials, tools }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Field.self)
+        name = try fields.decode(String.self, forKey: .name)
+        travel_mm = try fields.decode([Double].self, forKey: .travel_mm)
+        materials = try fields.decode([String].self, forKey: .materials)
+        tools = try fields.decode([Tool].self, forKey: .tools)
+        kept = try KeptFields.read(decoder, besides: Field.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try KeptFields.write(kept, to: encoder)
+        var fields = encoder.container(keyedBy: Field.self)
+        try fields.encode(name, forKey: .name)
+        try fields.encode(travel_mm, forKey: .travel_mm)
+        try fields.encode(materials, forKey: .materials)
+        try fields.encode(tools, forKey: .tools)
+    }
+}
+
+extension MachineProfile.Tool: Codable {
+    private enum Field: String, CodingKey, CaseIterable { case diameter_mm, reach_mm }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Field.self)
+        diameter_mm = try fields.decode(Double.self, forKey: .diameter_mm)
+        reach_mm = try fields.decode(Double.self, forKey: .reach_mm)
+        kept = try KeptFields.read(decoder, besides: Field.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try KeptFields.write(kept, to: encoder)
+        var fields = encoder.container(keyedBy: Field.self)
+        try fields.encode(diameter_mm, forKey: .diameter_mm)
+        try fields.encode(reach_mm, forKey: .reach_mm)
+    }
+}
+
+struct PriceBook: Sendable, Equatable {
+    struct Material: Sendable, Equatable {
         var density_kg_m3: Double
         var price_per_kg_cents: Int
         var removal_rate_mm3_min: Double
+        var kept: [String: JSON] = [:]
     }
 
     var materials: [String: Material]
@@ -1748,6 +1833,59 @@ struct PriceBook: Sendable, Equatable, Codable {
     var stock_allowance_mm_per_side: Double
     var gst_basis_points: Int
     var validity_days: Int
+    /// Declared fields the app has no editor for (`KeptFields`).
+    var kept: [String: JSON] = [:]
+}
+
+extension PriceBook: Codable {
+    private enum Field: String, CodingKey, CaseIterable {
+        case materials, machine_rate_cents_per_hour, setup_cents, per_hole_minutes
+        case stock_allowance_mm_per_side, gst_basis_points, validity_days
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Field.self)
+        materials = try fields.decode([String: Material].self, forKey: .materials)
+        machine_rate_cents_per_hour = try fields.decode([String: Int].self, forKey: .machine_rate_cents_per_hour)
+        setup_cents = try fields.decode(Int.self, forKey: .setup_cents)
+        per_hole_minutes = try fields.decode(Double.self, forKey: .per_hole_minutes)
+        stock_allowance_mm_per_side = try fields.decode(Double.self, forKey: .stock_allowance_mm_per_side)
+        gst_basis_points = try fields.decode(Int.self, forKey: .gst_basis_points)
+        validity_days = try fields.decode(Int.self, forKey: .validity_days)
+        kept = try KeptFields.read(decoder, besides: Field.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try KeptFields.write(kept, to: encoder)
+        var fields = encoder.container(keyedBy: Field.self)
+        try fields.encode(materials, forKey: .materials)
+        try fields.encode(machine_rate_cents_per_hour, forKey: .machine_rate_cents_per_hour)
+        try fields.encode(setup_cents, forKey: .setup_cents)
+        try fields.encode(per_hole_minutes, forKey: .per_hole_minutes)
+        try fields.encode(stock_allowance_mm_per_side, forKey: .stock_allowance_mm_per_side)
+        try fields.encode(gst_basis_points, forKey: .gst_basis_points)
+        try fields.encode(validity_days, forKey: .validity_days)
+    }
+}
+
+extension PriceBook.Material: Codable {
+    private enum Field: String, CodingKey, CaseIterable { case density_kg_m3, price_per_kg_cents, removal_rate_mm3_min }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Field.self)
+        density_kg_m3 = try fields.decode(Double.self, forKey: .density_kg_m3)
+        price_per_kg_cents = try fields.decode(Int.self, forKey: .price_per_kg_cents)
+        removal_rate_mm3_min = try fields.decode(Double.self, forKey: .removal_rate_mm3_min)
+        kept = try KeptFields.read(decoder, besides: Field.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try KeptFields.write(kept, to: encoder)
+        var fields = encoder.container(keyedBy: Field.self)
+        try fields.encode(density_kg_m3, forKey: .density_kg_m3)
+        try fields.encode(price_per_kg_cents, forKey: .price_per_kg_cents)
+        try fields.encode(removal_rate_mm3_min, forKey: .removal_rate_mm3_min)
+    }
 }
 
 // MARK: - Shop declaration drafts
@@ -1759,6 +1897,7 @@ struct ProfileDraft: Identifiable, Sendable {
         let id = UUID()
         var diameter = ""
         var reach = ""
+        var kept: [String: JSON] = [:]
     }
 
     let id = UUID()
@@ -1768,6 +1907,8 @@ struct ProfileDraft: Identifiable, Sendable {
     var tools: [ToolRow] = [ToolRow()]
     /// The declared name a revision keeps, exactly as the hub holds it.
     private(set) var originalName: String?
+    /// The declared fields a revision keeps because the form does not show them.
+    private(set) var kept: [String: JSON] = [:]
 
     var isRevision: Bool { originalName != nil }
 
@@ -1776,11 +1917,12 @@ struct ProfileDraft: Identifiable, Sendable {
     init(profile: MachineProfile) {
         name = profile.name
         originalName = profile.name
+        kept = profile.kept
         if profile.travel_mm.count == 3 {
             x = Format.exact(profile.travel_mm[0]); y = Format.exact(profile.travel_mm[1]); z = Format.exact(profile.travel_mm[2])
         }
         materials = profile.materials.joined(separator: ", ")
-        tools = profile.tools.map { ToolRow(diameter: Format.exact($0.diameter_mm), reach: Format.exact($0.reach_mm)) }
+        tools = profile.tools.map { ToolRow(diameter: Format.exact($0.diameter_mm), reach: Format.exact($0.reach_mm), kept: $0.kept) }
     }
 
     /// A new machine's name as typed, trimmed; a revision's name unchanged.
@@ -1803,7 +1945,7 @@ struct ProfileDraft: Identifiable, Sendable {
             if blank { continue }
             guard let diameter = Format.decimal(row.diameter), let reach = Format.decimal(row.reach),
                   diameter > 0, reach > 0 else { return nil }
-            list.append(MachineProfile.Tool(diameter_mm: diameter, reach_mm: reach))
+            list.append(MachineProfile.Tool(diameter_mm: diameter, reach_mm: reach, kept: row.kept))
         }
         return list
     }
@@ -1824,7 +1966,7 @@ struct ProfileDraft: Identifiable, Sendable {
 
     var profile: MachineProfile? {
         guard problems.isEmpty, let travel, let tools = toolList else { return nil }
-        return MachineProfile(name: declaredName, travel_mm: travel, materials: materialList, tools: tools)
+        return MachineProfile(name: declaredName, travel_mm: travel, materials: materialList, tools: tools, kept: kept)
     }
 }
 
@@ -1836,6 +1978,7 @@ struct BookDraft: Identifiable, Sendable {
         var density = ""
         var pricePerKg = ""
         var removalRate = ""
+        var kept: [String: JSON] = [:]
 
         var isBlank: Bool { [name, density, pricePerKg, removalRate].allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty } }
     }
@@ -1856,14 +1999,18 @@ struct BookDraft: Identifiable, Sendable {
     var validity = "14"
     /// True when it starts from a declared price book; the example numbers are only for a first one.
     private(set) var isRevision = false
+    /// The declared fields a revision keeps because the form does not show them.
+    private(set) var kept: [String: JSON] = [:]
 
     init(book: PriceBook?, profiles: [String]) {
         isRevision = book != nil
         if let book {
+            kept = book.kept
             materials = book.materials.keys.sorted().compactMap { name in
                 book.materials[name].map {
                     MaterialRow(name: name, density: Format.exact($0.density_kg_m3),
-                                pricePerKg: Format.money(cents: $0.price_per_kg_cents), removalRate: Format.exact($0.removal_rate_mm3_min))
+                                pricePerKg: Format.money(cents: $0.price_per_kg_cents), removalRate: Format.exact($0.removal_rate_mm3_min),
+                                kept: $0.kept)
                 }
             }
             setup = Format.money(cents: book.setup_cents)
@@ -1900,7 +2047,8 @@ struct BookDraft: Identifiable, Sendable {
                 continue
             }
             if let price, !name.isEmpty {
-                materialMap[name] = PriceBook.Material(density_kg_m3: density, price_per_kg_cents: price, removal_rate_mm3_min: rate)
+                materialMap[name] = PriceBook.Material(density_kg_m3: density, price_per_kg_cents: price,
+                                                               removal_rate_mm3_min: rate, kept: row.kept)
             }
         }
         if materials.allSatisfy(\.isBlank) { add("Price at least one material.") }
@@ -1926,7 +2074,7 @@ struct BookDraft: Identifiable, Sendable {
         guard found.isEmpty, let setupCents, let perHoleMinutes, let allowanceMM, let gst, let days else { return (nil, found) }
         return (PriceBook(materials: materialMap, machine_rate_cents_per_hour: rateMap, setup_cents: setupCents,
                           per_hole_minutes: perHoleMinutes, stock_allowance_mm_per_side: allowanceMM,
-                          gst_basis_points: gst, validity_days: days), [])
+                          gst_basis_points: gst, validity_days: days, kept: kept), [])
     }
 
     var problems: [String] { checked.problems }

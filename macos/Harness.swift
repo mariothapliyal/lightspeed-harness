@@ -8,6 +8,21 @@ enum STLUnit: String, CaseIterable, Identifiable, Sendable {
 
     var id: Self { self }
     var label: String { self == .um ? "µm" : rawValue }
+
+    /// The unit for a picker, never in capitals: the capital of µ is Μ, which cannot be told from M.
+    var name: String {
+        switch self {
+        case .um: "microns"
+        case .mm: "mm"
+        case .cm: "cm"
+        case .m: "metres"
+        case .in: "inches"
+        case .ft: "feet"
+        }
+    }
+
+    /// The order a picker shows them in, the usual ones first.
+    static let choices: [STLUnit] = [.mm, .in, .cm, .m, .ft, .um]
 }
 
 enum DesignLogWatch {
@@ -508,20 +523,72 @@ enum Lsh {
 /// Signs a named person's acts (decision 0004): ECDSA over P-256 with
 /// SHA-256, the curve the Secure Enclave holds.
 protocol ActSigner: Sendable {
+    /// The person the key was made for: it signs for no other name.
+    var actor: String { get }
     /// The SEC1 public key, uncompressed, in lower-case hex.
     var publicKeyHex: String { get }
     /// A DER signature over `message`. A key that asks the person first
     /// shows `reason`.
     func sign(_ message: Data, reason: String) throws -> Data
+    /// This key for the commands of one thing the person asked for: a key
+    /// that asks the person first asks once for all of them.
+    func forOneAction() -> any ActSigner
+}
+
+extension ActSigner {
+    func forOneAction() -> any ActSigner { self }
+
+    /// The key's digest, as the hub names it.
+    var keyDigest: String { SigningKeyState.digest(of: publicKeyHex) ?? "" }
+}
+
+/// What a person can do about their signing key in one workspace, from the key this Mac holds for
+/// them and what the workspace's log says (decision 0004).
+enum SigningKeyState: Equatable, Sendable {
+    /// No key here, and none registered: make one.
+    case noKey
+    /// A key here that was never registered: register it.
+    case unregistered
+    /// The key here is the registered one: every change is signed with it.
+    case registered
+    /// A key here that was registered and revoked. A key is registered once, so make a new one.
+    case revoked
+    /// The registered key, by digest, is not on this Mac: only another approver can revoke it.
+    case elsewhere(String)
+
+    /// `local` and `registered` are public keys in hex; `known` holds the digest of every key ever registered.
+    static func of(local: (any ActSigner)?, registered: String?, known: Set<String>) -> SigningKeyState {
+        if let registered {
+            if local?.publicKeyHex == registered { return .registered }
+            return .elsewhere(digest(of: registered) ?? registered)
+        }
+        guard let local else { return .noKey }
+        return known.contains(local.keyDigest) ? .revoked : .unregistered
+    }
+
+    /// A public key's digest, as the hub names the key; nil when the text is not hex.
+    static func digest(of publicKeyHex: String) -> String? {
+        Hex.decode(publicKeyHex).map { Format.hexString(SHA256.hash(data: $0)) }
+    }
+
+    /// Said before a first registration when nobody else could revoke a lost key.
+    static func warning(actor: String, approvers: [String]) -> String? {
+        guard approvers == [actor] else { return nil }
+        return "You are the only approver here. If this Mac is lost, replaced or erased, its key goes with it, and nobody could "
+            + "revoke it: no one could approve, accept or release anything in this workspace again. Name a second approver first."
+    }
 }
 
 /// A P-256 key held in memory: for the smoke test, and for a person who
 /// keeps their key outside the Secure Enclave.
 struct SoftwareActSigner: ActSigner {
+    let actor: String
     let rawKey: Data
 
-    init(rawKey: Data) { self.rawKey = rawKey }
-    init() { rawKey = P256.Signing.PrivateKey().rawRepresentation }
+    init(actor: String) {
+        self.actor = actor
+        rawKey = P256.Signing.PrivateKey().rawRepresentation
+    }
 
     var publicKeyHex: String {
         (try? P256.Signing.PrivateKey(rawRepresentation: rawKey)).map { Format.hexString($0.publicKey.x963Representation) } ?? ""
@@ -590,12 +657,25 @@ struct HarnessClient: Sendable {
         )
     }
 
+    /// The client for one thing the person asked for, which may take several commands: they are asked
+    /// for their key once.
+    var forOneAction: HarnessClient { with(tenant: tenant, signer: signer?.forOneAction()) }
+
+    /// Who the app writes as when nobody asked for the change, such as drawing a part to show it: never
+    /// a person, so it asks for no key.
+    static let appActor = "mac-app"
+
     // MARK: Signing keys
 
     /// Registers `signer`'s key as the actor's in this tenant, signed with it.
     func registerPersonKey(_ signer: any ActSigner) throws -> Reply {
         try with(tenant: tenant, signer: signer)
             .command(["person", "register-key"], [.value("public-key", signer.publicKeyHex)])
+    }
+
+    /// Revokes a person's key: the actor's own, or a lost one of another approver.
+    func revokePersonKey(_ person: String, digest: String) throws -> Reply {
+        try command(["person", "revoke-key"], positionals: [person, digest])
     }
 
     /// The tenant's registered keys: each person's public key, in hex.
@@ -1048,6 +1128,9 @@ struct HarnessClient: Sendable {
     /// is asked for once more if another writer moved the log in between.
     private func execute(_ arguments: [String]) throws -> (JSON, Int32, String) {
         guard let signer else { return try unsigned(arguments) }
+        guard signer.actor == actor else {
+            throw HarnessError.message("This Mac’s signing key is \(signer.actor)’s, not \(actor)’s. Open Settings → General to make a key for \(actor).")
+        }
         var attempt = 0
         while true {
             attempt += 1

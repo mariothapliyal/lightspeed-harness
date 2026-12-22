@@ -249,6 +249,7 @@ private struct ProfileEditor: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            KeptFieldsNote(kept: draft.kept)
             DraftProblem(text: draft.problems.first)
             SheetFailure(banner: failure)
         } footer: {
@@ -346,6 +347,7 @@ private struct PriceBookEditor: View {
                 LabeledField(label: "GST · %") { TextField("15", text: $draft.gstPercent).fieldStyle().font(Typeface.mono(12)) }
                 LabeledField(label: "Valid · days") { TextField("14", text: $draft.validity).fieldStyle().font(Typeface.mono(12)) }
             }
+            KeptFieldsNote(kept: draft.kept)
             DraftProblem(text: draft.problems.first)
             SheetFailure(banner: failure)
         } footer: {
@@ -381,6 +383,21 @@ private struct PriceBookEditor: View {
         draft.allowance = "1.5"
         draft.gstPercent = "15"
         draft.validity = "14"
+    }
+}
+
+/// What a revision keeps that this form cannot edit, so nobody thinks it is missing or gone.
+private struct KeptFieldsNote: View {
+    let kept: [String: JSON]
+
+    var body: some View {
+        if !kept.isEmpty {
+            LabeledField(label: "Also declared · kept as it is, edit with lsh") {
+                Text(KeptFields.text(kept).joined(separator: "\n"))
+                    .font(Typeface.mono(12)).foregroundStyle(Palette.secondary)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 
