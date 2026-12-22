@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from lightspeed_agent.cli import main
 
@@ -402,6 +403,40 @@ class Cli(HubCase):
         size = beats.stat().st_size
         time.sleep(0.5)
         self.assertEqual(beats.stat().st_size, size, "the solver is still running")
+
+    def test_a_key_in_the_command_or_its_error_reaches_no_file_of_the_hub(self):
+        # A made-up key. The log cannot be edited, so it must never get there.
+        key = "sk-made-up-0123456789"
+        slow = [sys.executable, "-c", "import time; time.sleep(30)", "--api-key", key]
+        loud = [sys.executable, "-c", f"import sys; sys.exit('401 for Authorization: Bearer {key}')"]
+        told = [sys.executable, "-c",
+                f"print('{{\"truth\": \"simulated\", \"failed\": \"refused {key}\", \"note\": \"used {key}\"}}')"]
+        self.trial_timeout = "2"
+        for name, command in (("slow", slow), ("loud", loud), ("told", told)):
+            with self.subTest(name=name):
+                _, out = self.run_plan(
+                    {}, experiment=name, run={"id": name}, trial_command=command, max_attempts_per_arm=1
+                )
+                self.assertNotIn(key, json.dumps(out))
+                reason = self.hub.show_run(name)["attempts"]["trial"][0]["finish"]["reason"]
+                self.assertTrue(reason)
+        held = [path for path in self.root.rglob("*") if path.is_file() and key.encode() in path.read_bytes()]
+        self.assertEqual(held, [])
+
+    def test_a_named_variable_reaches_the_trial_command_and_no_message(self):
+        source = "import os, sys; sys.exit('refused ' + os.environ['SOLVER_LOGIN'] + str('LSH_ROOT' in os.environ))"
+        with mock.patch.dict(os.environ, {"SOLVER_LOGIN": "open-sesame", "LSH_ROOT": "x"}):
+            code, out = self.run_plan(
+                {}, trial_command=[sys.executable, "-c", source], trial_env=["SOLVER_LOGIN"], max_attempts_per_arm=1
+            )
+            said = json.dumps(out) + json.dumps(self.hub.experiment("e1"))
+            self.assertIn("refused [credential removed]False", said)
+            self.assertNotIn("open-sesame", said)
+            for names, reason in ((["LSH_ROOT"], "hub's own"), (["NOT_SET_HERE"], "not set"), ("SOLVER_LOGIN", "lists")):
+                code, out = self.run_plan({}, experiment="e2", trial_env=names)
+                self.assertEqual(code, 1)
+                self.assertIn(reason, out["error"])
+        self.assertIsNone(self.hub.experiment("e2"))
 
     def test_malformed_spec_in_plan_returns_json_error(self):
         code, out = self.run_plan({}, spec=[])

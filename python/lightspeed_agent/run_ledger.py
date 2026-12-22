@@ -9,6 +9,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Mapping
 
+from ._common import redact
 from .hub import Hub, Refused, ToolResult
 from .research import Evidence, ExperimentRunner, RunnerError, TrialRequest, TrialSource
 
@@ -186,4 +187,6 @@ class LedgerRunner(ExperimentRunner):
 
 
 def _reason(text: str) -> str:
-    return text.replace("\0", " ").encode("utf-8")[:2000].decode("utf-8", "ignore")
+    """`text` as the hub takes a reason: without credentials, and cut to its size limit after that,
+    so that a key is not cut in half and missed."""
+    return redact(text).replace("\0", " ").encode("utf-8")[:2000].decode("utf-8", "ignore")

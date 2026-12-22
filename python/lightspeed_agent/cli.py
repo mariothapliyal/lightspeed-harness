@@ -23,14 +23,16 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
-from ._common import run_program
+from ._common import redact, run_program
 from .hub import Hub, HubError, Refused
 from .research import Evidence, ExperimentRunner, RunnerError, TrialOutput, TrialRequest
 from .run_ledger import LedgerRunner
 
-PLAN_KEYS = {"experiment", "spec", "trial_command", "max_attempts_per_arm", "promote", "run", "tiers"}
+PLAN_KEYS = {
+    "experiment", "spec", "trial_command", "trial_env", "max_attempts_per_arm", "promote", "run", "tiers",
+}
 TRIAL_KEYS = {"truth", "measurements", "evidence", "failed", "note"}
 _SAFE_TRIAL_ENV_KEYS = frozenset((
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPDIR", "TEMP", "TMP",
@@ -38,20 +40,41 @@ _SAFE_TRIAL_ENV_KEYS = frozenset((
 ))
 
 
-def _trial_env(folder: Path) -> dict[str, str]:
-    """Minimal environment for a trial command without leaking hub or secret env vars."""
+def _trial_env(folder: Path, allowed: Mapping[str, str]) -> dict[str, str]:
+    """Minimal environment for a trial command without leaking hub or secret env vars,
+    plus the variables the plan names."""
     env = {
         key: value
         for key, value in os.environ.items()
         if key in _SAFE_TRIAL_ENV_KEYS or key.startswith("LC_")
     }
+    env.update(allowed)
     env["LSH_TRIAL_DIR"] = str(folder)
     return env
 
 
-def command_source(command: Sequence[str], work: Path, timeout_s: float):
+def _named_variables(names: Any) -> dict[str, str]:
+    """The variables a plan hands to its trial command by name, so a key need not be an argument."""
+    if names is None:
+        return {}
+    if not isinstance(names, list) or not all(isinstance(name, str) and name for name in names):
+        raise RunnerError("trial_env lists the names of environment variables")
+    own = sorted(name for name in names if name.startswith("LSH_"))
+    if own:
+        raise RunnerError(f"the trial command may not be given the hub's own variables: {', '.join(own)}")
+    unset = sorted(name for name in names if name not in os.environ)
+    if unset:
+        raise RunnerError(f"trial_env names variables that are not set: {', '.join(unset)}")
+    return {name: os.environ[name] for name in names}
+
+
+def command_source(
+    command: Sequence[str], work: Path, timeout_s: float, allowed: Mapping[str, str] | None = None
+):
     """A trial source that runs `command` once per trial, each with its own evidence
-    folder under `work`, named to the command in `LSH_TRIAL_DIR`."""
+    folder under `work`, named to the command in `LSH_TRIAL_DIR`. `allowed` holds
+    environment variables the command is given; their values are kept out of messages."""
+    allowed = dict(allowed or {})
 
     def run(request: TrialRequest) -> TrialOutput:
         folder = Path(tempfile.mkdtemp(prefix=f"{request.arm}-{request.attempt}-", dir=work))
@@ -59,7 +82,7 @@ def command_source(command: Sequence[str], work: Path, timeout_s: float):
             done = run_program(
                 list(command),
                 input=json.dumps(dataclasses.asdict(request)).encode(),
-                env=_trial_env(folder),
+                env=_trial_env(folder, allowed),
                 timeout_s=timeout_s,
             )
         except OSError as error:
@@ -69,7 +92,7 @@ def command_source(command: Sequence[str], work: Path, timeout_s: float):
                 f"the trial command ran past {timeout_s:g} s and was stopped, with everything it had started"
             ) from error
         if done.returncode != 0:
-            detail = done.stderr.decode("utf-8", "replace").strip()[-500:]
+            detail = redact(done.stderr.decode("utf-8", "replace").strip(), allowed.values())[-500:]
             raise RunnerError(f"the trial command exited {done.returncode}: {detail}")
         try:
             told = json.loads(done.stdout)
@@ -101,11 +124,15 @@ def command_source(command: Sequence[str], work: Path, timeout_s: float):
             truth=told["truth"],
             measurements=told.get("measurements") or {},
             evidence=evidence,
-            failed=told.get("failed"),
-            note=told.get("note"),
+            failed=_without(allowed, told.get("failed")),
+            note=_without(allowed, told.get("note")),
         )
 
     return run
+
+
+def _without(allowed: Mapping[str, str], text: str | None) -> str | None:
+    return None if text is None else redact(text, allowed.values())
 
 
 def _same_promotion(held: Any, runner: ExperimentRunner, arm: str, wanted: Any) -> bool:
@@ -138,6 +165,7 @@ def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, 
     command = plan["trial_command"]
     if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command):
         raise RunnerError("trial_command is a list holding the program and its arguments")
+    _named_variables(plan.get("trial_env"))
     wanted = plan.get("promote")
     if wanted is not None and (
         not isinstance(wanted, dict)
@@ -165,7 +193,7 @@ def _execute_plan(
     command, wanted = plan["trial_command"], plan.get("promote")
     with tempfile.TemporaryDirectory(prefix="lsh-run-", dir=hub.scratch()) as work:
         report = runner.run(
-            command_source(command, Path(work), timeout_s),
+            command_source(command, Path(work), timeout_s, _named_variables(plan.get("trial_env"))),
             max_attempts_per_arm=plan.get("max_attempts_per_arm"),
         )
     out: dict[str, Any] = {
@@ -220,7 +248,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
         out, done = run_plan(hub, plan, args.trial_timeout_s)
     except (OSError, ValueError, TypeError, KeyError, HubError, RunnerError, Refused) as error:
-        out, done = {"error": f"{type(error).__name__}: {error}"}, False
+        out, done = {"error": redact(f"{type(error).__name__}: {error}")}, False
         receipt = getattr(error, "run_receipt", None)
         if receipt is not None:
             out["run"] = receipt

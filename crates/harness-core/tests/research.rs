@@ -550,6 +550,39 @@ fn a_peak_stress_experiment_already_in_a_log_still_replays() {
 }
 
 #[test]
+fn a_trial_record_that_holds_a_credential_is_refused_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    assert!(open(&hub, &ctx, "e1", spec()).ok);
+    let before = hub.state(&ctx.tenant).unwrap();
+    let secret = "the solver said 401 for ghp_madeup0123456789";
+    let record = |reason: &str, note: Option<&str>| {
+        hub.execute(
+            &ctx,
+            Command::Research(ResearchCommand::RecordTrial {
+                experiment: exp("e1"),
+                arm: "offset".into(),
+                attempt: 1,
+                truth: TruthKind::Measured,
+                outcome: Outcome::Failed {
+                    reason: reason.into(),
+                },
+                measurements: BTreeMap::new(),
+                evidence: Vec::new(),
+                note: note.map(str::to_owned),
+            }),
+        )
+    };
+    for refusal in [record(secret, None), record("tool broke", Some(secret))] {
+        refused(&refusal, "credential pattern");
+        assert!(!refusal.summary.contains("ghp_"));
+    }
+    assert_eq!(hub.state(&ctx.tenant).unwrap(), before);
+    assert!(record("tool broke", Some("first pass")).ok);
+}
+
+#[test]
 fn a_practice_is_promoted_once_and_retiring_it_removes_it_from_lookup() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());

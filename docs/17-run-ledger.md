@@ -185,7 +185,7 @@ It includes the pinned run environment and any approval decisions and is stored 
 | Environment entries | 32 caller entries across all maps, each key and value together at most 256 bytes |
 | Reason text | 2,000 bytes |
 | Payloads | Never in the log. Large or private content goes in the artifact store and the ledger keeps its digest |
-| Secrets | Never accepted. Environment values are checked against a short deny-list of credential patterns and refused on a match |
+| Secrets | Never accepted. Environment values, reasons, and a trial's failure reason and note are checked against a short deny-list of credential patterns when they arrive, and refused on a match. The Python runner takes such text out before it asks. A key of another shape, or one inside an evidence file, is not seen |
 | Tenant | Every record is in its tenant's log. No query crosses tenants |
 | Retention | The log is append-only; tenant export and deletion follow [security, tenancy and observability](12-security-tenancy-observability.md#tenancy). See [decision 5](#decisions-for-mario) |
 

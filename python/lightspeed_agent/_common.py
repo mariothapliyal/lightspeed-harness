@@ -4,14 +4,64 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 # How long a stopped program and what it started may take to end by themselves.
 STOP_GRACE_S = 3.0
+
+REMOVED = "[credential removed]"
+WITHHELD = "withheld: the text looked as if it held a credential"
+# The marks the hub refuses in text it is asked to keep (`CREDENTIAL_MARKERS` in
+# crates/harness-core/src/ledger.rs), and `sk-` where a word starts.
+CREDENTIAL_MARKERS = (
+    "-----BEGIN", "AKIA", "ASIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xox", "AIza", "glpat-",
+    "hf_", "Bearer ", "eyJ",
+)
+_PREFIXES = "|".join(re.escape(mark) for mark in CREDENTIAL_MARKERS if mark not in ("-----BEGIN", "Bearer "))
+_SECRET_NAME = r"[\w-]*(?:api[_-]?key|access[_-]?key|private[_-]?key|token|secret|passw(?:or)?d|credential)[\w-]*"
+_CREDENTIALS = (
+    # A private key, to its end or the end of the text.
+    (re.compile(r"-----BEGIN.*?(?:-----END[^-]*-----|\Z)", re.S), REMOVED),
+    # Authorization: Basic abc, and Bearer abc wherever it is.
+    (re.compile(r"(?i)\b((?:proxy-)?authorization['\"]?\s*[:=]\s*['\"]?)(?!\[)(?:[a-z]+\s+)?[^\s'\"]+"), rf"\1{REMOVED}"),
+    (re.compile(r"(?i)\bbearer\s+[^\s'\"]+"), REMOVED),
+    # --api-key abc, --token=abc, and the same in a Python list: '--token', 'abc'.
+    (re.compile(rf"(?i)(--?{_SECRET_NAME}(?:=|\s+|['\"],\s*['\"]))(?![-\[])[^\s'\",]+"), rf"\1{REMOVED}"),
+    # API_KEY=abc, "password": "abc".
+    (re.compile(rf"(?i)\b({_SECRET_NAME}['\"]?\s*[:=]\s*['\"]?)(?!\[)[^\s'\",;&]+"), rf"\1{REMOVED}"),
+    # https://user:abc@host
+    (re.compile(r"(://)[^/\s:@]*:[^/\s@]+@"), rf"\1{REMOVED}@"),
+    # Keys known by how they start.
+    (re.compile(rf"[^\s'\"]*(?:{_PREFIXES})[^\s'\"]*"), REMOVED),
+    (re.compile(r"(?<![A-Za-z0-9])sk-[^\s'\"]*"), REMOVED),
+)
+_SECRET_VARIABLE = re.compile(r"(?i)key|token|secret|passw|credential|auth(?!or)")
+
+
+def redact(text: str, known: Iterable[str] = ()) -> str:
+    """`text` without what looks like a credential.
+
+    The hub's log cannot be edited, so a key that reaches it stays there. Taken out are the
+    `known` values, the values of this process's variables whose names say they are secret, and
+    anything shaped like a key, a token, a password option or an address with a password in it.
+    A last look with the hub's own marks withholds the whole text rather than send it."""
+    values = {value for value in known if len(value) >= 4}
+    values |= {value for name, value in os.environ.items() if len(value) >= 8 and _SECRET_VARIABLE.search(name)}
+    for value in sorted(values, key=len, reverse=True):
+        text = text.replace(value, REMOVED)
+    for pattern, instead in _CREDENTIALS:
+        text = pattern.sub(instead, text)
+    return WITHHELD if looks_like_credential(text) else text
+
+
+def looks_like_credential(text: str) -> bool:
+    """The hub's own test, `looks_like_credential` in crates/harness-core/src/ledger.rs."""
+    return any(mark in text for mark in CREDENTIAL_MARKERS) or bool(re.search(r"(?<![A-Za-z0-9])sk-", text, re.A))
 
 
 def file_digest(path: Path) -> str:

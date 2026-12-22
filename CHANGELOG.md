@@ -72,6 +72,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Agents and contributors
 
+- Keys and tokens are taken out of trial errors, reasons and notes before they reach the log, and the hub refuses text shaped like one in a reason, a trial's failure or its note. Before, a trial command's whole command line could be written there. A plan can name the variables its trial command needs (`trial_env`).
 - A trial or model command that runs past its time, or is interrupted, is stopped with everything it started. Before, only the first program was, so a script's solver or machine program carried on.
 - `ledger_value measure` gives Silver only from a 20% gain in measured reconstruction times. Before, any supported result counted, such as 5% in simulated trials.
 - The STEP generator refuses a hole depth given without `through=False`, and any size that is not a finite number. Before, `HoleSpec(x, y, d, depth_mm=5)` drilled right through the part and said nothing.

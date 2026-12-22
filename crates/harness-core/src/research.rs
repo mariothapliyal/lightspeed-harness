@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, ExperimentId, PracticeId};
+use crate::ledger::check_no_credential;
 use crate::result::ToolResult;
 use crate::state::{check_text, ArtifactInfo};
 
@@ -1294,9 +1295,11 @@ impl ResearchState {
                 }
                 if let Outcome::Failed { reason } = outcome {
                     check_text("failure reason", reason, MAX_TEXT_LEN)?;
+                    check_no_credential("failure reason", reason)?;
                 }
                 if let Some(note) = note {
                     check_text("trial note", note, MAX_TEXT_LEN)?;
+                    check_no_credential("trial note", note)?;
                 }
             }
             ResearchEvent::PracticePromoted { statement, .. } => {

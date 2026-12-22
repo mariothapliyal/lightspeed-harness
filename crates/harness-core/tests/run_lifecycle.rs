@@ -4,8 +4,8 @@
 
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::ledger::{
-    ApprovalDecision, AttemptOutcome, DeviationKind, LedgerEvent, ProcedureContent, ProcedureStep,
-    Provenance, RunEnvironmentInput, RunFilter, RunIncompleteReason, RunOutcome,
+    ApprovalDecision, AttemptFinish, AttemptOutcome, DeviationKind, LedgerEvent, ProcedureContent,
+    ProcedureStep, Provenance, RunEnvironmentInput, RunFilter, RunIncompleteReason, RunOutcome,
 };
 use harness_core::{
     ActorId, Command, Context, Digest, Hub, LedgerCommand, PartId, ProcedureId, Role, RunId,
@@ -881,6 +881,61 @@ fn a_deviation_allows_an_extra_step_or_changes_a_planned_steps_commands() {
     assert_eq!(run.deviations.len(), 4);
     assert_eq!(run.attempts[&extra][0].linked_events.len(), 1);
     assert_eq!(run.attempts[&f.step][0].linked_events.len(), 1);
+}
+
+#[test]
+fn a_reason_that_holds_a_credential_is_refused_but_an_old_one_still_replays() {
+    let f = Fixture::new();
+    accepted(f.execute(f.start_run(RunEnvironmentInput::default())));
+    accepted(f.execute(f.start_attempt(&f.step)));
+    let secret = "401 for Authorization: Bearer sk-made-up-0123456789";
+    let finish = |reason: &str| LedgerCommand::FinishAttempt {
+        run: f.run.clone(),
+        step: f.step.clone(),
+        outcome: AttemptOutcome::Failed,
+        reason: Some(reason.into()),
+        result: None,
+    };
+    let seen = f.hub.state(&f.ctx.tenant).unwrap().ledger.runs[&f.run].last_event_seq;
+    for command in [
+        finish(secret),
+        f.deviation(&f.step, DeviationKind::Changed, secret),
+        LedgerCommand::DecideApproval {
+            run: f.run.clone(),
+            action: Digest::of(b"action"),
+            seen,
+            decision: ApprovalDecision::Approve,
+            reason: secret.into(),
+        },
+    ] {
+        let refusal = f.refuse(&f.ctx, Command::Ledger(command), "credential pattern");
+        assert!(!refusal.summary.contains("sk-made-up"));
+    }
+
+    // A log written before the rule holds the same text and still reads.
+    f.log
+        .append(
+            &f.ctx.tenant,
+            &f.ctx.actor,
+            1_795_000_000_000,
+            EventKind::Ledger {
+                record: LedgerEvent::AttemptFinished {
+                    run: f.run.clone(),
+                    step: f.step.clone(),
+                    attempt: 1,
+                    finish: AttemptFinish {
+                        outcome: AttemptOutcome::Failed,
+                        provenance: Provenance::Reported,
+                        reason: Some(secret.into()),
+                        result: None,
+                    },
+                },
+            },
+        )
+        .unwrap();
+    let old = Hub::open(f.dir.path()).verify(&f.ctx.tenant).unwrap();
+    let finish = old.ledger.runs[&f.run].attempts[&f.step][0].finish.as_ref();
+    assert_eq!(finish.unwrap().reason.as_deref(), Some(secret));
 }
 
 #[test]

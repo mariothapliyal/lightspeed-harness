@@ -36,7 +36,10 @@ const CREDENTIAL_MARKERS: &[&str] = &[
     "eyJ",
 ];
 
-fn looks_like_credential(text: &str) -> bool {
+/// Whether `text` holds something shaped like a key, token or private key.
+/// `lightspeed_agent._common.CREDENTIAL_MARKERS` is a copy of the markers, so
+/// that the agent takes them out before it asks; a Python test compares them.
+pub(crate) fn looks_like_credential(text: &str) -> bool {
     if CREDENTIAL_MARKERS
         .iter()
         .any(|marker| text.contains(marker))
@@ -515,6 +518,19 @@ fn check_reason(reason: &str) -> Result<()> {
         return Err(Error::invalid(
             "reason",
             format!("exceeds {MAX_REASON_BYTES} bytes"),
+        ));
+    }
+    check_no_credential("reason", reason)
+}
+
+/// Refuses new free text that holds something shaped like a credential. The
+/// log cannot be edited, so a key written there stays there. A log that
+/// already holds one still reads.
+pub(crate) fn check_no_credential(what: &'static str, text: &str) -> Result<()> {
+    if crate::rules::admitting() && looks_like_credential(text) {
+        return Err(Error::invalid(
+            what,
+            "it matches a credential pattern, and the log cannot be edited; leave the key or token out",
         ));
     }
     Ok(())

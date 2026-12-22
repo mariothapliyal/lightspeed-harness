@@ -1,6 +1,7 @@
-"""Outside programs are ended with everything they started."""
+"""Outside programs are ended with everything they started, and credentials are taken out of text."""
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,9 @@ from pathlib import Path
 from unittest import mock
 
 from lightspeed_agent import _common
-from lightspeed_agent._common import run_program
+from lightspeed_agent._common import CREDENTIAL_MARKERS, looks_like_credential, redact, run_program
+
+REPO = Path(__file__).resolve().parents[2]
 
 # Writes a beat to the file named, many times a second. The second argument makes it ignore a request to end.
 HEART = """
@@ -88,6 +91,49 @@ class RunProgramTest(unittest.TestCase):
     def test_a_program_that_cannot_start_is_an_os_error(self):
         with self.assertRaises(OSError):
             run_program([str(self.folder / "missing")], timeout_s=5)
+
+
+class RedactTest(unittest.TestCase):
+    """Every key here is made up."""
+
+    def test_what_looks_like_a_credential_is_taken_out_and_the_rest_kept(self):
+        gone = "[credential removed]"
+        for text, left in {
+            "Command '['run.py', '--api-key', 'abc123']' timed out": f"Command '['run.py', '--api-key', '{gone}']' timed out",
+            "--token=abc --speed 3": f"--token={gone} --speed 3",
+            "401 for Authorization: Bearer sk-made-up at 5": f"401 for Authorization: {gone} at 5",
+            "sent bearer abc.def": f"sent {gone}",
+            "API_KEY=abc; stopped": f"API_KEY={gone}; stopped",
+            '{"password": "hunter2", "speed": 1}': f'{{"password": "{gone}", "speed": 1}}',
+            "clone https://me:pw@example.com/x": f"clone https://{gone}@example.com/x",
+            "saw ghp_madeup0123 and AKIAMADEUP": f"saw {gone} and {gone}",
+            "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\nthen": f"{gone}\nthen",
+        }.items():
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), left)
+                self.assertEqual(redact(left), left)
+                self.assertFalse(looks_like_credential(left))
+
+    def test_plain_words_are_left_alone(self):
+        for text in (
+            "tool broke at 40% depth", "the token was rejected", "task-runner stopped after a disk-check",
+            "KeyError: 'token'", "No module named 'secrets_tool'", "ran past 3600 s and was stopped",
+        ):
+            self.assertEqual(redact(text), text)
+
+    def test_values_known_to_be_secret_are_taken_out_wherever_they_are(self):
+        self.assertEqual(redact("open sesame-1 now", ["sesame-1"]), "open [credential removed] now")
+        with mock.patch.dict(os.environ, {"SOLVER_TOKEN": "plain-words-9", "AUTHOR": "somebody-long"}):
+            self.assertEqual(redact("by somebody-long: plain-words-9"), "by somebody-long: [credential removed]")
+
+    def test_text_that_still_looks_wrong_is_withheld_whole(self):
+        self.assertNotIn("Bearer", redact("ends with Bearer "))
+        self.assertIn("withheld", redact("ends with Bearer "))
+
+    def test_the_marks_are_the_ones_the_hub_refuses(self):
+        source = (REPO / "crates" / "harness-core" / "src" / "ledger.rs").read_text(encoding="utf-8")
+        listed = re.search(r"const CREDENTIAL_MARKERS: &\[&str\] = &\[(.*?)\];", source, re.S).group(1)
+        self.assertEqual(re.findall(r'"([^"]+)"', listed), list(CREDENTIAL_MARKERS))
 
 
 if __name__ == "__main__":
