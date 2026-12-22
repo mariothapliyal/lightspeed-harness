@@ -392,6 +392,45 @@ struct DesignAgentTarget: Codable, Equatable, Sendable {
     let revision: String
 }
 
+struct DesignAutoApply {
+    enum Check: Equatable {
+        case apply, stale, unsaved, unverified
+
+        var reason: String? {
+            switch self {
+            case .apply: nil
+            case .stale: "The proposal’s base is no longer current."
+            case .unsaved: "There are unsaved edits in Design."
+            case .unverified: "The proposal did not pass all hub checks, or its report is unavailable."
+            }
+        }
+    }
+
+    let afterSeq: Int
+    let id = UUID()
+    private(set) var reviewed: Set<String> = []
+
+    mutating func markReviewed(_ id: String) { reviewed.insert(id) }
+
+    func next(in proposals: [DesignProposal], events: [LedgerEvent], openRevisions: [String]) -> DesignProposal? {
+        let pending = Dictionary(uniqueKeysWithValues: proposals.map { ($0.id, $0) })
+        let open = Set(openRevisions)
+        return events.lazy.filter { $0.seq > afterSeq && $0.type == "design_proposed" }
+            .compactMap { $0.kind["proposal"]?.string }
+            .filter { !reviewed.contains($0) }
+            .compactMap { pending[$0] }
+            .first { open.contains($0.base) }
+    }
+
+    static func check(base: String, current: String?, dirty: Bool, report: DesignProposalVerification?) -> Check {
+        guard base == current else { return .stale }
+        guard !dirty else { return .unsaved }
+        guard report?.geometryValid == true, report?.predictionsVerified == true,
+              report?.dfmPassed == true else { return .unverified }
+        return .apply
+    }
+}
+
 struct DesignAgentPrompt: Sendable {
     let part: String
     let revision: String

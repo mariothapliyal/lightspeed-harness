@@ -789,6 +789,10 @@ struct HarnessClient: Sendable {
         try command(["design", "adopt"], positionals: [id])
     }
 
+    func designProposalVerification(_ proposal: DesignProposal) throws -> DesignProposalVerification? {
+        try DesignProposalVerification(JSON.parse(artifactBytes(proposal.verification)), output: proposal.output)
+    }
+
     func declineDesignProposal(_ id: String, reason: String?) throws -> Reply {
         let options: [LshOption] = reason.map { [.value("reason", $0)] } ?? []
         return try command(["design", "decline"], options, positionals: [id])

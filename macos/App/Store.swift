@@ -149,6 +149,8 @@ final class WorkspaceStore: ObservableObject {
     @Published private var designAgentRunStatus: DesignAgentStatus?
     @Published private var designAgentRun: UUID?
     private var designAgentCancel: ProcessCancelToken?
+    @Published private var designAutoApplyByWorkspace: [String: DesignAutoApply] = [:]
+    @Published private var designAutoApplyNotes: [String: String] = [:]
     @Published var route: Route = .overview {
         didSet {
             if route != .design, designFullScreen { designFullScreen = false }
@@ -384,6 +386,25 @@ final class WorkspaceStore: ObservableObject {
     var workspaceKey: String { "\(dataRoot.path)\n\(tenant)\n\(shopTenant)" }
 
     var designProposals: [DesignProposal] { stateWorkspace == workspaceKey ? state.openDesignProposals : [] }
+
+    private var designAutoApplyKey: String { workspaceKey + "\n" + actor }
+    var designAutoApply: DesignAutoApply? { designAutoApplyByWorkspace[designAutoApplyKey] }
+    var designAutoApplyNote: String? { designAutoApplyNotes[designAutoApplyKey] }
+    var canEnableDesignAutoApply: Bool { stateWorkspace == workspaceKey && readError == nil }
+
+    func setDesignAutoApply(_ enabled: Bool) {
+        guard !enabled || canEnableDesignAutoApply else { return }
+        designAutoApplyByWorkspace[designAutoApplyKey] = enabled ? DesignAutoApply(afterSeq: state.seq) : nil
+        designAutoApplyNotes[designAutoApplyKey] = nil
+    }
+
+    func markDesignAutoApplyReviewed(_ id: String) {
+        designAutoApplyByWorkspace[designAutoApplyKey]?.markReviewed(id)
+    }
+
+    func noteDesignAutoApplyPause(_ note: String?) {
+        designAutoApplyNotes[designAutoApplyKey] = note
+    }
 
     var designAgentStatus: DesignAgentStatus? { designAgentRunStatus?.visible(in: designProposals) }
     var designAgentRunning: Bool { designAgentRun != nil }

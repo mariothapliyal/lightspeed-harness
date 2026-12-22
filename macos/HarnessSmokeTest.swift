@@ -170,6 +170,7 @@ struct HarnessSmokeTest {
     @MainActor static func designAgentDraftRules() {
         let store = WorkspaceStore()
         store.route = .design
+        precondition(store.designAutoApply == nil, "Automatic adoption must be off unless a person opts in")
         let draft = DesignAgentDraft(goal: "Thicken this wall to 2 mm", revision: "chosen-revision", includeTarget: false)
         store.designAgentDraft = draft
         store.toggleDesignFullScreen()
@@ -442,6 +443,14 @@ struct HarnessSmokeTest {
         }
         precondition(proposal.author == "review-agent" && proposal.rationale == "Review longer" && proposal.base == base)
         let liveTarget = DesignAgentTarget(part: proposal.part, revision: base)
+        let ledger = LedgerEvent.read(from: client.designLogURL)
+        var autoApply = DesignAutoApply(afterSeq: requestChanges.nextSeq)
+        precondition(autoApply.next(in: pending.openDesignProposals, events: ledger, openRevisions: [base])?.id == id)
+        precondition(autoApply.next(in: pending.openDesignProposals, events: ledger, openRevisions: []) == nil)
+        autoApply.markReviewed(id)
+        precondition(autoApply.next(in: pending.openDesignProposals, events: ledger, openRevisions: [base])?.id == declined)
+        let afterBoth = DesignAutoApply(afterSeq: pending.seq)
+        precondition(afterBoth.next(in: pending.openDesignProposals, events: ledger, openRevisions: [base]) == nil)
         let savedIDs = saved.metadata["outputs"]?.object?.values.compactMap { $0["revision"]?.string } ?? []
         let allTargets = pending.designAgentTargets(savedRevisions: savedIDs + [base])
         precondition(allTargets.map(\.part).sorted() == ["mate", "plate"] && allTargets.contains(liveTarget))
@@ -525,6 +534,11 @@ struct HarnessSmokeTest {
         let blockedReport = try JSON.parse(Data(#"{"verification":{"outputs":{"Plate":{"passed":false,"findings":["No capable profile"]}}}}"#.utf8))
         let blocked = decided.adoptedDesignVerification(for: revision.id) { _ in blockedReport }
         precondition(blocked?.dfmPassed == false && blocked?.currentWarnings == ["No capable profile"])
+        precondition(DesignAutoApply.check(base: base, current: base, dirty: false, report: verified) == .apply)
+        precondition(DesignAutoApply.check(base: base, current: id, dirty: false, report: verified) == .stale)
+        precondition(DesignAutoApply.check(base: base, current: base, dirty: true, report: verified) == .unsaved)
+        precondition(DesignAutoApply.check(base: base, current: base, dirty: false, report: blocked) == .unverified)
+        precondition(DesignAutoApply.check(base: base, current: base, dirty: false, report: nil) == .unverified)
         precondition(decided.adoptedDesignVerification(for: declined) { _ in report } == nil
                      && decided.adoptedDesignVerification(for: revision.id) { _ in nil } == nil)
         let opened = try client.openDesign(revision.input, worker: worker)
