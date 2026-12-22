@@ -850,6 +850,67 @@ fn a_part_whose_files_disagree_is_quoted_by_neither_way() {
     shop.verify();
 }
 
+/// A cross-check made after the price was given shows another part. The price
+/// is not for this part, so nothing is ordered on it, and an order never
+/// reaches the shop without the requirements it was quoted with.
+#[test]
+fn a_quote_is_void_once_the_parts_files_are_found_to_disagree() {
+    let shop = Shop::new();
+    let revision = shop.plate_with_another_mesh();
+    shop.require(
+        RequirementKind::Thread {
+            designation: "M6".to_owned(),
+        },
+        None,
+        true,
+    );
+    shop.inspect(&revision, None);
+    let quote = digest(
+        &ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard))),
+        "quote",
+    );
+    let order = digest(&ok(shop.agent("acme", intent(&quote, "o"))), "order");
+    shop.inspect(&revision, Some("mesh"));
+    let seen = ok(shop.agent("acme", get_quote(&quote)));
+    assert_eq!(seen.metadata["status"], "void");
+    assert_eq!(seen.metadata["orderable"], false);
+    let why = "the part has no geometry inspection that passes now";
+    assert!(seen.findings[0].contains(why), "{seen:#?}");
+    for command in [intent(&quote, "o2"), confirm(&order)] {
+        let answer = refused(shop.staff("acme", command));
+        assert!(answer.summary.contains(why), "{answer:#?}");
+    }
+    shop.verify();
+}
+
+/// The inspection report is where the shop's draft and the check of the
+/// requirements come from. When it is damaged the order is not confirmed
+/// without them.
+#[test]
+fn an_order_whose_inspection_report_is_damaged_is_not_confirmed() {
+    let shop = Shop::new();
+    let quote = ok(shop.agent("acme", submit("q", 1, ServiceTier::Standard)));
+    let order = digest(
+        &ok(shop.agent("acme", intent(&digest(&quote, "quote"), "o"))),
+        "order",
+    );
+    let acme = TenantId::parse("acme").unwrap();
+    let state = shop.hub.state(&acme).unwrap();
+    let report = &state.evidence[&state.evidence_order[0]].report;
+    let stored = shop
+        .dir
+        .path()
+        .join("acme/artifacts")
+        .join(&report.as_str()[..2])
+        .join(report.as_str());
+    let whole = std::fs::read(&stored).unwrap();
+    std::fs::write(&stored, b"{}").unwrap();
+    refused(shop.staff("acme", confirm(&order)));
+    std::fs::write(&stored, whole).unwrap();
+    ok(shop.staff("acme", confirm(&order)));
+    shop.verify();
+}
+
 /// Comparing tiers and quantities is what a buyer does: one file gives one
 /// revision, and every quote of it stands.
 #[test]

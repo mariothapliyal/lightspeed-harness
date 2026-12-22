@@ -1575,6 +1575,15 @@ fn shop_change(shop: ShopRef<'_>, quote: &QuoteContent) -> Option<&'static str> 
     }
 }
 
+/// Whether the inspection a quote's price was worked out from still stands. A
+/// cross-check made since may have shown that the file is not the part.
+fn inspection_change(state: &TenantState, quote: &QuoteContent) -> Option<&'static str> {
+    state
+        .passed_inspection(&quote.revision)
+        .is_err()
+        .then_some("the part has no geometry inspection that passes now")
+}
+
 /// Whether the part's requirements and questions are as they were when it
 /// was priced. A quote from before they were recorded in it needed every
 /// requirement confirmed and no question open, so one that is not is new.
@@ -1606,6 +1615,7 @@ pub(super) fn quote_usable_for_product(
 ) -> Result<bool> {
     let revision = requested_revision(state, &quote.revision)?;
     Ok(shop_change(shop, quote).is_none()
+        && inspection_change(state, quote).is_none()
         && requirements_change(state, &revision.part, quote)?.is_none()
         && now < quote.expires_at_ms)
 }
@@ -1706,6 +1716,8 @@ pub(super) fn quote_standing(
     let void = if !current_revision(state, &quote.revision, revision) {
         Some("the part has a newer revision")
     } else if let Some(reason) = shop_change(shop, quote) {
+        Some(reason)
+    } else if let Some(reason) = inspection_change(state, quote) {
         Some(reason)
     } else {
         requirements_change(state, &revision.part, quote)?

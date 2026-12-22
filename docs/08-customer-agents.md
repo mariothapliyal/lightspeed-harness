@@ -91,7 +91,7 @@ A quote requires the part's latest revision, a current passing DFM check, no ope
 
 A quote covers at most 1,000,000 parts and at most 2,600 working days (about ten years); more than either is refused, with a pointer to `handoff.request`.
 
-The quote stores assumptions, creation and expiry times, lead-time estimate, and the hashes of the revision, selected machine profile, price book, DFM evidence, and the part's requirements and questions with their answers. The expiry time is the creation time plus the declared validity days. A quote is **void** if a newer revision exists, if a requirement or question of the part was added, confirmed, answered or withdrawn since, or if its shop, selected profile or price-book binding no longer matches; `quote.get` says which. Confirming an order checks this again. Otherwise, it is **expired** at or after the recorded expiry time and **valid** before that time.
+The quote stores assumptions, creation and expiry times, lead-time estimate, and the hashes of the revision, selected machine profile, price book, DFM evidence, and the part's requirements and questions with their answers. The expiry time is the creation time plus the declared validity days. A quote is **void** if a newer revision exists, if a requirement or question of the part was added, confirmed, answered or withdrawn since, if a geometry inspection made since shows that the part's files disagree, or if its shop, selected profile or price-book binding no longer matches; `quote.get` says which. Confirming an order checks this again. Otherwise, it is **expired** at or after the recorded expiry time and **valid** before that time.
 
 ## Design rules
 

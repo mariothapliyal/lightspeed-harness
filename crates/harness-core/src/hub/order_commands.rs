@@ -398,15 +398,10 @@ impl Hub {
         {
             return Ok((None, None));
         }
-        let Ok(inspect_bytes) = self.artifacts.get(&context.tenant, &inspect_ev.report) else {
-            return Ok((None, None));
-        };
-        let Ok(report) = serde_json::from_slice::<InspectionReport>(&inspect_bytes) else {
-            return Ok((None, None));
-        };
-        let Ok(shape) = PartShape::from_report(&report.primary) else {
-            return Ok((None, None));
-        };
+        // A report that cannot be read stops the confirmation: without it the
+        // order would reach the shop with none of the part's requirements.
+        let report: InspectionReport = self.read_record(&context.tenant, &inspect_ev.report)?;
+        let shape = PartShape::from_report(&report.primary)?;
         let allowance = shop_state
             .price_book
             .as_ref()
@@ -565,6 +560,22 @@ impl Hub {
 
         brief.draft_artifact = Some(draft_digest);
         Ok((Some(brief), Some((file_name, draft_bytes))))
+    }
+
+    /// The draft of an order that is already confirmed. One customer's report
+    /// that cannot be read any more must not stop the shop's queue, so its
+    /// order is then queued without a draft.
+    fn rebuilt_order_job_draft(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        record: &OrderRecord,
+    ) -> Result<OrderJobDraft> {
+        match self.build_order_job_draft(context, state, shop, &record.order, record) {
+            Err(Error::Io(error)) => Err(Error::Io(error)),
+            drafted => Ok(drafted.unwrap_or_default()),
+        }
     }
 
     /// An amount ex GST with incl GST alongside, at the shop's rate. Without a
@@ -1037,11 +1048,10 @@ impl Hub {
                             let bytes = match self.artifacts.get(shop, digest) {
                                 Ok(bytes) => Some(bytes),
                                 Err(Error::NotFound { .. } | Error::DamagedArtifact { .. }) => {
-                                    let (_, draft) = self.build_order_job_draft(
+                                    let (_, draft) = self.rebuilt_order_job_draft(
                                         &context,
                                         customer,
                                         Some((shop, &state)),
-                                        &record.order,
                                         record,
                                     )?;
                                     draft
@@ -1077,11 +1087,10 @@ impl Hub {
                 } else {
                     // Legacy confirms have enough data to restore missing queue entries.
                     let (brief, draft) = if publish.is_some() {
-                        self.build_order_job_draft(
+                        self.rebuilt_order_job_draft(
                             &context,
                             customer,
                             Some((shop, &state)),
-                            &record.order,
                             record,
                         )?
                     } else {
