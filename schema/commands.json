@@ -438,6 +438,28 @@
       },
       {
         "audience": "customer and staff",
+        "hub_command": "withdraw_requirement",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "requirement": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "requirement",
+            "reason"
+          ],
+          "type": "object"
+        },
+        "name": "requirement.withdraw"
+      },
+      {
+        "audience": "customer and staff",
         "hub_command": null,
         "input_schema": {
           "additionalProperties": false,
@@ -886,6 +908,10 @@
             "quote": {
               "pattern": "^[0-9a-f]{64}$",
               "type": "string"
+            },
+            "repeat": {
+              "description": "Order the same quote again on purpose. Without it a second order of one quote is refused.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -2821,6 +2847,7 @@
       "create_revision",
       "add_requirement",
       "confirm_requirement",
+      "withdraw_requirement",
       "raise_question",
       "answer_question",
       "read_intake",
@@ -2976,6 +3003,7 @@
       "order.list",
       "order.advance",
       "order.queue",
+      "order.inbox",
       "order.job_draft",
       "handoff.request",
       "handoff.list",
@@ -3207,6 +3235,24 @@
           }
         ],
         "name": "add-file-requirement"
+      },
+      {
+        "about": "Take back a requirement of a part that no longer applies, saying why",
+        "arguments": [
+          {
+            "id": "requirement",
+            "positional": true,
+            "required": true,
+            "takes_value": true
+          },
+          {
+            "flag": "--reason",
+            "id": "reason",
+            "required": true,
+            "takes_value": true
+          }
+        ],
+        "name": "withdraw-requirement"
       },
       {
         "about": "Raise an open question about a part",
@@ -6365,6 +6411,12 @@
                 "help": "finished_part_only, inspection_report or full_traceability",
                 "id": "evidence_level",
                 "takes_value": true
+              },
+              {
+                "flag": "--repeat",
+                "help": "Order the same quote again on purpose",
+                "id": "repeat",
+                "takes_value": false
               }
             ],
             "name": "intent"
@@ -6443,7 +6495,7 @@
               },
               {
                 "flag": "--status",
-                "help": "scheduled, in_production, quality_check, on_hold, dispatched, delivered or cancelled",
+                "help": "scheduled, in_production, quality_check, on_hold, dispatched or delivered",
                 "id": "status",
                 "required": true,
                 "takes_value": true
@@ -6483,6 +6535,12 @@
                 "flag": "--action-required",
                 "id": "action_required",
                 "takes_value": true
+              },
+              {
+                "flag": "--without-evidence",
+                "help": "Why an order that asked for evidence is dispatched without any. The customer sees it",
+                "id": "without_evidence",
+                "takes_value": true
               }
             ],
             "name": "advance"
@@ -6490,6 +6548,10 @@
           {
             "about": "Inspect the shop's live production queue and committed backlog by profile (staff only)",
             "name": "queue"
+          },
+          {
+            "about": "List what waits for a person across every customer: open handoff requests and orders to confirm (staff only)",
+            "name": "inbox"
           },
           {
             "about": "Read the auto-drafted CAM job brief and `lightspeed-job-draft-1` JSON for a confirmed order (staff only)",
