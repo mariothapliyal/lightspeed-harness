@@ -1733,3 +1733,49 @@ fn a_new_version_keeps_that_a_cutter_does_not_cut_at_its_centre() {
         assert_eq!(file["library_tools"][0]["centre_cutting"], Value::Null);
     }
 }
+
+/// While nobody says whether a cutter cuts at its centre, the shape of its end
+/// decides. The form says which way, and the plan must do the same.
+#[test]
+fn the_form_shows_whether_a_cutter_is_plunged_while_nobody_says() {
+    let lsh = Lsh::new();
+    setup(&lsh);
+    for (kind, held, words, plunged) in [
+        (
+            "ball",
+            "true",
+            "Not said: it may go straight down into metal",
+            true,
+        ),
+        (
+            "flat",
+            "false",
+            "Not said: it is not sent straight down into metal",
+            false,
+        ),
+    ] {
+        let cutter = format!("{kind}10");
+        tool_of(&lsh, &cutter, kind, None);
+        let job = format!("job-{kind}");
+        let path = lsh.write(
+            "job.json",
+            &plunging_job(&job, &format!("{cutter}-a"), None),
+        );
+        lsh.ok("acme", &["job", "import", &path]);
+        let from = lsh.ok("acme", &["job", "draft", "--from", &job]);
+        let asked = field(
+            &section(&from, "tools")["list"]["items"][1]["fields"],
+            "centre_cutting",
+        );
+        assert_eq!(asked["required"], false);
+        assert_eq!(asked["fill"]["value"], held, "{asked:#}");
+        assert_eq!(asked["fill"]["title"], words, "{asked:#}");
+        assert_eq!(choice_values(asked), ["true", "false"]);
+        let ran = run_text(&lsh, &job);
+        assert_eq!(
+            !ran.contains("is not declared to cut at its centre"),
+            plunged,
+            "{ran}"
+        );
+    }
+}

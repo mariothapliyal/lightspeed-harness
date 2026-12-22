@@ -29,6 +29,7 @@ use crate::ids::{
 use crate::result::ToolResult;
 use crate::shop::MachineProfile;
 use crate::state::TenantState;
+use crate::tooling::engine::runs_to_a_point;
 
 use super::setup;
 use super::stock::StockShape;
@@ -631,6 +632,16 @@ impl Field {
             use_text: None,
         });
         self
+    }
+
+    /// Not a value the hub fills in: what holds while nothing is said. `words`
+    /// stand for the empty choice.
+    fn unsaid(self, value: &str, words: &str, from: &str) -> Self {
+        let mut field = self.fill(value, from);
+        if let Some(fill) = &mut field.fill {
+            fill.title = Some(words.to_owned());
+        }
+        field
     }
 
     /// The note on a filled field the person typed another number into.
@@ -2522,6 +2533,35 @@ struct Tool {
 }
 
 const CENTRE_LABEL: &str = "Cuts at its centre";
+const CENTRE_HELP: &str = "The tool library does not say. The maker does: a cutter whose edges stop short of its centre breaks when it is sent straight down into metal, as a pocket starts.";
+
+/// The question whether a cutter cuts at its centre, with what holds while
+/// nobody says. `to_a_point` is whether its edges run to a point on its axis.
+fn centre_field(to_a_point: bool) -> Field {
+    let field = Field::choice(
+        "centre_cutting",
+        CENTRE_LABEL,
+        choices(&[
+            (TOGGLE_ON, "Yes: it may go straight down into metal"),
+            (TOGGLE_OFF, "No: it is never sent straight down into metal"),
+        ]),
+    )
+    .optional()
+    .help(CENTRE_HELP);
+    if to_a_point {
+        field.unsaid(
+            TOGGLE_ON,
+            "Not said: it may go straight down into metal",
+            "Its edges run to a point on its axis, as a drill's do. Choose No if the maker says it cannot be plunged.",
+        )
+    } else {
+        field.unsaid(
+            TOGGLE_OFF,
+            "Not said: it is not sent straight down into metal",
+            "Its edges do not run to a point on its axis. Choose Yes only when the maker says it can be plunged.",
+        )
+    }
+}
 
 const SECTION_COLUMNS: [(&str, &str, Option<&str>); 4] = [
     ("length", "Length", Some("mm")),
@@ -2713,7 +2753,7 @@ fn tools_section(
             }
         }
         // Asked only when the tool library does not know.
-        let asks_centre = assembly
+        let asked = assembly
             .as_ref()
             .zip(env.shop)
             .and_then(|(assembly, shop)| {
@@ -2721,12 +2761,9 @@ fn tools_section(
                 let record = shop.tooling.assembly(&id).ok()?;
                 shop.tooling.cutter(&record.spec.cutter).ok()
             })
-            .is_some_and(|cutter| {
-                !cutter.spec.kind.is_drill() && cutter.spec.centre_cutting.is_none()
-            });
-        let centre_cutting = asks_centre
-            .then(|| reader.said("centre_cutting", CENTRE_LABEL))
-            .flatten();
+            .map(|cutter| &cutter.spec)
+            .filter(|spec| !spec.kind.is_drill() && spec.centre_cutting.is_none());
+        let centre_cutting = asked.and_then(|_| reader.said("centre_cutting", CENTRE_LABEL));
         ok &= reader.ok;
         let rows = read_rows(item, "tools", index, "section", &labels, findings);
         ok &= rows.is_some();
@@ -2747,10 +2784,8 @@ fn tools_section(
             Field::integer("station", "Station")
                 .help("The tool number the program calls, and the station it must be loaded in"),
         ];
-        if asks_centre {
-            fields.push(Field::toggle("centre_cutting", CENTRE_LABEL).help(
-                "The tool library does not say. Turn it on only when the maker says this cutter can be plunged: a pocket goes straight down into metal, and a cutter whose edges stop short of its centre breaks there.",
-            ));
+        if let Some(spec) = asked {
+            fields.push(centre_field(runs_to_a_point(spec)));
         }
         items.push(Item {
             title,

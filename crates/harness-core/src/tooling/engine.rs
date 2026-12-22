@@ -153,6 +153,21 @@ pub fn cutter(spec: &CutterSpec) -> Result<EngineCutter> {
     })
 }
 
+/// Whether a cutter's edges run to a point on its axis, as a ball's and a
+/// drill's do. The planner sends such a cutter straight down into metal
+/// unless somebody says that it does not cut at its centre
+/// (`CompiledTool::cuts_at_centre` in `harness-cam` reads the same outline).
+pub fn runs_to_a_point(spec: &CutterSpec) -> bool {
+    cutter(spec).is_ok_and(|built| {
+        built
+            .cutter
+            .segment
+            .profile
+            .first()
+            .is_some_and(|tip| tip.radius_mm <= 0.0)
+    })
+}
+
 /// The engine's model of one tool assembly, with what a job manifest also needs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineTool {

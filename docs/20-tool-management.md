@@ -1,7 +1,7 @@
 ---
 title: "Harness: tool management"
 status: Proposed
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # Tool management: spec and plan
@@ -63,7 +63,7 @@ So today nothing says that tool 3 on a machine is a particular 6 mm carbide flat
 | `corner_radius_mm` | Required for `bull_nose`, more than zero and less than the radius. Not allowed for other kinds |
 | `point_angle_deg` | Required for `drill`, `spot_drill`, `chamfer` and `engraving`: the included angle, more than 0 and less than 180 |
 | `tip_diameter_mm` | Optional for `chamfer` and `engraving`, at least 0 and less than the diameter |
-| `centre_cutting` | Optional, true or false: whether the end cuts right across to the centre, so the tool can go straight down into metal. The maker says. Left out, it is not known, and a job is not planned that plunges the tool into metal unless the job says. A drill or spot drill always cuts at its centre, so false is refused for it |
+| `centre_cutting` | Optional, true or false: whether the end cuts right across to the centre, so the tool can go straight down into metal. The maker says. Left out, it is not known, and the job may say. When neither says, the shape of the end decides: a cutter whose edges run to a point on its axis (a ball, or a chamfer or engraving cutter with no flat at its tip) may be sent straight down into metal, and any other is not. So say false for a ball that the maker says cannot be plunged. A drill or spot drill always cuts at its centre, so false is refused for it |
 | `substrate`, `coating`, `maker`, `part_number`, `note` | Text. Substrate is required, the rest optional |
 | `mass_g` | Optional |
 

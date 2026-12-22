@@ -155,7 +155,8 @@ pub struct CutterSpec {
     pub tip_diameter_mm: Option<Number>,
     /// Whether the end cuts right across to the centre, so the tool can go
     /// straight down into metal. The maker says. Left out, it is not known,
-    /// and the planner does not plunge the tool. A drill always does.
+    /// and the planner plunges the tool only when its edges run to a point on
+    /// its axis, as a ball's do. A drill always does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centre_cutting: Option<bool>,
     /// The cutter's material, such as carbide or HSS.
