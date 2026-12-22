@@ -12,6 +12,7 @@ use super::{kinematic::JointMotion, Stock, VerifiedCutEnd, MAX_SWEEP_STEPS};
 use crate::{JointPose, Machine, Side, SolveError, ToolAssembly, Vec3, WorkOffset, Workpiece};
 
 pub use super::kinematic::BodyFrame;
+use collision::Replay;
 pub use collision::{Contact, Obstacle, ToolMember};
 pub use limits::LimitFinding;
 
@@ -232,14 +233,20 @@ impl<'a> VerificationSession<'a> {
             self.setup.subdivisions
         };
         self.undo.clear();
-        let contacts = self.prepared.check_in_place(
+        let replay = match kind {
+            MoveKind::Cut => Replay::Cut {
+                stock,
+                undo: Some(&mut self.undo),
+            },
+            MoveKind::Traverse => Replay::Traverse(stock),
+        };
+        let contacts = self.prepared.check(
             self.setup,
             &motion,
-            kind,
             allow_retract,
             subdivisions,
-            stock,
-            Some(&mut self.undo),
+            replay,
+            true,
         );
         let applied = limits.is_empty() && contacts.is_empty();
         if applied {

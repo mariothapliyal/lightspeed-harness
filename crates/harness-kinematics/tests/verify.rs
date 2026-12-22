@@ -1354,6 +1354,42 @@ fn verification_session_in_place_matches_verify_move_and_rolls_back_on_finding()
     assert_eq!(live.volume_bounds(), vol_before_bad);
 }
 
+/// A traverse runs through one check whether or not a session holds it, so
+/// both name the same contacts in the same order.
+#[test]
+fn a_blocked_traverse_reads_the_same_with_and_without_a_session() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    // The tool stands 3 mm deep in a blank, above a protected base it also
+    // enters, so cutter and shank each meet the stock and the cutter the base.
+    let stock = Stock::new(Vec3(8.0, -5.0, -2.0), Vec3(18.0, 5.0, 3.0), [20, 21, 10]).unwrap();
+    let base = [Vec3(8.0, -5.0, -2.0), Vec3(18.0, 5.0, 0.75)];
+    let target = stock.box_on_grid(base, base).unwrap();
+    let setup = setup(&machine, &tool, &target);
+    let start = joint(0.0, 0.0);
+    let mut end = start.clone();
+    end.linear_mm[0] = 1.0;
+    let traverse = JointMove {
+        start: &start,
+        end: &end,
+        duration_s: 10.0,
+        kind: MoveKind::Traverse,
+        mode: MotionMode::Feed,
+    };
+    let alone = setup.verify_move(traverse, &stock).unwrap();
+    let mut live = stock.clone();
+    let session = setup
+        .prepare()
+        .unwrap()
+        .verify_move_in_place(traverse, &mut live)
+        .unwrap();
+    let met = |member, obstacle| has_tool_contact(&alone, member, obstacle, Evidence::Witnessed);
+    assert!(met(ToolMember::Cutter, Obstacle::Stock));
+    assert!(met(ToolMember::Shank, Obstacle::Stock));
+    assert!(met(ToolMember::Cutter, Obstacle::Target));
+    assert_eq!(alone.contacts, session.contacts);
+}
+
 /// A session's "part-frame bodies are clear of this stock" must not carry over
 /// to a different stock with more material, even one cloned from the same blank.
 #[test]

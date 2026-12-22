@@ -579,33 +579,52 @@ fn record_contact(
     }
 }
 
-/// Checks collisions and updates `stock` in place (recording modified cell
-/// indices into `undo` when provided).
+/// The stock a move is checked against. A cut replays its removal into the
+/// stock span by span, recording each changed cell in `undo` when given. A
+/// traverse removes nothing, so it only reads the stock.
+pub(super) enum Replay<'s> {
+    Cut {
+        stock: &'s mut Stock,
+        undo: Option<&'s mut Vec<(usize, Material)>>,
+    },
+    Traverse(&'s Stock),
+}
+
+impl Replay<'_> {
+    fn stock(&self) -> &Stock {
+        match self {
+            Self::Cut { stock, .. } => stock,
+            Self::Traverse(stock) => stock,
+        }
+    }
+}
+
 impl PreparedCollision {
+    /// Checks one move, a cut or a traverse, and replays a cut's removal.
+    ///
     /// `subdivisions` is the number of enclosures the move is swept in. One
     /// encloses every joint over its whole range at once: the box the joints
-    /// span, with only the two ends as witnesses.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_in_place(
+    /// span, with only the two ends as witnesses. `use_session_cache` lets a
+    /// session skip pairs an earlier move of it found clear and no move can
+    /// change.
+    pub(super) fn check(
         &mut self,
         setup: &VerificationSetup<'_>,
         motion: &JointMotion<'_>,
-        kind: MoveKind,
         rapid_traverse: bool,
         subdivisions: u32,
-        stock: &mut Stock,
-        mut undo: Option<&mut Vec<(usize, Material)>>,
+        mut replay: Replay<'_>,
+        use_session_cache: bool,
     ) -> Vec<Contact> {
-        let use_session_cache = undo.is_some();
         let prepared = self;
-        let cutting = kind == MoveKind::Cut;
+        let cutting = matches!(replay, Replay::Cut { .. });
         let stock_tool = if cutting {
             &prepared.noncut_tool
         } else {
             &prepared.full_tool
         };
         let cut_end = rapid_traverse
-            .then(|| retract_cut_end(setup, motion, stock))
+            .then(|| retract_cut_end(setup, motion, replay.stock()))
             .flatten();
         let subdivisions = if motion.is_stationary() {
             1
@@ -631,9 +650,10 @@ impl PreparedCollision {
         let skip_static_target = use_session_cache && prepared.static_target_clear;
         let skip_static_pairs = use_session_cache && prepared.static_pairs_clear;
         let skip_static_stock =
-            use_session_cache && prepared.static_stock_clear_id == Some(stock.grid_id);
+            use_session_cache && prepared.static_stock_clear_id == Some(replay.stock().grid_id);
 
         for (subspan, [span, from, to]) in spans(subdivisions).enumerate() {
+            let stock = replay.stock();
             let part_from = prev_part_to;
             let part_to = if subdivisions == 1 && motion.is_stationary() {
                 part_from
@@ -821,7 +841,7 @@ impl PreparedCollision {
                 }
             }
 
-            if cutting {
+            if let Replay::Cut { stock, undo } = &mut replay {
                 stock.subtract(
                     &prepared.cutter,
                     part_span,
@@ -835,13 +855,15 @@ impl PreparedCollision {
         if use_session_cache && contacts.is_empty() {
             prepared.static_target_clear = true;
             prepared.static_pairs_clear = true;
-            prepared.static_stock_clear_id = Some(stock.grid_id);
+            prepared.static_stock_clear_id = Some(replay.stock().grid_id);
         }
 
         contacts
     }
 }
 
+/// Checks one move without a session. A cut returns the stock it leaves; a
+/// traverse returns `None`, since it leaves the stock as it was.
 pub(super) fn check(
     setup: &VerificationSetup<'_>,
     motion: &JointMotion<'_>,
@@ -850,216 +872,18 @@ pub(super) fn check(
     stock: &Stock,
 ) -> (Vec<Contact>, Option<Stock>) {
     let mut prepared = PreparedCollision::new(setup);
-    if kind == MoveKind::Cut {
-        let mut next_stock = stock.clone();
-        let contacts = prepared.check_in_place(
-            setup,
-            motion,
-            kind,
-            rapid_traverse,
-            setup.subdivisions,
-            &mut next_stock,
-            None,
-        );
-        (contacts, Some(next_stock))
-    } else {
-        // Traverse moves never modify stock cells, so avoid cloning up to 4 MB upfront.
-        let contacts = check_traverse_readonly(setup, &mut prepared, motion, rapid_traverse, stock);
-        (contacts, None)
-    }
-}
-
-fn check_traverse_readonly(
-    setup: &VerificationSetup<'_>,
-    prepared: &mut PreparedCollision,
-    motion: &JointMotion<'_>,
-    rapid_traverse: bool,
-    stock: &Stock,
-) -> Vec<Contact> {
-    let cut_end = rapid_traverse
-        .then(|| retract_cut_end(setup, motion, stock))
-        .flatten();
-    let subdivisions = if motion.is_stationary() {
-        1
-    } else {
-        setup.subdivisions
+    let mut next_stock = (kind == MoveKind::Cut).then(|| stock.clone());
+    let replay = match &mut next_stock {
+        Some(stock) => Replay::Cut { stock, undo: None },
+        None => Replay::Traverse(stock),
     };
-    let mut contacts: Vec<Contact> = Vec::new();
-
-    let mut prev_part_to = motion.at(I::point(0.0));
-    let mut frame_prev_to: Vec<(BodyFrame, Placement)> = Vec::new();
-    for body in setup.bodies {
-        if body.frame != BodyFrame::Part && !frame_prev_to.iter().any(|(f, _)| *f == body.frame) {
-            frame_prev_to.push((body.frame, motion.tool_at(body.frame, I::point(0.0))));
-        }
-    }
-    let mut frame_span_cache: Vec<(BodyFrame, Placement, [Placement; 2])> =
-        Vec::with_capacity(frame_prev_to.len());
-
-    for (subspan, [span, from, to]) in spans(subdivisions).enumerate() {
-        let part_from = prev_part_to;
-        let part_to = if subdivisions == 1 && motion.is_stationary() {
-            part_from
-        } else {
-            motion.at(to)
-        };
-        let part_span = if subdivisions == 1 && motion.is_stationary() {
-            part_from
-        } else {
-            motion.at(span)
-        };
-        prev_part_to = part_to;
-        let part_samples = [part_from, part_to];
-
-        frame_span_cache.clear();
-        for (frame, prev_to) in &mut frame_prev_to {
-            let f_from = *prev_to;
-            let f_to = if subdivisions == 1 && motion.is_stationary() {
-                f_from
-            } else {
-                motion.tool_at(*frame, to)
-            };
-            let f_span = if subdivisions == 1 && motion.is_stationary() {
-                f_from
-            } else {
-                motion.tool_at(*frame, span)
-            };
-            *prev_to = f_to;
-            frame_span_cache.push((*frame, f_span, [f_from, f_to]));
-        }
-
-        for shape in &prepared.full_tool {
-            if !has_witnessed(&contacts, Some(shape.member), &Obstacle::Stock, None) {
-                let evidence = tool_grid(
-                    shape,
-                    stock,
-                    part_span,
-                    &part_samples,
-                    cut_end.filter(|_| shape.member == ToolMember::Cutter),
-                );
-                record_contact(
-                    &mut contacts,
-                    subspan,
-                    Some(shape.member),
-                    Obstacle::Stock,
-                    None,
-                    evidence,
-                );
-            }
-            if !has_witnessed(&contacts, Some(shape.member), &Obstacle::Target, None) {
-                let evidence = tool_grid(shape, setup.target, part_span, &part_samples, None);
-                record_contact(
-                    &mut contacts,
-                    subspan,
-                    Some(shape.member),
-                    Obstacle::Target,
-                    None,
-                    evidence,
-                );
-            }
-        }
-
-        let samples = [from, to];
-        for (i, body) in setup.bodies.iter().enumerate() {
-            let body_bounds = prepared.body_bounds[i];
-            let (tool_span, tool_samples) = if body.frame == BodyFrame::Part {
-                (part_span, part_samples)
-            } else if let Some((_, s, smp)) =
-                frame_span_cache.iter().find(|(f, _, _)| *f == body.frame)
-            {
-                (*s, *smp)
-            } else {
-                (
-                    motion.tool_at(body.frame, span),
-                    [
-                        motion.tool_at(body.frame, from),
-                        motion.tool_at(body.frame, to),
-                    ],
-                )
-            };
-            let obstacle_body = Obstacle::Body(body.id.to_owned());
-            for shape in &prepared.full_tool {
-                if has_witnessed(&contacts, Some(shape.member), &obstacle_body, None) {
-                    continue;
-                }
-                let mut splits = MAX_TOOL_BODY_SPLITS;
-                let evidence = tool_body(shape, body_bounds, tool_span, &tool_samples, &mut splits);
-                if evidence.is_some() {
-                    record_contact(
-                        &mut contacts,
-                        subspan,
-                        Some(shape.member),
-                        obstacle_body.clone(),
-                        None,
-                        evidence,
-                    );
-                }
-            }
-            let body_moves_vs_part = motion.relative_motion_between(body.frame, BodyFrame::Part);
-            if !body.allow_stock_contact
-                && !(subspan > 0 && !body_moves_vs_part)
-                && !has_witnessed(&contacts, None, &Obstacle::Stock, Some(body.id))
-            {
-                let evidence = body_grid(motion, body, body_bounds, stock, span, &samples);
-                if evidence.is_some() {
-                    record_contact(
-                        &mut contacts,
-                        subspan,
-                        None,
-                        Obstacle::Stock,
-                        Some(body.id.to_owned()),
-                        evidence,
-                    );
-                }
-            }
-            if !clear_of_target_interior(body, body_bounds, setup.target)
-                && !(subspan > 0 && !body_moves_vs_part)
-                && !has_witnessed(&contacts, None, &Obstacle::Target, Some(body.id))
-            {
-                let evidence = body_grid(motion, body, body_bounds, setup.target, span, &samples);
-                if evidence.is_some() {
-                    record_contact(
-                        &mut contacts,
-                        subspan,
-                        None,
-                        Obstacle::Target,
-                        Some(body.id.to_owned()),
-                        evidence,
-                    );
-                }
-            }
-        }
-
-        for &(i, j) in &prepared.checked_pairs {
-            let body = &setup.bodies[i];
-            let other = &setup.bodies[j];
-            if subspan > 0 && !motion.relative_motion_between(body.frame, other.frame) {
-                continue;
-            }
-            let obs = Obstacle::Body(other.id.to_owned());
-            if has_witnessed(&contacts, None, &obs, Some(body.id)) {
-                continue;
-            }
-            let evidence = body_pair(
-                motion,
-                body,
-                prepared.body_bounds[i],
-                other,
-                prepared.body_bounds[j],
-                [span, from, to],
-            );
-            if evidence.is_some() {
-                record_contact(
-                    &mut contacts,
-                    subspan,
-                    None,
-                    obs,
-                    Some(body.id.to_owned()),
-                    evidence,
-                );
-            }
-        }
-    }
-
-    contacts
+    let contacts = prepared.check(
+        setup,
+        motion,
+        rapid_traverse,
+        setup.subdivisions,
+        replay,
+        false,
+    );
+    (contacts, next_stock)
 }
