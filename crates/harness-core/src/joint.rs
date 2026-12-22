@@ -23,6 +23,11 @@ const CHAMFER_OF_THREAD: f64 = 0.2;
 /// How much wider than the head a recess must be before the head is taken
 /// to sit in it.
 const RECESS_OF_HEAD: f64 = 1.1;
+/// A head whose size is not listed is taken to be wider than this part of a
+/// cap screw's, and to fit a recess this many times its thread wide. Of a
+/// recess between the two it is not told whether the head goes in.
+const LEAST_HEAD_OF_CAP: f64 = 0.9;
+const WIDEST_HEAD_OF_THREAD: f64 = 3.0;
 /// The height of a cap screw's head, as a part of its thread size.
 const HEAD_HEIGHT_OF_THREAD: f64 = 1.0;
 /// A hole that leaves less than this part of the thread's height holds nothing.
@@ -91,8 +96,20 @@ pub struct Screw {
     /// As stated, for example 1.25 in "M10x1.25"; the coarse one when not.
     pub pitch_mm: Option<f64>,
     pub length_mm: f64,
-    /// Its head sits in a cone, which a worker does not report.
-    pub countersunk: bool,
+    pub head: Head,
+}
+
+/// What is known of a screw's head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Head {
+    /// A socket cap head, whose size is listed.
+    Cap,
+    /// Another head with a flat face under it, such as a hexagon, pan or
+    /// button head. Its size is not listed.
+    Flat,
+    /// It sits in a cone, which a worker does not report.
+    Countersunk,
+    NotStated,
 }
 
 /// A stretch of one diameter along a joint's axis. Positions run the way the
@@ -345,18 +362,22 @@ impl<'a> Joint<'a> {
         // Where the head sits: it goes in as far as the first step it does
         // not fit in, so on the face, or on the floor of the deepest recess
         // it reaches.
-        if screw.countersunk {
-            return Verdict::Unknown(
+        let (narrower, wide_enough) = match screw.head {
+            Head::Cap => (size.head, size.head * RECESS_OF_HEAD - ROUNDING),
+            Head::Flat => (size.head * LEAST_HEAD_OF_CAP, thread * WIDEST_HEAD_OF_THREAD),
+            Head::Countersunk => return Verdict::Unknown(
                 "the screw's head is countersunk, and the cone it sits in is not reported, so how deep it sits is not known".to_owned(),
-            );
-        }
-        let wide_enough = size.head * RECESS_OF_HEAD - ROUNDING;
+            ),
+            Head::NotStated => return Verdict::Unknown(
+                "nothing says what head the screw has, so how deep it sits is not known; use a catalogue item that names its standard, such as ISO 4762, or has a head attribute, such as cap, hex or countersunk".to_owned(),
+            ),
+        };
         let Some(stop) = through.iter().find(|step| step.diameter < wide_enough) else {
             return Verdict::Unknown("nothing on side A holds the screw's head".to_owned());
         };
-        if stop.diameter >= size.head {
+        if stop.diameter >= narrower {
             return Verdict::Unknown(format!(
-                "a recess of {:.3} mm may or may not take the head of an M{thread} screw ({} mm for a cap screw), so where it sits is not known",
+                "a recess of {:.3} mm may or may not take the head of this M{thread} screw (a cap screw's is {} mm), so where it sits is not known",
                 stop.diameter, size.head
             ));
         }
@@ -506,7 +527,7 @@ mod tests {
             thread_mm: 5.0,
             pitch_mm: None,
             length_mm,
-            countersunk: false,
+            head: Head::Cap,
         }
     }
 
@@ -625,7 +646,7 @@ mod tests {
                 &COVER,
                 &BASE,
                 &Screw {
-                    countersunk: true,
+                    head: Head::Countersunk,
                     ..m5(16.0)
                 },
                 &[],
@@ -713,12 +734,35 @@ mod tests {
     }
 
     #[test]
+    fn a_head_that_is_not_a_cap_screws_is_not_judged_as_one() {
+        let with = |head, cover: &[[f64; 3]]| {
+            let screw = Screw { head, ..m5(16.0) };
+            judge(cover, &BASE, &screw, &[])
+        };
+        let sound = |engaged_mm| Verdict::Sound {
+            engaged_mm,
+            note: None,
+        };
+        // On the face its size does not matter.
+        assert_eq!(with(Head::Flat, &COVER), sound(6.0));
+        // A recess that takes a cap screw's head may not take a pan head; a
+        // pocket takes any.
+        let recessed = |diameter| [[6.0, 5.5, 7.0], [13.0, diameter, 3.0]];
+        assert_eq!(with(Head::Cap, &recessed(10.0)), sound(9.0));
+        says(with(Head::Flat, &recessed(10.0)), "may or may not take");
+        assert_eq!(with(Head::Flat, &recessed(15.0)), sound(9.0));
+        says(with(Head::NotStated, &COVER), "nothing says what head");
+        // Too short is too short, once the head is known to sit flat.
+        says(with(Head::NotStated, &[[6.0, 5.1, 10.0]]), "too tight");
+    }
+
+    #[test]
     fn a_fine_thread_is_judged_by_its_stated_pitch() {
         let m10 = |pitch_mm| Screw {
             thread_mm: 10.0,
             pitch_mm,
             length_mm: 20.0,
-            countersunk: false,
+            head: Head::Cap,
         };
         let cover = [[6.0, 11.0, 10.0]];
         let base = [[-14.0, 8.8, 20.0]];

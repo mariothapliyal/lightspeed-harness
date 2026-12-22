@@ -319,7 +319,7 @@ pub fn box_fixture(hub: &Hub) -> BoxFixture {
         hub,
         "screw",
         json!({
-            "name": "M5 x 16 screw", "class": "screw",
+            "name": "M5 x 16 screw", "class": "screw", "standard": "ISO 4762",
             "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
         }),
     );

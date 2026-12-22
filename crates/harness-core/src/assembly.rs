@@ -16,8 +16,9 @@ use serde_json::Value;
 use crate::design::{FileBytes, WorkerId};
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, ProductId};
+use crate::joint::Head;
 use crate::product::{Decimal, Designator, ProductState};
-use crate::sourcing::AttrValue;
+use crate::sourcing::{AttrValue, CatalogueItem};
 use crate::verification::Outcome;
 
 /// The number of the rules an assembly check is judged by now. Rules 1 judge
@@ -656,13 +657,23 @@ pub fn thread_mm(attributes: &BTreeMap<String, AttrValue>) -> Option<f64> {
     let AttrValue::Text { text } = attributes.get("thread")? else {
         return None;
     };
-    let digits: String = text
-        .trim()
-        .strip_prefix(['M', 'm'])?
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    digits.parse().ok().filter(|size: &f64| *size > 0.0)
+    leading_number(text.trim().strip_prefix(['M', 'm'])?).filter(|size| *size > 0.0)
+}
+
+/// The number `text` starts with, with a decimal point or a decimal comma.
+fn leading_number(text: &str) -> Option<f64> {
+    let digits = |text: &str| text.chars().take_while(char::is_ascii_digit).count();
+    let whole = digits(text);
+    let after = text.get(whole..)?;
+    let places = after.strip_prefix(['.', ',']).map_or(0, digits);
+    let number = text.get(
+        ..if places == 0 {
+            whole
+        } else {
+            whole + 1 + places
+        },
+    )?;
+    number.replace(',', ".").parse().ok()
 }
 
 /// The pitch a `thread` attribute states, such as 1.25 in "M10x1.25". A
@@ -672,16 +683,99 @@ pub fn pitch_mm(attributes: &BTreeMap<String, AttrValue>) -> Option<f64> {
         return None;
     };
     let (_, after) = text.split_once(['x', 'X', '\u{d7}'])?;
-    let digits: String = after
-        .trim()
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
     let thread = thread_mm(attributes)?;
-    digits
-        .parse()
-        .ok()
-        .filter(|pitch: &f64| *pitch > 0.0 && *pitch < thread / 4.0)
+    leading_number(after.trim()).filter(|pitch| *pitch > 0.0 && *pitch < thread / 4.0)
+}
+
+/// Screw standards by head, each by the number after ISO or DIN. A cap
+/// screw's have the head sizes of ISO 4762.
+const CAP_STANDARDS: [u32; 3] = [912, 4762, 14579];
+const FLAT_STANDARDS: [u32; 13] = [
+    84, 85, 931, 933, 1207, 1580, 4014, 4017, 7045, 7380, 7984, 7985, 14583,
+];
+const COUNTERSUNK_STANDARDS: [u32; 12] = [
+    963, 964, 965, 966, 2009, 2010, 7046, 7047, 7991, 10642, 14581, 14582,
+];
+
+/// What a catalogue item says of its screw's head, in its standard, its
+/// name, its class or its `head` attribute. A sign that it is countersunk
+/// outweighs the rest, then its standard outweighs words. What none of these
+/// says is [`Head::NotStated`].
+pub fn screw_head(item: &CatalogueItem) -> Head {
+    let head = match item.attributes.get("head") {
+        Some(AttrValue::Text { text }) => text.as_str(),
+        _ => "",
+    };
+    let words = |text: &str| {
+        let plain = text.to_lowercase();
+        let plain = plain.split(|c: char| !c.is_alphanumeric());
+        let plain: Vec<&str> = plain.filter(|word| !word.is_empty()).collect();
+        format!(" {} ", plain.join(" "))
+    };
+    let (all, head) = (
+        words(&format!("{} {} {head}", item.name, item.class)),
+        words(head),
+    );
+    let has = |phrases: &[&str]| {
+        phrases
+            .iter()
+            .any(|phrase| all.contains(&format!(" {phrase} ")))
+    };
+    let is = |phrases: &[&str]| phrases.iter().any(|phrase| head.trim() == *phrase);
+    let mut standards = standard_numbers(item.standard.as_deref().unwrap_or_default(), true);
+    standards.extend(standard_numbers(&item.name, false));
+    let made_to = |numbers: &[u32]| standards.iter().any(|number| numbers.contains(number));
+
+    let socket = has(&["socket"]);
+    if made_to(&COUNTERSUNK_STANDARDS)
+        || all.contains("countersunk")
+        || has(&["csk", "flat head", "flathead", "oval head", "raised head"])
+        || is(&["flat", "oval"])
+    {
+        Head::Countersunk
+    } else if has(&["shoulder", "set screw", "grub"]) {
+        Head::NotStated
+    } else if made_to(&FLAT_STANDARDS) {
+        Head::Flat
+    } else if made_to(&CAP_STANDARDS) {
+        Head::Cap
+    } else if has(&[
+        "button", "pan", "cheese", "flange", "flanged", "truss", "low head",
+    ]) || (has(&["hex", "hexagon", "hexagonal"]) && !socket)
+    {
+        Head::Flat
+    } else if has(&["cap screw", "cap head", "socket head", "shcs"]) || is(&["cap", "socket"]) {
+        Head::Cap
+    } else {
+        Head::NotStated
+    }
+}
+
+/// The numbers `text` gives after ISO, DIN or EN, such as 4762 in
+/// "DIN EN ISO 4762:2004". With `bare`, the first number counts too.
+fn standard_numbers(text: &str, bare: bool) -> Vec<u32> {
+    let lower = text.to_lowercase();
+    let mut found = Vec::new();
+    let mut named = bare;
+    let mut rest = lower.as_str();
+    while let Some(first) = rest.chars().next() {
+        let same = |c: char| {
+            (c.is_ascii_digit(), c.is_alphabetic())
+                == (first.is_ascii_digit(), first.is_alphabetic())
+        };
+        let end = rest.find(|c| !same(c)).unwrap_or(rest.len());
+        let (token, after) = rest.split_at(end);
+        if first.is_ascii_digit() {
+            if named {
+                found.extend(token.parse::<u32>().ok());
+            }
+            named = false;
+        } else if first.is_alphabetic() {
+            named = matches!(token, "iso" | "din" | "en");
+        }
+        rest = after;
+    }
+    found
 }
 
 /// Millimetres per unit of a length symbol. Exact SI symbols, and the
@@ -743,6 +837,8 @@ pub fn mass_mg(attributes: &BTreeMap<String, AttrValue>) -> Option<u128> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
 
     use super::*;
 
@@ -823,6 +919,50 @@ mod tests {
     }
 
     #[test]
+    fn a_screws_head_is_told_by_its_standard_or_its_words_and_never_guessed() {
+        let head = |name: &str, standard: Option<&str>, head: Option<&str>| {
+            let mut item =
+                json!({ "name": name, "class": "screw", "standard": standard, "attributes": {} });
+            if let Some(head) = head {
+                item["attributes"]["head"] = json!({ "text": head });
+            }
+            screw_head(&serde_json::from_value(item).unwrap())
+        };
+        for (name, standard, attribute, expected) in [
+            ("M5 x 12", Some("ISO 14581"), None, Head::Countersunk),
+            ("M5 x 12", Some("DIN 965"), None, Head::Countersunk),
+            (
+                "M5 x 12",
+                Some("DIN EN ISO 7046-1:2011"),
+                None,
+                Head::Countersunk,
+            ),
+            ("M5 x 12", Some("10642"), None, Head::Countersunk),
+            ("Screw DIN965 M5x12", None, None, Head::Countersunk),
+            ("Flat head socket cap screw", None, None, Head::Countersunk),
+            ("M5 screw", None, Some("Countersunk"), Head::Countersunk),
+            // A standard's year is not its number: 2009 is countersunk.
+            ("M5 x 12", Some("ISO 4762:2009"), None, Head::Cap),
+            ("M5 x 12", Some("DIN 912"), None, Head::Cap),
+            ("M5x12 ISO 14579 A2-70", None, None, Head::Cap),
+            ("Hexagon socket head cap screw", None, None, Head::Cap),
+            ("M5 screw", None, Some("cap"), Head::Cap),
+            ("Button head socket cap screw", None, None, Head::Flat),
+            ("Hex head bolt", Some("ISO 4017"), None, Head::Flat),
+            ("Pan Torx M5", None, None, Head::Flat),
+            ("Socket head shoulder screw", None, None, Head::NotStated),
+            ("M5 x 16 screw", None, None, Head::NotStated),
+            ("M5 x 16 screw", Some("ISO 99999"), None, Head::NotStated),
+        ] {
+            assert_eq!(
+                head(name, standard, attribute),
+                expected,
+                "{name:?} {standard:?} {attribute:?}"
+            );
+        }
+    }
+
+    #[test]
     fn catalogue_attributes_give_thread_length_and_mass() {
         let attributes: BTreeMap<String, AttrValue> = serde_json::from_str(
             r#"{"thread":{"text":"M5x0.8"},"length":{"value":1.6,"unit":"cm"},"mass":{"value":2.5,"unit":"g"}}"#,
@@ -830,7 +970,15 @@ mod tests {
         .unwrap();
         assert_eq!(thread_mm(&attributes), Some(5.0));
         assert_eq!(pitch_mm(&attributes), Some(0.8));
-        for (thread, pitch) in [("M10x1.25", Some(1.25)), ("M5", None), ("M5x16", None)] {
+        for (thread, pitch) in [
+            ("M10x1.25", Some(1.25)),
+            ("M5", None),
+            ("M5x16", None),
+            // A decimal comma is a decimal point, and a list's comma is not.
+            ("M8x1,25", Some(1.25)),
+            ("M8 x 1,25 x 30", Some(1.25)),
+            ("M8x1, zinc plated", Some(1.0)),
+        ] {
             let stated = BTreeMap::from([(
                 "thread".to_owned(),
                 AttrValue::Text {
@@ -839,6 +987,9 @@ mod tests {
             )]);
             assert_eq!(pitch_mm(&stated), pitch, "{thread}");
         }
+        let odd: BTreeMap<String, AttrValue> =
+            serde_json::from_str(r#"{"thread":{"text":"M3,5x0,6"}}"#).unwrap();
+        assert_eq!((thread_mm(&odd), pitch_mm(&odd)), (Some(3.5), Some(0.6)));
         assert_eq!(length_mm(&attributes, "length"), Some(16.0));
         assert_eq!(mass_mg(&attributes), Some(2500));
         let vague: BTreeMap<String, AttrValue> =

@@ -294,7 +294,7 @@ fn fixture(hub: &Hub) -> Fixture {
             hub,
             id,
             json!({
-                "name": id, "class": "screw",
+                "name": id, "class": "screw", "standard": "ISO 4762",
                 "attributes": { "thread": { "text": thread }, "length": { "value": length, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
             }),
         );
@@ -1498,7 +1498,7 @@ fn unit_symbols_in_capitals_are_read_and_a_unit_not_understood_is_named() {
             &hub,
             id,
             json!({
-                "name": id, "class": "screw",
+                "name": id, "class": "screw", "standard": "ISO 4762",
                 "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": length }, "mass": { "value": 2.5, "unit": mass } }
             }),
         );
@@ -1768,7 +1768,7 @@ fn a_fastener_check_passes_only_a_joint_whose_stack_holds() {
     catalogue(
         &hub,
         "m5x20",
-        json!({ "name": "m5x20", "class": "screw", "attributes": { "thread": { "text": "M5" }, "length": { "value": 20, "unit": "mm" } } }),
+        json!({ "name": "m5x20", "class": "screw", "standard": "ISO 4762", "attributes": { "thread": { "text": "M5" }, "length": { "value": 20, "unit": "mm" } } }),
     );
     catalogue(
         &hub,
@@ -1826,6 +1826,25 @@ fn a_fastener_check_passes_only_a_joint_whose_stack_holds() {
     // Under the base, whose blind holes open at the top.
     expect(&f.base, -11.0, "m5x20", "uncertain", "solid metal");
     expect(&f.base, 11.0, "csk", "uncertain", "countersunk");
+    // Told by its standard alone; one that states no head is not guessed.
+    for (id, content, says) in [
+        (
+            "torx",
+            json!({ "name": "M5 x 16", "class": "screw", "standard": "ISO 14581" }),
+            "countersunk",
+        ),
+        (
+            "plain",
+            json!({ "name": "M5 x 16", "class": "screw" }),
+            "nothing says what head the screw has",
+        ),
+    ] {
+        let mut content = content;
+        content["attributes"] =
+            json!({ "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" } });
+        catalogue(&hub, id, content);
+        expect(&f.base, 11.0, id, "uncertain", says);
+    }
 }
 
 #[test]

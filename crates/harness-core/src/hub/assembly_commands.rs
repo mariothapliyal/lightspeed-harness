@@ -7,9 +7,10 @@ use serde_json::json;
 
 use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
 use crate::assembly::{
-    length_mm, mass_mg, pitch_mm, rules_now, thread_mm, unknown_unit, AssemblyCheckContent,
-    AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, CheckResult, Hole,
-    InterfaceContent, PlacedPart, Placement, Uncertain, AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
+    length_mm, mass_mg, pitch_mm, rules_now, screw_head, thread_mm, unknown_unit,
+    AssemblyCheckContent, AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker,
+    CheckResult, Hole, InterfaceContent, PlacedPart, Placement, Uncertain, AXIS_TOLERANCE,
+    OVERLAP_TOLERANCE_MM3,
 };
 use crate::canonical;
 use crate::error::{Error, Result};
@@ -23,7 +24,6 @@ use crate::product::{
 };
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
-use crate::sourcing::{AttrValue, CatalogueItem};
 use crate::state::{TenantState, MAX_FIELD_LEN};
 use crate::verification::Outcome;
 
@@ -96,20 +96,6 @@ impl Met<'_> {
             finding,
         )
     }
-}
-
-/// Whether a catalogue item says its head is countersunk: in its name, its
-/// class, its standard or its `head` attribute.
-fn is_countersunk(item: &CatalogueItem) -> bool {
-    let head = match item.attributes.get("head") {
-        Some(AttrValue::Text { text }) => text.as_str(),
-        _ => "",
-    };
-    let standard = item.standard.as_deref().unwrap_or_default();
-    let words = format!("{} {} {standard} {head}", item.name, item.class).to_lowercase();
-    ["countersunk", "flat head", "csk", "10642", "7991"]
-        .iter()
-        .any(|word| words.contains(word))
 }
 
 /// A part id made from any name: lowercase letters, digits and dashes.
@@ -914,7 +900,7 @@ impl Hub {
                 thread_mm: thread,
                 pitch_mm: pitch_mm(attributes),
                 length_mm: length,
-                countersunk: is_countersunk(&item.content),
+                head: screw_head(&item.content),
             },
         ))
     }
