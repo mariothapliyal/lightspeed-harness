@@ -97,7 +97,7 @@ When configured, `profile_check` evaluates every `ThinSection` already measured 
 - `tool_change_minutes`: overhead per distinct hole diameter (rounded to 0.01 mm) beyond the base roughing/finishing tool
 - `thin_section_finish_factor_bps`: basis-point multiplier (≥ 10,000, e.g. `15000` = 1.5×) slowing finishing time when thin walls or floors are present
 
-When `physics_pricing` is `None`, the exact legacy volumetric MRR + per-hole pricing formula is preserved bit-for-bit.
+With `physics_pricing`, the drilling and tool-change terms replace the price book's `per_hole_minutes`, so a hole is never charged both ways. Without it, machining time is volumetric roughing plus `per_hole_minutes` for each hole.
 
 ### Auto-drafted shop CAM jobs (`lsh order job-draft`)
 

@@ -102,7 +102,8 @@ pub struct MaterialPrice {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpediteOption {
-    /// Multiplier applied to setup + machining ex GST, in basis points (e.g. 13500 = 1.35x).
+    /// Multiplier applied to the whole job total ex GST (setup, material and machining),
+    /// in basis points (e.g. 13500 = 1.35x).
     pub price_multiplier_basis_points: u32,
     /// Baseline handling business days for expedite orders.
     pub handling_business_days: u32,
@@ -341,10 +342,11 @@ pub fn estimate_lead_time(
 }
 
 /// Optional physics-backed cycle-time parameters declared on [`PriceBook`].
-/// When present, machining time includes surface finishing passes over the
-/// inspected B-rep area, depth-integrated axial drilling feed, tool-change
-/// overhead by distinct bore diameters, and chatter-safe finishing slowdown
-/// when thin walls or floors are present.
+/// When present, machining time is volumetric roughing, surface finishing over
+/// the inspected B-rep area (slowed when thin walls or floors are present),
+/// drilling at the declared feed over each hole's depth, and one tool change
+/// for each distinct hole diameter. The drilling terms replace the price
+/// book's `per_hole_minutes`; a hole is never charged both ways.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicsPricingConfig {
@@ -352,7 +354,8 @@ pub struct PhysicsPricingConfig {
     pub finishing_area_mm2_per_min: f64,
     /// Axial drilling feed rate in mm per minute integrated over actual hole lengths.
     pub drilling_feed_mm_per_min: f64,
-    /// Spindle tool-change overhead in minutes per tool (rough/finish + distinct hole diameters).
+    /// Spindle tool-change overhead in minutes for each distinct hole diameter, beyond
+    /// the roughing and finishing tool the setup already holds.
     #[serde(default)]
     pub tool_change_minutes: f64,
     /// Multiplier applied to surface finishing time in basis points when thin walls/floors exist
@@ -1358,16 +1361,19 @@ fn price_from_inputs(
     let mut time_micro = round_ratio(
         removed_micro.checked_mul(MICRO)?,
         micro(material.removal_rate_mm3_min)?,
-    )?
-    .checked_add(micro(book.per_hole_minutes)?.checked_mul(shape.holes.len() as u128)?)?;
-    if let Some(physics) = &book.physics_pricing {
-        let area_micro = micro(shape.area_mm2)?;
-        let base_finish = round_ratio(
-            area_micro.checked_mul(MICRO)?,
-            micro(physics.finishing_area_mm2_per_min)?,
-        )?;
-        let finish_micro =
-            if shape.thin_sections.is_empty() || physics.thin_section_finish_factor_bps == 10_000 {
+    )?;
+    match &book.physics_pricing {
+        None => {
+            time_micro = time_micro.checked_add(
+                micro(book.per_hole_minutes)?.checked_mul(shape.holes.len() as u128)?,
+            )?
+        }
+        Some(physics) => {
+            let base_finish = round_ratio(
+                micro(shape.area_mm2)?.checked_mul(MICRO)?,
+                micro(physics.finishing_area_mm2_per_min)?,
+            )?;
+            let finish_micro = if shape.thin_sections.is_empty() {
                 base_finish
             } else {
                 round_ratio(
@@ -1375,60 +1381,59 @@ fn price_from_inputs(
                     10_000,
                 )?
             };
-        let mut total_drill_len = 0.0_f64;
-        let mut distinct_diameters: BTreeSet<u64> = BTreeSet::new();
-        for hole in &shape.holes {
-            total_drill_len += hole.length_mm;
-            // Quantize to 0.01 mm so identical-nominal bores share one drill tool change.
-            distinct_diameters.insert((hole.diameter_mm * 100.0).round() as u64);
-        }
-        let drill_micro = if total_drill_len > 0.0 {
-            round_ratio(
-                micro(total_drill_len)?.checked_mul(MICRO)?,
+            let drill_length: f64 = shape.holes.iter().map(|hole| hole.length_mm).sum();
+            let drill_micro = round_ratio(
+                micro(drill_length)?.checked_mul(MICRO)?,
                 micro(physics.drilling_feed_mm_per_min)?,
-            )?
-        } else {
-            0
-        };
-        let tool_changes = 1_u128.saturating_add(distinct_diameters.len() as u128);
-        let change_micro = micro(physics.tool_change_minutes)?.checked_mul(tool_changes)?;
-        time_micro = time_micro
-            .checked_add(finish_micro)?
-            .checked_add(drill_micro)?
-            .checked_add(change_micro)?;
-    }
-    let base_machining_per_part = cents(time_micro.checked_mul(u128::from(rate))?, 60 * MICRO)?;
-    let scale = |amount: i64| -> Option<i64> {
-        if multiplier_bps == 10_000 {
-            Some(amount)
-        } else {
-            cents(
-                (amount as u128).checked_mul(u128::from(multiplier_bps))?,
-                10_000,
-            )
+            )?;
+            // Quantized to 0.01 mm, so bores of one nominal size share one drill.
+            let diameters: BTreeSet<u64> = shape
+                .holes
+                .iter()
+                .map(|hole| (hole.diameter_mm * 100.0).round() as u64)
+                .collect();
+            let change_micro =
+                micro(physics.tool_change_minutes)?.checked_mul(diameters.len() as u128)?;
+            time_micro = time_micro
+                .checked_add(finish_micro)?
+                .checked_add(drill_micro)?
+                .checked_add(change_micro)?;
         }
-    };
-    let machining_per_part = scale(base_machining_per_part)?;
-    let gst = |cost: i64| {
+    }
+    let machining_per_part = cents(time_micro.checked_mul(u128::from(rate))?, 60 * MICRO)?;
+    let of = |cost: i64, basis_points: u32| {
         cents(
-            (cost as u128).checked_mul(u128::from(book.gst_basis_points))?,
+            (cost as u128).checked_mul(u128::from(basis_points))?,
             10_000,
         )
     };
-    let setup = scale(i64::try_from(book.setup_cents).ok()?)?;
-    let material = material_per_part.checked_mul(i64::from(qty))?;
-    let machining = machining_per_part.checked_mul(i64::from(qty))?;
-    let setup_plus_material = setup.checked_add(material)?;
-    let total = setup_plus_material.checked_add(machining)?;
-    let per_part = material_per_part.checked_add(machining_per_part)?;
-    // Round GST on the invoice; allocate its cents in line order so the lines sum.
+    let gst = |cost: i64| of(cost, book.gst_basis_points);
+    // The multiplier is on the job total, so each running total is multiplied and
+    // rounded and a line is the step between two of them: the lines sum exactly.
+    let setup = i64::try_from(book.setup_cents).ok()?;
+    let setup_plus_material = setup.checked_add(material_per_part.checked_mul(i64::from(qty))?)?;
+    let total = setup_plus_material.checked_add(machining_per_part.checked_mul(i64::from(qty))?)?;
+    let setup = of(setup, multiplier_bps)?;
+    let setup_plus_material = of(setup_plus_material, multiplier_bps)?;
+    let total = of(total, multiplier_bps)?;
+    let per_part = of(
+        material_per_part.checked_add(machining_per_part)?,
+        multiplier_bps,
+    )?;
+    // GST is rounded on the job total and shared out over the lines the same way.
     Some(PriceBreakdown {
         currency: "NZD".to_owned(),
         gst_basis_points: book.gst_basis_points,
         quantity: qty,
         setup: Amount::new(setup, gst(setup)?)?,
-        material: Amount::new(material, gst(setup_plus_material)? - gst(setup)?)?,
-        machining: Amount::new(machining, gst(total)? - gst(setup_plus_material)?)?,
+        material: Amount::new(
+            setup_plus_material - setup,
+            gst(setup_plus_material)? - gst(setup)?,
+        )?,
+        machining: Amount::new(
+            total - setup_plus_material,
+            gst(total)? - gst(setup_plus_material)?,
+        )?,
         per_part: Amount::new(per_part, gst(per_part)?)?,
         total: Amount::new(total, gst(total)?)?,
         machining_micro_minutes_per_part: u64::try_from(time_micro).ok()?,
@@ -1489,6 +1494,140 @@ pub(crate) fn price_with_tier(
             "volume, machining time or totals are outside the supported range",
         )
     })
+}
+
+#[cfg(test)]
+mod pricing_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// 100 x 60 x 20 mm with four 20 mm through holes: volume and area as the
+    /// geometry reader measures them.
+    fn plate() -> PartShape {
+        let hole = |id: &str, x: f64, y: f64| Feature {
+            id: id.to_owned(),
+            kind: FeatureKind::Hole,
+            diameter_mm: 20.0,
+            length_mm: 20.0,
+            through: Some(true),
+            axis_origin_mm: [x, y, -10.0],
+            axis_direction: [0.0, 0.0, 1.0],
+        };
+        PartShape {
+            bbox_mm: [100.0, 60.0, 20.0],
+            volume_mm3: 100.0 * 60.0 * 20.0 - 4.0 * PI * 100.0 * 20.0,
+            area_mm2: 2.0 * (6000.0 + 2000.0 + 1200.0) - 8.0 * PI * 100.0 + 4.0 * PI * 20.0 * 20.0,
+            holes: vec![
+                hole("a", -30.0, -15.0),
+                hole("b", -30.0, 15.0),
+                hole("c", 30.0, -15.0),
+                hole("d", 30.0, 15.0),
+            ],
+            thin_sections: Vec::new(),
+        }
+    }
+
+    /// $60 an hour, $25 setup, $10 a kilogram, 1 minute a hole, 15% GST.
+    fn book() -> PriceBook {
+        PriceBook {
+            materials: BTreeMap::from([(
+                "6061-T6".to_owned(),
+                MaterialPrice {
+                    density_kg_m3: 2700.0,
+                    price_per_kg_cents: 1000,
+                    removal_rate_mm3_min: 1000.0,
+                },
+            )]),
+            machine_rate_cents_per_hour: BTreeMap::from([("mill".to_owned(), 6000)]),
+            setup_cents: 2500,
+            per_hole_minutes: 1.0,
+            stock_allowance_mm_per_side: 1.0,
+            gst_basis_points: 1500,
+            validity_days: 14,
+            lead_time: Some(LeadTimeSchedule {
+                handling_business_days: 2,
+                available_hours_per_business_day: 8.0,
+                default_material_lead_days: 0,
+                material_lead_days: BTreeMap::new(),
+                queue_buffer_business_days: 0,
+                expedite: Some(ExpediteOption {
+                    price_multiplier_basis_points: 13_500,
+                    handling_business_days: 1,
+                    queue_bypass_basis_points: 10_000,
+                }),
+            }),
+            physics_pricing: None,
+        }
+    }
+
+    fn cost(book: &PriceBook, qty: u32, tier: ServiceTier) -> PriceBreakdown {
+        let price = price_with_tier(&plate(), "6061-T6", "mill", book, qty, tier).unwrap();
+        let sum = |part: fn(&Amount) -> i64| {
+            part(&price.setup) + part(&price.material) + part(&price.machining)
+        };
+        assert_eq!(sum(|a| a.ex_gst_cents), price.total.ex_gst_cents);
+        assert_eq!(sum(|a| a.gst_cents), price.total.gst_cents);
+        assert_eq!(sum(|a| a.incl_gst_cents), price.total.incl_gst_cents);
+        price
+    }
+
+    fn money(ex_gst_cents: i64, gst_cents: i64) -> Amount {
+        Amount::new(ex_gst_cents, gst_cents).unwrap()
+    }
+
+    #[test]
+    fn a_standard_price_matches_the_sum_worked_by_hand() {
+        // Stock 102 x 62 x 22 = 139,128 mm3 is 0.3756 kg: $3.76. Removing
+        // 44,260.7 mm3 takes 44.261 min, four holes 4 min: 48.261 min, $48.26.
+        let one = cost(&book(), 1, ServiceTier::Standard);
+        assert_eq!(one.setup, money(2500, 375));
+        assert_eq!(one.material.ex_gst_cents, 376);
+        assert_eq!(one.machining.ex_gst_cents, 4826);
+        assert_eq!(one.total, money(7702, 1155));
+        let ten = cost(&book(), 10, ServiceTier::Standard);
+        assert_eq!(ten.total, money(2500 + 10 * (376 + 4826), 8178));
+        assert_eq!(ten.per_part, one.per_part);
+    }
+
+    #[test]
+    fn expedite_multiplies_the_whole_total_material_included() {
+        // $77.02 x 1.35 = $103.977.
+        let one = cost(&book(), 1, ServiceTier::Expedite);
+        assert_eq!(one.total, money(10_398, 1560));
+        assert_eq!(one.setup.ex_gst_cents, 3375);
+        // With $1,000 a kilogram the material is $375.65, and it is multiplied
+        // too: ($25.00 + $375.65 + $48.26) x 1.35 = $606.0285.
+        let mut costly = book();
+        costly
+            .materials
+            .get_mut("6061-T6")
+            .unwrap()
+            .price_per_kg_cents = 100_000;
+        let one = cost(&costly, 1, ServiceTier::Expedite);
+        assert_eq!(one.total, money(60_603, 9090));
+    }
+
+    #[test]
+    fn physics_pricing_charges_each_hole_once() {
+        let mut physics = book();
+        physics.physics_pricing = Some(PhysicsPricingConfig {
+            finishing_area_mm2_per_min: 5000.0,
+            drilling_feed_mm_per_min: 100.0,
+            tool_change_minutes: 0.5,
+            thin_section_finish_factor_bps: 15_000,
+        });
+        // Roughing 44.261, finishing 20,913.3 / 5000 = 4.183, drilling
+        // 80 / 100 = 0.8 and one change for the one drill, 0.5: 49.743 min.
+        // The price book's minute a hole is not added on top.
+        let one = cost(&physics, 1, ServiceTier::Standard);
+        assert_eq!(one.machining_micro_minutes_per_part, 49_743_396);
+        assert_eq!(one.machining.ex_gst_cents, 4974);
+        assert_eq!(one.total, money(7850, 1178));
+        // `per_hole_minutes` has no say in it.
+        physics.per_hole_minutes = 60.0;
+        assert_eq!(cost(&physics, 1, ServiceTier::Standard).total, one.total);
+    }
 }
 
 #[cfg(test)]
