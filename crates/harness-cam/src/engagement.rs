@@ -36,6 +36,10 @@ const EDGE_HALVINGS: usize = 20;
 const MOST_PLACES: usize = 512;
 /// Points looked at under a cutter that goes straight down.
 const UNDER_POINTS: usize = 200;
+/// How many of those points' worth of metal can lie between them, at the
+/// edges of the metal: at most 3.95 on 4000 random half planes, corners and
+/// holes against 400 000 points. Added, so a share is never too small.
+const UNSEEN_POINTS: usize = 4;
 /// Squares along one side of the stock's plan view, at most.
 const MOST_SQUARES: usize = 1024;
 /// What following a move costs, for [`MetalLeft::work`]: a place looked at
@@ -530,8 +534,7 @@ impl MetalLeft {
             }
         }
         (over > 0).then(|| DownCut {
-            // One point more, for the metal between the points.
-            share: ((over + 1) as f64 / UNDER_POINTS as f64).min(1.0),
+            share: ((over + UNSEEN_POINTS) as f64 / UNDER_POINTS as f64).min(1.0),
             feed_mm_min: mv.feed_mm_min.unwrap_or(0.0),
             depth_mm: depth_mm.min((mv.start_part_tip_mm.2 - at.2).max(0.0)),
             under_centre,

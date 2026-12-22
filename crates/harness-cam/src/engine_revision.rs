@@ -165,7 +165,7 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // estimate, which counts what finding it will take instead.
     (
         16,
-        "6bb5f726e48cbd0f437114a17ad36fb96151f53edf2f41419d12c2b5ffd84d56",
+        "21b6991171edf9f7ea99277fb7c91a2da7529d844e449a6dc7ffc575b14d0680",
     ),
 ];
 

@@ -235,6 +235,31 @@ fn with_corner(manifest: &mut JobManifest, corner_mm: f64) {
     profile.push(end);
 }
 
+/// The share of the cutter that goes down over metal is never given less than
+/// it is, here for a hole across the blank's straight edge.
+#[test]
+fn a_plunge_over_an_edge_is_never_said_to_meet_less_metal_than_it_does() {
+    for step in -19..=19 {
+        // How far the hole's middle stands inside the blank, of radius 5.
+        let inside = f64::from(step) * 0.25;
+        let mut manifest = open_job(Strategy3Axis::Drill {
+            holes_xy_mm: vec![[inside, 20.0]],
+            bottom_z_mm: 7.0,
+            peck_depth_mm: None,
+            retract: DrillRetract::Rapid,
+        });
+        manifest.operations[0].cutting.max_deflection_mm = None;
+        let Some(WorstCut::Down { share, .. }) = summary(&manifest).power_cut else {
+            panic!("no plunge {inside} mm inside");
+        };
+        // The part of the disc beyond a chord at that distance.
+        let d = inside / 5.0;
+        let exact = 1.0 - (d.acos() - d * (1.0 - d * d).sqrt()) / std::f64::consts::PI;
+        assert!(share >= exact, "{inside} mm inside: {share} below {exact}");
+        assert!(share < exact + 0.04, "{inside} mm inside: {share}, {exact}");
+    }
+}
+
 /// In a corner radius the chip is thinner than the feed per tooth, so it
 /// needs more force for its size, and the edge is longer than it is high. The
 /// plan is held to a sum over 400 level slices, each with its own radius and
