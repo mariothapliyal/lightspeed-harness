@@ -557,6 +557,9 @@ impl Stock {
                 from: start.tip,
                 to: to.tip,
             });
+            // How far each column of cells reaches from the slot's line, the same
+            // at every layer, worked out when first asked for.
+            let mut slot_reach_sq = vec![None; slot.as_ref().map_or(0, |_| x_count * (y1 - y0))];
             for z in z0..z1 {
                 let cz = self.axes[2][z];
                 let z_span = z_coord(cz, span.tip[2]);
@@ -599,7 +602,11 @@ impl Stock {
                                 .zip(dy_to_sq)
                                 .is_some_and(|(r_sq_lo, dy)| (dx_to_sq[ix] + dy).hi <= r_sq_lo)
                             || slot.is_some_and(|(slot, r_sq_lo)| {
-                                slot.covers([self.axes[0][x0 + ix], cy], r_sq_lo)
+                                let column = (y - y0) * x_count + ix;
+                                let reach = slot_reach_sq[column].get_or_insert_with(|| {
+                                    slot.farthest_sq([self.axes[0][x0 + ix], cy])
+                                });
+                                *reach <= r_sq_lo
                             });
                         if covered {
                             if let Some(log) = undo.as_deref_mut() {
@@ -806,32 +813,36 @@ struct Slot {
 }
 
 impl Slot {
-    /// Whether a disc of the given squared radius, swept along the line, covers
-    /// the whole rectangle `cell`. The swept disc is convex, so it does when it
-    /// covers the four corners. Each corner is measured from a point that is on
-    /// the line whatever the ends are within their enclosures, so a rounded
-    /// choice of that point can only miss a cover, never invent one.
-    fn covers(&self, cell: [I; 2], r_sq_lo: f64) -> bool {
+    /// An upper bound on the squared distance from the line to the farthest
+    /// point of the rectangle `cell`. A disc swept along the line covers the
+    /// whole rectangle when its squared radius is at least this: the swept disc
+    /// is convex, so it holds the rectangle when it holds the four corners.
+    /// Each corner is measured from a point that is on the line whatever the
+    /// ends are within their enclosures, so a rounded choice of that point can
+    /// only miss a cover, never invent one.
+    fn farthest_sq(&self, cell: [I; 2]) -> f64 {
         let start = [self.from[0].lo, self.from[1].lo];
         let along = [self.to[0].lo - start[0], self.to[1].lo - start[1]];
         let length_sq = along[0] * along[0] + along[1] * along[1];
         let corners = [cell[0].lo, cell[0].hi]
             .into_iter()
             .flat_map(|x| [[x, cell[1].lo], [x, cell[1].hi]]);
-        corners.into_iter().all(|corner| {
-            let t =
-                ((corner[0] - start[0]) * along[0] + (corner[1] - start[1]) * along[1]) / length_sq;
-            let t = I::point(if t.is_finite() {
-                t.clamp(0.0, 1.0)
-            } else {
-                0.0
-            });
-            let distance = |i: usize| {
-                let nearest = self.from[i] + (self.to[i] - self.from[i]) * t;
-                (I::point(corner[i]) - nearest).square()
-            };
-            (distance(0) + distance(1)).hi <= r_sq_lo
-        })
+        corners
+            .map(|corner| {
+                let t = ((corner[0] - start[0]) * along[0] + (corner[1] - start[1]) * along[1])
+                    / length_sq;
+                let t = I::point(if t.is_finite() {
+                    t.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                });
+                let distance = |i: usize| {
+                    let nearest = self.from[i] + (self.to[i] - self.from[i]) * t;
+                    (I::point(corner[i]) - nearest).square()
+                };
+                (distance(0) + distance(1)).hi
+            })
+            .fold(0.0, f64::max)
     }
 }
 
