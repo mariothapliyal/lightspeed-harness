@@ -2377,7 +2377,8 @@ impl Hub {
         let mut plan = Plan::new(ToolResult::success(""));
         let mut requirements = Vec::new();
         let mut questions = Vec::new();
-        for proposal in intake::read(&part, &artifact, &bytes)? {
+        let read = intake::read(&part, &artifact, &bytes)?;
+        for proposal in read.proposals {
             match proposal {
                 Proposal::Requirement(content) => {
                     let id = content.id()?;
@@ -2430,6 +2431,28 @@ impl Hub {
                 questions.len()
             ));
             result = result.next("Ask a person to answer the open questions with answer_question.");
+        }
+        if !read.unread.is_empty() {
+            /// As many as an answer can carry; the finding counts them all.
+            const MOST_LINES: usize = 100;
+            const LONGEST: usize = 200;
+            result.findings.push(format!(
+                "{} lines were not read. Look through unread_lines for anything the part needs, such as a coating or a deadline, and add it as a requirement.",
+                read.unread.len()
+            ));
+            let shown: Vec<_> = read
+                .unread
+                .into_iter()
+                .take(MOST_LINES)
+                .map(|mut line| {
+                    if let Some((cut, _)) = line.text.char_indices().nth(LONGEST) {
+                        line.text.truncate(cut);
+                        line.text.push_str("...");
+                    }
+                    line
+                })
+                .collect();
+            result = result.meta("unread_lines", serde_json::to_value(shown)?);
         }
         plan.result = result;
         Ok(plan)

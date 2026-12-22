@@ -53,11 +53,12 @@ impl LengthUnit {
 
     pub fn parse(text: &str) -> Result<Self> {
         let unit = match text.trim() {
-            "um" | "µm" | "micron" | "microns" => Self::Micrometre,
+            // The micro sign and the Greek letter look the same.
+            "um" | "µm" | "μm" | "micron" | "microns" => Self::Micrometre,
             "mm" => Self::Millimetre,
             "cm" => Self::Centimetre,
             "m" => Self::Metre,
-            "in" | "inch" | "inches" | "\"" => Self::Inch,
+            "in" | "inch" | "inches" | "\"" | "″" | "”" => Self::Inch,
             "ft" | "foot" | "feet" => Self::Foot,
             other => {
                 return Err(Error::invalid(

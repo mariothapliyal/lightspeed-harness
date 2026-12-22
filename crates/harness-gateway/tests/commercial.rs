@@ -1605,6 +1605,49 @@ fn a_part_that_fits_once_turned_is_told_to_turn_before_shrinking() {
     );
 }
 
+/// An ordinary email is read, confirmed and quoted. Its signature asks nothing,
+/// and the finish it asks for in passing is handed back, not lost.
+#[test]
+fn an_ordinary_email_does_not_block_its_own_quote() {
+    let shop = Shop::new();
+    shop.create_plate();
+    let email = "Hi,\n\nMaterial: 6061-T6\nQty: 25\nAnodise black, deburr all edges.\n\nJo Smith\nPh 021 555 0199\n14 Queen Street, Auckland 1010\n";
+    let file = ok(shop.staff(
+        "acme",
+        Command::AddArtifact {
+            bytes: email.as_bytes().to_vec(),
+            media_type: "text/plain".to_owned(),
+            name: None,
+        },
+    ));
+    let read = ok(shop.staff(
+        "acme",
+        Command::ReadIntake {
+            part: plate(),
+            artifact: file.artifacts[0].clone(),
+        },
+    ));
+    assert_eq!(read.metadata["questions"], serde_json::json!([]));
+    assert_eq!(
+        read.metadata["unread_lines"][1],
+        serde_json::json!({"line": 5, "text": "Anodise black, deburr all edges."})
+    );
+    assert!(
+        read.findings[0].contains("5 lines were not read"),
+        "{read:#?}"
+    );
+    for requirement in read.metadata["requirements"].as_array().unwrap() {
+        ok(shop.staff(
+            "acme",
+            Command::ConfirmRequirement {
+                requirement: Digest::parse(requirement.as_str().unwrap()).unwrap(),
+                feature: None,
+            },
+        ));
+    }
+    ok(shop.agent("acme", submit("q", 25, ServiceTier::Standard)));
+}
+
 /// Sixty plates are 1,201 minutes on the mill: three days. Each expedite order
 /// waits for the expedite work already queued, and goes ahead of the rest.
 #[test]

@@ -128,7 +128,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Hub | The only way to change anything: checks a command, logs it, then applies it. A refused command changes nothing and says how to recover |
 | Units | Every length carries its unit (um, mm, cm, m, in, ft); a bare number is refused |
 | Requirements and questions | Each requirement quotes its source and stays a claim until a person confirms it; what cannot be read for certain becomes an open question |
-| Intake reader | Reads a plain-text request into requirements and questions, quoting each line exactly |
+| Intake reader | Reads a plain-text request into requirements and questions, quoting each line exactly, and lists the lines it did not read |
 | Geometry worker | `crates/harness-geometry`: reads STEP and STL, checks the solid is closed, measures volume, area and box, finds holes, bosses and thin sections with stable identifiers, draws SVG views |
 | R&D harness | Experiments with a pass rule fixed up front, trials with evidence, a verdict computed by the hub, and practices promoted from supported results. See [R&D harness](docs/16-rnd-harness.md) |
 | Run ledger | Versioned procedures, run attempts, deviations, stale-checked approvals, linked events, receipts and reverse lookups (`lsh run`). Steps 1–7 and step 8 tooling are built; the human ledger-value experiment is pending. See [Run ledger](docs/17-run-ledger.md) |
