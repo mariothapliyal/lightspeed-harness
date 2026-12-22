@@ -144,9 +144,11 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // A plunge or drill feed above the cutting feed is no longer a finding. Compile refuses a control point
     // above the tip. It caps the stepover of a contour with more than one
     // pass as a pocket's, and a face's at the flat of the cutter.
+    // Power and torque take in the edge force a material declares, and the
+    // peak force prices every tooth at its own chip.
     (
         16,
-        "ab2944f4ec66157f4d43df0a274fb8535e8ca472e6f629579f92dc9995517625",
+        "930da3754702e9795bc0043d14f691b1f174fcb6563283b2d7b19c1f3c25bb27",
     ),
 ];
 

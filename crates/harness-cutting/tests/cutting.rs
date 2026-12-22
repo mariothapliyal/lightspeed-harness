@@ -1,11 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use harness_cutting::{
-    chip_load_mm, cutting_power_kw, feed_per_tooth_for_chip_thickness_mm, feed_rate_mm_min,
-    material_removal_rate_cm3_min, max_chip_thickness_mm, mean_chip_thickness_mm,
-    mean_tangential_force_n, peak_tangential_force_n, second_moment_of_area_mm4, spindle_speed_rpm,
-    spindle_torque_n_m, surface_speed_m_min, tip_deflection_mm, CutMetrics, CuttingError,
-    MillingCut, SpecificCuttingForce, ToolSection, MAX_INPUT, MIN_INPUT,
+    chip_load_mm, cutting_power_kw, edge_power_kw, feed_per_tooth_for_chip_thickness_mm,
+    feed_rate_mm_min, material_removal_rate_cm3_min, max_chip_thickness_mm, mean_chip_thickness_mm,
+    mean_tangential_force_n, peak_cutting_forces_n, peak_tangential_force_n,
+    second_moment_of_area_mm4, spindle_speed_rpm, spindle_torque_n_m, surface_speed_m_min,
+    tip_deflection_mm, torque_at_power_n_m, AxialCut, CutMetrics, CuttingError, MillingCut,
+    SpecificCuttingForce, ToolSection, MAX_INPUT, MIN_INPUT,
 };
 
 fn close(actual: f64, expected: f64) {
@@ -470,11 +471,9 @@ fn kienzle_at_max_and_tooth_passing_frequency_match_closed_forms() {
     );
 }
 
+/// One cut with a constant specific force, so the peak has a closed form.
 #[test]
 fn peak_cutting_forces_model_multi_tooth_engagement_radial_and_ploughing() {
-    use harness_cutting::peak_cutting_forces_n;
-
-    let kc = SpecificCuttingForce::at_cut_chip_thickness(800.0).unwrap();
     // 3-flute 10% radial: only 1 tooth engaged -> matches single-tooth peak_tangential_force_n.
     let single = MillingCut {
         tool_diameter_mm: 10.0,
@@ -484,38 +483,145 @@ fn peak_cutting_forces_model_multi_tooth_engagement_radial_and_ploughing() {
         radial_engagement_mm: 1.0,
         axial_depth_mm: 10.0,
     };
-    let f1 = peak_cutting_forces_n(&single, kc, 0.4, None).unwrap();
+    let f1 = peak_cutting_forces_n(&single, 800.0, 0.0, 0.4, None).unwrap();
     assert_eq!(f1.teeth_engaged_max, 1);
     close(f1.tangential_n, 240.0);
     close(f1.radial_n, 96.0);
     close(f1.resultant_n, 240.0_f64.hypot(96.0));
 
-    // 4-flute full slot (phi_e = pi, phi_p = pi/2): 2 teeth simultaneously at pi/4 & 3pi/4
-    // give sum(sin) = sqrt(2) * fz.
+    // 4-flute full slot (phi_e = pi, phi_p = pi/2): 2 teeth simultaneously at
+    // pi/4 & 3pi/4 give sum(sin) = sqrt(2) * fz. Chip term: 800 * 10 * 0.05 *
+    // sqrt(2) = 400 * sqrt(2); edge term: 15 * 10 * 2 = 300 N.
+    let slot = MillingCut {
+        flutes: 4,
+        feed_mm_min: 2_000.0, // fz = 0.05 mm
+        radial_engagement_mm: 10.0,
+        ..single
+    };
+    let f_slot = peak_cutting_forces_n(&slot, 800.0, 0.0, 0.35, Some(15.0)).unwrap();
+    assert_eq!(f_slot.teeth_engaged_max, 2);
+    let expected_ft = 400.0 * 2.0_f64.sqrt() + 300.0;
+    close(f_slot.tangential_n, expected_ft);
+    close(f_slot.radial_n, expected_ft * 0.35);
+
+    // Without the edge force the two teeth of a 4-flute slot, a quarter turn
+    // apart, load the tool by 400 N along the feed's normal at every
+    // rotation: F * sin + F * cos squared and summed is constant.
+    let plain = peak_cutting_forces_n(&slot, 800.0, 0.0, 0.0, None).unwrap();
+    close(plain.resultant_n, 400.0);
+
+    assert_eq!(
+        peak_cutting_forces_n(&slot, 800.0, 0.0, -0.1, None),
+        Err(CuttingError::Negative("radial-to-tangential ratio"))
+    );
+    assert_eq!(
+        peak_cutting_forces_n(&slot, 800.0, 0.0, 0.3, Some(-1.0)),
+        Err(CuttingError::Negative("edge force"))
+    );
+    assert_eq!(
+        peak_cutting_forces_n(&slot, 800.0, 1.0, 0.3, None),
+        Err(CuttingError::KienzleExponent)
+    );
+}
+
+/// Every tooth cutting has its own chip thickness, so its own specific
+/// force. The figures were worked out apart from this crate, by turning the
+/// cutter through 40 000 steps and summing each tooth: a 5 mm deep cut at
+/// 0.05 mm a tooth in kc1.1 750 N/mm^2.
+#[test]
+fn peak_cutting_forces_price_every_tooth_at_its_own_chip() {
+    for (flutes, ae, mc, edge, tangential, resultant) in [
+        // At its own chip a thin one costs more: pricing both teeth of a
+        // 3-flute slot at the thickest chip gave 373 N.
+        (3, 10.0, 0.23, 0.0, 438.00, 395.67),
+        (3, 10.0, 0.4, 0.0, 820.02, 658.43),
+        (4, 10.0, 0.23, 0.0, 571.97, 428.50),
+        (4, 10.0, 0.23, 20.0, 771.97, 578.33),
+        (6, 5.0, 0.23, 0.0, 592.46, 549.72),
+        (10, 3.0, 0.4, 0.0, 1002.92, 1012.22),
+    ] {
+        let cut = MillingCut {
+            tool_diameter_mm: 10.0,
+            flutes,
+            spindle_rpm: 10_000.0,
+            feed_mm_min: 0.05 * 10_000.0 * f64::from(flutes),
+            radial_engagement_mm: ae,
+            axial_depth_mm: 5.0,
+        };
+        let peak = peak_cutting_forces_n(&cut, 750.0, mc, 0.35, Some(edge)).unwrap();
+        for (found, expected) in [
+            (peak.tangential_n, tangential),
+            (peak.resultant_n, resultant),
+        ] {
+            assert!(
+                (found / expected - 1.0).abs() < 2e-4,
+                "{flutes} flutes, ae {ae}, mc {mc}, edge {edge}: {found} against {expected}"
+            );
+        }
+    }
+}
+
+/// The edge force is spent at the surface speed on every tooth in the cut.
+#[test]
+fn edge_power_is_the_mean_edge_force_at_the_surface_speed() {
+    // A slot with 4 flutes has 4 * pi / (2 pi) = 2 teeth in the cut on
+    // average: 20 N/mm * 10 mm * 2 = 400 N at 314.159 m/min = 2.0944 kW.
     let slot = MillingCut {
         tool_diameter_mm: 10.0,
         flutes: 4,
         spindle_rpm: 10_000.0,
-        feed_mm_min: 2_000.0, // fz = 0.05 mm
+        feed_mm_min: 2_000.0,
         radial_engagement_mm: 10.0,
         axial_depth_mm: 10.0,
     };
-    let f_slot = peak_cutting_forces_n(&slot, kc, 0.35, Some(15.0)).unwrap();
-    assert_eq!(f_slot.teeth_engaged_max, 2);
-    // Chip term: 800 * 10 * 0.05 * sqrt(2) = 400 * sqrt(2); edge term: 15 * 10 * 2 = 300 N.
-    let expected_ft = 400.0 * 2.0_f64.sqrt() + 300.0;
-    close(f_slot.tangential_n, expected_ft);
-    close(f_slot.radial_n, expected_ft * 0.35);
-    close(f_slot.resultant_n, expected_ft.hypot(expected_ft * 0.35));
-
-    assert_eq!(
-        peak_cutting_forces_n(&slot, kc, -0.1, None),
-        Err(CuttingError::Negative("radial-to-tangential ratio"))
+    close(
+        edge_power_kw(&slot, 20.0).unwrap(),
+        400.0 * 314.159_265_358_979_3 / 60_000.0,
+    );
+    close(edge_power_kw(&slot, 0.0).unwrap(), 0.0);
+    // Half the diameter in the cut is a quarter turn: half the power.
+    let half = MillingCut {
+        radial_engagement_mm: 5.0,
+        ..slot
+    };
+    close(
+        edge_power_kw(&half, 20.0).unwrap(),
+        200.0 * 314.159_265_358_979_3 / 60_000.0,
     );
     assert_eq!(
-        peak_cutting_forces_n(&slot, kc, 0.3, Some(-1.0)),
+        edge_power_kw(&slot, -1.0),
         Err(CuttingError::Negative("edge force"))
     );
+}
+
+/// The published drilling formula: Pc = fn * vc * D * kc / 240 000 kW.
+#[test]
+fn a_tool_fed_straight_down_matches_the_drilling_formula() {
+    // A 10 mm two-lip 118 degree drill at 3000 rpm and 600 mm/min: 0.2 mm a
+    // turn, 0.1 mm a lip, h = 0.1 * sin 59 = 0.0857 mm.
+    let drill = AxialCut {
+        tool_diameter_mm: 10.0,
+        flutes: 2,
+        spindle_rpm: 3_000.0,
+        feed_mm_min: 600.0,
+        lip_angle_deg: 59.0,
+    };
+    let kc = 1_800.0 * (0.1 * 59.0_f64.to_radians().sin()).powf(-0.25);
+    let vc = std::f64::consts::PI * 10.0 * 3_000.0 / 1_000.0;
+    let power = drill.power_kw(1_800.0, 0.25).unwrap();
+    close(power, 0.2 * vc * 10.0 * kc / 240_000.0);
+    // Mc = Pc * 30 000 / (pi * n).
+    close(
+        torque_at_power_n_m(power, 3_000.0).unwrap(),
+        power * 30_000.0 / (std::f64::consts::PI * 3_000.0),
+    );
+    for bad in [0.0, 91.0] {
+        let bad = AxialCut {
+            lip_angle_deg: bad,
+            ..drill
+        };
+        assert!(bad.power_kw(1_800.0, 0.25).is_err());
+    }
 }
 
 #[test]

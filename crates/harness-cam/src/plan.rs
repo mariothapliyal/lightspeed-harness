@@ -16,9 +16,9 @@
 use harness_core::canonical;
 use harness_core::ids::Digest;
 use harness_cutting::{
-    cutting_power_kw, mean_tangential_force_n, peak_cutting_forces_n, spindle_torque_n_m,
-    tip_deflection_with_shear_mm, tooth_passing_frequency_hz, CutMetrics, CuttingError, MillingCut,
-    PeakCuttingForces, SpecificCuttingForce,
+    cutting_power_kw, edge_power_kw, mean_tangential_force_n, peak_cutting_forces_n,
+    spindle_torque_n_m, tip_deflection_with_shear_mm, tooth_passing_frequency_hz, CutMetrics,
+    CuttingError, MillingCut, PeakCuttingForces, SpecificCuttingForce,
 };
 use harness_kinematics::{
     stock::Stock,
@@ -361,21 +361,20 @@ fn compute_cutting_summary(
             metrics.mean_chip_thickness_mm,
         )
         .map_err(map_cut)?;
-        let power_kw =
-            cutting_power_kw(metrics.material_removal_rate_cm3_min, kc_mean).map_err(map_cut)?;
+        // The edge force, when the material declares one, is spent beside the
+        // chip force on every tooth in the cut.
+        let edge_kw =
+            edge_power_kw(&cut, mat.edge_force_n_per_mm.unwrap_or(0.0)).map_err(map_cut)?;
+        let power_kw = edge_kw
+            + cutting_power_kw(metrics.material_removal_rate_cm3_min, kc_mean).map_err(map_cut)?;
         let f_mean =
             mean_tangential_force_n(power_kw, metrics.surface_speed_m_min).map_err(map_cut)?;
         let torque_nm =
             spindle_torque_n_m(f_mean, tool.declaration.nominal_diameter_mm).map_err(map_cut)?;
-        let kc_max = SpecificCuttingForce::kienzle_at_max(
-            mat.kc1_1_n_mm2,
-            mat.kienzle_mc,
-            metrics.max_chip_thickness_mm,
-        )
-        .map_err(map_cut)?;
         let peak_forces = peak_cutting_forces_n(
             &cut,
-            kc_max,
+            mat.kc1_1_n_mm2,
+            mat.kienzle_mc,
             mat.radial_to_tangential_ratio,
             mat.edge_force_n_per_mm,
         )

@@ -818,3 +818,30 @@ fn a_face_stepover_above_the_flat_of_the_cutter_is_refused() {
     assert!(refused.contains("ridges"), "{refused}");
     assert!(refused.contains("use at most 6 mm"), "{refused}");
 }
+
+/// The spindle turns the edges through the metal as well as the chips off
+/// it, so an edge force the material declares counts in the checked power.
+#[test]
+fn the_checked_power_and_torque_include_the_declared_edge_force() {
+    let summary = |edge: Option<f64>| {
+        let mut manifest = sample_facing_manifest();
+        manifest
+            .material_cutting
+            .as_mut()
+            .unwrap()
+            .edge_force_n_per_mm = edge;
+        let plan = plan_job(&manifest.compile().unwrap()).unwrap();
+        let summary = &plan.operations[0].cutting_summary;
+        (
+            summary.cutting_power_kw.unwrap(),
+            summary.spindle_torque_nm.unwrap(),
+        )
+    };
+    let (chip_kw, chip_nm) = summary(None);
+    let (power_kw, torque_nm) = summary(Some(5.0));
+    // Half the 10 mm cutter in the cut is a quarter turn, so 3 flutes have
+    // 0.75 teeth in it on average: 5 N/mm * 1 mm deep * 0.75 = 3.75 N at
+    // 314.159 m/min = 0.019635 kW, and 3.75 N * 5 mm = 0.01875 N.m.
+    assert!((power_kw - chip_kw - 0.019_635).abs() < 1e-6, "{power_kw}");
+    assert!((torque_nm - chip_nm - 0.018_75).abs() < 1e-6, "{torque_nm}");
+}
