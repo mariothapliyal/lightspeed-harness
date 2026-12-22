@@ -24,6 +24,7 @@ struct HarnessSmokeTest {
 
         solidCraftRecordRules()
         designAgentDraftRules()
+        try openWorkRules()
 
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()
@@ -173,6 +174,37 @@ struct HarnessSmokeTest {
         try designProposalFlow(app: app, root: root, fixtures: jobFixtures)
 
         print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, signing, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox, design request and Design agent MCP smoke tests.")
+    }
+
+    /// What leaving would lose, step by step: the app asks exactly when there is a line.
+    @MainActor static func openWorkRules() throws {
+        precondition(OpenWork.Step.allCases.allSatisfy { OpenWork().lost(by: $0).isEmpty }, "With nothing open, nobody is asked")
+        func asked(_ work: OpenWork) -> [OpenWork.Step] { OpenWork.Step.allCases.filter { !work.lost(by: $0).isEmpty } }
+        precondition(asked(OpenWork(unsavedDesigns: 1)) == [.quit, .update, .workspace], "A page or theme change keeps the designs")
+        precondition(asked(OpenWork(formOpen: true)) == OpenWork.Step.allCases, "Every step closes an open form")
+        precondition(asked(OpenWork(commands: ["Importing plate.step…"])) == [.quit, .update],
+                     "A command goes on behind another page or workspace")
+        precondition(asked(OpenWork(agentRunning: true)) == [.quit, .update, .workspace], "Another workspace stops the design agent")
+        let all = OpenWork(unsavedDesigns: 2, formOpen: true, commands: ["Importing plate.step…"], agentRunning: true)
+        precondition(all.lost(by: .quit) == [
+            "A form is open. What you typed in it is not saved.",
+            "2 designs have changes that are not saved to the harness.",
+            "A design agent is still running. Its answer would not be shown.",
+            "Still running: Importing plate.step… Leaving now can leave it half done."
+        ], "Each thing that would be lost is named: \(all.lost(by: .quit))")
+
+        let editor = try JSON.parse(Data(#"""
+        {"active_document_id": "a", "start_page": false, "documents": [
+            {"document_id": "a", "dirty": true}, {"document_id": "b", "dirty": false}, {"document_id": "preview", "dirty": true}
+        ]}
+        """#.utf8))
+        precondition(SolidCraftDocuments(editor)?.unsaved(besides: ["preview"]) == 1,
+                     "An edited design is unsaved; a proposal's preview is not")
+
+        let store = WorkspaceStore()
+        precondition(store.openWork == OpenWork(), "A store with nothing open says so")
+        store.open(.jobs)
+        precondition(store.route == .jobs, "A menu command goes to its page when nothing would be lost")
     }
 
     @MainActor static func designAgentDraftRules() {

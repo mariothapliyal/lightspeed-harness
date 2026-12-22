@@ -50,7 +50,7 @@ The geometry that counts is the hub's rebuild, never what the editor drew (princ
 
 ### Results beside the model
 
-A read-only panel beside the editor shows each body's exact part revision from the last successful save or open. It shows the hub's submission measurements and findings, any recorded inspection and DFM findings, PMI and open questions, and the quote and its status. It also shows the recorded gate level of product revisions that use the part and any FieldCraft structural results recorded for it, marked simulated and advisory. A standalone FieldCraft DFM run does not record a result in the hub. Each section links to the matching Part or Product revision. No checks run in the tab, and missing results are shown as such. Changing workspace clears the panel.
+A read-only panel beside the editor shows each body's exact part revision from the last successful save or open. It shows the hub's submission measurements and findings, any recorded inspection and DFM findings, PMI and open questions, and the quote and its status. It also shows the recorded gate level of product revisions that use the part and any FieldCraft structural results recorded for it, marked simulated and advisory. A standalone FieldCraft DFM run does not record a result in the hub. Each section links to the matching Part or Product revision. No checks run in the tab, and missing results are shown as such. Changing workspace closes the open designs and clears the panel. The app asks first when a design has changes that are not saved to the harness, and also before it quits, closes its window or restarts for an update.
 
 ### Agent design context and dry-run preflight (D4.1)
 

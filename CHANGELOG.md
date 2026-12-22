@@ -42,6 +42,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Mac app
 
+- The app asks before you lose work, and lists what would go: designs not saved to the harness, an open form, a running command or design agent. It asks when you quit, close the window, install an update, change workspace, or change page or theme from the menu.
 - A machine, price book or sourcing policy that somebody else declared while your form was open is not overwritten: nothing is sent, and what you typed stays. A new machine under a name already declared is refused too.
 - Print and Save as PDF read the setup sheet from the hub again first, and every page says when it was read. Before, a sheet could go to the machine from an answer read before a tool was measured again.
 - The setup sheet names the frame a fixture's converted corners are in, such as machine coordinates. Before, their column was headed as the work offset's frame, which they are not.

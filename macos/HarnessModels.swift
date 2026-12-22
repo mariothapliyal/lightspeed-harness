@@ -529,6 +529,14 @@ struct SolidCraftDocuments: Equatable {
     }
 }
 
+extension SolidCraftDocuments {
+    /// How many designs hold edits the harness does not. A proposal's preview is a copy that cannot be
+    /// saved, so it is not counted.
+    func unsaved(besides previews: Set<String>) -> Int {
+        dirtyIDs.filter { !previews.contains($0) }.count
+    }
+}
+
 struct SolidCraftRecords<Record> {
     private var duplicatedIDs: Set<String> = []
     private var openIDs: Set<String> = []
@@ -2435,6 +2443,73 @@ struct LogHeads: Sendable, Equatable {
 
     static func read(workspace: URL, shop: URL) -> LogHeads {
         LogHeads(workspace: LogHead.read(beside: workspace), shop: LogHead.read(beside: shop))
+    }
+}
+
+// MARK: - Leaving
+
+/// What is open and not finished, and so what the person loses by leaving now. The one rule for every
+/// way out: the app asks when `lost(by:)` gives a line, and does not when it gives none.
+struct OpenWork: Sendable, Equatable {
+    enum Step: Sendable, CaseIterable {
+        /// Quit, or close the only window.
+        case quit
+        /// Restart to install an update.
+        case update
+        /// Another tenant, shop or data folder.
+        case workspace
+        /// Another page, from a menu command.
+        case page
+        /// Another interface theme, which builds the window again.
+        case theme
+
+        var question: String {
+            switch self {
+            case .quit: "Quit Lightspeed Harness?"
+            case .update: "Restart to install the update?"
+            case .workspace: "Change workspace?"
+            case .page: "Leave this page?"
+            case .theme: "Change the interface?"
+            }
+        }
+
+        /// The button that goes on and loses what is listed.
+        var goOn: String {
+            switch self {
+            case .quit: "Quit Anyway"
+            case .update: "Restart Anyway"
+            case .workspace, .theme: "Change Anyway"
+            case .page: "Leave Anyway"
+            }
+        }
+    }
+
+    /// Designs in the Design tab with edits the harness does not hold.
+    var unsavedDesigns = 0
+    /// A form or a question is open over the main window.
+    var formOpen = false
+    /// What the commands running now are doing, as the app words it on screen.
+    var commands: [String] = []
+    /// A design agent started from the Design tab is still at work.
+    var agentRunning = false
+
+    /// One line for each thing `step` loses. A page or theme change closes the form over the page and
+    /// nothing else: the designs, the commands and the agent go on. Commands also go on, and report, when
+    /// the workspace changes.
+    func lost(by step: Step) -> [String] {
+        var lines: [String] = []
+        let leavesApp = step == .quit || step == .update
+        if formOpen { lines.append("A form is open. What you typed in it is not saved.") }
+        if leavesApp || step == .workspace {
+            if unsavedDesigns > 0 {
+                lines.append("\(Format.counted(unsavedDesigns, "design")) \(unsavedDesigns == 1 ? "has" : "have") changes that are not saved to the harness.")
+            }
+            if agentRunning { lines.append("A design agent is still running. Its answer would not be shown.") }
+        }
+        if leavesApp {
+            lines += commands.map { "Still running: \($0) Leaving now can leave it half done." }
+        }
+        return lines
     }
 }
 

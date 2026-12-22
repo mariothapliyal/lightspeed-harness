@@ -81,6 +81,8 @@ private struct DesignWorkspace: View {
                 try? await Task.sleep(for: .milliseconds(400))
             }
         }
+        // The designs stay open behind the other pages: note what the last edits left unsaved.
+        .onDisappear { Task { try? await editor.refreshDocument() } }
         .confirmationDialog("Replace the current design?", isPresented: Binding(
             get: { replacement != nil },
             set: { if !$0 { replacement = nil } }
@@ -498,6 +500,9 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     var isPreview: Bool { active.map { isPreview($0.activeID) } ?? false }
 
     func isPreview(_ document: String) -> Bool { previewIDs.contains(document) }
+
+    /// Designs open here with edits the harness does not hold, as the editor last said.
+    var unsavedDesigns: Int { active?.unsaved(besides: previewIDs) ?? 0 }
 
     func resignEditorFocus() {
         if let view, let responder = view.window?.firstResponder as? NSView, responder.isDescendant(of: view) {

@@ -350,6 +350,10 @@ private struct GeneralSettings: View {
 
     private func apply() {
         guard valid else { return }
+        // Another tenant or shop is another workspace: the designs open for this one are closed.
+        if draftTenant != tenant || draftShop != shop {
+            guard store.mayLeave(.workspace) else { return }
+        }
         tenant = draftTenant
         actor = draftActor
         shop = draftShop
@@ -524,6 +528,7 @@ private struct SigningKeySection: View {
 }
 
 private struct AppearanceSettings: View {
+    @EnvironmentObject private var store: WorkspaceStore
     @AppStorage(SettingsKey.theme) private var themeRaw = InterfaceTheme.studio.rawValue
     @AppStorage(SettingsKey.appearance) private var appearanceRaw = Appearance.system.rawValue
 
@@ -533,7 +538,7 @@ private struct AppearanceSettings: View {
         Form {
             Section {
                 ForEach(Array(InterfaceTheme.allCases.enumerated()), id: \.element) { index, option in
-                    Button { themeRaw = option.rawValue } label: {
+                    Button { store.setTheme(option) } label: {
                         HStack(spacing: 12) {
                             ThemeSwatch(theme: option)
                             VStack(alignment: .leading, spacing: 2) {
@@ -612,6 +617,7 @@ private struct AdvancedSettings: View {
                     Button("Reveal in Finder") { store.revealDataFolder() }
                     if !dataRoot.isEmpty {
                         Button("Use default") {
+                            guard store.mayLeave(.workspace) else { return }
                             dataRoot = ""
                             Task { await store.reloadForSettings() }
                         }
@@ -638,7 +644,7 @@ private struct AdvancedSettings: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "Use Folder"
-        if panel.runModal() == .OK, let url = panel.url {
+        if panel.runModal() == .OK, let url = panel.url, url.path != store.dataRoot.path, store.mayLeave(.workspace) {
             dataRoot = url.path
             Task { await store.reloadForSettings() }
         }
