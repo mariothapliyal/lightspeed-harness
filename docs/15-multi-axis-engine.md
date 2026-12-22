@@ -1,7 +1,7 @@
 ---
 title: "Harness: multi-axis machining engine"
 status: Current
-last_updated_utc: "2026-12-09"
+last_updated_utc: "2026-12-22"
 ---
 
 # Multi-axis machining engine
@@ -108,11 +108,13 @@ The step 3 verifier encloses the joint-linear path between poses. Deviation from
 
 Stock starts as a rectangular blank or round bar on a 3-D Cartesian grid in part coordinates. Declare an inner shape guaranteed to be filled and an outer envelope guaranteed to contain the blank. Account for dimensional variation (including oversize) and setup-position error in both declarations. A round bar uses two coaxial cylinders around a declared direction. Cells inside only the outer bound are possible, not certain. Cells outside the outer bound are empty.
 
-For a cut, a cell is removed from the upper bound only when the inner cutter covers it at a sampled joint pose. A cell is retained in the lower bound only when the outer cutter can be ruled out across the move. A measured or specified radial error bound is required when using a polyline to represent a curved cutter (for example, an outward tolerance covering the gap between a ball-nose arc and its chords). Zero cutter tolerance declares the polyline as exact. This bounds radius; removal is limited to the declared cutting length. The rest of the tool assembly does not remove stock.
+For a cut, a cell is removed from the upper bound only when the inner cutter covers it at a sampled joint pose, or when it lies inside the slot of a straight cut (below). A cell is retained in the lower bound only when the outer cutter can be ruled out across the move. A measured or specified radial error bound is required when using a polyline to represent a curved cutter (for example, an outward tolerance covering the gap between a ball-nose arc and its chords). Zero cutter tolerance declares the polyline as exact. This bounds radius; removal is limited to the declared cutting length. The rest of the tool assembly does not remove stock.
 
 `Stock::cut_at` takes an exact, caller-supplied tool control-point pose in the part frame. For a solver-derived stationary cut, use `Stock::cut_at_joints` with the machine, tool, work offset and joint pose. Do not pass the rounded pose from `Machine::forward` to `cut_at`: it has lost the error bounds needed to place the physical tip conservatively.
 
 Joint-based cuts use the setup's work offset to express the motion in stock coordinates. All cuts subtract the axial control-point offset toward the physical tip before placing the cutter profile. Sweeps linearly interpolate the declared machine's joints (unwrapped rotary angles and linear travel). Outward-rounded interval forward kinematics encloses the stationary pose or each sweep subspan, including motion between samples. This does not model tool-centre-point compensation or establish how a particular controller moves. Finer cells and more subdivisions can tighten bounds at additional cost; boundary cells can remain uncertain.
+
+The verifier's replay of a cut (step 3) removes more than its samples when the tool stands along Z of the part and no rotary axis moves. The tip then follows a straight line, so the cutter clears a slot, and a cell inside the slot cut so far is removed even when no single sampled pose covers it. How long the move is and how many subdivisions it has no longer matter for what such a cut leaves; the cell size still does. A ramp gets this only where the cutter spans the cell for the whole of the move, and arcs and tilted tools keep the sampled rule. `Stock::cut_sweep`, which recorded stock trials use, also keeps the sampled rule, so trials made before and after can be compared.
 
 `cargo test -p harness-kinematics --test stock -- --nocapture` shows volume bounds for a lateral blind bore, a tilted tapered cut and a translated sweep. The tests bracket the hand-calculated volumes with a second method (section integration) and require the stock bounds to contain those results within fixed gap limits. The suite also checks that stock remains above an undercut, that a 30° table move follows the arc rather than its chord, and that round bar and oversize blanks are bounded.
 

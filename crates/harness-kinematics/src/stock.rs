@@ -446,7 +446,7 @@ impl Stock {
         let mut next = self.clone();
         let cutter = Cutter::new(tool);
         let placement = Placement::from_control_point(vector(pose.tip_mm), vector(pose.axis), tool);
-        next.subtract(&cutter, placement, placement, placement, None);
+        next.subtract(&cutter, placement, placement, placement, None, None);
         Ok(next)
     }
 
@@ -469,6 +469,9 @@ impl Stock {
     /// definite removals. The work offset locates the stock's part frame.
     ///
     /// This does not model tool-centre-point compensation or verify travel.
+    /// Every removal comes from an endpoint pose, also on a straight line where
+    /// the verifier removes the whole slot: recorded stock trials compare
+    /// sweeps by their subdivisions, so this result must not change.
     pub fn cut_sweep(
         &self,
         machine: &Machine,
@@ -495,24 +498,31 @@ impl Stock {
         let mut next = self.clone();
         if motion.is_stationary() {
             let at = motion.at(I::point(0.0));
-            next.subtract(&cutter, at, at, at, None);
+            next.subtract(&cutter, at, at, at, None, None);
             return Ok(next);
         }
         let mut from = motion.at(I::point(0.0));
         for [span, _, to] in spans(subdivisions) {
             let to = motion.at(to);
-            next.subtract(&cutter, motion.at(span), from, to, None);
+            next.subtract(&cutter, motion.at(span), from, to, None, None);
             from = to;
         }
         Ok(next)
     }
 
+    /// Subtracts one subspan of a cut: `span` encloses it, `from` and `to` are
+    /// its ends. A cell is removed when the cutter covers it at either end.
+    ///
+    /// `straight_from` is where the cut started, given only when the tip has
+    /// moved in a straight line with a fixed tool axis since then. For a tool
+    /// along Z, a cell inside the slot cut so far is then removed as well.
     fn subtract(
         &mut self,
         cutter: &Cutter,
         span: Placement,
         from: Placement,
         to: Placement,
+        straight_from: Option<Placement>,
         mut undo: Option<&mut Vec<(usize, Material)>>,
     ) {
         let Some(bounds) = cutter.bounds_in_grid(span) else {
@@ -543,12 +553,22 @@ impl Stock {
                     tip_z - cz
                 }
             };
+            let slot = straight_from.map(|start| Slot {
+                from: start.tip,
+                to: to.tip,
+            });
             for z in z0..z1 {
                 let cz = self.axes[2][z];
                 let z_span = z_coord(cz, span.tip[2]);
                 let Some(max_r_sq_hi) = cutter.max_touch_r_sq_for_z(z_span) else {
                     continue;
                 };
+                // The least radius the cutter has at this layer anywhere along
+                // the slot, so the layer's slot is at least that wide throughout.
+                let slot = slot.as_ref().and_then(|slot| {
+                    let tip_z = slot.from[2].hull(slot.to[2]);
+                    Some((slot, cutter.cover_r_sq_for_z(z_coord(cz, tip_z))?))
+                });
                 let z_from = z_coord(cz, from.tip[2]);
                 let z_to = z_coord(cz, to.tip[2]);
                 let from_cover_r_sq = cutter.cover_r_sq_for_z(z_from);
@@ -577,7 +597,10 @@ impl Stock {
                             .is_some_and(|(r_sq_lo, dy)| (dx_from_sq[ix] + dy).hi <= r_sq_lo)
                             || to_cover_r_sq
                                 .zip(dy_to_sq)
-                                .is_some_and(|(r_sq_lo, dy)| (dx_to_sq[ix] + dy).hi <= r_sq_lo);
+                                .is_some_and(|(r_sq_lo, dy)| (dx_to_sq[ix] + dy).hi <= r_sq_lo)
+                            || slot.is_some_and(|(slot, r_sq_lo)| {
+                                slot.covers([self.axes[0][x0 + ix], cy], r_sq_lo)
+                            });
                         if covered {
                             if let Some(log) = undo.as_deref_mut() {
                                 log.push((idx, prev));
@@ -772,6 +795,43 @@ impl Placement {
             d[0] * b - d[1] * a,
         ]);
         (z, r)
+    }
+}
+
+/// The straight line the tip of a tool along Z has followed, between the
+/// enclosures of its two ends.
+struct Slot {
+    from: Vector,
+    to: Vector,
+}
+
+impl Slot {
+    /// Whether a disc of the given squared radius, swept along the line, covers
+    /// the whole rectangle `cell`. The swept disc is convex, so it does when it
+    /// covers the four corners. Each corner is measured from a point that is on
+    /// the line whatever the ends are within their enclosures, so a rounded
+    /// choice of that point can only miss a cover, never invent one.
+    fn covers(&self, cell: [I; 2], r_sq_lo: f64) -> bool {
+        let start = [self.from[0].lo, self.from[1].lo];
+        let along = [self.to[0].lo - start[0], self.to[1].lo - start[1]];
+        let length_sq = along[0] * along[0] + along[1] * along[1];
+        let corners = [cell[0].lo, cell[0].hi]
+            .into_iter()
+            .flat_map(|x| [[x, cell[1].lo], [x, cell[1].hi]]);
+        corners.into_iter().all(|corner| {
+            let t =
+                ((corner[0] - start[0]) * along[0] + (corner[1] - start[1]) * along[1]) / length_sq;
+            let t = I::point(if t.is_finite() {
+                t.clamp(0.0, 1.0)
+            } else {
+                0.0
+            });
+            let distance = |i: usize| {
+                let nearest = self.from[i] + (self.to[i] - self.from[i]) * t;
+                (I::point(corner[i]) - nearest).square()
+            };
+            (distance(0) + distance(1)).hi <= r_sq_lo
+        })
     }
 }
 

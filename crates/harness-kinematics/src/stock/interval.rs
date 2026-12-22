@@ -38,6 +38,11 @@ impl Interval {
         }
     }
 
+    /// The smallest interval that holds both.
+    pub(super) fn hull(self, other: Self) -> Self {
+        Self::new(self.lo.min(other.lo), self.hi.max(other.hi))
+    }
+
     pub(super) fn clamp(self, lo: f64, hi: f64) -> Self {
         Self::new(self.lo.max(lo).min(hi), self.hi.max(lo).min(hi))
     }

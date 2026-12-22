@@ -635,6 +635,8 @@ impl PreparedCollision {
         let count = if cutting { 1 } else { 2 };
 
         let mut prev_part_to = motion.at(I::point(0.0));
+        // With no rotary motion the tip follows a straight line in the part.
+        let straight_from = (!motion.has_rotary_motion()).then_some(prev_part_to);
         // Track per-body static clear within this move so subspan > 0 skips invariant checks.
         let mut body_stock_clear_this_move = vec![false; setup.bodies.len()];
         let mut frame_prev_to: Vec<(BodyFrame, Placement)> = Vec::new();
@@ -847,6 +849,7 @@ impl PreparedCollision {
                     part_span,
                     part_samples[0],
                     part_samples[1],
+                    straight_from,
                     undo.as_deref_mut(),
                 );
             }

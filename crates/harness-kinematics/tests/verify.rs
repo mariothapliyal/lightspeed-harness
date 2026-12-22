@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use harness_kinematics::{
-    stock::{Stock, TargetRefinement},
+    stock::{Material, Stock, TargetRefinement},
     verify::{
         Body, BodyFrame, CuttingLimits, Evidence, InPlaceMoveReport, JointMove, LimitFinding,
         MotionMode, MoveKind, MoveReport, Obstacle, TargetDifference, ToolMember,
@@ -1340,6 +1340,86 @@ fn a_lift_along_a_tilted_tool_survives_rounding_but_not_a_sideways_drift() {
             assert!(!blocked.applied, "B {b} lift {lift} drifts sideways");
         }
     }
+}
+
+/// A straight cut leaves an exact slot however few samples it is checked at:
+/// a 240 mm pass checked in one piece.
+#[test]
+fn a_long_straight_cut_clears_its_whole_slot_in_one_subdivision() {
+    let (machine, _) = tilting_mill();
+    let tool = mill(5.1, 5.1);
+    let far = solid(Vec3(900.0, 900.0, 900.0), Vec3(901.0, 901.0, 901.0));
+    let mut setup = setup(&machine, &tool, &far);
+    setup.rotary_workpieces = &[None];
+    setup.subdivisions = 1;
+    // Cells are 2 x 0.5 x 0.5 mm. The slot is 10.2 mm wide and its floor is
+    // at z 1.9, so the cells within 5 mm of the line and above z 2 are gone.
+    let blank = Stock::new(Vec3(0.0, -10.0, 0.0), Vec3(240.0, 10.0, 4.0), [120, 40, 8]).unwrap();
+    let at = |x: f64, z: f64| JointPose {
+        linear_mm: [x, 0.0, z],
+        rotary_deg: vec![0.0],
+    };
+    let cut = |start: &JointPose, end: &JointPose| {
+        let report = run(&setup, &blank, start, end, 100.0, MoveKind::Cut);
+        assert!(report.contacts.is_empty(), "{report:?}");
+        report.next_stock.unwrap()
+    };
+    let slotted = cut(&at(-6.0, 1.9), &at(246.0, 1.9)).volume_bounds();
+    let blank_mm3 = 240.0 * 20.0 * 4.0;
+    let true_mm3 = blank_mm3 - 240.0 * 10.2 * 2.1;
+    assert!(slotted.certain_mm3 <= true_mm3 && true_mm3 <= slotted.possible_mm3);
+    let without_gone_cells = blank_mm3 - 240.0 * 10.0 * 2.0;
+    assert!(
+        (slotted.possible_mm3 - without_gone_cells).abs() < 1e-6,
+        "{slotted:?}, expected at most {without_gone_cells}"
+    );
+
+    // A ramp from z 3 at one end to z 1 at the other is not a level slot: the
+    // cells it has not reached yet, low down near its start, must stay.
+    let ramped = cut(&at(0.0, 3.0), &at(240.0, 1.0));
+    let low_cell_at_start = ramped.material_at([1, 20, 4]).unwrap();
+    assert_ne!(low_cell_at_start, Material::Empty);
+}
+
+/// A turning table carries the cutter along an arc, so the straight line
+/// between the ends of the move is not cut.
+#[test]
+fn a_turning_table_does_not_clear_the_chord_of_its_arc() {
+    let machine = Machine::new(
+        serde_json::from_str(
+            r#"{
+              "linear": [
+                {"name":"X","direction":[1,0,0],"travel_mm":{"min":-500,"max":500},"max_rate":60000},
+                {"name":"Y","direction":[0,1,0],"travel_mm":{"min":-500,"max":500},"max_rate":60000},
+                {"name":"Z","direction":[0,0,1],"travel_mm":{"min":-500,"max":500},"max_rate":60000}
+              ],
+              "rotary": [
+                {"name":"C","side":"table","direction":[0,0,1],"pivot_mm":[0,0,0],
+                 "travel_deg":{"min":-180,"max":180},"max_rate":6000}
+              ],
+              "spindle_nose_mm":[0,0,40],
+              "tool_axis":[0,0,1]
+            }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let tool = mill(3.0, 3.0);
+    let far = solid(Vec3(900.0, 900.0, 900.0), Vec3(901.0, 901.0, 901.0));
+    let mut setup = setup(&machine, &tool, &far);
+    setup.rotary_workpieces = &[None];
+    let at = |c: f64| JointPose {
+        linear_mm: [40.0, 0.0, -1.0],
+        rotary_deg: vec![c],
+    };
+    // The tip goes from (20, 34.6) to (20, -34.6) through (40, 0) in the part.
+    let plate = Stock::new(Vec3(0.0, -40.0, 0.0), Vec3(50.0, 40.0, 1.0), [50, 80, 1]).unwrap();
+    let report = run(&setup, &plate, &at(-60.0), &at(60.0), 100.0, MoveKind::Cut);
+    assert!(report.contacts.is_empty(), "{report:?}");
+    let cut = report.next_stock.unwrap();
+    let cell = |x: usize, y: usize| cut.material_at([x, y, 0]).unwrap();
+    assert_eq!(cell(20, 74), Material::Empty, "the start of the arc is cut");
+    assert_ne!(cell(20, 40), Material::Empty, "the chord is not");
 }
 
 #[test]

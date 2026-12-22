@@ -111,10 +111,12 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     ),
     // The verifier has one check loop for cuts and traverses, with or without a
     // session. A rapid lift along a tilted tool out of its cut is no longer
-    // refused for binary64 rounding of the joint positions.
+    // refused for binary64 rounding of the joint positions. A straight cut with
+    // the tool along Z removes its whole slot, however few its subdivisions, so
+    // the possible stock volume of a run can be smaller than before.
     (
         14,
-        "c668c1b1e798e35474a7d0399b6e512e3c1a7e7b9a3c796e12cf8913efcb5f7d",
+        "148e899be7d3067286ca6d9ee4a981775dd6b5656a3fbc535f723bcccbc622be",
     ),
 ];
 
