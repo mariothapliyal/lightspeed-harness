@@ -20,6 +20,8 @@
 use serde_json::{json, Value};
 
 use super::engine::{CamEngine, ManifestSummary, Stage};
+use super::qualification_export::StepHeader;
+use super::qualified::{self, QualifiedEnv};
 use super::reads::{mm, quantity_text, ReadEnv};
 use super::records::{LibraryEntry, PipelineResult};
 use super::release::ShopInventoryRecords;
@@ -89,6 +91,16 @@ impl ReleaseHeader {
             },
         })
     }
+}
+
+/// What a sheet is built for.
+#[derive(Clone, Copy)]
+pub enum SheetFor<'a> {
+    /// A read before release: "Not released: do not run".
+    Reading,
+    Release(&'a ReleaseHeader),
+    /// The program saved for one qualification step. Not a release.
+    Step(&'a StepHeader),
 }
 
 /// A sheet built from a result, with its digest.
@@ -233,15 +245,20 @@ fn tool_row(env: &ReadEnv, engine: &Value, at_run: Option<&LibraryEntry>) -> Val
 /// What the shop says now of the library tools on a released sheet, one line
 /// for each tool that is not as the sheet has it. The sheet is stored at
 /// release and never changes, so this is told beside it.
-fn changed_since_release(env: &ReadEnv, content: &PipelineResult, sheet: &Value) -> Vec<String> {
+/// `what` is the moment the sheet was stored, such as "the release".
+fn changed_since(
+    env: &ReadEnv,
+    content: &PipelineResult,
+    sheet: &Value,
+    what: &str,
+) -> Vec<String> {
     if content.library.is_empty() {
         return Vec::new();
     }
     let Some(shop) = env.shop else {
-        return vec![
-            "No shop is set, so whether a tool on this sheet has changed since the release is not known."
-                .to_owned(),
-        ];
+        return vec![format!(
+            "No shop is set, so whether a tool on this sheet has changed since {what} is not known."
+        )];
     };
     let rows = sheet["tools"].as_array().map_or(&[][..], Vec::as_slice);
     let mut found = Vec::new();
@@ -255,7 +272,7 @@ fn changed_since_release(env: &ReadEnv, content: &PipelineResult, sheet: &Value)
             Ok(now) => now,
             Err(error) => {
                 found.push(format!(
-                    "{tool} cannot be used now, though this sheet was released with it: {error}."
+                    "{tool} cannot be used now, though this sheet was made with it: {error}."
                 ));
                 continue;
             }
@@ -284,7 +301,7 @@ fn changed_since_release(env: &ReadEnv, content: &PipelineResult, sheet: &Value)
         .collect();
         if !changes.is_empty() {
             found.push(format!(
-                "{tool} changed after the release: {}.",
+                "{tool} changed after {what}: {}.",
                 changes.join("; ")
             ));
         }
@@ -355,7 +372,7 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
                 ),
             ));
         }
-        let changed = changed_since_release(env, content, &sheet);
+        let changed = changed_since(env, content, &sheet, "the release");
         let mut result = ToolResult::success(format!(
             "Setup sheet for job {}, result {id}: released {} by {}.",
             content.job,
@@ -377,7 +394,10 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
         }
         return Ok(result);
     }
-    let built = match build(env, cam, id, None)? {
+    if let Some(result) = step_sheet(env, cam, id, content)? {
+        return Ok(result);
+    }
+    let built = match build(env, cam, id, SheetFor::Reading)? {
         Ok(built) => built,
         Err(refusal) => return Ok(refusal),
     };
@@ -401,14 +421,73 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
     Ok(result)
 }
 
-/// Builds the sheet of one result: marked not released, or with its release.
+/// The sheet stored with the program saved for the machine's next
+/// qualification step, while that step is still to be recorded. None when no
+/// program was saved for it from this result.
+fn step_sheet(
+    env: &ReadEnv,
+    cam: &dyn CamEngine,
+    id: &Digest,
+    content: &PipelineResult,
+) -> Result<Option<ToolResult>> {
+    let jobs = &env.state.jobs;
+    if !jobs
+        .qualification_exports
+        .iter()
+        .any(|found| &found.result == id)
+    {
+        return Ok(None);
+    }
+    let steps = QualifiedEnv {
+        state: env.state,
+        cam,
+        artifact: env.artifact,
+    };
+    let manifest = (env.artifact)(&content.manifest)?;
+    let next = qualified::qualified(&steps, content, &manifest)?.next_step();
+    let Some(export) = next.and_then(|step| jobs.exported_for(id, step).next_back()) else {
+        return Ok(None);
+    };
+    let sheet: Value = serde_json::from_slice(&(env.artifact)(&export.sheet)?)?;
+    let mut result = ToolResult::success(format!(
+        "Setup sheet for job {}, result {id}: {}.",
+        content.job,
+        super::qualification_export::purpose(export.step)
+    ))
+    .artifact(export.sheet.clone())
+    .meta("result", id.as_str())
+    .meta("job", content.job.as_str())
+    .meta("released", false)
+    .meta(
+        "qualification_export",
+        sheet["qualification_export"].clone(),
+    )
+    .meta("sheet", sheet.clone())
+    .meta("sheet_digest", export.sheet.as_str());
+    let changed = changed_since(env, content, &sheet, "the program was saved");
+    if !changed.is_empty() {
+        result.findings = changed;
+        result = result.next(
+            "Compare every tool at the machine with its latest measurement before running this program, or run the job again and save it again.",
+        );
+    }
+    Ok(Some(result))
+}
+
+/// Builds the sheet of one result: marked not released, with its release, or
+/// for one qualification step only.
 /// `Err(refusal)` for a result that stopped before the plan.
 pub fn build(
     env: &ReadEnv,
     cam: &dyn CamEngine,
     id: &Digest,
-    release: Option<&ReleaseHeader>,
+    purpose: SheetFor,
 ) -> Result<std::result::Result<Built, ToolResult>> {
+    let (release, step) = match purpose {
+        SheetFor::Reading => (None, None),
+        SheetFor::Release(release) => (Some(release), None),
+        SheetFor::Step(step) => (None, Some(step)),
+    };
     let record = env.state.jobs.result(id)?;
     let content = &record.content;
     let Some(plan) = content.output(Stage::Plan) else {
@@ -429,7 +508,11 @@ pub fn build(
     let machine = version.and_then(|version| version.machine.clone());
     let part_name = env.state.parts.get(&job.part).map(|part| part.name.clone());
     let header = &engine["header"];
-    let release_text = release.map_or_else(|| NOT_RELEASED.to_owned(), ReleaseHeader::text);
+    let release_text = match purpose {
+        SheetFor::Reading => NOT_RELEASED.to_owned(),
+        SheetFor::Release(release) => release.text(),
+        SheetFor::Step(step) => step.text().to_owned(),
+    };
     let mut header_rows = vec![
         row("Job", content.job.as_str()),
         row(
@@ -466,6 +549,11 @@ pub fn build(
         header_rows.push(row("Released by", release.by.as_str()));
         header_rows.push(row("Approved by", release.approved_text()));
         header_rows.push(row("Shop records from", release.shop.as_str()));
+    }
+    if let Some(step) = step {
+        header_rows.push(row("Program saved at", rfc3339(step.at_ms)));
+        header_rows.push(row("Program saved by", step.by.as_str()));
+        header_rows.push(row("Shop records from", step.shop.as_str()));
     }
     // What the operator should know about a run that did not pass clean.
     let accepted = accepted_findings(env, content)?;
@@ -558,7 +646,7 @@ pub fn build(
         })
         .collect();
     let changed = tools.iter().any(|tool| tool["changed"] == json!(true));
-    let footer_rows = vec![
+    let mut footer_rows = vec![
         row("Job version", content.version.as_str()),
         row("Resolved manifest", content.manifest.as_str()),
         row(
@@ -575,8 +663,16 @@ pub fn build(
             release.map_or_else(|| "Not released".to_owned(), |r| r.digest.to_string()),
         ),
     ];
+    if let Some(step) = step {
+        footer_rows.push(row("Program file for this step", step.file.as_str()));
+    }
     let not_checked = super::requirements::read(env.state, content, env.artifact).not_checked;
-    let mut at_the_machine: Vec<String> = AT_THE_MACHINE.iter().map(ToString::to_string).collect();
+    let mut at_the_machine: Vec<String> = step
+        .map(|step| step.check())
+        .into_iter()
+        .chain(AT_THE_MACHINE)
+        .map(str::to_owned)
+        .collect();
     at_the_machine.extend(
         controller["at_the_machine"]
             .as_array()
@@ -595,7 +691,7 @@ pub fn build(
             format!("Check this requirement of the part; the hub could not: {found}.")
         }),
     );
-    let sheet = json!({
+    let mut sheet = json!({
         "format": SHEET_FORMAT,
         "released": release.is_some(),
         "release": release.map_or(Value::Null, ReleaseHeader::value),
@@ -625,6 +721,9 @@ pub fn build(
         "engine": content.engine,
         "sheet_engine": cam.revision(),
     });
+    if let Some(step) = step {
+        sheet["qualification_export"] = step.value();
+    }
     let bytes = canonical::to_bytes(&sheet)?;
     let digest = Digest::of(&bytes);
     Ok(Ok(Built {

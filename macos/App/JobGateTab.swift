@@ -65,7 +65,7 @@ struct JobGateTab: View {
         } else {
             Panel("Not run yet") {
                 EmptyState(icon: "checkmark.shield", title: "No gate to read yet",
-                           message: "The release gate reads a result: run the job first. The program can leave the hub only when every condition passes, and only through Export.")
+                           message: "The release gate reads a result: run the job first. The program is released only when every condition passes, and only through Export. For a new machine, a named person can save it for a dry run or a test cut only.")
             }
         }
     }
@@ -163,6 +163,7 @@ struct JobGateTab: View {
         case "accept_finding": "checkmark.circle"
         case "approve": "checkmark.seal"
         case "qualify": "list.number"
+        case "qualification_export": "square.and.arrow.up"
         case "declare_stock": "shippingbox"
         case "declare_fixture": "square.stack.3d.up"
         case "inspect_geometry": "viewfinder"
@@ -172,7 +173,7 @@ struct JobGateTab: View {
             Button { open(entry, gate) } label: { Label("\(title(entry))…", systemImage: icon).lineLimit(1) }
                 .buttonStyle(GhostButtonStyle())
                 .fixedSize()
-                .disabled(!entry.allowed)
+                .disabled(!entry.allowed || (entry.action == "qualification_export" && store.isExporting(gate.result)))
                 .help(entry.reason ?? help(entry))
         }
     }
@@ -182,6 +183,12 @@ struct JobGateTab: View {
         case "accept_finding": "Accept a finding"
         case "approve": "Approve"
         case "qualify": "Record qualification step\(entry.step.map { " \($0)" } ?? "")"
+        case "qualification_export":
+            switch entry.step {
+            case 2: "Save dry run program"
+            case 3: "Save test cut program"
+            default: "Save program for a qualification step"
+            }
         case "declare_stock": "Declare stock \(entry.recordID ?? "")"
         case "declare_fixture": "Declare fixture \(entry.recordID ?? "")"
         case "inspect_geometry": "Inspect on the part's page"
@@ -194,6 +201,9 @@ struct JobGateTab: View {
         case "accept_finding": "Opens the Run tab, where each blocking finding the hub leaves open has Accept"
         case "approve": "Approve this manifest and program as a named person"
         case "qualify": "Record the next qualification step for this shop machine, profile and post, with its evidence file"
+        case "qualification_export":
+            entry.step == 2 ? "Save the approved program for a dry run with no stock in the machine. The file and the setup sheet say so. It is not a release."
+                : "Save the approved program for a test cut in soft material. The file and the setup sheet say so. It is not a release."
         case "declare_stock": "Declare this blank in the shop, \(entry.tenant ?? store.shopTenant)"
         case "declare_fixture": "Declare this workholding in the shop, \(entry.tenant ?? store.shopTenant)"
         case "inspect_geometry": "Opens the part's page, where Inspect reads the revision's geometry"
@@ -208,6 +218,8 @@ struct JobGateTab: View {
                                                  notChecked: gate.requirementsNotChecked)
         case "qualify":
             if let step = entry.step { sheet = .qualify(result: gate.result, step: step, qualification: gate.qualification) }
+        case "qualification_export":
+            if let step = entry.step { Task { await store.saveStepProgram(job: gate.job, result: gate.result, step: step) } }
         case "declare_stock": if let id = entry.recordID { sheet = .declareStock(id: id) }
         case "declare_fixture": if let id = entry.recordID { sheet = .declareFixture(id: id) }
         case "inspect_geometry": if let part = entry.part { store.route = .part(part) }

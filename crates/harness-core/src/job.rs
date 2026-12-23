@@ -27,6 +27,7 @@ pub mod engine;
 pub mod export;
 pub mod forces;
 pub mod plain;
+pub mod qualification_export;
 pub mod qualified;
 pub mod reads;
 pub mod records;
@@ -46,10 +47,10 @@ pub use engine::{
 };
 pub use records::{
     library_digest, Acceptance, Approval, FindingCounts, JobEnv, JobEvent, JobRecord, JobState,
-    JobVersion, LibraryEntry, LibraryToolRef, MeasurementRef, PipelineResult, QualificationKey,
-    QualificationStep, Release, ResultRecord, StageRecord, ToolCheck, ToolCheckRow, VersionIndex,
-    WorkRecord, MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS,
-    QUALIFY_BEFORE_PHASE_5,
+    JobVersion, LibraryEntry, LibraryToolRef, MeasurementRef, PipelineResult, QualificationExport,
+    QualificationKey, QualificationStep, Release, ResultRecord, StageRecord, ToolCheck,
+    ToolCheckRow, VersionIndex, WorkRecord, MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS,
+    QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
 };
 pub use reports::{Facts, FindingRow, ReportDigests};
 pub use stock::{
@@ -134,6 +135,10 @@ pub enum JobCommand {
     /// setup sheet with `job_released` in one commit, and returns the program
     /// text for the file the person chose.
     Export { result: Digest },
+    /// A named person saves the approved program for the next qualification
+    /// step, 2 or 3, marked for that step only. Every check and condition of
+    /// the gate must pass but the machine's qualification. Not a release.
+    QualificationExport { result: Digest, step: u8 },
     /// The job editor's answer for a draft: the form, every problem against
     /// its field, and the job file `job.import` would record. Writes nothing.
     Draft { draft: editor::Draft },
@@ -181,6 +186,7 @@ command_names! {
         Self::DeclareFixture { .. } => "job.declare_fixture",
         Self::ShopRecords => "job.shop_records" reads,
         Self::Export { .. } => "job.export",
+        Self::QualificationExport { .. } => "job.qualification_export",
         Self::Draft { .. } => "job.draft" reads,
         Self::DraftFrom { .. } => "job.draft_from" reads,
         Self::SetupForm { .. } => "job.setup_form" reads,

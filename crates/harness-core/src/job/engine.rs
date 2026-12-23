@@ -406,6 +406,11 @@ pub trait CamEngine: Send + Sync {
     /// the run recorded, uses it, and drops it. Writes nothing.
     fn post(&self, resolved: &[u8], plan: &[u8]) -> Result<Program>;
 
+    /// Reads `text` back with the engine's own reader and requires every move
+    /// to be the stored plan's. For the marked program of a qualification
+    /// step, whose comments are not the post's. Writes nothing.
+    fn check_marked(&self, resolved: &[u8], plan: &[u8], text: &str) -> Result<()>;
+
     /// Runs the release gate on a result's stored outputs, the program text
     /// from [`Self::post`] and the hub's evidence. Refuses a program that is
     /// not the one the stored plan posts. Writes nothing.

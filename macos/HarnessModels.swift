@@ -2513,6 +2513,8 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "job_approved": return "Approved job result \(Format.short(record["result"]?.string ?? "")) for release"
         case "job_qualification_recorded":
             return "Recorded qualification step \(record["step"]?.int.map(String.init) ?? "") for shop machine \(record["key"]?["machine"]?.string ?? "")"
+        case "job_qualification_exported":
+            return "Saved the program of job result \(Format.short(record["result"]?.string ?? "")) for qualification step \(record["step"]?.int.map(String.init) ?? "") only"
         case "job_released":
             return "Released job result \(Format.short(record["result"]?.string ?? "")), program \(Format.short(record["program"]?.string ?? ""))"
         default: return "Job record"
@@ -4372,7 +4374,7 @@ struct JobAllowed: Sendable, Equatable {
     /// For `declare_stock` and `declare_fixture`: the record id the gate wants, and the shop tenant.
     let recordID: String?
     let tenant: String?
-    /// For `qualify`: the step the hub records next.
+    /// For `qualify`: the step the hub records next. For `qualification_export`: the step the program is for.
     let step: Int?
     /// The hub says there is nothing left to do for this action, so the app does not offer it.
     let done: Bool
@@ -4809,8 +4811,14 @@ struct JobSetupSheet: Sendable, Equatable {
     let releaseDigest: String?
     /// What the hub says beside the sheet, such as a tool that changed since the run, or since the release.
     let findings: [String]
-    /// What the "now" column holds: a released sheet's was read at the release.
-    var nowTitle: String { released ? "Measured at the release, status" : "Measured now, status" }
+    /// The qualification step this sheet was stored for, with the program saved for that step only.
+    let qualificationStep: Int?
+    /// Whether the hub stored this sheet earlier, so its measurements are from then.
+    var isStored: Bool { released || qualificationStep != nil }
+    /// What the "now" column holds: a stored sheet's was read when it was stored.
+    var nowTitle: String {
+        released ? "Measured at the release, status" : isStored ? "Measured when the program was saved, status" : "Measured now, status"
+    }
 
     init(metadata: JSON, findings: [String] = []) {
         let sheet = metadata["sheet"] ?? .null
@@ -4860,6 +4868,7 @@ struct JobSetupSheet: Sendable, Equatable {
         footer = SheetRow.rows(sheet["footer"])
         sheetDigest = metadata["sheet_digest"]?.string ?? ""
         releaseDigest = sheet["release"]?["digest"]?.string
+        qualificationStep = sheet["qualification_export"]?["step"]?.int
         self.findings = findings
     }
 }
@@ -4873,18 +4882,19 @@ struct PaperSheet: Sendable, Equatable {
     /// released sheet is as old as its release, however lately it was read: the hub stored it then.
     var readLine: String {
         let read = JobText.localTime(readAt)
-        guard sheet.released else {
+        guard sheet.isStored else {
             return "Read from the hub \(read). A tool, work offset or release changed since then is not on this page."
         }
+        let then = sheet.released ? "the release" : "when the program was saved"
         return sheet.findings.isEmpty
-            ? "Measurements are from the release, not from today. When read on \(read), the hub named no tool changed since."
-            : "Measurements are from the release, not from today. Page 1 says what the hub named as changed by \(read)."
+            ? "Measurements are from \(then), not from today. When read on \(read), the hub named no tool changed since."
+            : "Measurements are from \(then), not from today. Page 1 says what the hub named as changed by \(read)."
     }
 
-    /// What to say before this goes to paper: why a released sheet is not how the shop stands, in the
+    /// What to say before this goes to paper: why a stored sheet is not how the shop stands, in the
     /// hub's words. Nil when the hub said nothing.
     var warning: String? {
-        sheet.released && !sheet.findings.isEmpty ? sheet.findings.joined(separator: "\n") : nil
+        sheet.isStored && !sheet.findings.isEmpty ? sheet.findings.joined(separator: "\n") : nil
     }
 }
 
@@ -5082,7 +5092,7 @@ struct JobGate: Sendable, Equatable {
     /// Nil when the reader is named in the sourcing policy, or no named person's act is left to do (a
     /// released, finished gate does not ask); otherwise how the reader can become an approver.
     var approverRoute: ApproverRoute? {
-        let waiting = allowed.contains { ["accept_finding", "approve", "qualify"].contains($0.action) && !$0.done }
+        let waiting = allowed.contains { ["accept_finding", "approve", "qualify", "qualification_export"].contains($0.action) && !$0.done }
         guard !readerIsApprover, waiting else { return nil }
         return approvers.map { .ask($0) } ?? .declare
     }

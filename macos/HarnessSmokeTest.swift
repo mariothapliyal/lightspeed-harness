@@ -3808,34 +3808,60 @@ struct HarnessSmokeTest {
             try workspace.jobQualify(result, step: 2, evidenceFile: evidenceFile, note: nil)
         }
         precondition(outOfOrder.summary.contains("step 1"), "The qualify refusal is the hub's: \(outOfOrder)")
-        for _ in 1...4 {
+        // Steps 2 and 3 are run from a program, so the hub gives one for each, for that step only.
+        func saveProgram(_ step: Int) throws {
+            let offered = JobGate(metadata: try workspace.jobGate(result).metadata)
+            precondition(offered.allows("qualification_export")?.allowed == true && offered.allows("qualification_export")?.step == step
+                         && offered.allows("qualify")?.allowed == false && !offered.released,
+                         "Step \(step) waits for its program: \(offered)")
+            let file = scratch.appendingPathComponent("step-\(step)-only.nc")
+            let saved = try workspace.jobQualificationExport(result, step: step, to: file)
+            let text = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+            let sheet = JobSetupSheet(metadata: try workspace.jobSetupSheet(result).metadata)
+            precondition(saved.exitCode == 0 && saved.metadata["text"] == nil && saved.metadata["released"]?.bool == false
+                         && text.contains("(QUALIFICATION STEP \(step) ONLY: ") && !sheet.released
+                         && sheet.releaseText.hasPrefix("Qualification step \(step) only: ") && sheet.qualificationStep == step
+                         && PaperSheet(sheet: sheet, readAt: Date()).readLine.hasPrefix("Measurements are from when the program was saved, not from today."),
+                         "The file and the sheet say what they are for: \(saved.metadata.prettyText)")
+        }
+        let tooEarly = try refusalInFull("No program before step 1") {
+            try workspace.jobQualificationExport(result, step: 2, to: scratch.appendingPathComponent("early.nc"))
+        }
+        precondition(tooEarly.summary.contains("record step 1 first"), "The refusal is the hub's: \(tooEarly)")
+        func approveWhileAnAgentWrites() throws {
+            // While the approver reads the prompt, an agent asks and answers a question about the part. The approval
+            // rests on the answers, so the person is asked again, and told so; nothing is signed unseen.
+            counting.meanwhile = {
+                let agent = workspace.with(tenant: "acme", actor: "agent")
+                let raised = try agent.command(["raise-question"], [.value("said", "supplier's email")], positionals: ["plate", "May the bottom stay as sawn?"])
+                guard let question = raised.metadata["question"]?.string else { preconditionFailure("A question names itself: \(raised.metadata.prettyText)") }
+                _ = try agent.answerQuestion(question, answer: "Yes, as sawn.")
+            }
+            _ = try workspace.jobApprove(result)
+            let approvals = Array(counting.reasons.dropFirst(2))
+            precondition(approvals.count == 2 && approvals[0].hasPrefix("sign as mario in acme: Approved job job-face-plate-release: manifest ")
+                         && approvals[1].hasPrefix("sign again as mario in acme, because something it rests on changed, or too long passed, while you signed: Approved job "),
+                         "An approval that changed while it was signed asks again: \(approvals)")
+        }
+        for expected in 1...4 {
+            if expected == 2 { try approveWhileAnAgentWrites() }
+            if expected == 2 || expected == 3 { try saveProgram(expected) }
             let read = JobGate(metadata: try workspace.jobGate(result).metadata)
             guard let step = read.allows("qualify")?.step else { preconditionFailure("The hub names the next step") }
             let evidence = try write("step-\(step)", .object(["step": .number(Double(step)), "passed": .bool(true)]))
             _ = try workspace.jobQualify(result, step: step, evidenceFile: evidence, note: step == 1 ? "Decoder agreement checked by hand" : nil)
         }
-        let steps = counting.reasons.dropFirst()
+        let steps = counting.reasons.filter { $0.contains(": Recorded qualification step ") }
+        let saves = counting.reasons.filter { $0.contains(": Saved the program of job job-face-plate-release for qualification step ") }
+        precondition(saves.count == 2, "One prompt for each program, and it says which step it is for: \(counting.reasons)")
         precondition(steps.count == 4 && zip(steps, 1...4).allSatisfy { $0.hasPrefix("sign as mario in acme: Recorded qualification step \($1) of 4 (") },
                      "One prompt for each step, and it names the step, not the file stored for it: \(steps)")
         let qualified = JobGate(metadata: try workspace.jobGate(result).metadata)
         precondition(qualified.qualification.status == "qualified" && qualified.qualification.steps.allSatisfy { $0.recorded && $0.by == "mario" }
                      && qualified.qualification.steps.first?.note == "Decoder agreement checked by hand"
                      && qualified.allows("qualify")?.allowed == false && qualified.allows("qualify")?.done == true
-                     && qualified.conditions.filter { $0.state == "failed" }.map(\.id) == [8],
-                     "Four steps recorded, only the approval remains: \(qualified)")
-        // While the approver reads the prompt, an agent asks and answers a question about the part. The approval
-        // rests on the answers, so the person is asked again, and told so; nothing is signed unseen.
-        counting.meanwhile = {
-            let agent = workspace.with(tenant: "acme", actor: "agent")
-            let raised = try agent.command(["raise-question"], [.value("said", "supplier's email")], positionals: ["plate", "May the bottom stay as sawn?"])
-            guard let question = raised.metadata["question"]?.string else { preconditionFailure("A question names itself: \(raised.metadata.prettyText)") }
-            _ = try agent.answerQuestion(question, answer: "Yes, as sawn.")
-        }
-        _ = try workspace.jobApprove(result)
-        let approvals = Array(counting.reasons.dropFirst(5))
-        precondition(approvals.count == 2 && approvals[0].hasPrefix("sign as mario in acme: Approved job job-face-plate-release: manifest ")
-                     && approvals[1].hasPrefix("sign again as mario in acme, because something it rests on changed, or too long passed, while you signed: Approved job "),
-                     "An approval that changed while it was signed asks again: \(approvals)")
+                     && qualified.conditions.allSatisfy { $0.state != "failed" },
+                     "Four steps recorded and approved: \(qualified)")
         let approvedTwice = try refusalInFull("The same person approves once") { try workspace.jobApprove(result) }
         precondition(approvedTwice.summary.contains("already approved"), "The second approval is refused: \(approvedTwice)")
 

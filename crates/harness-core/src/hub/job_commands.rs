@@ -222,7 +222,10 @@ impl Hub {
                 }
                 None => no_engine(),
             },
-            JobCommand::Run { .. } | JobCommand::Recheck { .. } | JobCommand::Export { .. } => {
+            JobCommand::Run { .. }
+            | JobCommand::Recheck { .. }
+            | JobCommand::Export { .. }
+            | JobCommand::QualificationExport { .. } => {
                 return Err(Error::invalid("job command", "it runs on the engine path"));
             }
             command @ (JobCommand::AcceptFinding { .. }

@@ -30,6 +30,7 @@ What changed for people and agents that use the harness. Each pull request adds 
 
 ### Machining
 
+- A new machine can be qualified honestly. A named person saves the approved program for the next step only, a dry run with no stock or a test cut in soft material, with `lsh job qualification-export` or on the Mac app's Gate tab. The file and its setup sheet say what it is for, and it is not a release. A dry run or test cut can no longer be recorded when no program was saved for it. Before, the program came out only after all four steps were recorded, so somebody had to record steps that had not happened.
 - The job editor's answer no longer slows down with every job version ever imported, and one damaged old job file no longer stops every draft: the answer names it. A machine setup imported for one machine is offered for a second machine that has the same one.
 - The release gate and the setup sheet name a tool with less life left than the job plans to use. It does not stop the release.
 - The setup sheet gives the floor a pocket or contour is cut to when stock is left on it, leaves out a drill's feed because only its plunge feed is used, and never prints -0.

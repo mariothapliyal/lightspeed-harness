@@ -515,7 +515,7 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
         .iter()
         .map(|recheck| serde_json::to_value(recheck).unwrap_or(Value::Null))
         .collect();
-    let qualification = qualification_value(env, content)?;
+    let qualification = qualification_value(env, id, content)?;
     let allowed = allowed_actions(env, id, content, &qualification);
     let mut result = ToolResult::success(format!("Result {id} of job {}: {text}.", content.job))
         .meta("result", id.as_str())
@@ -578,7 +578,11 @@ pub(crate) fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Result
 
 /// The qualification steps recorded for a result's shop machine, machine
 /// profile and post: what they are keyed to, each step, and the next.
-pub(crate) fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Result<Value> {
+pub(crate) fn qualification_value(
+    env: &ReadEnv,
+    id: &Digest,
+    content: &PipelineResult,
+) -> Result<Value> {
     if env.state.jobs.machine_of(content)?.is_none() {
         return Ok(json!({
             "status": "no_machine",
@@ -626,6 +630,8 @@ pub(crate) fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Re
         })
         .collect();
     let next = found.next_step();
+    // The program saved for the next step, when that step runs one.
+    let export = next.and_then(|step| env.state.jobs.exported_for(id, step).next_back());
     Ok(json!({
         "status": if next.is_none() { "qualified" } else { "incomplete" },
         "status_text": match next {
@@ -635,6 +641,11 @@ pub(crate) fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Re
         "key": found.key,
         "steps": steps,
         "next_step": next,
+        // The program saved from this result for the next step, if any.
+        "exported": export.map(|found| json!({
+            "step": found.step, "file": found.file, "sheet": found.sheet,
+            "by": found.by, "at_ms": found.at_ms,
+        })),
         // Why steps recorded for the same profile and post were left out.
         "not_counted_text": found.differences_text(),
     }))
@@ -692,7 +703,12 @@ pub(crate) fn allowed_actions(
         if qualified {
             Some("All four steps are recorded".to_owned())
         } else if qualification["status"].as_str() == Some("incomplete") {
-            None
+            match qualification["next_step"].as_u64() {
+                Some(step @ (2 | 3)) if qualification["exported"].is_null() => Some(format!(
+                    "Step {step} is run from the program: save the program for step {step} from this result first"
+                )),
+                _ => None,
+            }
         } else {
             qualification["status_text"].as_str().map(str::to_owned)
         }

@@ -1606,8 +1606,18 @@ extension HarnessClient {
     /// file could not be written). A refusal throws with each failure the hub named. A reply with a
     /// non-zero exit code is a release the hub recorded whose file is not good; its findings say why.
     func jobExport(_ result: String, to file: URL) throws -> Reply {
-        let (json, status, stderr) = try execute(Lsh.arguments(["job", "export"], options: [.value("out", file.path)],
-                                                               positionals: [result]))
+        try exportProgram(Lsh.arguments(["job", "export"], options: [.value("out", file.path)], positionals: [result]))
+    }
+
+    /// Saves the approved program for the machine's next qualification step only, 2 (the dry run) or 3
+    /// (the test cut), to `file`. A named person's act, and not a release: the file and its setup sheet say so.
+    func jobQualificationExport(_ result: String, step: Int, to file: URL) throws -> Reply {
+        try exportProgram(Lsh.arguments(["job", "qualification-export"],
+                                        options: [.value("step", "\(step)"), .value("out", file.path)], positionals: [result]))
+    }
+
+    private func exportProgram(_ arguments: [String]) throws -> Reply {
+        let (json, status, stderr) = try execute(arguments)
         let reply: Reply
         do {
             reply = try Reply(json: Self.withoutProgramText(json), exitCode: status)

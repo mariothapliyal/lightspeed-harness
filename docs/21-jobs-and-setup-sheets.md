@@ -1,7 +1,7 @@
 ---
 title: "Harness: jobs and setup sheets"
 status: Proposed
-last_updated_utc: "2026-12-22"
+last_updated_utc: "2026-12-23"
 ---
 
 # Jobs and setup sheets: spec and plan
@@ -312,6 +312,18 @@ After release the program artifact is an ordinary stored artifact: `lsh get-arti
 
 There is no flag, read, form or environment variable that skips a check. The release record is deterministic: the same inputs give the same release digest.
 
+### A program for one qualification step
+
+Event `job_qualification_exported`: the result, the key of a qualification step, the step (2 or 3), the approved program's digest, the marked file, its setup sheet, the shop and the engine revision. `job.qualification_export` goes the way of export, under the same locks, and differs in five things ([decision 0008](decisions/0008-qualification-export.md)):
+
+- Only a named person may run it, signed as an approval is.
+- The step must be the machine's next one, and one that runs a program.
+- Condition 6 may fail for want of the remaining steps, and for nothing else. Every other check and condition must pass.
+- The file is the approved program with comment lines added. `CamEngine::check_marked` reads it back and compares its moves with the plan. The approved program itself is not stored.
+- It is not a release. The job does not read as released, no order can be dispatched on it, and `job.export` stays refused.
+
+Until the step is recorded, `job.setup_sheet` gives the sheet stored with the file. `job.qualify` refuses step 2 or 3 when no program was saved for it from that result, and names the file in `job_qualification_recorded` as `export`. Steps recorded before this rule name none and still count. `lsh verify` takes the marks out of each stored file and requires the approved program's digest.
+
 ## Commands and reads
 
 All are staff only. Customers are refused, like tooling. None is on the gateway. Each returns the standard [result shape](04-tools-and-agent-loop.md#result-shape).
@@ -325,6 +337,7 @@ All are staff only. Customers are refused, like tooling. None is on the gateway.
 | `job.approve` | `lsh job approve <result>` | Workspace | Named person |
 | `job.qualify` | `lsh job qualify <result> --step <1-4> --evidence <digest> [--note <text>]` | Workspace | Named person |
 | `job.export` | `lsh job export <result> --out <file>` | Workspace | Staff |
+| `job.qualification_export` | `lsh job qualification-export <result> --step <2-3> --out <file>` | Workspace | Named person |
 | `job.declare_stock` | `lsh job declare-stock <id> <spec.json>` | Shop | Staff |
 | `job.declare_fixture` | `lsh job declare-fixture <id> <spec.json>` | Shop | Staff |
 | `job.shop_records` | `lsh job shop-records` | Shop | Staff |

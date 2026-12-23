@@ -12,7 +12,7 @@ use common::editor::{
     choice_values, draft_from_nothing, field, findings, has_finding, section, setup_with_travel,
     values,
 };
-use common::{fixture, read_fixture, shop, shop_with_travel, Lsh};
+use common::{fixture, old_steps, read_fixture, shop, shop_with_travel, Lsh};
 use serde_json::{json, Value};
 
 /// The sample job file's machine fields as a person types them.
@@ -76,32 +76,6 @@ fn floats(value: &Value) -> Value {
             Value::Object(object.iter().map(|(k, v)| (k.clone(), floats(v))).collect())
         }
         other => other.clone(),
-    }
-}
-
-/// The four qualification steps, each with a stored evidence file.
-fn qualify(lsh: &Lsh, result: &str) {
-    for step in 1..=4 {
-        let path = lsh.write(
-            &format!("step-{step}.json"),
-            &json!({"step": step, "passed": true}),
-        );
-        let added = lsh.ok(
-            "acme",
-            &["add-artifact", &path, "--media-type", "application/json"],
-        );
-        lsh.ok(
-            "acme",
-            &[
-                "job",
-                "qualify",
-                result,
-                "--step",
-                &step.to_string(),
-                "--evidence",
-                added["artifacts"][0].as_str().unwrap(),
-            ],
-        );
     }
 }
 
@@ -379,7 +353,7 @@ fn a_job_made_with_a_declared_setup_keys_the_same_qualification_as_the_imported_
     );
     let run = lsh.ok("acme", &["job", "run", "job-face-plate-01"]);
     let sample_result = run["metadata"]["result"].as_str().unwrap().to_owned();
-    qualify(&lsh, &sample_result);
+    old_steps(&lsh, &sample_result);
     let sample = lsh.ok("acme", &["job", "result", &sample_result]);
     let key = sample["metadata"]["qualification"]["key"].clone();
     assert_eq!(sample["metadata"]["qualification"]["status"], "qualified");

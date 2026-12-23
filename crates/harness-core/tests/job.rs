@@ -162,6 +162,22 @@ impl CamEngine for StandIn {
         })
     }
 
+    /// The marks are taken out here by hand, not by the hub's own code.
+    fn check_marked(&self, resolved: &[u8], plan: &[u8], text: &str) -> Result<(), Error> {
+        let kept: String = text
+            .split_inclusive('\n')
+            .skip_while(|line| line.starts_with('('))
+            .collect();
+        if kept == self.post(resolved, plan)?.text() {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                "marked program",
+                "its moves are not the plan's",
+            ))
+        }
+    }
+
     fn resolve(&self, manifest: &[u8], library: &[LibraryTool]) -> Result<Vec<u8>, Error> {
         let manifest: Value = serde_json::from_slice(manifest)?;
         let tools: Vec<Value> = library
@@ -552,7 +568,13 @@ fn customer() -> Context {
     }
 }
 
+thread_local! {
+    /// The data folder of the last hub this test opened, for [`old_step`].
+    static ROOT: std::cell::RefCell<std::path::PathBuf> = Default::default();
+}
+
 fn hub_with(root: &Path, engine: &StandIn) -> Hub {
+    ROOT.with(|last| *last.borrow_mut() = root.to_path_buf());
     Hub::with_clock(root, Box::new(FixedClock))
         .with_shop(tenant("shop"))
         .with_cam(Box::new(engine.clone()))
@@ -2190,6 +2212,49 @@ fn qualify(hub: &Hub, ctx: &Context, result: &Digest, step: u8, evidence: &Diges
     )
 }
 
+/// Step 2 or 3 as the hub recorded it before it asked for the program the
+/// step was run from: written to the log with no export, under step 1's key.
+/// Such steps still count.
+fn old_step(hub: &Hub, who: &Context, result: &Digest, step: u8, evidence: &Digest) {
+    let state = hub.state(&who.tenant).unwrap();
+    let mut keys = state.jobs.qualifications.iter().rev();
+    let key = keys
+        .find(|found| &found.result == result)
+        .unwrap()
+        .key
+        .clone();
+    let root = ROOT.with(|last| last.borrow().clone());
+    assert!(root.is_absolute(), "this test did not say where its hub is");
+    FsEventLog::new(root)
+        .append(
+            &who.tenant,
+            &who.actor,
+            1_797_000_000_000,
+            EventKind::Job {
+                record: JobEvent::JobQualificationRecorded {
+                    result: result.clone(),
+                    key,
+                    step,
+                    evidence: evidence.clone(),
+                    note: Some(format!("step {step} done")),
+                    export: None,
+                },
+            },
+        )
+        .unwrap();
+}
+
+/// All four steps, in order, with steps 2 and 3 as [`old_step`]s.
+fn old_steps(hub: &Hub, who: &Context, result: &Digest, evidence: impl Fn(u8) -> Digest) {
+    for step in 1..=4 {
+        let evidence = evidence(step);
+        match step {
+            2 | 3 => old_step(hub, who, result, step, &evidence),
+            _ => drop(ok(qualify(hub, who, result, step, &evidence))),
+        }
+    }
+}
+
 fn read_result(hub: &Hub, id: &Digest) -> ToolResult {
     ok(job(hub, JobCommand::ShowResult { result: id.clone() }))
 }
@@ -2875,7 +2940,7 @@ fn a_named_person_records_the_four_qualification_steps_in_order_for_one_machine_
     );
     assert_eq!(
         first.next_actions,
-        ["Record step 2 next: Supervised dry run in air at the machine."]
+        ["Save the program for step 2 with job.qualification_export, run it at the machine, then record the step: Supervised dry run in air at the machine."]
     );
     // Decision 3: each step is an attestation, not for real work before phase 5.
     assert_eq!(first.findings, [harness_core::job::QUALIFY_BEFORE_PHASE_5]);
@@ -2883,15 +2948,21 @@ fn a_named_person_records_the_four_qualification_steps_in_order_for_one_machine_
         &qualify(&hub, &mario, &id, 1, &evidence[0]),
         "step 1 is already recorded for mill-1 with this profile and post",
     );
-    for step in 2..=4u8 {
-        ok(qualify(
-            &hub,
-            &mario,
-            &id,
-            step,
-            &evidence[usize::from(step) - 1],
-        ));
-    }
+    // No program was saved for the dry run, so it cannot have been run.
+    let before = seq(&hub, "acme");
+    refused(
+        &qualify(&hub, &mario, &id, 2, &evidence[1]),
+        "no program was saved for step 2 from this result of job bracket-op1",
+    );
+    assert_eq!(seq(&hub, "acme"), before);
+    let read = read_result(&hub, &id);
+    assert_eq!(
+        allowed(&read, "qualify")["reason"],
+        "Step 2 is run from the program: save the program for step 2 from this result first"
+    );
+    old_step(&hub, &mario, &id, 2, &evidence[1]);
+    old_step(&hub, &mario, &id, 3, &evidence[2]);
+    ok(qualify(&hub, &mario, &id, 4, &evidence[3]));
     let read = read_result(&hub, &id);
     let qualification = &read.metadata["qualification"];
     assert_eq!(qualification["status"], "qualified");
@@ -3031,7 +3102,7 @@ fn a_step_counts_only_for_the_controller_settings_and_spindle_nose_it_was_record
     let first = run_changed(&hub, &revision, "bracket-op1", |_| {});
     let evidence = stored(&hub, "witnessed");
     ok(qualify(&hub, &staff("acme"), &first, 1, &evidence));
-    ok(qualify(&hub, &staff("acme"), &first, 2, &evidence));
+    old_step(&hub, &staff("acme"), &first, 2, &evidence);
 
     let same = run_changed(&hub, &revision, "same", |_| {});
     assert_eq!(counted(&hub, &same), (2, Value::Null));
@@ -3061,7 +3132,7 @@ fn a_step_counts_only_for_the_controller_settings_and_spindle_nose_it_was_record
         assert_eq!(counted(&hub, other).0, 1);
     }
     // The first job's own steps go on where they were.
-    ok(qualify(&hub, &staff("acme"), &first, 3, &evidence));
+    old_step(&hub, &staff("acme"), &first, 3, &evidence);
     let live = hub.state(&tenant("acme")).unwrap();
     assert_eq!(Hub::open(dir.path()).state(&tenant("acme")).unwrap(), live);
 }
@@ -3097,6 +3168,7 @@ fn a_step_from_before_the_key_held_the_settings_counts_only_where_its_own_result
                         step,
                         evidence: evidence.clone(),
                         note: None,
+                        export: None,
                     },
                 },
             )
@@ -3116,7 +3188,30 @@ fn a_step_from_before_the_key_held_the_settings_counts_only_where_its_own_result
         &qualify(&hub, &staff("acme"), &same, 2, &evidence),
         "step 2 is already recorded for mill-1",
     );
-    ok(qualify(&hub, &staff("acme"), &same, 3, &evidence));
+    refused(
+        &qualify(&hub, &staff("acme"), &same, 3, &evidence),
+        "no program was saved for step 3",
+    );
+    FsEventLog::new(dir.path())
+        .append(
+            &tenant("acme"),
+            &staff("acme").actor,
+            1_797_000_000_000,
+            EventKind::Job {
+                record: JobEvent::JobQualificationRecorded {
+                    result: same.clone(),
+                    key: serde_json::from_value(
+                        read_result(&hub, &same).metadata["qualification"]["key"].clone(),
+                    )
+                    .unwrap(),
+                    step: 3,
+                    evidence: evidence.clone(),
+                    note: None,
+                    export: None,
+                },
+            },
+        )
+        .unwrap();
     refused(
         &qualify(&hub, &staff("acme"), &other, 3, &evidence),
         "step 3 cannot be recorded before step 1",
@@ -3150,6 +3245,7 @@ fn a_hand_written_qualification_step_is_refused_on_replay_by_each_rule() {
             step,
             evidence: evidence.clone(),
             note: note.map(str::to_owned),
+            export: None,
         }
     };
     assert_eq!(
@@ -3504,10 +3600,9 @@ fn shop_records(hub: &Hub, stock: Value) {
 
 /// Records the four qualification steps for a result's machine and profile.
 fn qualify_all(hub: &Hub, result: &Digest) {
-    for step in 1..=4 {
-        let evidence = stored(hub, &format!("qualification step {step} of {result}"));
-        ok(qualify(hub, &staff("acme"), result, step, &evidence));
-    }
+    old_steps(hub, &staff("acme"), result, |step| {
+        stored(hub, &format!("qualification step {step} of {result}"))
+    });
 }
 
 /// Imports and runs `file`, then qualifies and approves the result.
@@ -5917,6 +6012,7 @@ fn an_export_is_refused_when_the_clock_reads_earlier_than_an_approval() {
     let dir = tempfile::tempdir().unwrap();
     let start = 1_797_000_000_000;
     let now = Arc::new(std::sync::atomic::AtomicU64::new(start));
+    ROOT.with(|last| *last.borrow_mut() = dir.path().to_path_buf());
     let engine = StandIn::default();
     let hub = Hub::with_clock(dir.path(), Box::new(SteppingClock(now.clone())))
         .with_shop(tenant("shop"))
@@ -7145,10 +7241,9 @@ fn an_order_is_dispatched_with_the_released_result_of_its_own_part_only() {
         .artifacts[0]
             .clone()
     };
-    for step in 1..=4 {
-        let evidence = file("shop", &format!("step {step}"));
-        ok(qualify(&hub, &staff("shop"), &result, step, &evidence));
-    }
+    old_steps(&hub, &staff("shop"), &result, |step| {
+        file("shop", &format!("step {step}"))
+    });
     ok(approve(&hub, &staff("shop"), &result));
     let report = file("acme", "bore 20.004 mm");
     let dispatch = |id: &Digest| advance(id, OrderStatus::Dispatched, Some(&result), Some(&report));
@@ -7181,4 +7276,152 @@ fn an_order_is_dispatched_with_the_released_result_of_its_own_part_only() {
     for name in ["acme", "shop"] {
         hub.verify(&tenant(name)).unwrap();
     }
+}
+
+// The program for one qualification step (decision 0008).
+
+fn save_step(hub: &Hub, ctx: &Context, id: &Digest, step: u8) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Job(JobCommand::QualificationExport {
+            result: id.clone(),
+            step,
+        }),
+    )
+}
+
+/// Everything in place but the machine, whose step 1 is recorded.
+fn new_machine(dir: &Path) -> (Hub, StandIn, Digest) {
+    let (hub, engine, revision) = gate_ready(dir);
+    shop_records(&hub, stock_spec());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    ok(approve(&hub, &staff("acme"), &id));
+    let evidence = stored(&hub, "decoder agreement report");
+    ok(qualify(&hub, &staff("acme"), &id, 1, &evidence));
+    (hub, engine, id)
+}
+
+#[test]
+fn a_program_for_a_step_is_saved_only_by_a_named_person_when_all_but_the_machine_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, id) = new_machine(dir.path());
+    let mario = staff("acme");
+    let before = holdings(&hub);
+    refused(
+        &save_step(&hub, &as_actor("bob", "acme"), &id, 2),
+        "bob is not a declared approver in this tenant's sourcing policy, so cannot save a program for a qualification step",
+    );
+    refused(
+        &save_step(&hub, &customer(), &id, 2),
+        "Machining jobs are staff-only.",
+    );
+    for step in [0, 1, 4, 5] {
+        refused(&save_step(&hub, &mario, &id, step), "runs no program");
+    }
+    refused(&save_step(&hub, &mario, &id, 3), "record step 2 first");
+    // A program that is not the approved one is never given.
+    engine.0.lock().unwrap().repost = Some("SECRET other program\n".into());
+    let changed = save_step(&hub, &mario, &id, 2);
+    refused(&changed, "leaving the machine's qualification aside");
+    assert!(
+        changed
+            .findings
+            .iter()
+            .any(|line| line.starts_with("Program unchanged")),
+        "{changed:#?}"
+    );
+    assert!(!serde_json::to_string(&changed).unwrap().contains("SECRET"));
+    engine.0.lock().unwrap().repost = None;
+    assert_eq!(holdings(&hub), before, "a refusal stores nothing");
+
+    let saved = ok(save_step(&hub, &mario, &id, 2));
+    assert_eq!(saved.metadata["released"], false);
+    let live = hub.state(&tenant("acme")).unwrap();
+    assert!(live.jobs.releases.is_empty());
+    let export = &live.jobs.qualification_exports[0];
+    assert_eq!((export.step, export.by.as_str()), (2, "mario"));
+    // It may be saved again while the step is still to be done.
+    ok(save_step(&hub, &mario, &id, 2));
+    ok(qualify(
+        &hub,
+        &mario,
+        &id,
+        2,
+        &stored(&hub, "dry run witnessed"),
+    ));
+    let live = hub.state(&tenant("acme")).unwrap();
+    assert_eq!(
+        live.jobs.qualifications[1].export.as_ref(),
+        Some(&live.jobs.qualification_exports[1].file)
+    );
+    assert_eq!(hub.verify(&tenant("acme")).unwrap(), live);
+    assert_eq!(Hub::open(dir.path()).state(&tenant("acme")).unwrap(), live);
+}
+
+#[test]
+fn a_hand_written_program_for_a_step_is_refused_on_replay_or_found_by_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, id) = new_machine(dir.path());
+    ok(save_step(&hub, &staff("acme"), &id, 2));
+    let state = hub.state(&tenant("acme")).unwrap();
+    let honest = state.jobs.qualification_exports[0].clone();
+    let record = |change: &dyn Fn(&mut harness_core::job::QualificationExport)| {
+        let mut e = honest.clone();
+        change(&mut e);
+        JobEvent::JobQualificationExported {
+            result: e.result,
+            key: e.key,
+            step: e.step,
+            program: e.program,
+            file: e.file,
+            sheet: e.sheet,
+            shop: e.shop,
+            engine: e.engine,
+        }
+    };
+    assert_eq!(replay_check(&hub, &record(&|_| {})), "accepted");
+    for (forged, needle) in [
+        (record(&|e| e.step = 4), "runs no program"),
+        (record(&|e| e.step = 3), "before step 2"),
+        (record(&|e| e.key.machine = "mill-9".into()), "is on mill-1"),
+        (
+            record(&|e| e.program = d("other")),
+            "is not the program of result",
+        ),
+        (record(&|e| e.file = d("not stored")), "artifact"),
+        (record(&|e| e.file = e.program.clone()), "must differ"),
+        (record(&|e| e.sheet = d("not stored")), "artifact"),
+    ] {
+        let message = replay_check(&hub, &forged);
+        assert!(message.contains(needle), "{needle:?}: {message}");
+    }
+    // A step that names a file nobody saved for it.
+    let step = JobEvent::JobQualificationRecorded {
+        result: id.clone(),
+        key: honest.key.clone(),
+        step: 2,
+        evidence: honest.sheet.clone(),
+        note: None,
+        export: Some(honest.sheet.clone()),
+    };
+    assert!(replay_check(&hub, &step).contains("is not a program saved for step 2"));
+    // A stored file that is not the marked program passes replay, which reads
+    // no files, and verify finds it.
+    let other = stored(&hub, "(QUALIFICATION STEP 2 ONLY: DRY RUN)\nG01 X999\n");
+    FsEventLog::new(dir.path())
+        .append(
+            &tenant("acme"),
+            &staff("acme").actor,
+            1_797_000_000_000,
+            EventKind::Job {
+                record: record(&|e| e.file = other.clone()),
+            },
+        )
+        .unwrap();
+    let error = hub.verify(&tenant("acme")).unwrap_err().to_string();
+    assert!(
+        error.contains("does not hold the marks of its step"),
+        "{error}"
+    );
 }

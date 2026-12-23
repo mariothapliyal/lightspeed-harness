@@ -1154,6 +1154,11 @@ impl Hub {
         for release in &rebuilt.jobs.releases {
             self.rederive_job_release(tenant, &rebuilt, release)?;
         }
+        // A program saved for a qualification step must be its result's
+        // approved program with that step's marks, and nothing else.
+        for export in &rebuilt.jobs.qualification_exports {
+            self.rederive_qualification_export(tenant, export)?;
+        }
         // An assembly check must follow from its stored facts, and a
         // structural record from its stored report.
         for record in &rebuilt.products.assembly.checks {
@@ -1265,14 +1270,16 @@ impl Hub {
                 })
             }
             // Export takes the locks before it plans: see job_export.
-            Command::Job(JobCommand::Export { result }) => {
+            Command::Job(
+                command @ (JobCommand::Export { .. } | JobCommand::QualificationExport { .. }),
+            ) => {
                 if context.role != Role::Staff {
                     return Ok(job_commands::staff_only());
                 }
                 let Some(cam) = self.cam() else {
                     return Ok(job_commands::no_engine());
                 };
-                self.job_export(context, cam, result, via_gateway)
+                self.job_export(context, cam, command, via_gateway)
             }
             Command::Order(command) => self.run_order_command(context, command, via_gateway),
             Command::Auth(AuthCommand::RevokeToken { token_id, reason })

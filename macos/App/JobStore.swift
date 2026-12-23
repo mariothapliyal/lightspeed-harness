@@ -238,9 +238,27 @@ extension WorkspaceStore {
         panel.message = "Choose where to write the released program. The hub runs the release gate again first; nothing is written unless it passes."
         panel.nameFieldStringValue = "\(job).nc"
         guard panel.runModal() == .OK, let file = panel.url else { return }
+        await export(result, "Exporting \(job)…") { try $0.jobExport(result, to: file) }
+    }
+
+    /// Asks where to save the program for the machine's next qualification step only, then asks the hub
+    /// for it. Not a release: the suggested name, the file and the setup sheet each say what it is for.
+    func saveStepProgram(job: String, result: String, step: Int) async {
+        let panel = NSSavePanel()
+        panel.message = step == 2
+            ? "Choose where to write the program for a dry run only: no stock in the machine. It is not released for cutting parts."
+            : "Choose where to write the program for a test cut only: soft test material. It is not released for cutting parts."
+        panel.nameFieldStringValue = step == 2 ? "\(job)-DRY-RUN-ONLY.nc" : "\(job)-TEST-CUT-ONLY.nc"
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        await export(result, "Saving the program for step \(step) of \(job)…") {
+            try $0.jobQualificationExport(result, step: step, to: file)
+        }
+    }
+
+    private func export(_ result: String, _ message: String, _ work: @escaping @Sendable (HarnessClient) throws -> Reply) async {
         let key = exportKey(result)
         jobExports[key] = nil
-        let reply: Reply? = await perform("job-export:\(key)", "Exporting \(job)…") { try $0.jobExport(result, to: file) }
+        let reply: Reply? = await perform("job-export:\(key)", message, work)
         guard let reply else {
             // The refusal, as perform worded it from the hub's answer: summary, each failure, the hint.
             // The Gate tab shows it in full under Last export, so it is not repeated over the page.

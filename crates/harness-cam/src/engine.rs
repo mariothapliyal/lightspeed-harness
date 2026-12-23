@@ -497,6 +497,22 @@ impl CamEngine for LocalCamEngine {
         Ok(Program::new(posted.text))
     }
 
+    fn check_marked(&self, resolved: &[u8], plan: &[u8], text: &str) -> Result<()> {
+        let (compiled, plan) = compiled_with_plan(resolved, plan)?;
+        let decoded =
+            decode_program(&compiled, text).map_err(|error| invalid("marked program", error))?;
+        let agreement = compare_decoded_to_plan(&compiled, &plan, &decoded)
+            .map_err(|error| invalid("marked program", error))?;
+        if agreement.matched {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                "marked program",
+                "its moves are not the stored plan's",
+            ))
+        }
+    }
+
     fn release(&self, input: &GateInput<'_>) -> Result<GateOutcome> {
         let (compiled, plan) = compiled_with_plan(input.resolved, input.plan)?;
         let stage5: VerificationBundle = report("stored stage 5 report", input.stage5)?;

@@ -7,7 +7,7 @@
 mod common;
 
 use common::{
-    approvers, fixture, gate, import_and_run_file, needed, plate_revision, qualify_all,
+    approvers, fixture, gate, import_and_run_file, needed, old_steps, plate_revision, qualify_all,
     read_fixture, refused_for, release, release_job, release_workspace, shop_for_release, Lsh,
 };
 use serde_json::{json, Value};
@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 fn passing(lsh: &Lsh) -> (String, String) {
     let revision = release_workspace(lsh);
     let result = import_and_run_file(lsh, &release_job("plate-op1", &revision));
-    qualify_all(lsh, &result);
     lsh.ok("acme", &["job", "approve", &result]);
+    qualify_all(lsh, &result);
     assert_eq!(gate(lsh, &result)["passed"], true);
     (revision, result)
 }
@@ -175,7 +175,7 @@ fn a_failed_cross_check_stands_until_a_cross_check_passes() {
     );
     approvers(&lsh, &["mario"]);
     let result = import_and_run_file(&lsh, &release_job("plate-op1", &revision));
-    qualify_all(&lsh, &result);
+    old_steps(&lsh, &result);
     let inspect = |more: &[&str]| {
         let mut args = vec!["inspect-geometry", &revision];
         args.extend(more);
@@ -220,7 +220,7 @@ fn an_inspection_of_another_file_of_the_revision_does_not_count() {
     );
     approvers(&lsh, &["mario"]);
     let result = import_and_run_file(&lsh, &release_job("plate-op1", &revision));
-    qualify_all(&lsh, &result);
+    old_steps(&lsh, &result);
     let model = ["inspect-geometry", &revision, "--role", "fixture-model"];
     lsh.ok("acme", &model);
     let lines = needed(&gate(&lsh, &result));
@@ -297,7 +297,7 @@ fn a_part_in_another_material_than_the_stock_is_not_released() {
     approvers(&lsh, &["mario"]);
     lsh.ok("acme", &["inspect-geometry", &revision]);
     let result = import_and_run_file(&lsh, &release_job("plate-op1", &revision));
-    qualify_all(&lsh, &result);
+    old_steps(&lsh, &result);
     lsh.ok("acme", &["job", "approve", &result]);
     refused_for(
         &lsh,
@@ -368,8 +368,8 @@ fn the_released_sheet_says_how_the_program_takes_tool_length_and_where_it_moves_
     file["manifest"]["dialect"]["use_tool_length_comp"] = json!(false);
     file["manifest"]["dialect"]["rapid_motion"] = json!("interpolated");
     let result = import_and_run_file(&lsh, &file);
-    qualify_all(&lsh, &result);
     lsh.ok("acme", &["job", "approve", &result]);
+    qualify_all(&lsh, &result);
     let (program, sheet) = release(&lsh, &result);
     assert!(!program.contains("G43"), "{program}");
     assert_eq!(

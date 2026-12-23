@@ -1683,6 +1683,7 @@ fn research(action: Research) -> Result<Request, Error> {
 /// and is reported as such.
 fn read_back(mut result: harness_core::ToolResult, out: &Path) -> (harness_core::ToolResult, bool) {
     let program = released_program(&result);
+    let what = exported_words(&result);
     if !is_regular(out) {
         result.findings.push(format!(
             "{} is not a regular file, so the program was not read back from it.",
@@ -1699,12 +1700,12 @@ fn read_back(mut result: harness_core::ToolResult, out: &Path) -> (harness_core:
             let agrees = digest.as_str() == program;
             result.findings.push(if agrees {
                 format!(
-                    "Written to {} and read back: SHA-256 {digest} is the released program.",
+                    "Written to {} and read back: SHA-256 {digest} is {what}.",
                     out.display()
                 )
             } else {
                 format!(
-                    "The file read back from {} has SHA-256 {digest}, not the released program {program}. Do not run it; export again.",
+                    "The file read back from {} has SHA-256 {digest}, not {what} {program}. Do not run it; export again.",
                     out.display()
                 )
             });
@@ -1720,6 +1721,15 @@ fn read_back(mut result: harness_core::ToolResult, out: &Path) -> (harness_core:
                 false,
             )
         }
+    }
+}
+
+/// What a job export's answer gave: a released program, or the program for
+/// one qualification step, which is never called released.
+fn exported_words(result: &harness_core::ToolResult) -> String {
+    match result.metadata.get("step") {
+        Some(step) => format!("the program for qualification step {step} only"),
+        None => "the released program".to_owned(),
     }
 }
 
@@ -1802,7 +1812,12 @@ fn write_released_program(
         let cleared = clear_bad_program(out, existed);
         let program = released_program(&result);
         result.findings.push(format!(
-            "The release is recorded, but the program could not be written to {} ({error}). {cleared} The program is stored in the hub as artifact {program}: export again to write it.",
+            "The {} is recorded, but the program could not be written to {} ({error}). {cleared} The program is stored in the hub as artifact {program}: export again to write it.",
+            if result.metadata.contains_key("step") {
+                "export"
+            } else {
+                "release"
+            },
             out.display()
         ));
         return (result, false);
@@ -3091,7 +3106,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 .map_err(|error| {
                     Error::invalid("--out", format!("{} cannot be written: {error}", out.display()))
                 })?;
-            let is_job_export = matches!(*command, Command::Job(harness_core::job::JobCommand::Export { .. }));
+            let is_job_export = matches!(*command, Command::Job(harness_core::job::JobCommand::Export { .. } | harness_core::job::JobCommand::QualificationExport { .. }));
             let mut result = hub.execute(&context, *command);
             let mut code = if result.ok { 0 } else { REFUSED };
             if !result.ok && !existed {

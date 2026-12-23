@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::ids::{ActorId, Digest, TenantId};
 use crate::job::approval::ApprovalBasis;
+use crate::job::qualification_export;
 use crate::job::qualified::{self, QualifiedEnv};
 use crate::job::records::{not_named, ACCEPT_FINDING, APPROVE_RELEASE, RECORD_QUALIFICATION};
 use crate::job::requirements;
@@ -186,6 +187,21 @@ impl Hub {
                 };
                 let found = qualified::qualified(&steps, content, &manifest)?;
                 qualified::check_next(&found, step)?;
+                // A dry run or a test cut that nobody had the program for
+                // cannot have happened.
+                let export = if qualification_export::runs_program(step) {
+                    match state.jobs.exported_for(&result, step).next_back() {
+                        Some(found) => Some(found.file.clone()),
+                        None => {
+                            return Err(Error::invalid(
+                                "qualification step",
+                                qualification_export::not_exported(step, content),
+                            ))
+                        }
+                    }
+                } else {
+                    None
+                };
                 let key = found.key;
                 let title = usize::from(step)
                     .checked_sub(1)
@@ -193,7 +209,12 @@ impl Hub {
                     .copied()
                     .unwrap_or("not a step");
                 let next = match step {
-                    1..=3 => format!(
+                    1 | 2 => format!(
+                        "Save the program for step {} with job.qualification_export, run it at the machine, then record the step: {}.",
+                        step + 1,
+                        QUALIFICATION_STEPS[usize::from(step)]
+                    ),
+                    3 => format!(
                         "Record step {} next: {}.",
                         step + 1,
                         QUALIFICATION_STEPS[usize::from(step)]
@@ -215,6 +236,7 @@ impl Hub {
                 .meta("step", step)
                 .meta("evidence", evidence.as_str())
                 .meta("key", serde_json::to_value(&key)?)
+                .meta("export", export.as_ref().map(Digest::as_str))
                 .meta("by", actor.as_str())
                 .next(next);
                 reply.findings.push(QUALIFY_BEFORE_PHASE_5.to_owned());
@@ -224,6 +246,7 @@ impl Hub {
                     step,
                     evidence,
                     note,
+                    export,
                 };
                 Ok(Plan::new(reply).event(EventKind::Job { record }))
             }

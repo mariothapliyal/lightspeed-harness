@@ -14,9 +14,10 @@ use super::approval;
 use super::engine::{
     CamEngine, GateEvidence, GateInput, GateOutcome, ManifestSummary, Program, Stage,
 };
+use super::qualification_export::EXPORT_FOR_QUALIFICATION;
 use super::qualified::{self, Qualified, QualifiedEnv};
 use super::reads::{self, ReadEnv};
-use super::records::{PipelineResult, ResultRecord, ToolCheck};
+use super::records::{not_named_text, PipelineResult, ResultRecord, ToolCheck};
 use super::release::{
     AutonomyPolicy, FindingAcceptance, GateFailure, GeometryCheckEvidence, QualificationRecord,
     ReleaseApproval, RevisionClearanceEvidence, ShopInventoryRecords, CONDITIONS,
@@ -144,6 +145,27 @@ impl Evaluation {
             .iter()
             .all(|check| check.state == CheckState::Passed)
             && matches!(self.outcome, Some(GateOutcome::Passed(_)))
+    }
+
+    /// Whether the only thing the gate wants is the machine's remaining
+    /// qualification steps, recorded in order so far.
+    pub fn passed_but_qualification(&self) -> bool {
+        let unfinished = self.evidence.as_ref().is_some_and(|evidence| {
+            evidence.qualification.check_order_and_completeness() == Ok(false)
+        });
+        let only = match &self.outcome {
+            Some(GateOutcome::Refused(failures)) => matches!(
+                failures.as_slice(),
+                [GateFailure::UnqualifiedMachineOrPost { .. }]
+            ),
+            _ => false,
+        };
+        unfinished
+            && only
+            && self
+                .checks
+                .iter()
+                .all(|check| check.state == CheckState::Passed)
     }
 }
 
@@ -1263,7 +1285,7 @@ pub fn answer(
         inspection: evaluation.inspection.clone(),
         inspected: None,
     };
-    let qualification = reads::qualification_value(read, content)?;
+    let qualification = reads::qualification_value(read, id, content)?;
     let passed = evaluation.passed();
     let failures: &[GateFailure] = match &evaluation.outcome {
         Some(GateOutcome::Refused(failures)) => failures,
@@ -1352,7 +1374,7 @@ pub fn answer(
         &facts,
         &qualification,
         failures,
-        passed,
+        evaluation,
         refusal.as_deref(),
     );
     let releases = releases_value(read, id);
@@ -1548,6 +1570,62 @@ pub fn failure_lines(answer: &ToolResult) -> Vec<String> {
     lines
 }
 
+/// [`failure_lines`] without condition 6, the machine's qualification, and
+/// with each check that was not made: a program for a qualification step
+/// needs every one of them.
+pub fn failures_but_qualification(answer: &ToolResult) -> Vec<String> {
+    let not_made = answer
+        .metadata
+        .get("before_gate")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|check| check["state"] == "not_checked")
+        .map(|check| {
+            format!(
+                "{}: {}",
+                check["title"].as_str().unwrap_or_default(),
+                check["text"].as_str().unwrap_or_default()
+            )
+        });
+    failure_lines(answer)
+        .into_iter()
+        .filter(|line| !line.starts_with("Condition 6 "))
+        .chain(not_made)
+        .collect()
+}
+
+/// Whether the hub would give this reader the program for the next
+/// qualification step now, and why not.
+fn qualification_export_action(
+    env: &GateEnv,
+    qualification: &Value,
+    passed_but_qualification: bool,
+) -> Value {
+    let read = env.read;
+    let next = qualification["next_step"].as_u64();
+    let reason = if !read.state.products.sourcing.is_approver(read.actor) {
+        Some(not_named_text(read.actor, EXPORT_FOR_QUALIFICATION))
+    } else {
+        match next {
+            Some(2 | 3) if passed_but_qualification => None,
+            Some(2 | 3) => Some(
+                "The gate must pass first, leaving the machine's qualification aside".to_owned(),
+            ),
+            Some(1) => Some("Record step 1 first; it runs no program".to_owned()),
+            Some(_) => {
+                Some("Step 4 measures the part cut in step 3, so it needs no program".to_owned())
+            }
+            None => qualification["status_text"].as_str().map(str::to_owned),
+        }
+    };
+    let mut entry = reads::action("qualification_export", reason);
+    entry["step"] = json!(next.filter(|step| matches!(step, 2 | 3)));
+    // Nothing to save for: step 4 is next, or the machine is qualified.
+    entry["done"] = json!(next == Some(4) || qualification["status"] == "qualified");
+    entry
+}
+
 /// The actions the hub would accept now from this reader, each with the
 /// reason when not: the named person's acts, the shop records the gate wants,
 /// inspecting the part's geometry when no inspection is recorded, and export.
@@ -1558,7 +1636,7 @@ fn allowed(
     facts: &Facts,
     qualification: &Value,
     failures: &[GateFailure],
-    passed: bool,
+    evaluation: &Evaluation,
     refusal: Option<&str>,
 ) -> Value {
     let read = env.read;
@@ -1625,9 +1703,14 @@ fn allowed(
         entry["part"] = json!(part);
         actions.push(entry);
     }
+    actions.push(qualification_export_action(
+        env,
+        qualification,
+        evaluation.passed_but_qualification(),
+    ));
     actions.push(reads::action(
         "export",
-        match (passed, refusal) {
+        match (evaluation.passed(), refusal) {
             (true, _) => None,
             (false, Some(why)) => Some(format!("The gate did not pass: {why}.")),
             (false, None) => Some("The gate did not pass.".to_owned()),

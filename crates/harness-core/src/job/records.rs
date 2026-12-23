@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::approval::ApprovalBasis;
 use super::engine::{ProfileIdentity, Stage, Stopped};
 use super::forces::{self, MaterialForcesRecord, MaterialForcesSpec};
+use super::qualification_export::{self, EXPORT_FOR_QUALIFICATION};
 use super::qualified;
 use super::reports::{Facts, FindingRow, ReportDigests, CODES, FINDING_STAGES, SEVERITIES};
 use super::setup::{self, SetupRecord, SetupSpec};
@@ -321,6 +322,27 @@ pub enum JobEvent {
         evidence: Digest,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// The marked program the step was run from, for a step that runs
+        /// one. None on a step recorded before the hub asked for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        export: Option<Digest>,
+    },
+    /// The approved program saved for one qualification step only. Not a
+    /// release. The artifacts are stored in the same commit.
+    JobQualificationExported {
+        result: Digest,
+        key: QualificationKey,
+        /// 2 or 3, the steps that run a program.
+        step: u8,
+        /// The approved program's digest. That program is not stored.
+        program: Digest,
+        /// The marked program text, stored.
+        file: Digest,
+        /// The setup sheet for this step, in canonical JSON.
+        sheet: Digest,
+        /// The shop tenant the gate was judged against.
+        shop: TenantId,
+        engine: u32,
     },
     /// A blank declared in the shop. Never changed: a changed blank is a new id.
     StockDeclared {
@@ -384,6 +406,7 @@ impl JobEvent {
             } => vec![version, summary],
             Self::JobPipelineRecorded { content, .. } => content.artifacts().collect(),
             Self::JobQualificationRecorded { evidence, .. } => vec![evidence],
+            Self::JobQualificationExported { file, sheet, .. } => vec![file, sheet],
             Self::JobReleased {
                 release,
                 program,
@@ -408,6 +431,7 @@ impl JobEvent {
             Self::JobFindingAccepted { .. } => Some(ACCEPT_FINDING),
             Self::JobApproved { .. } => Some(APPROVE_RELEASE),
             Self::JobQualificationRecorded { .. } => Some(RECORD_QUALIFICATION),
+            Self::JobQualificationExported { .. } => Some(EXPORT_FOR_QUALIFICATION),
             _ => None,
         }
     }
@@ -571,6 +595,24 @@ pub struct QualificationStep {
     pub evidence: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<Digest>,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+/// One program saved for a qualification step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationExport {
+    pub result: Digest,
+    pub key: QualificationKey,
+    pub step: u8,
+    /// The approved program the file was made from.
+    pub program: Digest,
+    pub file: Digest,
+    pub sheet: Digest,
+    pub shop: TenantId,
+    pub engine: u32,
     pub by: ActorId,
     pub at_ms: u64,
 }
@@ -706,6 +748,9 @@ pub struct JobState {
     /// Qualification steps, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub qualifications: Vec<QualificationStep>,
+    /// Programs saved for a qualification step, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualification_exports: Vec<QualificationExport>,
     /// Blanks, in the shop tenant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stock: BTreeMap<StockId, StockRecord>,
@@ -987,6 +1032,7 @@ impl JobState {
             }
             JobEvent::JobApproved { .. }
             | JobEvent::JobReleased { .. }
+            | JobEvent::JobQualificationExported { .. }
             | JobEvent::StockDeclared { .. }
             | JobEvent::FixtureDeclared { .. } => {}
         }
@@ -1149,7 +1195,30 @@ impl JobState {
                 step,
                 evidence,
                 note,
-            } => self.check_qualification(env, result, key, *step, evidence, note.as_deref()),
+                export,
+            } => {
+                self.check_qualification(env, result, key, *step, evidence, note.as_deref())?;
+                match export {
+                    Some(file) if !self.exported_for(result, *step).any(|e| &e.file == file) => {
+                        Err(Error::invalid(
+                            "qualification step",
+                            format!(
+                                "{file} is not a program saved for step {step} of result {result}"
+                            ),
+                        ))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            JobEvent::JobQualificationExported {
+                result,
+                key,
+                step,
+                program,
+                file,
+                sheet,
+                ..
+            } => self.check_qualification_export(env, result, key, *step, [program, file, sheet]),
             JobEvent::JobReleased {
                 result,
                 release,
@@ -1330,6 +1399,58 @@ impl JobState {
             recorded(env, artifact)?;
         }
         Ok(())
+    }
+
+    /// The rules of a program saved for a qualification step that hold
+    /// without the engine: a finished, approved program on the shop machine
+    /// the key names, for the next step to record. `lsh verify` re-derives
+    /// the stored file and sheet.
+    fn check_qualification_export(
+        &self,
+        env: &JobEnv,
+        result: &Digest,
+        key: &QualificationKey,
+        step: u8,
+        [program, file, sheet]: [&Digest; 3],
+    ) -> Result<()> {
+        const WHAT: &str = "qualification export";
+        if !qualification_export::runs_program(step) {
+            return Err(Error::invalid(
+                WHAT,
+                format!("step {step} runs no program; only steps 2 and 3 do"),
+            ));
+        }
+        self.check_qualification(env, result, key, step, sheet, None)?;
+        let content = &self.result(result)?.content;
+        Self::finished_program(content, result, program, WHAT, "save")?;
+        if self
+            .approvals_of(&content.manifest, program)
+            .next()
+            .is_none()
+        {
+            return Err(Error::invalid(
+                WHAT,
+                format!("no named person has approved the manifest and program of result {result}"),
+            ));
+        }
+        if file == program || file == sheet {
+            return Err(Error::invalid(
+                WHAT,
+                "its marked file must differ from the approved program and the setup sheet",
+            ));
+        }
+        recorded(env, file)
+    }
+
+    /// The programs saved for `step` from `result`, oldest first.
+    pub fn exported_for<'a>(
+        &'a self,
+        result: &'a Digest,
+        step: u8,
+    ) -> impl DoubleEndedIterator<Item = &'a QualificationExport> {
+        self.qualification_exports
+            .iter()
+            .filter(move |found| &found.result == result && found.step == step)
     }
 
     fn check_qualification(
@@ -1567,12 +1688,35 @@ impl JobState {
                 step,
                 evidence,
                 note,
+                export,
             } => self.qualifications.push(QualificationStep {
                 result: result.clone(),
                 key: key.clone(),
                 step: *step,
                 evidence: evidence.clone(),
                 note: note.clone(),
+                export: export.clone(),
+                by: actor.clone(),
+                at_ms,
+            }),
+            JobEvent::JobQualificationExported {
+                result,
+                key,
+                step,
+                program,
+                file,
+                sheet,
+                shop,
+                engine,
+            } => self.qualification_exports.push(QualificationExport {
+                result: result.clone(),
+                key: key.clone(),
+                step: *step,
+                program: program.clone(),
+                file: file.clone(),
+                sheet: sheet.clone(),
+                shop: shop.clone(),
+                engine: *engine,
                 by: actor.clone(),
                 at_ms,
             }),

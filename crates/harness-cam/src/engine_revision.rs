@@ -163,9 +163,11 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
     // judged as straight down.
     // The metal the moves meet is found once a run, not again in the work
     // estimate, which counts what finding it will take instead.
+    // `CamEngine::check_marked` reads the program saved for a qualification
+    // step back and compares its moves with the plan.
     (
         16,
-        "21b6991171edf9f7ea99277fb7c91a2da7529d844e449a6dc7ffc575b14d0680",
+        "72a84d9f02d4b38497f3cd19af7b9122d5e638ee666f1ef53373c248ce80f8a4",
     ),
 ];
 

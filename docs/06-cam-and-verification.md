@@ -1,7 +1,7 @@
 ---
 title: "Harness: CAM and verification"
 status: Current
-last_updated_utc: "2026-12-22"
+last_updated_utc: "2026-12-23"
 ---
 
 # CAM and verification
@@ -90,6 +90,8 @@ A machine profile and its post are untrusted until they pass, in order:
 2. A dry run in air with a person at the machine.
 3. Cutting a standard test part in soft material.
 4. Measuring that part and recording the result against the profile.
+
+Steps 2 and 3 need the program, which the release gate holds back until the machine is qualified. So a named person can save it for the next of those steps only, with `lsh job qualification-export` or from the Gate tab. Everything else the gate asks must pass, an approval included. The file is the approved program with four comment lines added at the top ("QUALIFICATION STEP 2 ONLY: DRY RUN", "NO STOCK IN THE MACHINE"), and the independent reader checks that no move changed. Its setup sheet says the same on every page. It is not a release, and step 2 or 3 cannot be recorded until its program was saved. Step 4 measures the part cut in step 3, so it needs no program ([decision 0008](decisions/0008-qualification-export.md)). The comments are words: nothing stops a person loading metal for a dry run, and not every control shows them.
 
 Each step produces evidence stored against the profile version, the post version, the controller settings and the spindle nose outline. A change to any of them goes back to step 1. The hub holds it to that: a job file that keeps the same names but, say, turns off tool length compensation or claims straight-line rapids does not inherit the steps.
 

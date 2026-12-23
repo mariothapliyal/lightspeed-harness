@@ -233,24 +233,72 @@ pub fn import_and_run_file(lsh: &Lsh, file: &Value) -> String {
     run["metadata"]["result"].as_str().unwrap().to_owned()
 }
 
-/// Records the four qualification steps through `result`.
+/// Qualifies the machine as a person does: steps 2 and 3 are run from the
+/// program saved for them. Every other condition of the gate must pass.
 pub fn qualify_all(lsh: &Lsh, result: &str) {
     for step in ["1", "2", "3", "4"] {
-        let path = lsh.write(&format!("step-{step}.json"), &json!({ "step": step }));
-        let args = ["add-artifact", &path, "--media-type", "application/json"];
-        let added = lsh.ok("acme", &args);
-        let evidence = added["artifacts"][0].as_str().unwrap();
-        let args = [
-            "job",
-            "qualify",
-            result,
-            "--step",
-            step,
-            "--evidence",
-            evidence,
-        ];
-        lsh.ok("acme", &args);
+        if matches!(step, "2" | "3") {
+            let out = lsh.root.path().join(format!("step-{step}-only.nc"));
+            let out = out.to_str().unwrap();
+            let save = [
+                "job",
+                "qualification-export",
+                result,
+                "--step",
+                step,
+                "--out",
+                out,
+            ];
+            lsh.ok("acme", &save);
+        }
+        record_step(lsh, result, step);
     }
+}
+
+/// The four steps as the hub recorded them before it asked for the program
+/// steps 2 and 3 were run from. They still count, and need no other
+/// condition of the gate to pass.
+pub fn old_steps(lsh: &Lsh, result: &str) {
+    use harness_core::event::{EventKind, FsEventLog};
+    use harness_core::job::JobEvent;
+    record_step(lsh, result, "1");
+    let acme = harness_core::TenantId::parse("acme").unwrap();
+    let state = harness_core::Hub::open(lsh.root.path())
+        .state(&acme)
+        .unwrap();
+    let first = state.jobs.qualifications.last().unwrap();
+    for step in [2, 3] {
+        let record = JobEvent::JobQualificationRecorded {
+            result: first.result.clone(),
+            key: first.key.clone(),
+            step,
+            evidence: first.evidence.clone(),
+            note: None,
+            export: None,
+        };
+        FsEventLog::new(lsh.root.path())
+            .append(&acme, &first.by, first.at_ms, EventKind::Job { record })
+            .unwrap();
+    }
+    record_step(lsh, result, "4");
+}
+
+/// Records one step with an evidence file of its own.
+fn record_step(lsh: &Lsh, result: &str, step: &str) {
+    let path = lsh.write(&format!("step-{step}.json"), &json!({ "step": step }));
+    let args = ["add-artifact", &path, "--media-type", "application/json"];
+    let added = lsh.ok("acme", &args);
+    let evidence = added["artifacts"][0].as_str().unwrap();
+    let args = [
+        "job",
+        "qualify",
+        result,
+        "--step",
+        step,
+        "--evidence",
+        evidence,
+    ];
+    lsh.ok("acme", &args);
 }
 
 /// The gate's answer for a result, passed or not.

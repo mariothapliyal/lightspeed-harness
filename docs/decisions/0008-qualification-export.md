@@ -1,33 +1,30 @@
 ---
 title: "0008: A program for a qualification step, and taking an approval back"
 status: Proposed
-last_updated_utc: "2026-12-22"
+last_updated_utc: "2026-12-23"
 ---
 
 # 0008: A program for a qualification step, and taking an approval back
 
 **Raised:** 2026-12-22, finding 8 of the December 2026 review of jobs.
-**Approved:** not yet.
+**Approved:** the first question, by Mario Thapliyal, 2026-12-23. The second is not answered yet.
 
-Two questions. Neither is built.
+Two questions. The first is built, the second is not.
 
 ## Decision
 
-**1. How does the first program for a machine leave?** Recommended: a qualification export, a command of its own beside `job.export`.
+**1. How does the first program for a machine leave?** By a qualification export, a command of its own beside `job.export`: `job.qualification_export`.
 
-- It gives the program for qualification step 2, 3 or 4 of a machine, and only for the next step: the steps before it must be recorded.
+- It gives the program for qualification step 2 (the dry run) or step 3 (the test cut), and only for the next step: the steps before it must be recorded. Step 4 measures the part cut in step 3, so it needs no program.
 - Everything else about the release gate stays the same. Every other check and condition must pass, including a named person's approval.
 - Only a named person may run it.
 - The program's header and the setup sheet say on every page what the file is for: "Qualification step 2 only: dry run, no stock in the machine".
 - It is recorded as its own event. It is not a release, and the job does not read as released.
-- Recording steps 2 to 4 must then name the qualification export they were run from.
+- Step 2 or 3 can be recorded only from a result whose program was saved for that step, and the record names the file. Steps recorded before this rule keep counting.
 
 **2. Can a named person take an approval back?** Recommended: yes, with a command that records who took it back and why. It closes the gate for that manifest and program until someone approves again. It changes no release already made; it adds a line to that job's page saying the approval behind the release was taken back, and when.
 
-**Until Mario decides**, what happens today holds:
-
-- Export needs all four qualification steps recorded, and no other command gives a program. Steps 2 to 4 are a dry run at the machine, a test cut and its measurement ([page 06](../06-cam-and-verification.md#qualifying-a-machine-and-post)), and each needs the program. So the first job on a machine can be released only if someone records steps that cannot have happened. Until then, a qualification step should not be recorded for real work ([page 21, decision 3](../21-jobs-and-setup-sheets.md#decisions-for-mario)).
-- An approval cannot be taken back. It stops counting by itself when something it rests on changes, or when its maker is taken out of the sourcing policy ([when an approval counts](../21-jobs-and-setup-sheets.md#when-an-approval-counts)).
+**Until Mario decides the second**, what happens today holds. An approval cannot be taken back. It stops counting by itself when something it rests on changes, or when its maker is taken out of the sourcing policy ([when an approval counts](../21-jobs-and-setup-sheets.md#when-an-approval-counts)).
 
 ## Why
 
@@ -52,6 +49,7 @@ For the second question:
 
 ## Consequences
 
-- If the first is approved: one new command, one new event, wording in the program's header (so a new post revision and engine revision), a mark on the setup sheet, and a rule that steps 2 to 4 name an export. Steps already recorded name none, so they need a rule of their own: keep counting, or be recorded again.
+- The first added one command, one event, a mark on the setup sheet, and the rule that steps 2 and 3 name an export. The marks are added to the approved program and not by the post, so released programs did not change and no machine has to be qualified again for it.
+- The marks are comments. Not every control shows them, and nothing in the file stops a person loading metal for a dry run.
 - If the second is approved: one new command and event, and the gate and the job's page show it.
 - Both go through the same named-person check and signature as approval ([0004](0004-named-person-identity.md)).
