@@ -194,9 +194,29 @@ fn a_new_machine_is_qualified_from_programs_saved_for_each_step_and_then_release
             );
         }
     }
+    // Taken back, it cannot leave again until it is approved again.
+    let undo = [
+        "job",
+        "withdraw-approval",
+        &result,
+        "--reason",
+        "Wrong stock",
+    ];
+    let taken = lsh.ok("acme", &undo);
+    let said = taken["findings"].to_string();
+    assert!(
+        said.contains("saved for qualification step 2") && said.contains("released at"),
+        "{said}"
+    );
+    let again = lsh.root.path().join("again.nc");
+    let export = ["job", "export", &result, "--out", again.to_str().unwrap()];
+    refused(&lsh.run("acme", &export).1, "mario took it back at");
+    assert!(!again.exists());
+    lsh.ok("acme", &["job", "approve", &result]);
+    lsh.ok("acme", &export);
     let verified = lsh.ok("acme", &["verify"]);
     let count = |key: &str| verified["jobs"][key].as_array().unwrap().len();
-    assert_eq!((count("qualification_exports"), count("releases")), (2, 1));
+    assert_eq!((count("qualification_exports"), count("releases")), (2, 2));
 }
 
 #[test]

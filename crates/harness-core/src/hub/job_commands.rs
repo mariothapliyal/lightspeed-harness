@@ -230,6 +230,7 @@ impl Hub {
             }
             command @ (JobCommand::AcceptFinding { .. }
             | JobCommand::Approve { .. }
+            | JobCommand::WithdrawApproval { .. }
             | JobCommand::Qualify { .. }
             | JobCommand::DeclareStock { .. }
             | JobCommand::DeclareFixture { .. }

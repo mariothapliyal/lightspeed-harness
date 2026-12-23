@@ -8,6 +8,9 @@
 //! the tenant's approvers sign, only a signed approval counts: the findings
 //! accepted before are among what it rests on, so signing it covers them.
 //!
+//! A named person may take the approvals of a manifest and program back, with
+//! a reason. They never count again; someone must approve anew.
+//!
 //! What it rests on is worked out from the state the log had reached when
 //! the approval was recorded, so an approval made before this rule is held to
 //! it too. The entry says it as well, so that the person signs it: an
@@ -38,16 +41,32 @@ pub struct ApprovalBasis {
     inspection: Option<Digest>,
     requirements_check: Option<Digest>,
     findings: Option<Digest>,
+    /// Every time an approval of this manifest and program was taken back.
+    /// None when none was, as in entries from before that could be done. So
+    /// nobody approves again without having seen why it was taken back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withdrawn: Option<Digest>,
 }
 
 impl ApprovalBasis {
     /// What the tenant's records say now about what `content` was run for.
     pub fn of(state: &TenantState, content: &PipelineResult) -> Result<Self> {
         let revision = &content.revision;
+        let withdrawals: Vec<_> = content
+            .digests
+            .program
+            .iter()
+            .flat_map(|program| state.jobs.approvals_of(&content.manifest, program))
+            .filter_map(|found| found.withdrawn.as_ref())
+            .collect();
+        let withdrawn = (!withdrawals.is_empty())
+            .then(|| canonical::digest(&withdrawals))
+            .transpose()?;
         let machine = state.jobs.machine_of(content)?.map(str::to_owned);
         let Some(part) = state.revisions.get(revision).map(|found| &found.part) else {
             return Ok(Self {
                 machine,
+                withdrawn,
                 ..Self::default()
             });
         };
@@ -78,6 +97,7 @@ impl ApprovalBasis {
             inspection: evidence(state.counted_inspection(revision).map(|(_, found)| found))?,
             requirements_check: evidence(state.latest_check(revision, REQUIREMENTS_CHECK))?,
             findings: Some(canonical::digest(&findings)?),
+            withdrawn,
         })
     }
 
@@ -138,7 +158,9 @@ pub fn judged<'a>(state: &'a TenantState, content: &PipelineResult) -> Result<Ve
         .map(|approval| {
             let changes = approval.basis.changes(&now);
             let by = &approval.by;
-            let why_not = if sourcing.signing && !approval.signed {
+            let why_not = if let Some(taken) = &approval.withdrawn {
+                Some(taken.text())
+            } else if sourcing.signing && !approval.signed {
                 Some(format!(
                     "it was recorded in {by}'s name before approvers signed here, so nothing shows that {by} gave it"
                 ))

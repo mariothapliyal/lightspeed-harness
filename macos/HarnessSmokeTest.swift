@@ -3707,7 +3707,8 @@ struct HarnessSmokeTest {
                      && gate.allows("approve")?.allowed == false
                      && gate.allows("approve")?.reason?.hasPrefix("mario is not a declared approver") == true
                      && !gate.readerIsApprover && gate.approvers == nil && gate.approverRoute == .declare
-                     && gate.allowed.allSatisfy { !$0.done }
+                     // Everything is still to do, but there is no approval yet to take back.
+                     && gate.allowed.filter(\.done).map(\.action) == ["withdraw_approval"]
                      && gate.allows("inspect_geometry")?.part == "plate"
                      && gate.needed.count == gate.conditions.reduce(0) { $0 + $1.failures.count }
                      && gate.needed.contains { $0.hasPrefix("Condition 7 (") && $0.contains("There is no stock record stock-al6061-40x30x12 in the shop") },
@@ -3943,6 +3944,20 @@ struct HarnessSmokeTest {
         precondition(typedRefusal.summary.contains("conditions failed: 7") && typedRefusal.findings.contains { $0.contains("is typed in the manifest") }
                      && !FileManager.default.fileExists(atPath: typedOut.path),
                      "The refusal names the typed tool and no file is left: \(typedRefusal)")
+
+        // An approval taken back: the gate closes, and the release already made says so beside it.
+        precondition(after.allows("withdraw_approval")?.allowed == true, "A standing approval can be taken back: \(after)")
+        _ = try workspace.jobWithdrawApproval(result, reason: "The vise jaw is cracked")
+        precondition(counting.reasons.last?.hasPrefix("sign as mario in acme: Took back the approval of job job-face-plate-release given by mario") == true,
+                     "The prompt says what is taken back: \(counting.reasons.last ?? "nothing")")
+        let closed = JobGate(metadata: try workspace.jobGate(result).metadata)
+        let takenSheet = try workspace.jobSetupSheet(result)
+        precondition(closed.conditions.filter { $0.state == "failed" }.map(\.id).contains(8) && closed.released
+                     && closed.allows("withdraw_approval")?.done == true && closed.allows("export")?.allowed == false
+                     && closed.releases.first?.withdrawnText?.contains("The vise jaw is cracked. Do not run its program.") == true
+                     && PaperSheet(sheet: JobSetupSheet(metadata: takenSheet.metadata, findings: takenSheet.findings), readAt: Date())
+                        .warning?.contains("The approval behind this release no longer stands") == true,
+                     "The gate, the release and the paper say the approval was taken back: \(closed)")
 
         let replayed = try workspace.verify()
         let shopReplayed = try shop.verify()

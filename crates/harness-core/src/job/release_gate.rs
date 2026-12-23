@@ -1475,6 +1475,16 @@ fn failed_words(failed_checks: &[&str], conditions: &[Value]) -> String {
     out.join(" ")
 }
 
+/// That the approval behind a release was taken back since, and what to do;
+/// none when it was not.
+pub(crate) fn withdrawn_text(release: &super::Release) -> Option<String> {
+    let taken = release.withdrawn.as_ref()?;
+    Some(format!(
+        "The approval behind this release no longer stands: {}. Do not run its program.",
+        taken.text()
+    ))
+}
+
 /// The gate's state now, one word, and its line in the hub's words. A
 /// release made earlier never makes a gate that fails now read as good:
 /// `released` stays a separate fact.
@@ -1501,9 +1511,17 @@ fn headline(read: &ReadEnv, id: &Digest, evaluation: &Evaluation) -> (&'static s
         ),
         (Some(_), false, Some(last)) => (
             "failed",
-            format!(
+            match read
+                .state
+                .jobs
+                .latest_release(id)
+                .and_then(withdrawn_text)
+            {
+                Some(taken) => format!("The gate does not pass now. {last} {taken}"),
+                None => format!(
                 "The gate does not pass now. {last} Something it rests on has changed since: do not export it again until each failure is put right."
-            ),
+                ),
+            },
         ),
         (Some(_), false, None) => (
             "failed",
@@ -1528,6 +1546,8 @@ pub(crate) fn releases_value(read: &ReadEnv, id: &Digest) -> Vec<Value> {
                 "at": rfc3339(found.at_ms),
                 "shop": found.shop,
                 "engine": found.engine,
+                // Said beside the release, which stays as it was.
+                "approval_withdrawn_text": withdrawn_text(found),
             })
         })
         .collect()
@@ -1647,7 +1667,7 @@ fn allowed(
             .filter(|entry| {
                 matches!(
                     entry["action"].as_str(),
-                    Some("accept_finding" | "approve" | "qualify")
+                    Some("accept_finding" | "approve" | "withdraw_approval" | "qualify")
                 )
             })
             .collect(),

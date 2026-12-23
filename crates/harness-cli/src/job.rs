@@ -76,6 +76,15 @@ pub(super) enum Action {
     },
     /// Approve a result's manifest and program for release, as a named person.
     Approve { result: String },
+    /// Take back every standing approval of a result's manifest and program,
+    /// as a named person, with a reason. Its program cannot be exported until
+    /// someone approves it again. A release already made stays recorded, and
+    /// a file already written is not stopped.
+    WithdrawApproval {
+        result: String,
+        #[arg(long)]
+        reason: String,
+    },
     /// Record one qualification step (1 to 4, in order) for the shop machine
     /// of a result's job and the profile and post of its manifest, as a named person.
     Qualify {
@@ -183,6 +192,10 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
         } => JobCommand::AcceptFinding {
             result: Digest::parse(&result)?,
             finding: Digest::parse(&finding)?,
+            reason,
+        },
+        Action::WithdrawApproval { result, reason } => JobCommand::WithdrawApproval {
+            result: Digest::parse(&result)?,
             reason,
         },
         Action::Approve { result } => JobCommand::Approve {

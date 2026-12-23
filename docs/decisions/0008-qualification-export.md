@@ -1,15 +1,15 @@
 ---
 title: "0008: A program for a qualification step, and taking an approval back"
-status: Proposed
+status: Approved
 last_updated_utc: "2026-12-23"
 ---
 
 # 0008: A program for a qualification step, and taking an approval back
 
 **Raised:** 2026-12-22, finding 8 of the December 2026 review of jobs.
-**Approved:** the first question, by Mario Thapliyal, 2026-12-23. The second is not answered yet.
+**Approved:** by Mario Thapliyal, 2026-12-23, both questions.
 
-Two questions. The first is built, the second is not.
+Two questions. Both are built.
 
 ## Decision
 
@@ -22,9 +22,7 @@ Two questions. The first is built, the second is not.
 - It is recorded as its own event. It is not a release, and the job does not read as released.
 - Step 2 or 3 can be recorded only from a result whose program was saved for that step, and the record names the file. Steps recorded before this rule keep counting.
 
-**2. Can a named person take an approval back?** Recommended: yes, with a command that records who took it back and why. It closes the gate for that manifest and program until someone approves again. It changes no release already made; it adds a line to that job's page saying the approval behind the release was taken back, and when.
-
-**Until Mario decides the second**, what happens today holds. An approval cannot be taken back. It stops counting by itself when something it rests on changes, or when its maker is taken out of the sourcing policy ([when an approval counts](../21-jobs-and-setup-sheets.md#when-an-approval-counts)).
+**2. Can a named person take an approval back?** Yes, with `job.withdraw_approval`, which records who took it back and why. It takes back every standing approval of that manifest and program, whoever gave it, and closes the gate until someone approves again. It changes no release already made; the job's page, the release's line and the setup sheet say that the approval behind the release was taken back, when and why ([page 21](../21-jobs-and-setup-sheets.md#taking-an-approval-back)).
 
 ## Why
 
@@ -32,7 +30,7 @@ Run on the real engine through `lsh`, at commit `cbf228b`. With step 1 recorded,
 
 So the rule meant to prove a machine makes the first person to use it write down something false. Evidence recorded that way is worth nothing later, and nothing in the log tells it from real evidence.
 
-An approval can be given by mistake, or before the person learns something the hub cannot see, such as a crack in a fixture. Today the only ways to stop that program are to change a record of the part or to take the person out of the policy. Neither says what happened.
+An approval can be given by mistake, or before the person learns something the hub cannot see, such as a crack in a fixture. Before this, the only ways to stop that program were to change a record of the part or to take the person out of the policy. Neither said what happened.
 
 ## Considered
 
@@ -44,12 +42,12 @@ For the first question:
 
 For the second question:
 
-- **No withdrawal.** What is built now. A mistake is put right only indirectly.
+- **No withdrawal.** A mistake is put right only indirectly.
 - **Withdrawal also cancels releases.** The program may already be on a machine, so the log would say something the hub cannot make true. The page should say what is known instead.
 
 ## Consequences
 
 - The first added one command, one event, a mark on the setup sheet, and the rule that steps 2 and 3 name an export. The marks are added to the approved program and not by the post, so released programs did not change and no machine has to be qualified again for it.
 - The marks are comments. Not every control shows them, and nothing in the file stops a person loading metal for a dry run.
-- If the second is approved: one new command and event, and the gate and the job's page show it.
+- The second added one command and one event. It cannot stop a file that has already left the hub, so it lists each release and saved program for a person to find.
 - Both go through the same named-person check and signature as approval ([0004](0004-named-person-identity.md)).

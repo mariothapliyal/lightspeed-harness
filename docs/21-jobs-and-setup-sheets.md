@@ -187,6 +187,7 @@ Artifacts stored with it: the resolved manifest (canonical JSON), the plan, the 
 | `job_pipeline_rechecked` | Result, the engine revision used, agreed, each digest that differed, and whether the engine revision differs from the result's. So a disagreement names its likely cause |
 | `job_finding_accepted` | Result it was read from, manifest digest, finding id, reason. The person and time are the event's |
 | `job_approved` | Result, manifest digest, program digest |
+| `job_approval_withdrawn` | Result, manifest digest, program digest, reason |
 | `job_qualification_recorded` | Shop machine, machine profile id, version and digest, dialect id, post version, the digest of the controller settings (the dialect without its work coordinate) and of the spindle nose outline, step (1 to 4), evidence artifact, note. The two digests are absent in a step recorded before they were kept |
 | `job_released` | Result, release digest, program digest, and the artifacts for the program text, release record, evidence bundle and setup sheet; the shop tenant the release was judged against and the engine revision that exported it. No file path is recorded |
 
@@ -241,13 +242,23 @@ A typed tool (in `manifest.tools`, not from the library) runs, but has no shop r
 
 An approval names one manifest and one program. It also rests on what the person could read about the part when they gave it. It counts only while all of these hold (`crates/harness-core/src/job/approval.rs`):
 
+- **Nobody has taken it back** ([below](#taking-an-approval-back)).
 - **Nothing it rests on has changed**: the shop machine the job names, the part's requirements and which are confirmed, its questions and answers, the geometry inspection that counts, the outcome of the requirements check, and which of the result's findings are accepted. The same inspection or check recorded again changes nothing.
 - **Its maker is still an approver** in the sourcing policy, with a signing key if another approver has one.
 - **It is signed**, once the tenant's approvers sign ([decision 0004](decisions/0004-named-person-identity.md)). One recorded before the first key stops counting then.
 
 An approval that does not count stays in the log and in `approvals`, with `counts` false and `why_not` in words, and condition 8 gives the reason. The same person may then approve again. What an approval rests on is worked out from the log up to that approval, so approvals made before this rule are held to it. The approval's entry names it too, and does not read where the log says otherwise: it cannot be written, or moved, behind something its maker had not seen. An earlier job file imported again brings back the approval it was given, as long as nothing else has changed. A release already made is judged by the approvals recorded by then, so it still verifies.
 
-Acceptances of findings and qualification steps are not held to the second rule: they count when the person who made them is no longer an approver.
+#### Taking an approval back
+
+Any named person can take back the approvals of a manifest and program with `job.withdraw_approval` and a reason ([decision 0008](decisions/0008-qualification-export.md)). It takes back every approval still standing, whoever gave it, so condition 8 fails until someone approves again. The same person may.
+
+- **What was released stays released.** The release, its stored sheet and `lsh verify` do not change, and a dispatched order is not touched. The gate, the release's line and the setup sheet's findings say that the approval behind it no longer stands, and not to run the program.
+- **A file that has left the hub is not stopped.** The answer lists each release and each qualification export of that program, so a person can find them.
+- **A program saved for a dry run or test cut** goes back to a sheet that says "do not run" until someone approves again.
+- **Nobody undoes it unseen.** What an approval rests on includes the times it was taken back, so an approval being signed meanwhile is asked for again.
+
+Acceptances of findings and qualification steps are not held to the rule that their maker is still an approver: they count when the person who made them is no longer an approver.
 
 ### Where each gate input comes from
 
@@ -335,6 +346,7 @@ All are staff only. Customers are refused, like tooling. None is on the gateway.
 | `job.recheck` | `lsh job recheck <result>` | Workspace | Staff |
 | `job.accept_finding` | `lsh job accept-finding <result> <finding> --reason <text>` | Workspace | Named person |
 | `job.approve` | `lsh job approve <result>` | Workspace | Named person |
+| `job.withdraw_approval` | `lsh job withdraw-approval <result> --reason <text>` | Workspace | Named person |
 | `job.qualify` | `lsh job qualify <result> --step <1-4> --evidence <digest> [--note <text>]` | Workspace | Named person |
 | `job.export` | `lsh job export <result> --out <file>` | Workspace | Staff |
 | `job.qualification_export` | `lsh job qualification-export <result> --step <2-3> --out <file>` | Workspace | Named person |

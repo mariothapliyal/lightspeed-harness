@@ -2511,6 +2511,8 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "job_finding_accepted":
             return "Accepted finding \(Format.short(record["finding"]?.string ?? "")) of job result \(Format.short(record["result"]?.string ?? ""))"
         case "job_approved": return "Approved job result \(Format.short(record["result"]?.string ?? "")) for release"
+        case "job_approval_withdrawn":
+            return "Took back the approval of job result \(Format.short(record["result"]?.string ?? ""))"
         case "job_qualification_recorded":
             return "Recorded qualification step \(record["step"]?.int.map(String.init) ?? "") for shop machine \(record["key"]?["machine"]?.string ?? "")"
         case "job_qualification_exported":
@@ -5000,9 +5002,12 @@ struct JobRelease: Identifiable, Sendable, Equatable {
     let by: String
     let at: String
     let atMs: JSON
+    /// That the approval behind it was taken back since, in the hub's words; nil when it was not.
+    let withdrawnText: String?
 
     init(json: JSON, position: Int) {
         id = position
+        withdrawnText = json["approval_withdrawn_text"]?.string
         release = json["release"]?.string ?? ""
         shop = json["shop"]?.string ?? ""
         atMs = json["at_ms"] ?? .null

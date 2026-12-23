@@ -591,7 +591,14 @@ impl Hub {
             state
                 .jobs
                 .approvals_of(&content.manifest, &release.program)
-                .any(|found| &found.by == by && found.at_ms <= release.at_ms)
+                .any(|found| {
+                    &found.by == by
+                        && found.at_ms <= release.at_ms
+                        && found
+                            .withdrawn
+                            .as_ref()
+                            .is_none_or(|taken| taken.at_ms >= release.at_ms)
+                })
         };
         export::check_files(
             tenant,

@@ -182,6 +182,10 @@ extension WorkspaceStore {
         await jobRecord("Approving the result…") { try $0.jobApprove(result) }
     }
 
+    func withdrawApproval(result: String, reason: String) async -> Bool {
+        await jobRecord("Taking the approval back…") { try $0.jobWithdrawApproval(result, reason: reason) }
+    }
+
     /// Stores the evidence file in the workspace, then records the step naming its digest, in this one action.
     func qualifyJob(result: String, step: Int, evidence: URL, note: String) async -> Bool {
         let note = note.trimmingCharacters(in: .whitespacesAndNewlines)

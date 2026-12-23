@@ -1586,6 +1586,11 @@ extension HarnessClient {
         try command(["job", "approve"], positionals: [result])
     }
 
+    /// A named person takes back every standing approval of a result's manifest and program, with a reason.
+    func jobWithdrawApproval(_ result: String, reason: String) throws -> Reply {
+        try command(["job", "withdraw-approval"], [.value("reason", reason)], positionals: [result])
+    }
+
     /// A named person records one qualification step, naming a file already stored in this tenant.
     func jobQualify(_ result: String, step: Int, evidence: String, note: String?) throws -> Reply {
         var options: [LshOption] = [.value("step", "\(step)"), .value("evidence", evidence)]

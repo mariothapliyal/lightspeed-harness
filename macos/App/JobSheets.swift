@@ -11,6 +11,7 @@ enum JobSheet: Identifiable {
     case accept(result: String, finding: JobFinding)
     /// `notChecked` are the part's requirements the hub could not check, which the approval covers.
     case approve(result: String, manifest: String, program: String?, notChecked: [String])
+    case withdrawApproval(result: String, givenBy: [String], released: Bool)
     case qualify(result: String, step: Int, qualification: JobQualification)
     case declareStock(id: String)
     case declareFixture(id: String)
@@ -25,6 +26,7 @@ enum JobSheet: Identifiable {
         switch self {
         case .accept(let result, let finding): "accept:\(result):\(finding.id)"
         case .approve(let result, _, _, _): "approve:\(result)"
+        case .withdrawApproval(let result, _, _): "withdraw-approval:\(result)"
         case .qualify(let result, let step, _): "qualify:\(result):\(step)"
         case .declareStock(let id): "stock:\(id)"
         case .declareFixture(let id): "fixture:\(id)"
@@ -44,6 +46,8 @@ struct JobSheetView: View {
         case .accept(let result, let finding): AcceptFindingSheet(result: result, finding: finding)
         case .approve(let result, let manifest, let program, let notChecked):
             ApproveSheet(result: result, manifest: manifest, program: program, notChecked: notChecked)
+        case .withdrawApproval(let result, let givenBy, let released):
+            WithdrawApprovalSheet(result: result, givenBy: givenBy, released: released)
         case .qualify(let result, let step, let qualification): QualifySheet(result: result, step: step, qualification: qualification)
         case .declareStock(let id): DeclareStockSheet(draft: StockDraft(id: id, facts: store.jobRecordFormFacts))
         case .declareFixture(let id): DeclareFixtureSheet(draft: FixtureDraft(id: id, facts: store.jobRecordFormFacts))
@@ -178,6 +182,40 @@ private struct ApproveSheet: View {
             }
             SheetActions(title: "Approve", systemImage: "checkmark.seal") {
                 await store.approveJob(result: result)
+            }
+        }
+    }
+}
+
+// MARK: - Take an approval back
+
+private struct WithdrawApprovalSheet: View {
+    let result: String
+    let givenBy: [String]
+    let released: Bool
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var reason = ""
+
+    var body: some View {
+        let reason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        ToolSheetFrame(title: "Take back the approval",
+                       message: "The program cannot be exported until a named person approves it again. The approval, who took it back and why stay on record.", width: 540) {
+            VStack(spacing: 8) {
+                DigestRow(label: "Result", digest: result)
+                KeyValueRow(key: "Approved by", value: givenBy.joined(separator: ", "))
+                ActingAs()
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+            if released {
+                AlertRow(text: "This program was released already. Taking the approval back does not stop a file that has left the hub: find it and take it off the machine.", tone: .warning)
+            }
+            LabeledField(label: "Reason") {
+                TextField("e.g. The vise jaw is cracked", text: $reason, axis: .vertical)
+                    .lineLimit(2...5).textFieldStyle(.plain).fieldStyle()
+            }
+            SheetActions(title: "Take back approval", systemImage: "arrow.uturn.backward", enabled: !reason.isEmpty) {
+                await store.withdrawApproval(result: result, reason: reason)
             }
         }
     }

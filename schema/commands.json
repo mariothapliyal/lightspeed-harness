@@ -3015,6 +3015,7 @@
       "job.gate",
       "job.accept_finding",
       "job.approve",
+      "job.withdraw_approval",
       "job.qualify",
       "job.declare_stock",
       "job.declare_fixture",
@@ -4177,6 +4178,24 @@
               }
             ],
             "name": "approve"
+          },
+          {
+            "about": "Take back every standing approval of a result's manifest and program, as a named person, with a reason. Its program cannot be exported until someone approves it again. A release already made stays recorded, and a file already written is not stopped",
+            "arguments": [
+              {
+                "id": "result",
+                "positional": true,
+                "required": true,
+                "takes_value": true
+              },
+              {
+                "flag": "--reason",
+                "id": "reason",
+                "required": true,
+                "takes_value": true
+              }
+            ],
+            "name": "withdraw-approval"
           },
           {
             "about": "Record one qualification step (1 to 4, in order) for the shop machine of a result's job and the profile and post of its manifest, as a named person",

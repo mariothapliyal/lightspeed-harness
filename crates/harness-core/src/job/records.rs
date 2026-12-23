@@ -22,6 +22,7 @@ use crate::research::Number;
 use crate::revision::RevisionContent;
 use crate::sourcing::SourcingState;
 use crate::state::{check_text, ArtifactInfo, MAX_FIELD_LEN, MAX_STATEMENT_LEN};
+use crate::study::rfc3339;
 
 /// Most library tools one job file may name. Keeps the import and result
 /// events well under the event line limit.
@@ -311,6 +312,15 @@ pub enum JobEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         basis: Option<Box<ApprovalBasis>>,
     },
+    /// A named person takes back every approval of one manifest and program
+    /// that was not taken back before, whoever gave it. A release already
+    /// made stays as it was.
+    JobApprovalWithdrawn {
+        result: Digest,
+        manifest: Digest,
+        program: Digest,
+        reason: String,
+    },
     /// A named person attests one step of the qualification of a shop
     /// machine with a machine profile and post, with a stored evidence file.
     JobQualificationRecorded {
@@ -417,6 +427,7 @@ impl JobEvent {
             Self::JobPipelineRechecked { .. }
             | Self::JobFindingAccepted { .. }
             | Self::JobApproved { .. }
+            | Self::JobApprovalWithdrawn { .. }
             | Self::StockDeclared { .. }
             | Self::FixtureDeclared { .. }
             | Self::MachineSetupDeclared { .. }
@@ -430,6 +441,7 @@ impl JobEvent {
         match self {
             Self::JobFindingAccepted { .. } => Some(ACCEPT_FINDING),
             Self::JobApproved { .. } => Some(APPROVE_RELEASE),
+            Self::JobApprovalWithdrawn { .. } => Some(WITHDRAW_APPROVAL),
             Self::JobQualificationRecorded { .. } => Some(RECORD_QUALIFICATION),
             Self::JobQualificationExported { .. } => Some(EXPORT_FOR_QUALIFICATION),
             _ => None,
@@ -522,6 +534,7 @@ pub const QUALIFY_BEFORE_PHASE_5: &str = "Each step is your attestation, backed 
 /// in the words of the refusal and of the reads' reasons.
 pub const ACCEPT_FINDING: &str = "accept a finding";
 pub const APPROVE_RELEASE: &str = "approve a job for release";
+pub const WITHDRAW_APPROVAL: &str = "take back an approval";
 pub const RECORD_QUALIFICATION: &str = "record a qualification step";
 
 /// Why an actor who is not a named person cannot act, as the reads say it.
@@ -568,6 +581,29 @@ pub struct Approval {
     /// Whether its maker had to sign it when it was recorded.
     #[serde(skip)]
     pub signed: bool,
+    /// Who took it back, when and why; none while it stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<Withdrawal>,
+}
+
+/// An approval taken back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Withdrawal {
+    pub by: ActorId,
+    pub at_ms: u64,
+    pub reason: String,
+}
+
+impl Withdrawal {
+    /// "mario took it back at 2026-12-23T10:00:00.000Z: the vise is cracked".
+    pub fn text(&self) -> String {
+        format!(
+            "{} took it back at {}: {}",
+            self.by,
+            rfc3339(self.at_ms),
+            self.reason.trim_end_matches('.')
+        )
+    }
 }
 
 /// One export of a result whose gate passed.
@@ -584,6 +620,10 @@ pub struct Release {
     pub engine: u32,
     pub by: ActorId,
     pub at_ms: u64,
+    /// Set when the approval it rested on was taken back afterwards. The
+    /// release's own record does not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<Withdrawal>,
 }
 
 /// One recorded qualification step.
@@ -849,6 +889,17 @@ impl JobState {
             .filter(move |found| &found.manifest == manifest)
     }
 
+    /// The approvals of a manifest and program nobody has taken back. Whether
+    /// each still counts is for [`super::approval`] to say.
+    pub fn standing_approvals<'a>(
+        &'a self,
+        manifest: &'a Digest,
+        program: &'a Digest,
+    ) -> impl Iterator<Item = &'a Approval> {
+        self.approvals_of(manifest, program)
+            .filter(|found| found.withdrawn.is_none())
+    }
+
     /// Every approval of one manifest and program, oldest first.
     pub fn approvals_of<'a>(
         &'a self,
@@ -942,7 +993,10 @@ impl JobState {
                 ));
             }
             if self.approvals_of(manifest, program).any(|found| {
-                &found.by == actor && &found.basis == basis && (found.signed || !sourcing.signing)
+                &found.by == actor
+                    && found.withdrawn.is_none()
+                    && &found.basis == basis
+                    && (found.signed || !sourcing.signing)
             }) {
                 return Err(Error::invalid(
                     "approval",
@@ -1029,6 +1083,9 @@ impl JobState {
             }
             JobEvent::MaterialForcesDeclared { spec, .. } => {
                 forces::refusal(forces::ranges(spec))?;
+            }
+            JobEvent::JobApprovalWithdrawn { reason, .. } => {
+                check_text("withdrawal reason", reason, MAX_STATEMENT_LEN)?;
             }
             JobEvent::JobApproved { .. }
             | JobEvent::JobReleased { .. }
@@ -1188,6 +1245,30 @@ impl JobState {
                     ));
                 }
                 Self::finished_program(content, result, program, "approval", "approve")
+            }
+            JobEvent::JobApprovalWithdrawn {
+                result,
+                manifest,
+                program,
+                reason,
+            } => {
+                const WHAT: &str = "approval withdrawal";
+                let content = &self.result(result)?.content;
+                if &content.manifest != manifest {
+                    return Err(Error::invalid(
+                        WHAT,
+                        format!("manifest {manifest} is not the manifest of result {result}"),
+                    ));
+                }
+                Self::finished_program(content, result, program, WHAT, "take an approval of back")?;
+                check_text("withdrawal reason", reason, MAX_STATEMENT_LEN)?;
+                if self.standing_approvals(manifest, program).next().is_none() {
+                    return Err(Error::invalid(
+                        WHAT,
+                        format!("result {result} has no approval to take back"),
+                    ));
+                }
+                Ok(())
             }
             JobEvent::JobQualificationRecorded {
                 result,
@@ -1379,7 +1460,7 @@ impl JobState {
             ));
         }
         if self
-            .approvals_of(&content.manifest, program)
+            .standing_approvals(&content.manifest, program)
             .next()
             .is_none()
         {
@@ -1424,7 +1505,7 @@ impl JobState {
         let content = &self.result(result)?.content;
         Self::finished_program(content, result, program, WHAT, "save")?;
         if self
-            .approvals_of(&content.manifest, program)
+            .standing_approvals(&content.manifest, program)
             .next()
             .is_none()
         {
@@ -1681,7 +1762,37 @@ impl JobState {
                 at_ms,
                 basis: env.basis.clone(),
                 signed: env.signed,
+                withdrawn: None,
             }),
+            JobEvent::JobApprovalWithdrawn {
+                manifest,
+                program,
+                reason,
+                ..
+            } => {
+                let taken = Withdrawal {
+                    by: actor.clone(),
+                    at_ms,
+                    reason: reason.clone(),
+                };
+                let results = &self.results;
+                for release in self.releases.iter_mut().filter(|found| {
+                    &found.program == program
+                        && found.withdrawn.is_none()
+                        && results
+                            .get(&found.result)
+                            .is_some_and(|run| &run.content.manifest == manifest)
+                }) {
+                    release.withdrawn = Some(taken.clone());
+                }
+                for found in self.approvals.iter_mut().filter(|found| {
+                    &found.manifest == manifest
+                        && &found.program == program
+                        && found.withdrawn.is_none()
+                }) {
+                    found.withdrawn = Some(taken.clone());
+                }
+            }
             JobEvent::JobQualificationRecorded {
                 result,
                 key,
@@ -1738,6 +1849,7 @@ impl JobState {
                 engine: *engine,
                 by: actor.clone(),
                 at_ms,
+                withdrawn: None,
             }),
             JobEvent::StockDeclared {
                 stock,

@@ -16,7 +16,9 @@ use crate::ids::{ActorId, Digest, TenantId};
 use crate::job::approval::ApprovalBasis;
 use crate::job::qualification_export;
 use crate::job::qualified::{self, QualifiedEnv};
-use crate::job::records::{not_named, ACCEPT_FINDING, APPROVE_RELEASE, RECORD_QUALIFICATION};
+use crate::job::records::{
+    not_named, ACCEPT_FINDING, APPROVE_RELEASE, RECORD_QUALIFICATION, WITHDRAW_APPROVAL,
+};
 use crate::job::requirements;
 use crate::job::{
     FindingCounts, JobCommand, JobEvent, PipelineResult, QUALIFICATION_STEPS,
@@ -24,6 +26,7 @@ use crate::job::{
 };
 use crate::result::ToolResult;
 use crate::state::TenantState;
+use crate::study::rfc3339;
 
 /// The refusal when stock, a fixture or a machine setup is declared outside the shop.
 pub(super) fn not_the_shop(what: &str, shop: Option<&TenantId>, tenant: &TenantId) -> ToolResult {
@@ -165,6 +168,74 @@ impl Hub {
                         .iter()
                         .map(|found| format!("The hub cannot check this requirement, so your approval covers it: {found}.")),
                 );
+                Ok(Plan::new(reply).event(EventKind::Job { record }))
+            }
+            JobCommand::WithdrawApproval { result, reason } => {
+                named(state, actor, WITHDRAW_APPROVAL)?;
+                let content = &state.jobs.result(&result)?.content;
+                let Some(program) = content.digests.program.clone() else {
+                    return Err(Error::invalid(
+                        "approval withdrawal",
+                        format!(
+                            "result {result} has no program, so it has no approval to take back"
+                        ),
+                    ));
+                };
+                let mut givers: Vec<&str> = state
+                    .jobs
+                    .standing_approvals(&content.manifest, &program)
+                    .map(|found| found.by.as_str())
+                    .collect();
+                givers.sort_unstable();
+                givers.dedup();
+                let mut reply = ToolResult::success(format!(
+                    "Took back the approval of job {} given by {}, as {actor}: {}. Its program cannot be exported until a named person approves it again.",
+                    content.job,
+                    givers.join(" and "),
+                    reason.trim_end_matches('.')
+                ))
+                .meta("result", result.as_str())
+                .meta("manifest", content.manifest.as_str())
+                .meta("program", program.as_str())
+                .meta("given_by", serde_json::json!(givers))
+                .meta("reason", reason.as_str())
+                .meta("by", actor.as_str())
+                .next("When the reason is dealt with, a named person can approve it again with job.approve.");
+                // The hub cannot reach a file that has already left it.
+                let mut copies: Vec<String> = state
+                    .jobs
+                    .releases
+                    .iter()
+                    .filter(|found| found.program == program)
+                    .map(|found| format!("released at {} by {}", rfc3339(found.at_ms), found.by))
+                    .collect();
+                copies.extend(
+                    state
+                        .jobs
+                        .qualification_exports
+                        .iter()
+                        .filter(|found| found.program == program)
+                        .map(|found| {
+                            format!(
+                                "saved for qualification step {} at {} by {}",
+                                found.step,
+                                rfc3339(found.at_ms),
+                                found.by
+                            )
+                        }),
+                );
+                if !copies.is_empty() {
+                    reply.findings.push(format!(
+                        "This program has already left the hub, and taking the approval back does not stop those files: {}. Find each one and take it off the machine.",
+                        copies.join("; ")
+                    ));
+                }
+                let record = JobEvent::JobApprovalWithdrawn {
+                    result,
+                    manifest: content.manifest.clone(),
+                    program,
+                    reason,
+                };
                 Ok(Plan::new(reply).event(EventKind::Job { record }))
             }
             JobCommand::Qualify {

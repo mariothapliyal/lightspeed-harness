@@ -49,7 +49,7 @@ pub use records::{
     library_digest, Acceptance, Approval, FindingCounts, JobEnv, JobEvent, JobRecord, JobState,
     JobVersion, LibraryEntry, LibraryToolRef, MeasurementRef, PipelineResult, QualificationExport,
     QualificationKey, QualificationStep, Release, ResultRecord, StageRecord, ToolCheck,
-    ToolCheckRow, VersionIndex, WorkRecord, MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS,
+    ToolCheckRow, VersionIndex, Withdrawal, WorkRecord, MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS,
     QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
 };
 pub use reports::{Facts, FindingRow, ReportDigests};
@@ -113,6 +113,9 @@ pub enum JobCommand {
     },
     /// A named person approves a result's manifest and program.
     Approve { result: Digest },
+    /// A named person takes back every standing approval of a result's
+    /// manifest and program, with a reason.
+    WithdrawApproval { result: Digest, reason: String },
     /// A named person records one qualification step for the shop machine
     /// of a result's job and the machine profile and post of its manifest.
     Qualify {
@@ -181,6 +184,7 @@ command_names! {
         Self::Gate { .. } => "job.gate" reads,
         Self::AcceptFinding { .. } => "job.accept_finding",
         Self::Approve { .. } => "job.approve",
+        Self::WithdrawApproval { .. } => "job.withdraw_approval",
         Self::Qualify { .. } => "job.qualify",
         Self::DeclareStock { .. } => "job.declare_stock",
         Self::DeclareFixture { .. } => "job.declare_fixture",

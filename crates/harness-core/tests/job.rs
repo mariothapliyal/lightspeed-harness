@@ -7425,3 +7425,216 @@ fn a_hand_written_program_for_a_step_is_refused_on_replay_or_found_by_verify() {
         "{error}"
     );
 }
+
+// Taking an approval back (decision 0008, second question).
+
+fn withdraw(hub: &Hub, ctx: &Context, id: &Digest, reason: &str) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Job(JobCommand::WithdrawApproval {
+            result: id.clone(),
+            reason: reason.into(),
+        }),
+    )
+}
+
+#[test]
+fn an_approval_taken_back_closes_the_gate_until_someone_approves_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision, id) = passing(dir.path());
+    let (mario, bob) = (staff("acme"), as_actor("bob", "acme"));
+    policy(&hub, &["mario", "bob"]);
+    ok(approve(&hub, &bob, &id));
+    let before = holdings(&hub);
+    refused(
+        &withdraw(&hub, &as_actor("sam", "acme"), &id, "why"),
+        "sam is not a declared approver in this tenant's sourcing policy, so cannot take back an approval",
+    );
+    refused(&withdraw(&hub, &customer(), &id, "why"), "staff-only");
+    refused(
+        &withdraw(&hub, &mario, &id, " "),
+        "withdrawal reason is not valid: it is empty",
+    );
+    refused(
+        &withdraw(&hub, &mario, &id, &"x".repeat(1025)),
+        "withdrawal reason is not valid: exceeds maximum length",
+    );
+    assert_eq!(holdings(&hub), before);
+    assert_eq!(
+        allowed(&gate(&hub, &id), "withdraw_approval")["allowed"],
+        true
+    );
+
+    // One person takes back every approval, whoever gave it.
+    let taken = ok(withdraw(&hub, &bob, &id, "The vise is cracked."));
+    assert_eq!(taken.metadata["given_by"], json!(["bob", "mario"]));
+    assert!(taken.findings.is_empty(), "nothing had left the hub");
+    let read = gate(&hub, &id);
+    assert_eq!(failed_conditions(&read), [8]);
+    let text = condition(&read, 8)["failures"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("bob took it back at 2026-12-11T14:40:00.000Z: The vise is cracked"),
+        "{text}"
+    );
+    for found in read.metadata["approvals"].as_array().unwrap() {
+        assert_eq!(found["counts"], false);
+        assert_eq!(found["withdrawn"]["by"], "bob");
+    }
+    let offered = allowed(&read, "withdraw_approval");
+    assert_eq!(
+        (&offered["allowed"], &offered["done"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(allowed(&read, "approve")["allowed"], true);
+    export_refused(&hub, &id, "The vise is cracked");
+    let once = seq(&hub, "acme");
+    refused(
+        &withdraw(&hub, &mario, &id, "again"),
+        "has no approval to take back",
+    );
+    assert_eq!(seq(&hub, "acme"), once);
+
+    // The same person may approve again, and the program then leaves.
+    ok(approve(&hub, &mario, &id));
+    assert_eq!(gate(&hub, &id).metadata["passed"], true);
+    ok(export(&hub, &id));
+    let live = hub.state(&tenant("acme")).unwrap();
+    assert!(
+        live.jobs.releases[0].withdrawn.is_none(),
+        "taken back before, not after"
+    );
+    assert_eq!(hub.verify(&tenant("acme")).unwrap(), live);
+    assert_eq!(Hub::open(dir.path()).state(&tenant("acme")).unwrap(), live);
+}
+
+#[test]
+fn taking_an_approval_back_after_a_release_warns_and_leaves_the_release_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision, id) = passing(dir.path());
+    let mario = staff("acme");
+    let released = ok(export(&hub, &id));
+    let taken = ok(withdraw(&hub, &mario, &id, "Wrong stock"));
+    assert!(
+        taken.findings[0]
+            .contains("does not stop those files: released at 2026-12-11T14:40:00.000Z by mario"),
+        "{taken:#?}"
+    );
+    let warning = "The approval behind this release no longer stands: mario took it back at 2026-12-11T14:40:00.000Z: Wrong stock. Do not run its program.";
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["released"], true);
+    assert_eq!(
+        read.metadata["releases"][0]["approval_withdrawn_text"],
+        warning
+    );
+    assert!(read.metadata["state_text"]
+        .as_str()
+        .unwrap()
+        .ends_with(warning));
+    let sheet = ok(job(&hub, JobCommand::SetupSheet { result: id.clone() }));
+    assert_eq!(sheet.findings[0], warning);
+    // The stored sheet and release are what they were, and still verify.
+    assert_eq!(sheet.metadata["sheet_digest"], released.metadata["sheet"]);
+    let live = hub.state(&tenant("acme")).unwrap();
+    assert_eq!(hub.verify(&tenant("acme")).unwrap(), live);
+    // A new approval and export stand on their own; the old line stays.
+    ok(approve(&hub, &mario, &id));
+    ok(export(&hub, &id));
+    let read = gate(&hub, &id);
+    assert_eq!(
+        read.metadata["releases"][0]["approval_withdrawn_text"],
+        warning
+    );
+    assert_eq!(
+        read.metadata["releases"][1]["approval_withdrawn_text"],
+        Value::Null
+    );
+    let sheet = ok(job(&hub, JobCommand::SetupSheet { result: id.clone() }));
+    assert!(sheet.findings.is_empty(), "{sheet:#?}");
+    hub.verify(&tenant("acme")).unwrap();
+}
+
+#[test]
+fn a_dry_run_program_is_not_to_be_run_once_its_approval_is_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, id) = new_machine(dir.path());
+    let mario = staff("acme");
+    ok(save_step(&hub, &mario, &id, 2));
+    let line = |hub: &Hub| {
+        let read = ok(job(hub, JobCommand::SetupSheet { result: id.clone() }));
+        read.metadata["sheet"]["release_text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(line(&hub).starts_with("Qualification step 2 only"));
+    let taken = ok(withdraw(&hub, &mario, &id, "Wrong fixture"));
+    assert!(taken.findings[0].contains("saved for qualification step 2 at"));
+    assert_eq!(line(&hub), "Not released: do not run");
+    refused(
+        &save_step(&hub, &mario, &id, 2),
+        "leaving the machine's qualification aside",
+    );
+}
+
+#[test]
+fn a_hand_written_withdrawal_and_an_approval_that_had_not_seen_it_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision, id) = passing(dir.path());
+    let mario = staff("acme");
+    let state = hub.state(&tenant("acme")).unwrap();
+    let content = state.jobs.results[&id].content.clone();
+    let program = content.digests.program.clone().unwrap();
+    let record =
+        |manifest: &Digest, program: &Digest, reason: &str| JobEvent::JobApprovalWithdrawn {
+            result: id.clone(),
+            manifest: manifest.clone(),
+            program: program.clone(),
+            reason: reason.into(),
+        };
+    assert_eq!(
+        replay_check(&hub, &record(&content.manifest, &program, "ok")),
+        "accepted"
+    );
+    for (forged, needle) in [
+        (
+            record(&d("other"), &program, "why"),
+            "is not the manifest of result",
+        ),
+        (
+            record(&content.manifest, &d("other"), "why"),
+            "is not the program of result",
+        ),
+        (record(&content.manifest, &program, ""), "it is empty"),
+    ] {
+        let message = replay_check(&hub, &forged);
+        assert!(message.contains(needle), "{needle:?}: {message}");
+    }
+    // What mario's approval rested on before the withdrawal is not what it
+    // would rest on after: one signed meanwhile does not undo it unseen.
+    let before = ApprovalBasis::of(&state, &content).unwrap();
+    ok(withdraw(&hub, &mario, &id, "Wrong stock"));
+    assert!(
+        replay_check(&hub, &record(&content.manifest, &program, "ok"))
+            .contains("no approval to take back")
+    );
+    FsEventLog::new(dir.path())
+        .append(
+            &tenant("acme"),
+            &mario.actor,
+            1_797_000_000_000,
+            EventKind::Job {
+                record: JobEvent::JobApproved {
+                    result: id.clone(),
+                    manifest: content.manifest.clone(),
+                    program,
+                    basis: Some(Box::new(before)),
+                },
+            },
+        )
+        .unwrap();
+    let error = Hub::open(dir.path())
+        .state(&tenant("acme"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("rests on other records"), "{error}");
+}

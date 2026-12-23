@@ -10,7 +10,7 @@ use super::engine::{CamEngine, ManifestSummary, Stage};
 use super::qualified::{self, QualifiedEnv};
 use super::records::{
     not_named_text, JobRecord, PipelineResult, ResultRecord, ToolCheck, ACCEPT_FINDING,
-    APPROVE_RELEASE, RECORD_QUALIFICATION,
+    APPROVE_RELEASE, RECORD_QUALIFICATION, WITHDRAW_APPROVAL,
 };
 use super::{tool_check, JobFile, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS};
 use crate::error::Result;
@@ -571,6 +571,7 @@ pub(crate) fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Result
         .map(|found| {
             let given = found.approval;
             json!({"by": given.by, "at_ms": given.at_ms, "result": given.result,
+                   "withdrawn": given.withdrawn,
                    "counts": found.why_not.is_none(), "why_not": found.why_not})
         })
         .collect())
@@ -699,6 +700,15 @@ pub(crate) fn allowed_actions(
                 )
             }),
         });
+    let standing = content.digests.program.as_ref().is_some_and(|program| {
+        let mut all = env
+            .state
+            .jobs
+            .standing_approvals(&content.manifest, program);
+        all.next().is_some()
+    });
+    let withdraw = person(WITHDRAW_APPROVAL)
+        .or_else(|| (!standing).then(|| "There is no approval to take back".to_owned()));
     let qualify = person(RECORD_QUALIFICATION).or_else(|| {
         if qualified {
             Some("All four steps are recorded".to_owned())
@@ -726,6 +736,7 @@ pub(crate) fn allowed_actions(
         action("recheck", None),
         by_person("accept_finding", accept, false),
         by_person("approve", approve, approved),
+        by_person("withdraw_approval", withdraw, !standing),
         qualify,
     ])
 }

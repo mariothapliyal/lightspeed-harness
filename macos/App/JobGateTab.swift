@@ -111,7 +111,8 @@ struct JobGateTab: View {
 
     @ViewBuilder private func needed(_ gate: JobGate) -> some View {
         // An action the hub marks done has nothing left to do, so it is not offered.
-        let actions = gate.allowed.filter { $0.action != "export" && !$0.done }
+        // Taking an approval back is not something still needed: its button is beside the approvals.
+        let actions = gate.allowed.filter { !["export", "withdraw_approval"].contains($0.action) && !$0.done }
         // The reader is not a declared approver and a named person's act is still to do (from the gate read):
         // with no policy, offer the sourcing policy's form; with one, say who can add them.
         let route = gate.approverRoute
@@ -303,10 +304,20 @@ struct JobGateTab: View {
                         KeyValueRow(key: "Approved by \(approval["by"]?.string ?? "—")", value: ToolText.date(approval["at_ms"]))
                         // Why it does not count now, in the hub's words.
                         if let why = approval["why_not"]?.string {
-                            Text("Does not count now: \(why).").font(Typeface.caption).foregroundStyle(Palette.text)
+                            Text("Does not count now: \(JobText.localTimes(in: why)).").font(Typeface.caption).foregroundStyle(Palette.text)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                }
+                if let undo = gate.allows("withdraw_approval"), !undo.done {
+                    Button {
+                        let givers = gate.approvals.filter { $0["withdrawn"] == nil || $0["withdrawn"] == .null }.compactMap { $0["by"]?.string }
+                        sheet = .withdrawApproval(result: gate.result, givenBy: Array(Set(givers)).sorted(), released: gate.released)
+                    } label: { Label("Take back approval…", systemImage: "arrow.uturn.backward").lineLimit(1) }
+                        .buttonStyle(GhostButtonStyle())
+                        .fixedSize()
+                        .disabled(!undo.allowed)
+                        .help(undo.reason ?? "Take back the approval of this program, with a reason. It cannot be exported until someone approves it again.")
                 }
                 Divided()
                 if gate.acceptances.isEmpty {
@@ -332,6 +343,9 @@ struct JobGateTab: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("\(ToolText.date(release.atMs)), by \(release.by)").font(Typeface.ui(12.5)).foregroundStyle(Palette.text)
                             MonoLabel("Release \(Format.short(release.release, 16)) · program \(Format.short(release.program, 16))")
+                            if let taken = release.withdrawnText {
+                                AlertRow(text: JobText.localTimes(in: taken), tone: .critical)
+                            }
                             if !release.shop.isEmpty {
                                 Text("Shop records from \(release.shop)").font(Typeface.caption).foregroundStyle(Palette.secondary)
                             }

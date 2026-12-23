@@ -392,6 +392,9 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
                 "Compare every tool at the machine with its latest measurement before running this program, or run the job again and export it.",
             );
         }
+        if let Some(taken) = super::release_gate::withdrawn_text(release) {
+            result.findings.insert(0, taken);
+        }
         return Ok(result);
     }
     if let Some(result) = step_sheet(env, cam, id, content)? {
@@ -423,7 +426,8 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
 
 /// The sheet stored with the program saved for the machine's next
 /// qualification step, while that step is still to be recorded. None when no
-/// program was saved for it from this result.
+/// program was saved for it from this result, or while no approval of that
+/// program stands: the sheet then says "do not run".
 fn step_sheet(
     env: &ReadEnv,
     cam: &dyn CamEngine,
@@ -431,11 +435,13 @@ fn step_sheet(
     content: &PipelineResult,
 ) -> Result<Option<ToolResult>> {
     let jobs = &env.state.jobs;
-    if !jobs
-        .qualification_exports
-        .iter()
-        .any(|found| &found.result == id)
-    {
+    if !jobs.qualification_exports.iter().any(|found| {
+        &found.result == id
+            && jobs
+                .standing_approvals(&content.manifest, &found.program)
+                .next()
+                .is_some()
+    }) {
         return Ok(None);
     }
     let steps = QualifiedEnv {
