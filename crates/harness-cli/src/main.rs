@@ -64,7 +64,8 @@ struct Cli {
     #[arg(long, env = "LSH_SHOP", global = true)]
     shop: Option<String>,
     /// A design worker's declaration file, for rebuilding submitted design source. Repeat it to
-    /// offer several engines by their declared names; the first is the default.
+    /// offer several engines by their declared names; the first is the default. Give them all
+    /// before the command or all after it: only one place is read.
     #[arg(long, env = "LSH_DESIGN_WORKER", global = true)]
     design_worker: Vec<PathBuf>,
     /// The assembly worker's declaration file, for reading exact geometry.
@@ -2590,6 +2591,8 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 | Action::Design(Design::Preflight { .. })
                 | Action::Design(Design::Propose { .. })
         );
+    // Reading a part's context runs no engine; it only lists those that load.
+    let lists_engines = matches!(cli.action, Action::Design(Design::Context { .. }));
     let uses_assembly_worker = serves
         || matches!(
             cli.action,
@@ -2598,8 +2601,21 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     let mut hub = hub;
     let mut unsandboxed_design = false;
     let mut engines = BTreeSet::new();
-    for declaration in cli.design_worker.iter().filter(|_| uses_design_worker) {
-        let worker = worker::ProcessWorker::load("design worker", declaration)?;
+    for (index, declaration) in cli
+        .design_worker
+        .iter()
+        .enumerate()
+        .filter(|_| uses_design_worker || lists_engines)
+    {
+        let worker = match worker::ProcessWorker::load("design worker", declaration) {
+            Ok(worker) => worker,
+            // An added engine that is gone must not take the default down with it.
+            Err(error) if lists_engines || (serves && index > 0) => {
+                let _ = writeln!(io::stderr().lock(), "Design engine left out: {error}");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let id = harness_core::design::DesignWorker::id(&worker);
         unsandboxed_design |= !id.sandboxed;
         if !engines.insert(id.name.clone()) {

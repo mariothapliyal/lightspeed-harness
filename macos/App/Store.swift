@@ -460,7 +460,8 @@ final class WorkspaceStore: ObservableObject {
             }
             do {
                 let setup = try await Task.detached {
-                    try client.prepareDesignAgent(prompt, worker: worker, build123d: Build123dEngine(path: python),
+                    // A bad path stops only a build123d part, which then says to set it.
+                    try client.prepareDesignAgent(prompt, worker: worker, build123d: try? Build123dEngine(path: python),
                                                   claude: claude)
                 }.value
                 guard designAgentRun == run else { return }

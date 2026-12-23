@@ -614,6 +614,14 @@ struct HarnessSmokeTest {
         let savedStep = try JSON.parse(Data(savedOpened.text.utf8))["features"]?.array?.first?["step"]?.string
         precondition(savedOpened.source == nil && savedStep?.isEmpty == false,
                      "A saved script opens from its rebuilt STEP")
+        guard let copy = savedScript.stepCopy(savedOpened.text) else {
+            throw HarnessError.message("The STEP copy of a saved script lost its part.")
+        }
+        let copySaved = try client.submitDesign(savedOpened.text, outputs: copy.outputs, baseRevisions: copy.baseRevisions,
+                                                materials: copy.materials, worker: worker)
+        let copyState = try WorkspaceState(json: client.state())
+        precondition(copySaved.ok && copyState.part("scripted")?.revisions.count == 2,
+                     "Saving the STEP copy of a script makes its part's next revision")
         precondition(savedState.designAgentTargets(savedRevisions: [savedScript.id])
                      == [DesignAgentTarget(part: "scripted", revision: savedScript.id)])
 
@@ -703,6 +711,18 @@ struct HarnessSmokeTest {
         let args = servers.values.first?["args"]?.strings ?? []
         precondition(args.filter { $0.hasPrefix("--design-worker=") }.map { URL(fileURLWithPath: $0).lastPathComponent }
                      == ["worker.json", "build123d.json"], "SolidCraft must be declared first, as the default")
+        // Refused, so the engine Claude is connected with stays as it was.
+        let connected = try Data(contentsOf: config)
+        do {
+            try client.configureClaudeDesktop(worker: root, build123d: engine, config: config)
+            preconditionFailure("An engine whose worker cannot run must be refused")
+        } catch HarnessError.message(let message) {
+            precondition(message.contains("did not run in the design sandbox"), message)
+        }
+        let kept = args.filter { $0.hasPrefix("--design-worker=") }.last.map { String($0.dropFirst("--design-worker=".count)) }
+        let declared = try String(contentsOfFile: kept ?? "", encoding: .utf8)
+        let after = try Data(contentsOf: config)
+        precondition(after == connected && declared.contains(worker.path), "A refused engine must leave the working one in place")
         try client.publishDesignTargets([DesignAgentTarget(part: "plate", revision: base)])
         let script = "from build123d import Box\nOUTPUTS = {\"Plate\": Box(30, 10, 10)}\n"
         let calls: [JSON] = [

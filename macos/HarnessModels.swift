@@ -690,6 +690,21 @@ struct DesignRevision: Identifiable, Sendable, Equatable {
     let name: String
     let number: Int
     let input: Input
+
+    /// Links the STEP copy the editor opened for a script back to this revision's part, by the name its one body
+    /// was imported under, so that saving the copy makes the part's next revision and not a new part.
+    func stepCopy(_ text: String) -> DesignSourceRecord? {
+        guard case .design(let source, _) = input,
+              let output = source.baseRevisions.first(where: { $0.value == id })?.key,
+              let part = source.outputs[output],
+              let features = (try? JSON.parse(Data(text.utf8)))?["features"]?.array else { return nil }
+        let bodies = features.flatMap { $0["body_names"]?.strings ?? [] }
+        guard bodies.count == 1, let body = bodies.first.map(DesignOutput.name(for:)) else { return nil }
+        return DesignSourceRecord(
+            tree: source.tree, outputs: [body: part], baseRevisions: [body: id],
+            materials: source.materials[output].map { [body: $0] } ?? [:], parameters: [:],
+            results: DesignResults(outputs: .object([body: .object(["revision": .string(id)])]), findings: []))
+    }
 }
 
 struct ArtifactRecord: Identifiable, Sendable, Equatable {

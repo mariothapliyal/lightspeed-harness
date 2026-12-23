@@ -180,12 +180,21 @@ impl Hub {
         Ok((manifest, entry))
     }
 
-    /// The engine to record with a source tree: `None` for the default, so a
-    /// design saved again under it keeps its digest.
-    fn recorded_engine(&self, worker: &dyn crate::design::DesignWorker) -> Option<String> {
+    /// The engine to record with a source tree. A SolidCraft design rebuilt by
+    /// the default engine records none, so saving it again keeps its digest;
+    /// a script always names its engine, whichever is the default today.
+    fn recorded_engine(
+        &self,
+        worker: &dyn crate::design::DesignWorker,
+        entry: Option<&Vec<u8>>,
+    ) -> Option<String> {
         let name = worker.id().name;
-        let default = self.design.first().map(|worker| worker.id().name);
-        (default.as_ref() != Some(&name)).then_some(name)
+        let default = self
+            .design
+            .first()
+            .is_some_and(|worker| worker.id().name == name);
+        let solidcraft = entry.is_some_and(|bytes| solidcraft_design(bytes).is_some());
+        (!default || !solidcraft).then_some(name)
     }
 
     pub(super) fn plan_design(
@@ -341,6 +350,7 @@ impl Hub {
                         entry: &entry,
                         parameters: &parameters,
                     })?;
+                    let engine = self.recorded_engine(worker, files.get(&entry));
                     let mut listed = BTreeMap::new();
                     for (path, bytes) in files {
                         listed.insert(
@@ -351,7 +361,7 @@ impl Hub {
                     let manifest = canonical::to_bytes(&SourceTree {
                         entry,
                         files: listed,
-                        engine: self.recorded_engine(worker),
+                        engine,
                     })?;
                     let tree = plan.add_artifact(
                         state,
@@ -858,6 +868,7 @@ impl Hub {
                 design_json = design.unwrap_or_default();
                 // A script is edited as text, so an agent needs the text itself.
                 let mut files = serde_json::Map::new();
+                let mut omitted_files = Vec::new();
                 if !is_solidcraft {
                     for (path, digest) in &manifest.files {
                         let bytes = if *path == manifest.entry {
@@ -865,8 +876,11 @@ impl Hub {
                         } else {
                             self.artifacts.get(&context.tenant, digest)?
                         };
-                        if let Ok(text) = String::from_utf8(bytes) {
-                            files.insert(path.clone(), json!(text));
+                        match String::from_utf8(bytes) {
+                            Ok(text) => {
+                                files.insert(path.clone(), json!(text));
+                            }
+                            Err(_) => omitted_files.push(path.as_str()),
                         }
                     }
                 }
@@ -878,8 +892,15 @@ impl Hub {
                         .filter(|submission| !submission.through_proposal)
                         .map(|submission| &submission.record.content.parameters),
                     "is_solidcraft_json": is_solidcraft,
-                    "engine": manifest.engine,
+                    // A source saved before engines were recorded is known by its submission.
+                    "engine": manifest.engine.as_deref().or_else(|| {
+                        matched_submission
+                            .filter(|submission| !submission.through_proposal)
+                            .and_then(|submission| submission.record.content.worker.as_ref())
+                            .map(|worker| worker.name.as_str())
+                    }),
                     "files": files,
+                    "omitted_files": omitted_files,
                 });
             }
 
@@ -1407,10 +1428,11 @@ impl Hub {
             let geometry = built
                 .remove(&primary_name)
                 .ok_or_else(|| Error::not_found("rebuilt design output", &primary_name))?;
+            let engine = self.recorded_engine(worker, raw_files.get(&entry));
             *rebuilt = Some(RebuiltEdit {
                 files: raw_files,
                 entry,
-                engine: self.recorded_engine(worker),
+                engine,
                 primary: primary_name.clone(),
                 geometry,
             });
@@ -1484,6 +1506,21 @@ impl Hub {
                 "The design worker ran without a sandbox. Do not run source you have not read."
                     .to_owned(),
             );
+        }
+        // A saved script's values are part of its shape, and a proposal carries none.
+        let saved_values = matched_submission
+            .filter(|submission| !submission.through_proposal)
+            .map(|submission| &submission.record.content.parameters)
+            .filter(|saved| !saved.is_empty() && parameters.is_empty() && !feature_history);
+        if let Some(saved) = saved_values {
+            let values: Vec<_> = saved
+                .iter()
+                .map(|(name, value)| format!("{name} = {} {}", value.value, value.unit))
+                .collect();
+            result.findings.push(format!(
+                "The base was saved with parameter values ({}), and this rebuild did not use them. Write them into the script.",
+                values.join(", ")
+            ));
         }
         if replaces_feature_history {
             result.findings.push(format!(

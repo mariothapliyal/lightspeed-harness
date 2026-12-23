@@ -499,7 +499,7 @@ struct Build123dEngine: Sendable, Equatable {
         python = URL(fileURLWithPath: path)
     }
 
-    func declaration(script: URL) throws -> Data {
+    func declaration(worker: URL) throws -> Data {
         let probe = "import importlib.metadata as m, sys; print(m.version('build123d')); print(sys.base_prefix)"
         let found = try Lsh.run(python, ["-I", "-c", probe], timeoutSeconds: 30)
         let lines = String(decoding: found.stdout, as: UTF8.self).split(separator: "\n").map(String.init)
@@ -508,10 +508,15 @@ struct Build123dEngine: Sendable, Equatable {
         }
         var declaration: [String: Any] = [
             "name": Self.name, "version": lines[0], "sandbox": "macos", "timeout_seconds": 120,
-            "command": [python.path, script.path]
+            "command": [python.path, worker.appendingPathComponent("build123d_worker.py").path]
         ]
-        // A python.org install holds an etc folder, which the sandbox opens only when it is listed.
-        if lines[1].contains(".framework/Versions/") { declaration["read"] = [lines[1]] }
+        // The sandbox opens an install that holds settings folders, as python.org's and conda's do, only when it
+        // is listed. A shared tool folder is never listed, so the sandbox refuses it.
+        let install = URL(fileURLWithPath: lines[1])
+        if !["/usr/local", "/opt/homebrew"].contains(install.path),
+           ["etc", "var"].contains(where: { FileManager.default.fileExists(atPath: install.appendingPathComponent($0).path) }) {
+            declaration["read"] = [install.path]
+        }
         return try JSONSerialization.data(withJSONObject: declaration, options: [.withoutEscapingSlashes])
     }
 }
@@ -590,9 +595,11 @@ struct HarnessClient: Sendable {
             }
             servers = dictionary
         }
-        let engines = try writeDesignAgentWorkers(worker, build123d: build123d)
-        // Claude keeps this registration, so an engine that cannot run is refused here, not in Claude.
-        if build123d != nil { try checkBuild123d(build123dDeclarationURL) }
+        // Claude keeps this registration, so an engine that cannot run is refused here, not in Claude, and
+        // before the declaration a working connection already uses is replaced.
+        let script = try build123d?.declaration(worker: worker)
+        if let script { try checkBuild123d(script) }
+        let engines = try writeDesignAgentWorkers(worker, build123d: script, at: build123dDeclarationURL)
         let agent = with(tenant: tenant, actor: "design-agent")
         let args = Lsh.arguments(identity: agent.identity, ["serve-mcp"], options:
             [.flag("staff")] + engines + [.value("design-active", designActiveURL.path)])
@@ -607,7 +614,7 @@ struct HarnessClient: Sendable {
 
     /// Declares the agent's design engines and gives the options that load them. SolidCraft comes first: it is
     /// the default.
-    private func writeDesignAgentWorkers(_ worker: URL, build123d: Build123dEngine?) throws -> [LshOption] {
+    private func writeDesignAgentWorkers(_ worker: URL, build123d: Data?, at url: URL) throws -> [LshOption] {
         try FileManager.default.createDirectory(at: designAgentDirectory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let lookup = try Lsh.run(URL(fileURLWithPath: "/usr/bin/xcrun"), ["--find", "python3"], timeoutSeconds: 10)
@@ -618,25 +625,24 @@ struct HarnessClient: Sendable {
         }
         try designWorkerDeclaration(worker, python: python, sandbox: "macos")
             .write(to: solidCraftDeclarationURL, options: .atomic)
-        try build123d?.declaration(script: worker.appendingPathComponent("build123d_worker.py"))
-            .write(to: build123dDeclarationURL, options: .atomic)
-        return designEngineOptions(build123d: build123d != nil)
+        try build123d?.write(to: url, options: .atomic)
+        return designEngineOptions(build123d: build123d == nil ? nil : url)
     }
 
-    private func designEngineOptions(build123d: Bool) -> [LshOption] {
+    private func designEngineOptions(build123d: URL?) -> [LshOption] {
         [.value("design-worker", solidCraftDeclarationURL.path)]
-            + (build123d ? [.value("design-worker", build123dDeclarationURL.path)] : [])
+            + (build123d.map { [.value("design-worker", $0.path)] } ?? [])
     }
 
     /// Rebuilds a small box through the declared sandbox, in a workspace that is then removed.
-    private func checkBuild123d(_ declaration: URL) throws {
+    private func checkBuild123d(_ declaration: Data) throws {
         let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-build123d-\(UUID())")
         defer { try? FileManager.default.removeItem(at: workspace) }
         let probe = HarnessClient(executable: executable, root: workspace, tenant: "check", actor: "check",
                                   shop: nil, timeoutSeconds: 180)
         do {
             _ = try probe.submitSource("from build123d import Box\nOUTPUTS = {\"check\": Box(1, 1, 1)}\n", entry: "main.py",
-                                       outputs: ["check": "check"], declaration: Data(contentsOf: declaration))
+                                       outputs: ["check": "check"], declaration: declaration)
         } catch {
             throw HarnessError.message("build123d did not run in the design sandbox, so Claude was not connected. \(error.localizedDescription) Check its Python in Settings → Design Agent, or clear it to connect with SolidCraft only.")
         }
@@ -658,12 +664,13 @@ struct HarnessClient: Sendable {
         let context = try designMCP("design.context", pin).metadata
         // Claude keeps the engines of its last connection, whatever Settings says now.
         let hasBuild123d = try claude ? claudeHasBuild123d() : build123d != nil
+        let isScript = context["design_source"]?["engine"]?.string == Build123dEngine.name
         guard context["is_current"]?.bool == true else {
             throw HarnessError.refused(summary: "This saved revision is no longer current.",
                                        hint: "Open the current harness revision before asking an agent.",
                                        findings: [])
         }
-        if context["design_source"]?["engine"]?.string == Build123dEngine.name {
+        if isScript {
             guard hasBuild123d else {
                 throw HarnessError.refused(summary: "This revision is a build123d script.",
                                            hint: claude
@@ -683,8 +690,18 @@ struct HarnessClient: Sendable {
                                            : "Open it and save the editable SolidCraft design before asking an agent.",
                                        findings: [])
         }
-        let engines = try claude ? designEngineOptions(build123d: hasBuild123d)
-            : writeDesignAgentWorkers(worker, build123d: build123d)
+        let engines: [LshOption]
+        if claude {
+            engines = designEngineOptions(build123d: hasBuild123d ? build123dDeclarationURL : nil)
+        } else {
+            // A build123d that has gone stops only the parts that need it.
+            var script: Data?
+            do { script = try build123d?.declaration(worker: worker) }
+            catch { if isScript { throw error } }
+            // Its own file: the one beside it belongs to the checked Claude connection.
+            engines = try writeDesignAgentWorkers(worker, build123d: script,
+                                                  at: designAgentDirectory.appendingPathComponent("runner-build123d.json"))
+        }
         var args = pin
         args["goal"] = .string(request.goal)
         var targetText = "No geometry target was recorded."

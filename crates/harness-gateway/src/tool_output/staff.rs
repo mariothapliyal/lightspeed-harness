@@ -255,7 +255,7 @@ fn design_context() -> Value {
     "design_json": nullable(object(json!({}))),
     "design_source": nullable(object(json!({"tree": digest(), "entry": text(), "submission": nullable(digest()),
         "parameters": nullable(parameters()), "is_solidcraft_json": flag(),
-        "engine": nullable(text()), "files": map(text())}))),
+        "engine": nullable(text()), "files": map(text()), "omitted_files": strings()}))),
     "design_engines": array(worker()),
     "body_names": strings(), "output_name": nullable(design_output_name()), "proposal": design_proposal_context(),
     "sibling_outputs": map(object(json!({"part": name(), "revision": digest(), "current_revision": nullable(digest())}))),

@@ -331,7 +331,8 @@ pub struct WorkerId {
 pub struct SourceTree {
     pub entry: String,
     pub files: BTreeMap<String, Digest>,
-    /// The engine that runs it. `None` is the hub's default.
+    /// The engine that runs it. `None` for a SolidCraft design on the hub's
+    /// default engine, and for a source saved before engines were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
 }

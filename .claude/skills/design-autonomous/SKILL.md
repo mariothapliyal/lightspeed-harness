@@ -11,11 +11,11 @@ Choose sensible defaults from the design, requirements and shop checks. Iterate 
 
 ## Choose the engine
 
-`design.context` lists the engines you may use in `design_engines`, the default first, and the one the saved source uses in `design_source.engine` (null is the default). Pass the same `engine` to `design.preflight` and `design.propose`.
+`design.context` lists the engines you may use in `design_engines`, the default first, and the one the saved source uses in `design_source.engine` (if null, leave `engine` out). Pass the same `engine` to `design.preflight` and `design.propose`.
 
 - **`solidcraft`** is the choice for ordinary parts and for any part that already has SolidCraft design JSON. Preserve its feature history: edit a copy of the saved design JSON, not the editor or a STEP export. A person can go on editing the result.
 - **`build123d`** is for shapes that need a program: geometry computed from an equation, or a pattern or loft too large or irregular to write as features. Use it only when it is listed. Its result is STEP geometry with no editable features, so replacing a SolidCraft design with it is a last resort; if you do, say why in the rationale.
-- **A part whose saved source is a script** keeps its engine: edit the text in `design_source.files`.
+- **A part whose saved source is a script** keeps its engine: edit the text in `design_source.files`. If `design_source.omitted_files` names any, those are not text and are not shown: say so in the rationale rather than drop them. If `design_source.parameters` holds values, write them into the script, because a proposal carries none.
 
 A build123d source is Python text, or `{"files": {"main.py": "..."}, "entry": "main.py"}`. The script imports `build123d`, works in millimetres, writes its dimensions as named constants, and sets a global `OUTPUTS`, a dict of output name to shape. Keep the part's `output_name` from the context as the key. It runs with no network and no files but its own source.
 

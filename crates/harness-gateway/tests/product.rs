@@ -1810,7 +1810,7 @@ fn an_agent_picks_the_design_engine_and_both_reach_the_same_proposal_inbox() {
     assert_eq!(engines[0]["name"], "solidcraft-gateway-test");
     assert_eq!(engines[1]["name"], "build123d");
     let source = &context.metadata["design_source"];
-    assert_eq!(source["engine"], Value::Null, "the default is not named");
+    assert_eq!(source["engine"], "solidcraft-gateway-test");
     assert_eq!(source["files"], json!({}));
 
     // With no engine named, an edit stays on the default and keeps its history.
@@ -1873,6 +1873,56 @@ fn an_agent_picks_the_design_engine_and_both_reach_the_same_proposal_inbox() {
         json!({"base": proposal, "engine": "build123d", "source": {"files": {"main.py": "Plate 130 60 10"}}}),
     );
     assert_eq!(again.metadata["replaces_feature_history"], false);
+}
+
+#[test]
+fn a_saved_script_keeps_its_engine_values_and_files_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    // Saved when build123d was the only engine, and so the default.
+    let first = Hub::open(dir.path())
+        .with_shop(tenant("shop"))
+        .with_geometry(Box::new(GatewayStandInGeometry))
+        .with_design_worker(Box::new(GatewayScriptWorker { sandboxed: true }));
+    declare_design_shop(&first);
+    let staff = Identity::staff(tenant("lightspeed"), ActorId::parse("agent").unwrap());
+    let saved = call(
+        &first,
+        &staff,
+        "design.submit",
+        &json!({
+            "script_files": {
+                "main.py": STANDARD.encode("Gear 30 30 5"), "table.bin": STANDARD.encode([0xff, 0xfe])
+            },
+            "entry": "main.py", "outputs": {"Gear": "gear"}, "base_revisions": {"Gear": null},
+            "materials": {"Gear": "6061-T6"}, "parameters": {"wall": {"value": "3", "unit": "mm"}}
+        }),
+    )
+    .unwrap();
+    assert!(saved.ok, "{saved:#?}");
+    let hub = Hub::open(dir.path())
+        .with_shop(tenant("shop"))
+        .with_geometry(Box::new(GatewayStandInGeometry))
+        .with_design_worker(Box::new(GatewaySolidCraftWorker { sandboxed: true }))
+        .with_design_worker(Box::new(GatewayScriptWorker { sandboxed: true }));
+    let context = call(&hub, &staff, "design.context", &json!({"part": "gear"})).unwrap();
+    let source = &context.metadata["design_source"];
+    assert_eq!(source["engine"], "build123d");
+    assert_eq!(source["files"], json!({"main.py": "Gear 30 30 5"}));
+    assert_eq!(source["omitted_files"], json!(["table.bin"]));
+
+    let base = &saved.metadata["outputs"]["Gear"]["revision"];
+    let mut edit = json!({"base": base, "engine": "build123d", "source": "Gear 31 30 5"});
+    let values = "parameter values (wall = 3 mm)";
+    let warns = |result: &harness_core::ToolResult| {
+        result.findings.iter().any(|text| text.contains(values))
+    };
+    assert!(warns(
+        &call(&hub, &staff, "design.preflight", &edit).unwrap()
+    ));
+    edit["parameters"] = json!({"wall": {"value": "3", "unit": "mm"}});
+    assert!(!warns(
+        &call(&hub, &staff, "design.preflight", &edit).unwrap()
+    ));
 }
 
 #[test]

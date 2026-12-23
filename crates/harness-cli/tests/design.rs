@@ -1503,6 +1503,29 @@ fn a_repeated_design_worker_adds_an_engine_picked_by_name() {
         value["summary"].as_str().unwrap().contains("first, second"),
         "{value:#}"
     );
+    // Reading a part lists the engines that load, and runs none of them.
+    let missing = lsh.path("missing.json");
+    let both = ["--design-worker", &first, "--design-worker", &missing];
+    let (code, value) = lsh.run(None, &[&both[..], &["design", "context", "a"]].concat());
+    assert_eq!(code, 0, "{value:#}");
+    let engines = value["metadata"]["design_engines"].as_array().unwrap();
+    assert_eq!(engines.len(), 1, "{value:#}");
+    assert_eq!(engines[0]["name"], "first");
+    // A server outlives an added engine that is gone, but not a default that is.
+    let serves = |workers: [&str; 2]| {
+        Command::new(env!("CARGO_BIN_EXE_lsh"))
+            .args(["--root", &lsh.path("data"), "--tenant", "lightspeed"])
+            .args(["--actor", "agent", "--design-worker", workers[0]])
+            .args(["--design-worker", workers[1], "serve-mcp", "--staff"])
+            .env_remove("LSH_ASSEMBLY_WORKER")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(serves([&first, &missing]));
+    assert!(!serves([&missing, &first]));
     let (code, value) = submit(Value::Null, "c", [&first, &first]);
     assert_eq!(code, 1, "{value:#}");
     assert!(

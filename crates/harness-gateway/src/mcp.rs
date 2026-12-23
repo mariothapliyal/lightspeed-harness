@@ -389,7 +389,8 @@ fn get_prompt(name: &str, args: &Map<String, Value>, role: Role) -> Result<Value
                  2. Run option.propose on revision {revision} to compare cost/lead-time trade-offs.\n\
                  3. Call design.context on the part in your tenant to check for SolidCraft design JSON:\n\
                     - If SolidCraft design JSON is present: edit the SolidCraft design JSON directly so you preserve SolidCraft CAD feature history (sketches, extrudes, holes, fillets) instead of uploading a bare STEP file. Test each edit in memory with design.preflight (source + base={revision}) until passed=true, then {next}.\n\
-                    - Only if the part has no SolidCraft design source (bare STEP upload): update the STEP geometry or material, upload the new STEP file with file.attach, call revision.create with parent={revision}, and re-run geometry.inspect, requirements.check, and dfm.check until passed=true."
+                    - If design_source.files holds a script instead: edit that text and pass its design_source.engine to design.preflight (source + base={revision}) until passed=true, then send design.propose with the same engine. Do not replace the script with a STEP file.\n\
+                    - Only if the part has no design source at all (bare STEP upload): update the STEP geometry or material, upload the new STEP file with file.attach, call revision.create with parent={revision}, and re-run geometry.inspect, requirements.check, and dfm.check until passed=true."
             );
             Ok(json!({
                 "description": "Diagnose and remediate blocking DFM findings while preserving SolidCraft CAD feature history when present.",
