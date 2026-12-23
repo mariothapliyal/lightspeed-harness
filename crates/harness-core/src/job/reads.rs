@@ -5,10 +5,12 @@
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
+use super::approval;
 use super::engine::{CamEngine, ManifestSummary, Stage};
+use super::qualified::{self, QualifiedEnv};
 use super::records::{
     not_named_text, JobRecord, PipelineResult, ResultRecord, ToolCheck, ACCEPT_FINDING,
-    APPROVE_RELEASE, RECORD_QUALIFICATION,
+    APPROVE_RELEASE, RECORD_QUALIFICATION, WITHDRAW_APPROVAL,
 };
 use super::{tool_check, JobFile, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS};
 use crate::error::Result;
@@ -43,7 +45,46 @@ impl ReadEnv<'_> {
 pub fn quantity_text(value: f64, unit: &str) -> String {
     let text = format!("{value:.3}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
+    // A value a hair below zero reads as zero.
+    let text = if text == "-0" { "0" } else { text };
     format!("{text} {unit}")
+}
+
+/// Each library tool of a result with less life left than the job plans to
+/// use, in words. A person's declared limit and recorded use on one side,
+/// the plan's time with the tool, rapids included, on the other. It does not
+/// stop a release: whether to fit a fresh cutter is the operator's choice.
+pub(crate) fn short_life(
+    env: &ReadEnv,
+    content: &PipelineResult,
+    operations: &Value,
+) -> Vec<String> {
+    let Some(shop) = env.shop else {
+        return Vec::new();
+    };
+    content
+        .library
+        .iter()
+        .filter_map(|entry| {
+            let seconds = operations
+                .as_array()?
+                .iter()
+                .filter(|op| op["tool_record_id"].as_str() == Some(entry.assembly.as_str()))
+                .filter_map(|op| op["time"]["value"].as_f64())
+                .fold(0.0, |total, time| total + time);
+            let planned = seconds / 60.0;
+            let assembly = shop.tooling.assembly(&entry.assembly).ok()?;
+            let serial = shop.tooling.serial(&assembly.spec.serial).ok()?;
+            let limit = serial.life_limit()?.minutes?.get();
+            let left = (limit - serial.used_minutes()).max(0.0);
+            (planned > left).then(|| {
+                format!(
+                    "Tool {} has {left:.1} of {limit} minutes of life left, and the job plans {planned:.1} minutes with it. Fit a fresh cutter, or be ready to change it.",
+                    entry.assembly
+                )
+            })
+        })
+        .collect()
 }
 
 /// A number with its unit and the hub's text for it.
@@ -265,12 +306,24 @@ pub fn show(env: &ReadEnv, job: &JobId, version: Option<&Digest>) -> Result<Tool
             "structural_sections".into(),
             json!(spec.structural_sections.len()),
         );
+        let said = spec.centre_cutting.or_else(|| {
+            let (shop, assembly) = library?;
+            shop.tooling
+                .cutter(&assembly.spec.cutter)
+                .ok()?
+                .spec
+                .centre_cutting
+        });
+        if let Some(said) = said {
+            row.insert("centre_cutting".into(), json!(said));
+        }
         tools.push(Value::Object(row));
     }
     let versions: Vec<Value> = record
         .versions
         .iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(index, v)| {
             json!({
                 "version": v.version,
                 "revision": v.revision,
@@ -278,7 +331,7 @@ pub fn show(env: &ReadEnv, job: &JobId, version: Option<&Digest>) -> Result<Tool
                 "library_tools": v.library_tools,
                 "by": v.by,
                 "at_ms": v.at_ms,
-                "latest": record.latest().is_some_and(|latest| latest.version == v.version),
+                "latest": index + 1 == record.versions.len(),
             })
         })
         .collect();
@@ -299,11 +352,7 @@ pub fn show(env: &ReadEnv, job: &JobId, version: Option<&Digest>) -> Result<Tool
     }
     Ok(ToolResult::success(format!(
         "Job {job}, version {} of {}.",
-        record
-            .versions
-            .iter()
-            .position(|v| v.version == found.version)
-            .map_or(0, |index| index + 1),
+        record.number(&found.version).unwrap_or_default(),
         record.versions.len()
     ))
     .meta("job", job.as_str())
@@ -454,6 +503,7 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
             "cells": work.cells,
             "moves": work.moves,
             "subdivisions": work.subdivisions,
+            "metal": work.metal,
             "work": work.work,
             "work_text": format!("{:.2e}", work.work.get()),
             "cap": super::WORK_CAP,
@@ -465,7 +515,7 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
         .iter()
         .map(|recheck| serde_json::to_value(recheck).unwrap_or(Value::Null))
         .collect();
-    let qualification = qualification_value(env, content)?;
+    let qualification = qualification_value(env, id, content)?;
     let allowed = allowed_actions(env, id, content, &qualification);
     let mut result = ToolResult::success(format!("Result {id} of job {}: {text}.", content.job))
         .meta("result", id.as_str())
@@ -501,7 +551,7 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
         .meta("engine_current", engine_current)
         .meta("rechecks", rechecks)
         .meta("recordings", serde_json::to_value(&record.recordings)?)
-        .meta("approvals", approvals_value(env, content))
+        .meta("approvals", approvals_value(env, content)?)
         .meta("qualification", qualification)
         .meta("releases", super::release_gate::releases_value(env, id))
         .meta("allowed", allowed);
@@ -513,38 +563,49 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
     Ok(result)
 }
 
-/// Every approval of a result's manifest and program, oldest first.
-pub(crate) fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Value {
-    let Some(program) = &content.digests.program else {
-        return json!([]);
-    };
-    Value::Array(
-        env.state
-            .jobs
-            .approvals_of(&content.manifest, program)
-            .map(|found| json!({"by": found.by, "at_ms": found.at_ms, "result": found.result}))
-            .collect(),
-    )
+/// Every approval of a result's manifest and program, oldest first, each
+/// with whether it counts now and why not.
+pub(crate) fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Result<Value> {
+    Ok(approval::judged(env.state, content)?
+        .into_iter()
+        .map(|found| {
+            let given = found.approval;
+            json!({"by": given.by, "at_ms": given.at_ms, "result": given.result,
+                   "withdrawn": given.withdrawn,
+                   "counts": found.why_not.is_none(), "why_not": found.why_not})
+        })
+        .collect())
 }
 
 /// The qualification steps recorded for a result's shop machine, machine
 /// profile and post: what they are keyed to, each step, and the next.
-pub(crate) fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Result<Value> {
-    let Some(machine) = env.state.jobs.machine_of(content)?.map(str::to_owned) else {
+pub(crate) fn qualification_value(
+    env: &ReadEnv,
+    id: &Digest,
+    content: &PipelineResult,
+) -> Result<Value> {
+    if env.state.jobs.machine_of(content)?.is_none() {
         return Ok(json!({
             "status": "no_machine",
             "status_text": "The job names no shop machine (a bare manifest), so there is no machine to qualify",
         }));
-    };
+    }
     let Some(cam) = env.cam else {
         return Ok(json!({
             "status": "unknown",
             "status_text": "This hub has no CAM engine, so the machine profile cannot be read",
         }));
     };
+    let steps = QualifiedEnv {
+        state: env.state,
+        cam,
+        artifact: env.artifact,
+    };
     // A manifest the engine cannot read leaves the rest of the read standing.
-    let profile = match (env.artifact)(&content.manifest).and_then(|bytes| cam.profile(&bytes)) {
-        Ok(profile) => profile,
+    let found = match (env.artifact)(&content.manifest)
+        .and_then(|bytes| qualified::qualified(&steps, content, &bytes))
+    {
+        Ok(found) => found,
         Err(error) => {
             return Ok(json!({
                 "status": "unknown",
@@ -552,14 +613,12 @@ pub(crate) fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Re
             }))
         }
     };
-    let key = super::QualificationKey::new(machine, profile);
-    let recorded: Vec<_> = env.state.jobs.qualification_steps(&key).collect();
     let steps: Vec<Value> = QUALIFICATION_STEPS
         .iter()
         .enumerate()
         .map(|(index, title)| {
             let number = index as u8 + 1;
-            let found = recorded.iter().find(|step| step.step == number);
+            let found = found.steps.iter().find(|step| step.step == number);
             json!({
                 "step": number,
                 "title": title,
@@ -571,16 +630,25 @@ pub(crate) fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Re
             })
         })
         .collect();
-    let next = env.state.jobs.next_step(&key);
+    let next = found.next_step();
+    // The program saved for the next step, when that step runs one.
+    let export = next.and_then(|step| env.state.jobs.exported_for(id, step).next_back());
     Ok(json!({
         "status": if next.is_none() { "qualified" } else { "incomplete" },
         "status_text": match next {
-            None => "All four steps are recorded for this shop machine, profile and post".to_owned(),
+            None => "All four steps are recorded for this shop machine, profile, post and controller settings".to_owned(),
             Some(step) => format!("{} of 4 steps recorded; step {step} is next", step - 1),
         },
-        "key": key,
+        "key": found.key,
         "steps": steps,
         "next_step": next,
+        // The program saved from this result for the next step, if any.
+        "exported": export.map(|found| json!({
+            "step": found.step, "file": found.file, "sheet": found.sheet,
+            "by": found.by, "at_ms": found.at_ms,
+        })),
+        // Why steps recorded for the same profile and post were left out.
+        "not_counted_text": found.differences_text(),
     }))
 }
 
@@ -615,12 +683,8 @@ pub(crate) fn allowed_actions(
         }
     });
     // Done already, so the app hides it: this reader approved, or every step is recorded.
-    let approved = content.digests.program.as_ref().is_some_and(|program| {
-        env.state
-            .jobs
-            .approvals_of(&content.manifest, program)
-            .any(|found| &found.by == env.actor)
-    });
+    let approved = approval::counted(env.state, content)
+        .is_ok_and(|given| given.iter().any(|found| &found.by == env.actor));
     let qualified = qualification["status"].as_str() == Some("qualified");
     let approve =
         person(APPROVE_RELEASE).or_else(|| match (&content.stopped, &content.digests.program) {
@@ -636,11 +700,25 @@ pub(crate) fn allowed_actions(
                 )
             }),
         });
+    let standing = content.digests.program.as_ref().is_some_and(|program| {
+        let mut all = env
+            .state
+            .jobs
+            .standing_approvals(&content.manifest, program);
+        all.next().is_some()
+    });
+    let withdraw = person(WITHDRAW_APPROVAL)
+        .or_else(|| (!standing).then(|| "There is no approval to take back".to_owned()));
     let qualify = person(RECORD_QUALIFICATION).or_else(|| {
         if qualified {
             Some("All four steps are recorded".to_owned())
         } else if qualification["status"].as_str() == Some("incomplete") {
-            None
+            match qualification["next_step"].as_u64() {
+                Some(step @ (2 | 3)) if qualification["exported"].is_null() => Some(format!(
+                    "Step {step} is run from the program: save the program for step {step} from this result first"
+                )),
+                _ => None,
+            }
         } else {
             qualification["status_text"].as_str().map(str::to_owned)
         }
@@ -658,6 +736,19 @@ pub(crate) fn allowed_actions(
         action("recheck", None),
         by_person("accept_finding", accept, false),
         by_person("approve", approve, approved),
+        by_person("withdraw_approval", withdraw, !standing),
         qualify,
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quantity_text;
+
+    #[test]
+    fn a_value_a_hair_below_zero_reads_as_zero() {
+        assert_eq!(quantity_text(-0.0, "mm"), "0 mm");
+        assert_eq!(quantity_text(-0.0004, "mm"), "0 mm");
+        assert_eq!(quantity_text(-0.5, "mm"), "-0.5 mm");
+    }
 }

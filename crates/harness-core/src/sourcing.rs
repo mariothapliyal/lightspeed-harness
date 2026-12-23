@@ -85,7 +85,7 @@ impl AttrValue {
 }
 
 fn check_attributes(attributes: &BTreeMap<String, AttrValue>) -> Result<()> {
-    if attributes.len() > MAX_ATTRIBUTES {
+    if crate::rules::over(attributes.len(), MAX_ATTRIBUTES) {
         return Err(Error::invalid(
             "attributes",
             format!("more than {MAX_ATTRIBUTES} are given"),
@@ -101,7 +101,7 @@ fn check_attributes(attributes: &BTreeMap<String, AttrValue>) -> Result<()> {
             AttrValue::Text { text } => text,
         };
         for (what, text) in [("attribute name", key), ("attribute value", written)] {
-            if text.len() > MAX_FIELD_LEN {
+            if crate::rules::over(text.len(), MAX_FIELD_LEN) {
                 return Err(Error::invalid(
                     what,
                     format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
@@ -173,7 +173,7 @@ impl SourcingPolicy {
                 "name at least one person who may approve alternates",
             ));
         }
-        if self.approvers.len() > MAX_APPROVERS {
+        if crate::rules::over(self.approvers.len(), MAX_APPROVERS) {
             return Err(Error::invalid(
                 "approvers",
                 format!(
@@ -182,7 +182,7 @@ impl SourcingPolicy {
                 ),
             ));
         }
-        if self.fx.len() > MAX_EXCHANGE_RATES {
+        if crate::rules::over(self.fx.len(), MAX_EXCHANGE_RATES) {
             return Err(Error::invalid(
                 "exchange rates",
                 format!(
@@ -416,6 +416,13 @@ pub struct SourcingState {
     pub offers: BTreeMap<Digest, OfferRecord>,
     /// The latest estimate for each item.
     pub estimates: Vec<EstimateRecord>,
+    /// The people with a registered signing key, copied from the tenant's
+    /// keys whenever they change (decision 0004). Rebuilt by replay.
+    #[serde(skip)]
+    pub(crate) keyed: BTreeSet<ActorId>,
+    /// Whether the tenant's people sign: from the first key registered on.
+    #[serde(skip)]
+    pub(crate) signing: bool,
 }
 
 /// Cents as a plain decimal number of dollars, such as `1500.00`, for files.
@@ -435,6 +442,11 @@ pub(crate) fn ex_incl_text(cents_ex_gst: u64, basis_points: u32) -> String {
         ),
         None => format!("{} ex GST", dollars_text(cents_ex_gst)),
     }
+}
+
+/// An amount ex GST, with GST at `basis_points` added.
+pub(crate) fn incl_gst(cents_ex_gst: u64, basis_points: u32) -> Option<u64> {
+    amount(u128::from(cents_ex_gst), Gst::Excluded, basis_points).map(|both| both.incl_gst_cents)
 }
 
 pub(crate) fn dollars_text(cents: u64) -> String {
@@ -554,7 +566,7 @@ impl SourcingState {
 
     /// An offer or estimate is for something that exists and can be bought.
     fn check_item(&self, item: &Item, products: &ProductState, tenant: &TenantState) -> Result<()> {
-        products.require_item(item, tenant)?;
+        products.require_usable(item, tenant)?;
         match item {
             Item::ProductRevision(_) => Err(Error::invalid(
                 "item",
@@ -840,21 +852,39 @@ impl SourcingState {
 
     /// Whether `actor` is a named person in the sourcing policy; false when
     /// no policy is declared.
+    /// Whether `actor` acts as a named person: declared an approver and,
+    /// once the tenant's people sign, holding a key. Otherwise an unsigned
+    /// caller could act in the name of an approver who has none.
     pub(crate) fn is_approver(&self, actor: &ActorId) -> bool {
+        self.is_declared(actor) && !self.needs_key(actor)
+    }
+
+    /// Whether `actor` is declared an approver, with or without a key.
+    pub(crate) fn is_declared(&self, actor: &ActorId) -> bool {
         self.policy
             .as_ref()
             .is_some_and(|policy| policy.approvers.contains(actor))
     }
 
+    /// Whether `actor` lacks the key the tenant's approvers sign with.
+    fn needs_key(&self, actor: &ActorId) -> bool {
+        self.signing && !self.keyed.contains(actor)
+    }
+
     pub(crate) fn require_approver(&self, actor: &ActorId, action: &str) -> Result<()> {
-        if self.policy()?.approvers.contains(actor) {
-            Ok(())
-        } else {
-            Err(Error::invalid(
+        if !self.policy()?.approvers.contains(actor) {
+            return Err(Error::invalid(
                 "approver",
                 format!("{actor} is not a declared approver, so cannot {action}; ask a person named in the sourcing policy"),
-            ))
+            ));
         }
+        if self.needs_key(actor) {
+            return Err(Error::invalid(
+                "approver",
+                format!("{actor} is a declared approver with no signing key, and the approvers here sign their acts, so {actor} cannot {action} until an approver who has a key admits theirs (lsh person register-key --person {actor})"),
+            ));
+        }
+        Ok(())
     }
 
     /// Works out what a command will record and what it replies.
@@ -886,8 +916,31 @@ impl SourcingState {
                 ))
             }
             SourcingCommand::DeclarePolicy { content } => {
-                let result = ToolResult::success("Declared the sourcing policy.")
-                    .meta("policy", content.id()?.as_str());
+                let had: BTreeSet<&ActorId> = self
+                    .policy
+                    .iter()
+                    .flat_map(|policy| &policy.approvers)
+                    .collect();
+                let has: BTreeSet<&ActorId> = content.approvers.iter().collect();
+                let names = |people: Vec<&&ActorId>| {
+                    let names: Vec<&str> = people.iter().map(|person| person.as_str()).collect();
+                    names.join(", ")
+                };
+                let mut summary = format!(
+                    "Declared the sourcing policy. Its approvers are {}.",
+                    names(has.iter().collect())
+                );
+                let (new, gone) = (
+                    names(has.difference(&had).collect()),
+                    names(had.difference(&has).collect()),
+                );
+                if !new.is_empty() {
+                    summary.push_str(&format!(" New: {new}."));
+                }
+                if !gone.is_empty() {
+                    summary.push_str(&format!(" No longer: {gone}."));
+                }
+                let result = ToolResult::success(summary).meta("policy", content.id()?.as_str());
                 Ok((Some(SourcingEvent::PolicyDeclared { content }), result))
             }
             SourcingCommand::RecordOffer { spec, capture, .. } => {

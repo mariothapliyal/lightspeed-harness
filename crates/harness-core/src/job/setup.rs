@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::editor::{
-    choice, entered, fact, numbers_as_floats, typed_number, with_fills, word, Choice, Column, Fact,
-    Field, Finding, Reader, Rows, Section,
+    choice, entered, fact, numbers_as_floats, typed_number, unknown_section_keys, with_fills, word,
+    Choice, Column, Fact, Field, Finding, Reader, Rows, Section,
 };
 use super::reads::quantity_text;
 use super::NosePoint;
@@ -82,39 +82,65 @@ pub struct Template {
 }
 
 /// Every template the hub ships, in the order it offers them.
-pub const TEMPLATES: &[Template] = &[Template {
-    id: "vmc-3-axis-iso",
-    version: 1,
-    title: "3-axis vertical mill, ISO RS-274 (G-code) controller",
-    detail: "X, Y and Z move the tool relative to the work; fits table-moving mills and gantry routers; the work coordinate is chosen per job; post 0.1.0",
-    axes: [
-        TemplateAxis {
-            name: "X",
-            side: Some("table"),
-            direction: [-1.0, 0.0, 0.0],
-            words: "+X moves the tool to the right relative to the work (stored as the table moving, direction (-1, 0, 0))",
-        },
-        TemplateAxis {
-            name: "Y",
-            side: Some("table"),
-            direction: [0.0, -1.0, 0.0],
-            words: "+Y moves the tool away from the operator relative to the work (stored as the table moving, direction (0, -1, 0))",
-        },
-        TemplateAxis {
-            name: "Z",
-            side: None,
-            direction: [0.0, 0.0, 1.0],
-            words: "+Z moves the tool up, away from the work (stored as the head moving, direction (0, 0, 1))",
-        },
-    ],
-    tool_axis: [0.0, 0.0, 1.0],
-    dialect_id: "iso-rs274-g54",
-    family: "iso_rs274",
-    family_title: "ISO RS-274 (iso_rs274)",
-    post_version: "0.1.0",
-    rotary_decimals: 4,
-    use_tool_length_comp: true,
-}];
+pub const TEMPLATES: &[Template] = &[
+    vmc_3_axis(1, "0.1.0", VMC_DETAIL_1),
+    // The program cancels the tool length offset on every G53 retract and
+    // turns it on again after it.
+    vmc_3_axis(2, "0.2.0", VMC_DETAIL_2),
+];
+
+const VMC_DETAIL_1: &str = "X, Y and Z move the tool relative to the work; fits table-moving mills and gantry routers; the work coordinate is chosen per job; post 0.1.0";
+const VMC_DETAIL_2: &str = "X, Y and Z move the tool relative to the work; fits table-moving mills and gantry routers; the work coordinate is chosen per job; post 0.2.0";
+
+/// The 3-axis vertical mill, as each version of its template has it.
+const fn vmc_3_axis(version: u32, post_version: &'static str, detail: &'static str) -> Template {
+    Template {
+        id: "vmc-3-axis-iso",
+        version,
+        title: "3-axis vertical mill, ISO RS-274 (G-code) controller",
+        detail,
+        axes: [
+            TemplateAxis {
+                name: "X",
+                side: Some("table"),
+                direction: [-1.0, 0.0, 0.0],
+                words: "+X moves the tool to the right relative to the work (stored as the table moving, direction (-1, 0, 0))",
+            },
+            TemplateAxis {
+                name: "Y",
+                side: Some("table"),
+                direction: [0.0, -1.0, 0.0],
+                words: "+Y moves the tool away from the operator relative to the work (stored as the table moving, direction (0, -1, 0))",
+            },
+            TemplateAxis {
+                name: "Z",
+                side: None,
+                direction: [0.0, 0.0, 1.0],
+                words: "+Z moves the tool up, away from the work (stored as the head moving, direction (0, 0, 1))",
+            },
+        ],
+        tool_axis: [0.0, 0.0, 1.0],
+        dialect_id: "iso-rs274-g54",
+        family: "iso_rs274",
+        family_title: "ISO RS-274 (iso_rs274)",
+        post_version,
+        rotary_decimals: 4,
+        use_tool_length_comp: true,
+    }
+}
+
+/// The templates a new setup may use: the newest version of each. An older
+/// version stays in [`TEMPLATES`] so that the setups made from it replay.
+pub fn offered_templates() -> Vec<&'static Template> {
+    TEMPLATES
+        .iter()
+        .filter(|t| {
+            !TEMPLATES
+                .iter()
+                .any(|other| other.id == t.id && other.version > t.version)
+        })
+        .collect()
+}
 
 /// The template of a stored setup, when the hub ships it.
 pub fn template(id: &str, version: u32) -> Option<&'static Template> {
@@ -147,7 +173,23 @@ pub struct SetupDialect {
     pub feed_decimals: u8,
     pub spindle_decimals: u8,
     pub use_tool_length_comp: bool,
+    /// The machine Z position, in the frame of the travel, that the post
+    /// retracts the spindle to with `G53 G49 G00 Z` before a spindle stop, a tool
+    /// length cancel, a tool change and the program end. Every setup declared
+    /// now has it; one declared before it was asked for has none, still
+    /// replays, and its jobs are refused at compile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_retract_machine_z_mm: Option<Number>,
 }
+
+/// The safe retract height's key in the setup form.
+const SAFE_Z_KEY: &str = "safe_retract_z";
+
+/// How a setup's controller is taken to move rapids. A setup does not say:
+/// the engine then reads each axis as moving at its own rate, the safe
+/// reading.
+pub(crate) const RAPID_MOVES: &str =
+    "Each axis at its own rate: each rapid is checked over the whole box between its ends";
 
 /// A machine setup in full, as a job file carries it, apart from the work
 /// coordinate. The profile is kept as the JSON the digest is taken over, so
@@ -752,6 +794,7 @@ pub fn ranges(spec: &SetupSpec) -> Vec<SetupProblem> {
             ));
         }
     }
+    out.extend(safe_retract_range(spec));
     if let Some(note) = &spec.note {
         if note.trim().is_empty() || note.len() > MAX_STATEMENT_LEN {
             out.push(problem(
@@ -762,6 +805,41 @@ pub fn ranges(spec: &SetupSpec) -> Vec<SetupProblem> {
         }
     }
     out
+}
+
+/// The safe retract height on write: given, inside the Z travel less its
+/// margin, and written exactly at the linear decimals, as compile needs it.
+fn safe_retract_range(spec: &SetupSpec) -> Vec<SetupProblem> {
+    let on_field = |text: String| vec![problem("controller", Some(SAFE_Z_KEY), text)];
+    let Some(z) = spec.dialect.safe_retract_machine_z_mm.map(Number::get) else {
+        return on_field("The safe retract height is required.".to_owned());
+    };
+    let Some(travel) = spec.axes().get(2).map(|axis| &axis["travel_mm"]) else {
+        return Vec::new();
+    };
+    let (Some(min), Some(max), Some(margin)) = (
+        num(travel.get("min")),
+        num(travel.get("max")),
+        num(travel.get("margin")),
+    ) else {
+        return Vec::new();
+    };
+    let (low, high) = (min + margin, max - margin);
+    if z < low || z > high {
+        return on_field(format!(
+            "The safe retract height must be inside the Z travel less its margin, {} to {} mm.",
+            word(low),
+            word(high)
+        ));
+    }
+    let decimals = spec.dialect.linear_decimals;
+    let scale = 10_f64.powi(i32::from(decimals));
+    if (z * scale - (z * scale).round()).abs() > 1e-6 {
+        return on_field(format!(
+            "The safe retract height must have at most {decimals} decimals, the linear decimals."
+        ));
+    }
+    Vec::new()
 }
 
 /// The rules a setup is declared under, in order: the structure, then the
@@ -871,9 +949,9 @@ pub fn spans(spec: &SetupSpec) -> Vec<(usize, &'static str, f64)> {
 }
 
 /// A setup declared earlier for the same machine with the same profile id
-/// and version and other values. The qualification key holds neither the
-/// nose outline nor the decimals, so this rule keeps one key to one meaning
-/// within the shop.
+/// and version and other values. The qualification key tells the two apart,
+/// but the gate's words name them by id and version only, so this rule keeps
+/// one name to one set of values within the shop.
 pub fn clash<'a>(
     setups: &'a BTreeMap<SetupId, SetupRecord>,
     machine: &str,
@@ -1112,7 +1190,8 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
     // Fills the hub can work out before reading: the template while there
     // is one, the margins and the decimals.
     let mut fills: BTreeMap<String, (String, String)> = BTreeMap::new();
-    if let [only] = TEMPLATES {
+    let offered = offered_templates();
+    if let [only] = offered.as_slice() {
         fills.insert(
             "template".to_owned(),
             (
@@ -1138,6 +1217,21 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
         );
     }
     let raw = |key: &str| entered(&draft.values, key);
+    // The top of the Z travel inside its margin: the highest the program may
+    // send the spindle, so the safest retract height there is.
+    let typed = |key: &str| raw(key).and_then(|text| text.trim().parse::<f64>().ok());
+    if let Some(max) = typed("z_max") {
+        let margin = typed("z_margin").unwrap_or(0.0);
+        if (max - margin).is_finite() {
+            fills.insert(
+                SAFE_Z_KEY.to_owned(),
+                (
+                    word(max - margin),
+                    "The top of the Z travel inside its margin".to_owned(),
+                ),
+            );
+        }
+    }
     let machine_typed = raw("machine").map(str::to_owned);
     let machine_known = machine_typed
         .as_ref()
@@ -1240,13 +1334,13 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
     let machine = reader
         .choice("machine", "Shop machine", &machine_choices)
         .and_then(|name| env.machines.iter().find(|m| m.name == name));
-    let template_choices: Vec<Choice> = TEMPLATES
+    let template_choices: Vec<Choice> = offered
         .iter()
         .map(|t| choice(t.id, t.title, Some(t.detail.to_owned())))
         .collect();
     let chosen_template = reader
         .choice("template", "Template", &template_choices)
-        .and_then(|id| TEMPLATES.iter().find(|t| t.id == id));
+        .and_then(|id| offered.iter().copied().find(|t| t.id == id));
     let note = reader.raw("note").map(str::to_owned);
     if note.as_ref().is_some_and(|n| n.len() > MAX_STATEMENT_LEN) {
         reader.problem(
@@ -1268,7 +1362,9 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
             .optional()
             .help(format!("Optional, in words; at most {MAX_STATEMENT_LEN} bytes.")),
     ];
-    let template = chosen_template.unwrap_or(&TEMPLATES[0]);
+    let template = chosen_template
+        .or(offered.first().copied())
+        .unwrap_or(&TEMPLATES[0]);
 
     // Machine profile
     let mut profile_section = Section::new("profile", "Machine profile");
@@ -1443,6 +1539,7 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
                 "Not used"
             },
         ),
+        fact("Rapid moves", RAPID_MOVES),
         fact(
             "Work coordinate",
             "Not part of the setup: each job chooses G54 to G59 in the job editor",
@@ -1452,6 +1549,7 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
     let linear_decimals = reader.integer("linear_decimals", "Linear decimals", 0, 255);
     let feed_decimals = reader.integer("feed_decimals", "Feed decimals", 0, 255);
     let spindle_decimals = reader.integer("spindle_decimals", "Spindle decimals", 0, 255);
+    let safe_z = reader.number(SAFE_Z_KEY, "Safe retract height");
     let controller_ok = reader.ok;
     controller_section.fields = vec![
         filled(
@@ -1469,6 +1567,11 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
             "spindle_decimals",
         )
         .help("0 to 2 digits after the point for spindle speeds."),
+        filled(
+            Field::number(SAFE_Z_KEY, "Safe retract height (machine Z)", "mm"),
+            SAFE_Z_KEY,
+        )
+        .help("A machine Z position, in the same frame as the travel, inside the Z travel less its margin. Before every spindle stop, tool change and the program end the post lifts the spindle straight up to it with G53 G00 Z. It must clear every fixture and the work at any X and Y, and be above the home position of every job."),
     ];
 
     // The setup, when every field reads.
@@ -1529,8 +1632,14 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
             Some(gauge),
             (Some(min_rpm), Some(max_rpm), Some(max_power_kw), Some(max_torque_nm)),
             (Some(linear_decimals), Some(feed_decimals), Some(spindle_decimals)),
-        ) = (linear.len(), gauge, limits, decimals)
-        {
+            Some(safe_z),
+        ) = (
+            linear.len(),
+            gauge,
+            limits,
+            decimals,
+            safe_z.and_then(number_of),
+        ) {
             let spec = SetupSpec {
                 template: template.id.to_owned(),
                 template_version: template.version,
@@ -1558,6 +1667,7 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
                     feed_decimals,
                     spindle_decimals,
                     use_tool_length_comp: template.use_tool_length_comp,
+                    safe_retract_machine_z_mm: Some(safe_z),
                 },
                 spindle_nose_mm: nose.clone(),
                 note: note.clone(),
@@ -1581,6 +1691,15 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
             spec_built = Some((setup_id.clone(), machine.name.clone(), spec));
         }
     }
+    let sections = vec![
+        setup_section,
+        profile_section,
+        axes_section,
+        spindle_section,
+        nose_section,
+        controller_section,
+    ];
+    unknown_section_keys(&draft.values, &sections, &mut findings);
     if findings.is_empty() {
         if let Some((setup, machine, spec)) = &spec_built {
             declare = Some(json!({"setup": setup, "machine": machine, "spec": spec}));
@@ -1609,14 +1728,6 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
         Some(id) => format!("Setup {id}: {ready_text}"),
         None => format!("New machine setup: {ready_text}"),
     };
-    let sections = vec![
-        setup_section,
-        profile_section,
-        axes_section,
-        spindle_section,
-        nose_section,
-        controller_section,
-    ];
     let words = json!({
         "title": "Declare a machine setup",
         "optional": "optional",
@@ -1689,6 +1800,9 @@ pub fn draft_from(env: &SetupEnv, from: &SetupId) -> Result<SetupDraft> {
         "spindle_decimals",
         spec.dialect.spindle_decimals.to_string(),
     );
+    if let Some(z) = spec.dialect.safe_retract_machine_z_mm {
+        put(SAFE_Z_KEY, word(z.get()));
+    }
     draft.nose = spec
         .spindle_nose_mm
         .iter()
@@ -1796,6 +1910,14 @@ pub(super) fn facts(spec: &SetupSpec) -> Vec<Fact> {
                 "Used"
             } else {
                 "Not used"
+            },
+        ),
+        fact("Rapid moves", RAPID_MOVES),
+        fact(
+            "Safe retract height",
+            match d.safe_retract_machine_z_mm {
+                Some(z) => format!("machine Z {} mm (G53 G49 G00 Z)", word(z.get())),
+                None => "Not declared: this setup was declared before it was asked for, so its jobs are refused at compile. Declare a new setup with it.".to_owned(),
             },
         ),
     ]

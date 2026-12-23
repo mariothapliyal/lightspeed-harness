@@ -25,7 +25,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ._common import file_digest, read_bounded as _read_bounded
+from ._common import file_digest, read_bounded as _read_bounded, step_string
 from .hub import HubError, Refused
 
 SPECIFY_PMI_VERSION = "0.5.1"
@@ -643,22 +643,6 @@ def quote(data: bytes, key: str, value: str, *, index: StepIndex | None = None) 
     # A material is quoted only from the part's material property; anything else from a statement
     # some other one uses, since an entity nothing uses states nothing.
     return one_statement(data, pattern, among=material_items if key == "material" else referenced, index=index)
-
-
-def step_string(text: str) -> bytes:
-    """`text` as a STEP string literal's contents: quotes doubled, anything past ASCII as \\X2\\ hex."""
-    out, wide = [], []
-    for char in text.replace("'", "''"):
-        if ord(char) < 128:
-            if wide:
-                out.append("\\X2\\" + "".join(f"{ord(c):04X}" for c in wide) + "\\X0\\")
-                wide = []
-            out.append(char)
-        else:
-            wide.append(char)
-    if wide:
-        out.append("\\X2\\" + "".join(f"{ord(c):04X}" for c in wide) + "\\X0\\")
-    return "".join(out).encode("ascii")
 
 
 def quote_callout(data: bytes, text: str, *, index: StepIndex | None = None) -> tuple[int, int, str] | None:

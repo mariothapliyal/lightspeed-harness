@@ -93,6 +93,11 @@ impl CutterKind {
         self == Self::BullNose
     }
 
+    /// Drills, which cut at their centre by what they are.
+    pub fn is_drill(self) -> bool {
+        matches!(self, Self::Drill | Self::SpotDrill)
+    }
+
     /// Kinds that may declare a flat tip diameter at the point.
     pub fn takes_tip_diameter(self) -> bool {
         matches!(self, Self::Chamfer | Self::Engraving)
@@ -112,6 +117,7 @@ pub fn form_facts() -> serde_json::Value {
                 "corner_radius": kind.takes_corner_radius(),
                 "point_angle": kind.is_pointed(),
                 "tip_diameter": kind.takes_tip_diameter(),
+                "centre_cutting": !kind.is_drill(),
             })
         })
         .collect();
@@ -147,6 +153,12 @@ pub struct CutterSpec {
     /// Flat at the tip of a chamfer or engraving cutter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tip_diameter_mm: Option<Number>,
+    /// Whether the end cuts right across to the centre, so the tool can go
+    /// straight down into metal. The maker says. Left out, it is not known,
+    /// and the planner plunges the tool only when its edges run to a point on
+    /// its axis, as a ball's do. A drill always does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_cutting: Option<bool>,
     /// The cutter's material, such as carbide or HSS.
     pub substrate: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,7 +257,7 @@ impl CutterSpec {
         positive("cutter shank_diameter_mm", self.shank_diameter_mm)?;
         let cutting = positive("cutter cutting_length_mm", self.cutting_length_mm)?;
         let overall = positive("cutter overall_length_mm", self.overall_length_mm)?;
-        if self.flutes == 0 || self.flutes > MAX_FLUTES {
+        if self.flutes == 0 || crate::rules::over(self.flutes as usize, MAX_FLUTES as usize) {
             return Err(Error::invalid(
                 "cutter flutes",
                 format!("declare 1 to {MAX_FLUTES} flutes"),
@@ -366,6 +378,15 @@ impl CutterSpec {
                 ));
             }
         }
+        if self.kind.is_drill() && self.centre_cutting == Some(false) {
+            return Err(Error::invalid(
+                "cutter centre_cutting",
+                format!(
+                    "a {} always cuts at its centre; leave it out",
+                    self.kind.as_str()
+                ),
+            ));
+        }
         if let Some(mass) = self.mass_g {
             positive("cutter mass_g", mass)?;
         }
@@ -392,7 +413,8 @@ impl HolderSpec {
             ));
         }
         let projection = positive("holder projection_mm", self.projection_mm)?;
-        if self.body.len() < MIN_BODY_POINTS || self.body.len() > MAX_BODY_POINTS {
+        if self.body.len() < MIN_BODY_POINTS || crate::rules::over(self.body.len(), MAX_BODY_POINTS)
+        {
             return Err(Error::invalid(
                 "holder body",
                 format!(
@@ -614,51 +636,27 @@ pub enum ToolingCommand {
     Overview,
 }
 
-impl ToolingCommand {
-    /// The command's stable name.
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::DefineCutter { .. } => "tooling.define_cutter",
-            Self::DefineHolder { .. } => "tooling.define_holder",
-            Self::Assemble { .. } => "tooling.assemble",
-            Self::Measure { .. } => "tooling.measure",
-            Self::Dismantle { .. } => "tooling.dismantle",
-            Self::DeclareCapacity { .. } => "tooling.declare_capacity",
-            Self::Load { .. } => "tooling.load",
-            Self::Unload { .. } => "tooling.unload",
-            Self::SetLife { .. } => "tooling.set_life",
-            Self::RecordUse { .. } => "tooling.record_use",
-            Self::SetStatus { .. } => "tooling.set_status",
-            Self::RecordCuttingData { .. } => "tooling.record_cutting_data",
-            Self::CuttingData { .. } => "tooling.cutting_data",
-            Self::Show { .. } => "tooling.show",
-            Self::Find { .. } => "tooling.find",
-            Self::CheckJob { .. } => "tooling.check_job",
-            Self::Overview => "tooling.overview",
-        }
+command_names! {
+    ToolingCommand {
+        Self::DefineCutter { .. } => "tooling.define_cutter",
+        Self::DefineHolder { .. } => "tooling.define_holder",
+        Self::Assemble { .. } => "tooling.assemble",
+        Self::Measure { .. } => "tooling.measure",
+        Self::Dismantle { .. } => "tooling.dismantle",
+        Self::DeclareCapacity { .. } => "tooling.declare_capacity",
+        Self::Load { .. } => "tooling.load",
+        Self::Unload { .. } => "tooling.unload",
+        Self::SetLife { .. } => "tooling.set_life",
+        Self::RecordUse { .. } => "tooling.record_use",
+        Self::SetStatus { .. } => "tooling.set_status",
+        Self::RecordCuttingData { .. } => "tooling.record_cutting_data",
+        Self::CuttingData { .. } => "tooling.cutting_data" reads,
+        Self::Show { .. } => "tooling.show" reads,
+        Self::Find { .. } => "tooling.find" reads,
+        Self::CheckJob { .. } => "tooling.check_job" reads,
+        Self::Overview => "tooling.overview" reads,
     }
 }
-
-/// Every hub command name of tool management, for the router's name list.
-pub const COMMAND_KINDS: &[&str] = &[
-    "tooling.define_cutter",
-    "tooling.define_holder",
-    "tooling.assemble",
-    "tooling.measure",
-    "tooling.dismantle",
-    "tooling.declare_capacity",
-    "tooling.load",
-    "tooling.unload",
-    "tooling.set_life",
-    "tooling.record_use",
-    "tooling.set_status",
-    "tooling.record_cutting_data",
-    "tooling.cutting_data",
-    "tooling.show",
-    "tooling.find",
-    "tooling.check_job",
-    "tooling.overview",
-];
 
 /// Minutes and a count, in words.
 fn amounts(minutes: Option<Number>, count: Option<u32>) -> String {

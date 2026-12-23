@@ -157,8 +157,10 @@ struct RequirementsStep: View {
 
     var body: some View {
         let requirements = store.state.requirements(for: part.id)
-        let outcomes = store.requirementOutcomes(for: revision.id)
+        let report = store.requirementsReport(for: revision.id)
+        let outcomes = report?["outcomes"]?.array ?? []
         let check = store.state.latestEvidence("requirements.check", for: revision.id)
+        let stale = store.staleRequirements(revision)
         VStack(alignment: .leading, spacing: Metric.gutter) {
             Panel("Requirements", subtitle: "Each requirement quotes its source and stays a claim until a person confirms it.", accessory: {
                 HStack(spacing: 8) {
@@ -173,26 +175,25 @@ struct RequirementsStep: View {
                 }
             }) {
                 if requirements.isEmpty {
-                    Text("No requirements yet. Add a dimension below, or read a customer's request. A part needs at least one confirmed requirement before it can be quoted.")
+                    Text("No requirements yet. Add a dimension below, or read a customer's request. Without any, a quote assumes standard shop tolerances and says so.")
                         .font(Typeface.caption).foregroundStyle(Palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     VStack(spacing: 8) {
                         ForEach(requirements) { requirement in
-                            RequirementRow(requirement: requirement, inspection: inspection,
+                            RequirementRow(requirement: requirement, inspection: inspection, checked: report != nil,
                                            outcome: outcomes.first { $0["requirement"]?.string == requirement.id })
                         }
                     }
                 }
-                if let check {
+                if let check, let verdict = store.requirementsVerdict(for: revision.id) {
                     Divided()
                     HStack(spacing: 10) {
-                        StatusPill(text: check.passed ? "MET" : "NOT MET", tone: check.passed ? .positive : .warning)
-                        Text(check.passed ? "This revision meets every confirmed requirement."
-                             : (check.findings.first ?? "Confirm or correct the requirements, then check again."))
+                        CheckPill(passed: check.passed, stale: stale, pass: "MET", fail: verdict.allowsQuote ? "NOT ALL CHECKED" : "NOT MET")
+                        Text(stale ?? verdict.text ?? check.findings.first ?? "Confirm or correct the requirements, then check again.")
                             .font(Typeface.caption).foregroundStyle(Palette.secondary)
                         Spacer()
-                        if check.passed {
+                        if verdict.allowsQuote, stale == nil {
                             Button("Continue to manufacturability", action: next).buttonStyle(GhostButtonStyle())
                         }
                     }
@@ -218,6 +219,8 @@ struct RequirementsStep: View {
 private struct RequirementRow: View {
     let requirement: RequirementRecord
     let inspection: InspectionReport?
+    /// A requirements check of this revision has run. A confirmed requirement it gave no outcome for is not checked.
+    let checked: Bool
     let outcome: JSON?
     @EnvironmentObject private var store: WorkspaceStore
     @State private var feature: String = ""
@@ -243,7 +246,7 @@ private struct RequirementRow: View {
                 }
             }
             Spacer(minLength: 8)
-            if outcome != nil {
+            if checked {
                 switch Characteristic.status(of: requirement, outcome: outcome) {
                 case .met: StatusPill(text: "MET", tone: .positive)
                 case .notMet: StatusPill(text: "NOT MET", tone: .warning)
@@ -477,6 +480,7 @@ struct ManufactureStep: View {
     var body: some View {
         let report = store.dfm(for: revision.id)
         let evidence = store.state.latestEvidence("dfm.check", for: revision.id)
+        let stale = store.staleManufacturability(revision)
         VStack(alignment: .leading, spacing: Metric.gutter) {
             Panel("Manufacturability", subtitle: "Checks the part against the shop's declared machines: travel, material, and tool diameter and reach.", accessory: {
                 CommandButton("Run check", systemImage: "gearshape.2", key: "dfm:\(revision.id)",
@@ -492,10 +496,10 @@ struct ManufactureStep: View {
                     AlertRow(text: "Manufacturability needs a feature-bearing STEP model. An STL mesh can be measured but not checked or quoted.", tone: .warning)
                 } else if let evidence {
                     HStack(spacing: 10) {
-                        StatusPill(text: evidence.passed ? "MAKEABLE" : "BLOCKED", tone: evidence.passed ? .positive : .warning)
-                        Text(summary(report)).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        CheckPill(passed: evidence.passed, stale: stale, pass: "MAKEABLE", fail: "BLOCKED")
+                        Text(stale ?? summary(report)).font(Typeface.caption).foregroundStyle(Palette.secondary)
                         Spacer()
-                        if evidence.passed { Button("Continue to quote", action: next).buttonStyle(GhostButtonStyle()) }
+                        if evidence.passed, stale == nil { Button("Continue to quote", action: next).buttonStyle(GhostButtonStyle()) }
                     }
                 } else {
                     Text("Not checked yet.").font(Typeface.caption).foregroundStyle(Palette.tertiary)
@@ -685,8 +689,11 @@ struct QuoteStep: View {
         let state = store.state
         return [
             ("Latest revision of the part", part.revisions.last == revision.id, nil),
-            ("Latest requirements check passed", state.latestEvidence("requirements.check", for: revision.id)?.passed == true, .requirements),
-            ("Latest manufacturability check passed", state.latestEvidence("dfm.check", for: revision.id)?.passed == true, .manufacture),
+            ("No requirement stops a quote", state.requirements(for: part.id).isEmpty
+                || (store.requirementsVerdict(for: revision.id)?.allowsQuote == true && store.staleRequirements(revision) == nil),
+             .requirements),
+            ("Latest manufacturability check passed", state.latestEvidence("dfm.check", for: revision.id)?.passed == true
+                && store.staleManufacturability(revision) == nil, .manufacture),
             ("No open questions", state.questions(for: part.id).allSatisfy { $0.answer != nil }, .requirements),
             ("Price book declared", store.priceBook != nil, nil)
         ]
@@ -700,12 +707,12 @@ struct QuoteStep: View {
                 request.frame(width: 320)
             }
             if let latest = quotes.first {
-                QuoteCard(quote: latest, status: store.quoteStatus[latest.id])
+                QuoteCard(quote: latest, answer: store.quoteAnswers[latest.id])
             }
             if quotes.count > 1 {
                 Panel("Earlier quotes on this revision") {
                     ForEach(quotes.dropFirst()) { quote in
-                        QuoteLine(quote: quote, status: store.quoteStatus[quote.id])
+                        QuoteLine(quote: quote, answer: store.quoteAnswers[quote.id])
                     }
                 }
             }
@@ -782,7 +789,8 @@ struct QuoteStep: View {
 
 struct QuoteCard: View {
     let quote: QuoteRecord
-    let status: String?
+    /// What the hub said of it when last asked; nil until it has been.
+    let answer: QuoteAnswer?
     var compact = false
     @Environment(\.accent) private var accent
 
@@ -796,7 +804,7 @@ struct QuoteCard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         MonoLabel("Quote · \(Format.short(quote.id))")
-                        QuoteStatusPill(status: status)
+                        QuoteStatusPill(answer: answer)
                     }
                     if let total = quote.price?.total {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -816,12 +824,19 @@ struct QuoteCard: View {
                     if let minutes = quote.price?.machiningMinutesPerPart {
                         KeyValueRow(key: "Machining / part", value: "\(minutes.formatted(.number.precision(.fractionLength(1)))) min")
                     }
+                    if let lead = quote.leadTime {
+                        KeyValueRow(key: "Service", value: lead.text)
+                        if let ships = answer?.shipText { KeyValueRow(key: "Ships about", value: ships) }
+                    }
                     if let expires = quote.expiresAt {
                         KeyValueRow(key: "Valid until", value: expires.formatted(date: .abbreviated, time: .shortened))
                     }
                 }
                 .frame(width: compact ? nil : 260)
                 .frame(maxWidth: compact ? .infinity : nil, alignment: .leading)
+            }
+            if let answer, answer.standing == .requote {
+                AlertRow(text: answer.findings.first ?? "This quote cannot be ordered.", tone: .warning, detail: answer.nextActions.first)
             }
             if let price = quote.price { breakdown(price) }
             if !quote.assumptions.isEmpty {
@@ -903,7 +918,10 @@ struct QuoteCard: View {
             lines.append("Quantity \(price.quantity) on \(quote.profileName)")
             lines.append("Total \(Amount.dollars(total.exGST)) ex GST, \(Amount.dollars(total.gst)) GST, \(Amount.dollars(total.inclGST)) incl GST")
         }
-        if let status { lines.append("Status: \(status)") }
+        if let lead = quote.leadTime {
+            lines.append("Service: \(lead.text)" + (answer?.shipText.map { ", ships about \($0)" } ?? ""))
+        }
+        if let answer { lines.append("Status: \(answer.statusText)") }
         if let expires = quote.expiresAt { lines.append("Valid until \(expires.formatted(date: .long, time: .shortened))") }
         lines.append("Revision \(quote.revision)")
         return lines.joined(separator: "\n")
@@ -911,27 +929,32 @@ struct QuoteCard: View {
 }
 
 struct QuoteStatusPill: View {
-    let status: String?
+    let answer: QuoteAnswer?
 
     var body: some View {
-        switch status {
-        case "valid": StatusPill(text: "VALID", tone: .positive)
-        case "expired": StatusPill(text: "EXPIRED", tone: .warning)
-        case "void": StatusPill(text: "VOID", tone: .critical)
+        switch answer?.standing {
+        case .valid: StatusPill(text: "VALID", tone: .positive)
+        case .requote: StatusPill(text: "QUOTE AGAIN", tone: .warning).help(answer?.findings.joined(separator: " ") ?? "")
+        case .expired: StatusPill(text: "EXPIRED", tone: .warning)
+        case .void: StatusPill(text: "VOID", tone: .critical)
+        case .unknown: StatusPill(text: "UNKNOWN", tone: .neutral)
         case nil: StatusPill(text: "CHECKING", tone: .neutral)
-        default: StatusPill(text: "UNKNOWN", tone: .neutral)
         }
     }
 }
 
 struct QuoteLine: View {
     let quote: QuoteRecord
-    let status: String?
+    /// What the hub said of it when last asked; nil until it has been.
+    let answer: QuoteAnswer?
 
     var body: some View {
         HStack(spacing: 12) {
-            QuoteStatusPill(status: status)
+            QuoteStatusPill(answer: answer)
             Text(quote.createdAt?.formatted(date: .abbreviated, time: .shortened) ?? "").font(Typeface.mono(11)).foregroundStyle(Palette.secondary)
+            if let lead = quote.leadTime {
+                Text(lead.text).font(Typeface.caption).foregroundStyle(Palette.text).lineLimit(1)
+            }
             Spacer()
             if let total = quote.price?.total {
                 Text(Amount.dollars(total.exGST)).font(Typeface.mono(12, .semibold)).foregroundStyle(Palette.text)

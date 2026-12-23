@@ -1,7 +1,8 @@
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{PI, TAU};
 
 use serde::{Deserialize, Serialize};
 
+use crate::edge::{peak_edge_forces_n, EdgeLength};
 use crate::error::{finite, flute_count, non_negative, positive, CuttingError};
 
 /// Speed of the cutting edge at the tool's outside diameter.
@@ -59,7 +60,9 @@ pub fn feed_rate_mm_min(
 /// chip is thinner than the chip load (radial chip thinning); from half upward
 /// they are equal.
 ///
-/// Axial thinning on ball, bull-nose and high-feed cutters is not modelled.
+/// Axial thinning on ball, bull-nose and high-feed cutters is not in this
+/// number: [`side_power_kw`](crate::side_power_kw) and
+/// [`peak_edge_forces_n`] price each length of such an edge at its own chip.
 /// A result below the cutting edge radius means the edge rubs instead of
 /// cutting; that radius is tool data this crate does not hold.
 pub fn max_chip_thickness_mm(
@@ -104,7 +107,7 @@ pub fn mean_chip_thickness_mm(
     finite("mean chip thickness", chip_load * factor)
 }
 
-fn engagement_angle_rad(
+pub(crate) fn engagement_angle_rad(
     tool_diameter_mm: f64,
     radial_engagement_mm: f64,
 ) -> Result<(f64, f64), CuttingError> {
@@ -190,8 +193,8 @@ impl SpecificCuttingForce {
     }
 
     /// Kienzle correction at maximum chip thickness: `kc(h_max) = kc1.1 * h_max^-mc`.
-    /// Use this with [`peak_tangential_force_n`] or [`peak_cutting_forces_n`] so
-    /// peak force is evaluated at `h_max` rather than overstated by `kc(h_m)`.
+    /// Use this with [`peak_tangential_force_n`] so the force on one tooth is
+    /// evaluated at `h_max` rather than overstated by `kc(h_m)`.
     pub fn kienzle_at_max(
         kc1_1_n_mm2: f64,
         exponent_mc: f64,
@@ -274,85 +277,112 @@ pub fn peak_tangential_force_n(
 /// including radial load and optional ploughing edge force.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PeakCuttingForces {
+    /// The largest sum of the tangential forces on the teeth cutting at once.
     pub tangential_n: f64,
+    /// The largest sum of their radial forces across the tool.
     pub radial_n: f64,
+    /// The largest sideways load on the tool: the length of the vector sum
+    /// of every cutting tooth's tangential and radial force. Teeth on
+    /// opposite sides of the cut pull against each other, so with several
+    /// teeth cutting it is less than the two sums above would give.
     pub resultant_n: f64,
     pub teeth_engaged_max: u32,
 }
 
 /// Peak simultaneous tangential, radial, and resultant cutting forces for a
-/// straight-flute peripheral milling cut (upper bound for helical cutters).
-///
-/// Accounts for multiple simultaneously engaged teeth over the engagement arc,
-/// a caller-declared `radial_to_tangential_ratio` (commonly 0.3 to 0.5 for
-/// sharp end mills, higher for worn edges), and an optional ploughing edge
-/// force `edge_force_n_per_mm` (`K_te` in N/mm of axial engagement per tooth).
-/// Pass `kc_at_max` built with [`SpecificCuttingForce::kienzle_at_max`].
+/// straight-flute peripheral milling cut with a square end mill:
+/// [`peak_edge_forces_n`] with one length of edge, straight up the side.
 pub fn peak_cutting_forces_n(
     cut: &MillingCut,
-    kc_at_max: SpecificCuttingForce,
+    kc1_1_n_mm2: f64,
+    exponent_mc: f64,
     radial_to_tangential_ratio: f64,
     edge_force_n_per_mm: Option<f64>,
 ) -> Result<PeakCuttingForces, CuttingError> {
-    let metrics = cut.metrics()?;
-    let radial_ratio = non_negative("radial-to-tangential ratio", radial_to_tangential_ratio)?;
-    let edge_n_mm = match edge_force_n_per_mm {
-        Some(value) => non_negative("edge force", value)?,
-        None => 0.0,
+    let side = EdgeLength {
+        radius_mm: 0.5 * cut.tool_diameter_mm,
+        height_mm: cut.axial_depth_mm,
+        length_mm: cut.axial_depth_mm,
     };
+    peak_edge_forces_n(
+        cut,
+        &[side],
+        kc1_1_n_mm2,
+        exponent_mc,
+        radial_to_tangential_ratio,
+        edge_force_n_per_mm,
+    )
+}
+
+/// Power spent on ploughing at the cutting edges: the edge force of every
+/// tooth in the cut, averaged over a revolution, at the surface speed. Add it
+/// to [`cutting_power_kw`] when the material declares an edge force beside
+/// its specific cutting force.
+pub fn edge_power_kw(cut: &MillingCut, edge_force_n_per_mm: f64) -> Result<f64, CuttingError> {
+    let edge = non_negative("edge force", edge_force_n_per_mm)?;
+    let metrics = cut.metrics()?;
     let (_, phi_e) = engagement_angle_rad(cut.tool_diameter_mm, cut.radial_engagement_mm)?;
-    let phi_p = TAU / f64::from(cut.flutes);
-    let max_m = ((phi_e / phi_p).ceil() as u32).clamp(1, cut.flutes);
+    let mean_force_n = edge * cut.axial_depth_mm * f64::from(cut.flutes) * phi_e / TAU;
+    finite(
+        "edge power",
+        mean_force_n * metrics.surface_speed_m_min / 60_000.0,
+    )
+}
 
-    // Exact peak of sum_{k=0}^{m-1} sin(phi_0 + k * phi_p) over all valid tooth counts
-    // simultaneously inside [0, phi_e].
-    let mut best_sin_sum = 0.0_f64;
-    let mut best_teeth = 1u32;
-    let lo_m = max_m.saturating_sub(1).max(1);
-    for m in lo_m..=max_m {
-        let sin_sum = if m == 1 {
-            thinning_factor(cut.tool_diameter_mm, cut.radial_engagement_mm)?
-        } else {
-            let mf = f64::from(m);
-            let span = (mf - 1.0) * phi_p;
-            if span > phi_e + 1e-12 {
-                continue;
-            }
-            let half_span = 0.5 * span;
-            let lo = half_span;
-            let hi = (phi_e - half_span).max(lo);
-            let peak_mid_sin = if lo <= FRAC_PI_2 && FRAC_PI_2 <= hi {
-                1.0
-            } else {
-                lo.sin().max(hi.sin())
-            };
-            let series_gain = (0.5 * mf * phi_p).sin() / (0.5 * phi_p).sin();
-            (series_gain * peak_mid_sin).max(0.0)
-        };
-        let chip_term = kc_at_max.n_mm2() * cut.axial_depth_mm * metrics.chip_load_mm * sin_sum;
-        let edge_term = edge_n_mm * cut.axial_depth_mm * f64::from(m);
-        let best_chip =
-            kc_at_max.n_mm2() * cut.axial_depth_mm * metrics.chip_load_mm * best_sin_sum;
-        let best_edge = edge_n_mm * cut.axial_depth_mm * f64::from(best_teeth);
-        if m == lo_m || chip_term + edge_term > best_chip + best_edge {
-            best_sin_sum = sin_sum;
-            best_teeth = m;
+/// A tool fed straight down into solid metal: a drill, or an end mill
+/// plunging.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AxialCut {
+    pub tool_diameter_mm: f64,
+    pub flutes: u32,
+    pub spindle_rpm: f64,
+    pub feed_mm_min: f64,
+    /// The angle between the cutting lips and the tool axis: half the point
+    /// angle of a drill, 90 for a flat end.
+    pub lip_angle_deg: f64,
+}
+
+impl AxialCut {
+    /// Power at the cutting edge over the whole area under the tool: the chip,
+    /// with the specific cutting force at the chip thickness of one lip, and
+    /// the edge force of every lip along its length.
+    ///
+    /// The chip is `h = feed / (flutes * rpm) * sin(lip angle)` thick, which
+    /// gives the usual drilling formula `Pc = fn * vc * D * kc / 240 000`. A lip
+    /// runs from the axis to the rim, `D / 2 / sin(lip angle)` long, so
+    /// `edge_force_n_per_mm` on it has a mean arm of `D / 4`. Pass 0 when the
+    /// material declares none.
+    pub fn power_kw(
+        &self,
+        kc1_1_n_mm2: f64,
+        exponent_mc: f64,
+        edge_force_n_per_mm: f64,
+    ) -> Result<f64, CuttingError> {
+        let diameter = positive("tool diameter", self.tool_diameter_mm)?;
+        let edge = non_negative("edge force", edge_force_n_per_mm)?;
+        let lip = positive("lip angle", self.lip_angle_deg)?;
+        if lip > 90.0 {
+            return Err(CuttingError::LipAngle);
         }
+        let sin_lip = lip.to_radians().sin();
+        let chip = chip_load_mm(self.feed_mm_min, self.flutes, self.spindle_rpm)? * sin_lip;
+        let kc = SpecificCuttingForce::kienzle(kc1_1_n_mm2, exponent_mc, chip)?;
+        let rate = finite(
+            "material removal rate",
+            PI * diameter * diameter / 4.0 * self.feed_mm_min / 1000.0,
+        )?;
+        let edge_torque_n_mm =
+            f64::from(self.flutes) * edge * diameter * diameter / (8.0 * sin_lip);
+        let edge_kw = edge_torque_n_mm * TAU * self.spindle_rpm / 60.0 / 1e6;
+        finite("cutting power", cutting_power_kw(rate, kc)? + edge_kw)
     }
+}
 
-    let tangential_n = finite(
-        "peak tangential force",
-        kc_at_max.n_mm2() * cut.axial_depth_mm * metrics.chip_load_mm * best_sin_sum
-            + edge_n_mm * cut.axial_depth_mm * f64::from(best_teeth),
-    )?;
-    let radial_n = finite("peak radial force", tangential_n * radial_ratio)?;
-    let resultant_n = finite("peak resultant force", tangential_n.hypot(radial_n))?;
-    Ok(PeakCuttingForces {
-        tangential_n,
-        radial_n,
-        resultant_n,
-        teeth_engaged_max: max_m,
-    })
+/// Torque at the spindle that gives this power at this speed.
+pub fn torque_at_power_n_m(power_kw: f64, spindle_rpm: f64) -> Result<f64, CuttingError> {
+    let power = positive("cutting power", power_kw)?;
+    let rpm = positive("spindle speed", spindle_rpm)?;
+    finite("spindle torque", power * 60_000.0 / (TAU * rpm))
 }
 
 /// Mean spindle torque from the revolution-averaged tangential force acting

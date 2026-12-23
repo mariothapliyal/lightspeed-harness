@@ -13,7 +13,6 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, TenantId};
 use crate::state::MAX_STATEMENT_LEN;
 
-pub const COMMAND_KINDS: &[&str] = &["auth.issue_token", "auth.revoke_token", "auth.list_tokens"];
 /// Default TTL for proprietary trial tokens (24 hours).
 pub const DEFAULT_TRIAL_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Minimum permitted TTL for self-registered trial tokens (60 seconds).
@@ -170,19 +169,15 @@ pub enum AuthCommand {
     },
 }
 
-impl AuthCommand {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::IssueToken { .. } => "auth.issue_token",
-            Self::RevokeToken { .. } => "auth.revoke_token",
-            Self::ListTokens { .. } => "auth.list_tokens",
-        }
-    }
-
-    pub fn is_read_only(&self) -> bool {
-        matches!(self, Self::ListTokens { .. })
+command_names! {
+    AuthCommand {
+        Self::IssueToken { .. } => "auth.issue_token",
+        Self::RevokeToken { .. } => "auth.revoke_token",
+        Self::ListTokens { .. } => "auth.list_tokens" reads,
     }
 }
+
+impl AuthCommand {}
 
 /// Validates an optional client display name.
 pub fn validate_client_name(name: Option<&str>) -> Result<Option<String>> {
@@ -193,7 +188,9 @@ pub fn validate_client_name(name: Option<&str>) -> Result<Option<String>> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.len() > MAX_CLIENT_NAME_LEN || trimmed.chars().any(|c| c.is_control() && c != ' ') {
+    if crate::rules::over(trimmed.len(), MAX_CLIENT_NAME_LEN)
+        || trimmed.chars().any(|c| c.is_control() && c != ' ')
+    {
         return Err(Error::invalid(
             "client_name",
             format!("must be at most {MAX_CLIENT_NAME_LEN} printable characters"),
@@ -279,7 +276,7 @@ impl AuthState {
                 }
                 if !*trial {
                     let non_trial_count = self.tokens.values().filter(|r| !r.trial).count();
-                    if non_trial_count >= MAX_TOKENS {
+                    if crate::rules::over(non_trial_count + 1, MAX_TOKENS) {
                         return Err(Error::invalid(
                             "auth event",
                             "operator token store reached its maximum size",
@@ -305,7 +302,7 @@ impl AuthState {
                         format!("token {token_id} is already revoked"),
                     ));
                 }
-                if reason.trim().is_empty() || reason.len() > MAX_STATEMENT_LEN {
+                if crate::rules::bad_text(reason, MAX_STATEMENT_LEN) {
                     return Err(Error::invalid(
                         "revocation reason",
                         "provide a non-empty revocation reason",

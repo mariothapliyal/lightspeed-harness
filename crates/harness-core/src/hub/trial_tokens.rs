@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,16 @@ const AUDIT_FILE: &str = "audit.json";
 const RECOVERY_MARKER: &str = "pending.json";
 const STAGED_CREDENTIAL: &str = "credential.pending.json";
 const MAX_AUDIT_ENTRIES: usize = 1_000;
+/// Whose each credential is and when it ends, so that a sign-up need not open
+/// them all. A credential never changes, so an entry is right for as long as
+/// its file is there; the file may be deleted at any time.
+const INDEX_FILE: &str = "index.json";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Indexed {
+    tenant: TenantId,
+    expires_at_ms: u64,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,26 +96,63 @@ impl TrialTokens {
         Ok(Some(record))
     }
 
-    fn records(directory: &Path) -> Result<Vec<TokenRecord>> {
+    /// The hash of every credential in the store, which is its file's name.
+    fn hashes(directory: &Path) -> Result<Vec<Digest>> {
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => return Err(err.into()),
         };
-        let mut records = Vec::new();
+        let mut hashes = Vec::new();
         for entry in entries {
-            let entry = entry?;
-            if let Some(hash) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| Digest::parse(name).ok())
-            {
-                if let Some(record) = Self::read(directory, &hash)? {
-                    records.push(record);
-                }
-            }
+            let name = entry?.file_name();
+            hashes.extend(name.to_str().and_then(|name| Digest::parse(name).ok()));
+        }
+        Ok(hashes)
+    }
+
+    fn records(directory: &Path) -> Result<Vec<TokenRecord>> {
+        let mut records = Vec::new();
+        for hash in Self::hashes(directory)? {
+            records.extend(Self::read(directory, &hash)?);
         }
         Ok(records)
+    }
+
+    /// Every credential in the store by hash, opening only those the kept
+    /// index does not have.
+    fn index(directory: &Path) -> Result<BTreeMap<Digest, Indexed>> {
+        let mut kept: BTreeMap<Digest, Indexed> = fs::read(directory.join(INDEX_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let mut index = BTreeMap::new();
+        for hash in Self::hashes(directory)? {
+            let known = match kept.remove(&hash) {
+                Some(known) => Some(known),
+                None => Self::read(directory, &hash)?.map(|record| Indexed {
+                    tenant: record.tenant,
+                    expires_at_ms: record.expires_at_ms.unwrap_or_default(),
+                }),
+            };
+            if let Some(known) = known {
+                index.insert(hash, known);
+            }
+        }
+        Ok(index)
+    }
+
+    /// Keeps the index for the next sign-up. Without it that one opens every
+    /// credential, so a failure is not an error.
+    fn keep_index(directory: &Path, index: &BTreeMap<Digest, Indexed>) {
+        let pending = directory.join("index.pending.json");
+        let kept = serde_json::to_vec(index)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| fs::write(&pending, bytes))
+            .and_then(|()| fs::rename(&pending, directory.join(INDEX_FILE)));
+        if kept.is_err() {
+            let _ = fs::remove_file(&pending);
+        }
     }
 
     fn read_audit(directory: &Path) -> Result<Vec<AuditEntry>> {
@@ -273,18 +321,18 @@ impl TrialTokens {
         let directory = self.directory(shop);
         let _lock = Self::lock(&directory)?;
         let mut audit = Self::recover(&directory)?;
-        let mut active = 0;
-        for token in Self::records(&directory)? {
-            if token.is_active(now_ms) {
-                active += 1;
-                if token.tenant == record.tenant || token.token_hash == record.token_hash {
-                    return Err(Error::invalid("trial token store", "duplicate identity"));
-                }
-            } else {
-                fs::remove_file(directory.join(token.token_hash.as_str()))?;
+        let mut index = BTreeMap::new();
+        for (hash, token) in Self::index(&directory)? {
+            if now_ms >= token.expires_at_ms {
+                fs::remove_file(directory.join(hash.as_str()))?;
+                continue;
             }
+            if token.tenant == record.tenant || hash == record.token_hash {
+                return Err(Error::invalid("trial token store", "duplicate identity"));
+            }
+            index.insert(hash, token);
         }
-        if active >= MAX_ACTIVE_TRIAL_TOKENS {
+        if index.len() >= MAX_ACTIVE_TRIAL_TOKENS {
             return Err(Error::invalid(
                 "trial token store",
                 "active token limit reached",
@@ -308,7 +356,21 @@ impl TrialTokens {
         file.write_all(&serde_json::to_vec(record)?)?;
         file.sync_all()?;
         fs::rename(pending, directory.join(record.token_hash.as_str()))?;
-        Self::finish_change(&directory, &mut audit)
+        Self::finish_change(&directory, &mut audit)?;
+        let issued = Indexed {
+            tenant: record.tenant.clone(),
+            expires_at_ms: record.expires_at_ms.unwrap_or_default(),
+        };
+        index.insert(record.token_hash.clone(), issued);
+        Self::keep_index(&directory, &index);
+        Ok(())
+    }
+
+    /// Whether `id` is a trial token of this shop, revoked or not.
+    pub(super) fn holds(&self, shop: &TenantId, id: &Digest) -> Result<bool> {
+        Ok(Self::records(&self.directory(shop))?
+            .iter()
+            .any(|record| &record.token_id == id))
     }
 
     pub(super) fn revoke(
@@ -367,6 +429,50 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// A sign-up opens no credential the index knows, and its own once it does not.
+    #[test]
+    fn a_sign_up_does_not_open_every_other_credential() {
+        let root = tempfile::tempdir().unwrap();
+        let shop = TenantId::parse("shop").unwrap();
+        let tokens = TrialTokens::new(root.path());
+        let directory = tokens.directory(&shop);
+        let entry = audit_entry(AuditAction::Issued, AuditStatus::Committed, 1);
+        let trial = |name: &str| TokenRecord {
+            token_id: Digest::of(name.as_bytes()),
+            tenant: TenantId::parse(name).unwrap(),
+            ..token_record(&entry, Digest::of(format!("{name} hash").as_bytes()))
+        };
+        tokens.insert(&shop, &trial("trial-a"), 1).unwrap();
+        tokens.insert(&shop, &trial("trial-b"), 1).unwrap();
+        let file = |name: &str| directory.join(trial(name).token_hash.as_str());
+        let good = fs::read(file("trial-a")).unwrap();
+        fs::write(file("trial-a"), "unreadable").unwrap();
+        tokens.insert(&shop, &trial("trial-c"), 1).unwrap();
+        // One tenant has one trial, by the index or by the credentials.
+        let again = TokenRecord {
+            token_hash: Digest::of(b"another"),
+            ..trial("trial-a")
+        };
+        assert!(tokens.insert(&shop, &again, 1).is_err());
+        fs::remove_file(directory.join(INDEX_FILE)).unwrap();
+        assert!(tokens.insert(&shop, &trial("trial-d"), 1).is_err());
+        fs::write(file("trial-a"), good).unwrap();
+        assert!(tokens.insert(&shop, &again, 1).is_err());
+        tokens.insert(&shop, &trial("trial-d"), 1).unwrap();
+        // A revoked trial leaves the index, and ended ones leave the store.
+        let sam = ActorId::parse("sam").unwrap();
+        let revoked = tokens.revoke(&shop, &trial("trial-b").token_id, &sam, "test", 2);
+        assert!(revoked.unwrap());
+        tokens.insert(&shop, &trial("trial-b"), 3).unwrap();
+        assert_eq!(tokens.list(&shop, 3).unwrap().len(), 4);
+        let late = TokenRecord {
+            expires_at_ms: Some(1_000),
+            ..trial("trial-e")
+        };
+        tokens.insert(&shop, &late, 100).unwrap();
+        assert_eq!(TrialTokens::hashes(&directory).unwrap(), [late.token_hash]);
     }
 
     fn audit_entry(action: AuditAction, status: AuditStatus, at_ms: u64) -> AuditEntry {

@@ -139,6 +139,13 @@ struct SetupSheetDocument {
         // The release state, boxed so it reads first.
         table(widths: [99], rows: [[sheet.releaseLine]],
               strong: { _, _ in true }, size: 12)
+        if !sheet.findings.isEmpty {
+            // Beside the release, so nobody reads the old figures first.
+            heading(sheet.released ? "Changed since the release" : "Changed since the run")
+            table(widths: [99], rows: sheet.findings.map { [$0] }, strong: { _, _ in true }, size: 10)
+            paragraph("The hub said this when the page was read. It is not part of the sheet whose digest is below.",
+                      font: SetupSheetLayout.font(8), before: 2, after: 4)
+        }
 
         heading("Job")
         rows(sheet.header)
@@ -155,12 +162,9 @@ struct SetupSheetDocument {
             paragraph("The job declares no fixtures.", font: SetupSheetLayout.font(9))
         } else {
             table(widths: [16, 16, 16, 16, 22, 14],
-                  titles: ["Record", "Frame", "Min corner", "Max corner", "In the work offset's frame", "Stock contact"],
+                  titles: ["Record", "Frame", "Min corner", "Max corner", "Converted corners", "Stock contact"],
                   rows: sheet.fixtures.map { fixture in
-                      let converted = fixture.convertedMinText.map { min in
-                          "\(min)\nto \(fixture.convertedMaxText ?? "—")"
-                      } ?? fixture.convertedText
-                      return [fixture.id, fixture.frameText, fixture.minText, fixture.maxText, converted, fixture.contactText]
+                      [fixture.id, fixture.frameText, fixture.minText, fixture.maxText, fixture.convertedCorners, fixture.contactText]
                   })
             let notes = Array(Set(sheet.fixtures.map(\.recordText) + sheet.fixtures.compactMap { fixture in
                 fixture.convertedMinText == nil ? nil : fixture.convertedText
@@ -171,7 +175,7 @@ struct SetupSheetDocument {
         heading("Tools")
         table(widths: [7, 19, 15, 10, 16, 16, 17],
               titles: ["Station", "Tool", "Holder, stick-out", "Gauge length, declared",
-                       "Measured at the run, status", "Measured now, status", "Changed since the run"],
+                       "Measured at the run, status", sheet.nowTitle, "Changed since the run"],
               rows: sheet.tools.map { tool in
                   let changed: String
                   switch tool.changed {
@@ -179,9 +183,11 @@ struct SetupSheetDocument {
                   case false?: changed = "No. \(tool.changedText)"
                   case nil: changed = tool.changedText
                   }
-                  return [tool.station, "\(tool.id)\n\(tool.cutterText)\n\(tool.sourceText)",
+                  let diameter = tool.diameterAtRun.isEmpty ? "" : "\ndiameter \(tool.diameterAtRun)"
+                  let station = tool.lengthComp.isEmpty ? tool.station : "\(tool.station)\n\(tool.lengthComp)"
+                  return [station, "\(tool.id)\n\(tool.cutterText)\n\(tool.sourceText)",
                           "\(tool.holder)\n\(tool.stickOut)", tool.declaredGauge,
-                          "\(tool.measuredAtRun)\n\(tool.statusAtRun)", "\(tool.measuredNow)\n\(tool.statusNow)", changed]
+                          "\(tool.measuredAtRun)\(diameter)\n\(tool.statusAtRun)", "\(tool.measuredNow)\n\(tool.statusNow)", changed]
               },
               strong: { row, column in
                   column == 0 || (column == 6 && row < sheet.tools.count && sheet.tools[row].changed == true)
@@ -217,12 +223,21 @@ struct SetupSheetDocument {
     }
 }
 
-/// The sheet's text view: fixed A4 text width, black on white, with the release state and the
-/// digests drawn on every printed page.
+/// The sheet's text view: fixed A4 text width, black on white, with the release state, the time it
+/// was read and the digests drawn on every printed page.
 final class SetupSheetTextView: NSTextView {
     private var headLine = ""
+    /// When the sheet was read, on paper only: the one on screen is kept up to date.
+    private var readLine = ""
     private var footRows: [SheetRow] = []
     private var renderedSheet: JobSetupSheet?
+
+    @MainActor
+    static func make(_ paper: PaperSheet) -> SetupSheetTextView {
+        let view = make(paper.sheet)
+        view.readLine = paper.readLine
+        return view
+    }
 
     @MainActor
     static func make(_ sheet: JobSetupSheet) -> SetupSheetTextView {
@@ -319,6 +334,11 @@ final class SetupSheetTextView: NSTextView {
         pageText.draw(at: NSPoint(x: right - pageSize.width, y: y(24, headHeight)), withAttributes: head)
         SetupSheetLayout.rule.setFill()
         NSRect(x: left, y: y(38, 0.5), width: right - left, height: 0.5).fill()
+        if !readLine.isEmpty {
+            let read: [NSAttributedString.Key: Any] = [.font: SetupSheetLayout.font(8), .foregroundColor: SetupSheetLayout.ink]
+            let line = readLine as NSString
+            line.draw(at: NSPoint(x: left, y: y(43, line.size(withAttributes: read).height)), withAttributes: read)
+        }
         let foot: [NSAttributedString.Key: Any] = [.font: SetupSheetLayout.mono(6.3), .foregroundColor: SetupSheetLayout.ink]
         var top = borderSize.height - SetupSheetLayout.bottomMargin + 12
         NSRect(x: left, y: y(top - 4, 0.5), width: right - left, height: 0.5).fill()
@@ -349,9 +369,9 @@ enum SetupSheetPrinter {
     }
 
     /// Opens the print panel for the sheet.
-    static func print(_ sheet: JobSetupSheet) {
-        let operation = NSPrintOperation(view: SetupSheetTextView.make(sheet), printInfo: printInfo())
-        operation.jobTitle = "Setup sheet \(sheet.job)"
+    static func print(_ paper: PaperSheet) {
+        let operation = NSPrintOperation(view: SetupSheetTextView.make(paper), printInfo: printInfo())
+        operation.jobTitle = "Setup sheet \(paper.sheet.job)"
         operation.showsPrintPanel = true
         operation.showsProgressPanel = true
         operation.run()
@@ -360,14 +380,14 @@ enum SetupSheetPrinter {
     /// Writes the sheet as a PDF at `url` through the print system. True when the print system says
     /// it ran and the file is there, newly written: a file it replaced must have changed.
     @discardableResult
-    static func savePDF(_ sheet: JobSetupSheet, to url: URL) -> Bool {
+    static func savePDF(_ paper: PaperSheet, to url: URL) -> Bool {
         let written = { try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date }
         let before = written()
         let info = printInfo()
         info.jobDisposition = .save
         info.dictionary().setValue(url, forKey: NSPrintInfo.AttributeKey.jobSavingURL.rawValue)
-        let operation = NSPrintOperation(view: SetupSheetTextView.make(sheet), printInfo: info)
-        operation.jobTitle = "Setup sheet \(sheet.job)"
+        let operation = NSPrintOperation(view: SetupSheetTextView.make(paper), printInfo: info)
+        operation.jobTitle = "Setup sheet \(paper.sheet.job)"
         operation.showsPrintPanel = false
         operation.showsProgressPanel = false
         guard operation.run(), let after = written() else { return false }
@@ -383,12 +403,12 @@ enum SetupSheetPrinter {
     }
 
     /// Asks where to save, then writes the PDF.
-    static func askAndSavePDF(_ sheet: JobSetupSheet) -> Saved {
+    static func askAndSavePDF(_ paper: PaperSheet) -> Saved {
         let panel = NSSavePanel()
         panel.message = "Save the setup sheet as a PDF. The macOS print system writes it."
         panel.allowedContentTypes = [.pdf]
-        panel.nameFieldStringValue = "\(sheet.job)-setup-sheet.pdf"
+        panel.nameFieldStringValue = "\(paper.sheet.job)-setup-sheet.pdf"
         guard panel.runModal() == .OK, let url = panel.url else { return .cancelled }
-        return savePDF(sheet, to: url) ? .written(url) : .failed(url)
+        return savePDF(paper, to: url) ? .written(url) : .failed(url)
     }
 }

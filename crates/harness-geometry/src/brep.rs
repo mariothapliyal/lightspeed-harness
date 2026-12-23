@@ -10,16 +10,19 @@
 //! vector area of each loop, and on a cylinder by Green's theorem in the
 //! (angle, height) coordinates of the surface.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 
-use harness_core::geometry::{Feature, FeatureKind, Measurements, ThinSection};
+use harness_core::geometry::{Feature, FeatureKind, InsideCorner, Measurements, ThinSection};
 use harness_core::{Digest, Error, LengthUnit, Result};
 
 use crate::step::{self, Entities, Entity, Value};
 use crate::vector::{add, cross, distance, dot, include, norm, scale, sub, unit, Vec3};
 
+mod corners;
 mod sections;
+use corners::inside_corners;
 use sections::thin_sections;
 
 #[derive(Clone, Debug)]
@@ -107,6 +110,7 @@ pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Model> {
     let reader = Reader {
         entities: &entities,
         mm: unit.mm_per_unit(),
+        uses_left: Cell::new(entities.len().saturating_mul(USES_PER_ENTITY)),
     };
     let mut ids: Vec<u64> = entities
         .iter()
@@ -325,12 +329,33 @@ fn as_ref(value: &Value) -> Result<u64> {
     }
 }
 
+/// How many faces, bounds and edges the reader follows, for each entity of
+/// the file. In a solid each of them is used once, so a real file needs less
+/// than one. Without a limit, a shell that lists one face a hundred times,
+/// whose face lists one loop a hundred times, whose loop lists one edge a
+/// hundred times, makes a million edges out of a few kilobytes.
+const USES_PER_ENTITY: usize = 4;
+
 struct Reader<'a> {
     entities: &'a Entities,
     mm: f64,
+    /// How many more faces, bounds and edges may be followed.
+    uses_left: Cell<usize>,
 }
 
 impl Reader<'_> {
+    /// Counts one more face, bound or edge followed from a list.
+    fn follow(&self) -> Result<()> {
+        let left = self.uses_left.get().checked_sub(1).ok_or_else(|| {
+            Error::invalid(
+                "STEP file",
+                "its solids use the same faces, loops or edges over and over, which no real solid does; export the model again",
+            )
+        })?;
+        self.uses_left.set(left);
+        Ok(())
+    }
+
     fn entity(&self, id: u64) -> Result<&Entity> {
         self.entities
             .get(&id)
@@ -492,6 +517,7 @@ impl Reader<'_> {
     }
 
     fn face(&self, id: u64) -> Result<Face> {
+        self.follow()?;
         let entity = self.entity(id)?;
         let name = match entity.name() {
             "ADVANCED_FACE" | "FACE_SURFACE" => entity.name(),
@@ -507,6 +533,7 @@ impl Reader<'_> {
         let same_sense = self.flag(args, 3)?;
         let mut loops = Vec::new();
         for bound in self.list(args, 1)? {
+            self.follow()?;
             let bound = as_ref(bound)?;
             let bound_entity = self.entity(bound)?;
             let bound_args = match bound_entity.name() {
@@ -522,6 +549,7 @@ impl Reader<'_> {
             let edge_loop = self.reference(bound_args, 1)?;
             let mut steps = Vec::new();
             for oriented in self.list(self.args(edge_loop, "EDGE_LOOP")?, 1)? {
+                self.follow()?;
                 let oriented = self.args(as_ref(oriented)?, "ORIENTED_EDGE")?;
                 let edge = self.reference(oriented, 3)?;
                 let orientation = self.flag(oriented, 4)?;
@@ -676,6 +704,7 @@ pub struct Inspection {
     pub measurements: Option<Measurements>,
     pub features: Vec<Feature>,
     pub thin_sections: Vec<ThinSection>,
+    pub corners: Vec<InsideCorner>,
 }
 
 pub fn inspect(model: &Model) -> Inspection {
@@ -760,12 +789,20 @@ pub fn inspect(model: &Model) -> Inspection {
     };
     let features = features(model);
     let thin_sections = thin_sections(model);
+    let (corners, cut_short) = inside_corners(model, &edge_faces(model), size);
+    if cut_short {
+        findings.push(
+            "The model has more inside corners than are looked at; not all of them were."
+                .to_owned(),
+        );
+    }
     Inspection {
         valid,
         findings,
         measurements,
         features,
         thin_sections,
+        corners,
     }
 }
 
@@ -1568,7 +1605,8 @@ fn features(model: &Model) -> Vec<Feature> {
         .into_iter()
         .filter(Cylinder::is_whole)
         .map(|c| {
-            let through = (c.kind == FeatureKind::Hole).then(|| !has_floor(model, &edges, &c));
+            let open_ends = (c.kind == FeatureKind::Hole)
+                .then(|| closed_ends(model, &edges, &c).map(|closed| !closed));
             let name = match c.kind {
                 FeatureKind::Hole => "hole",
                 FeatureKind::Boss => "boss",
@@ -1591,9 +1629,10 @@ fn features(model: &Model) -> Vec<Feature> {
                 kind: c.kind,
                 diameter_mm: 2.0 * c.radius,
                 length_mm: c.high - c.low,
-                through,
+                through: open_ends.map(|[low, high]| low && high),
                 axis_origin_mm: add(c.point, scale(c.direction, c.low)),
                 axis_direction: c.direction,
+                open_ends,
             }
         })
         .collect();
@@ -1601,18 +1640,23 @@ fn features(model: &Model) -> Vec<Feature> {
     features
 }
 
-/// A hole is blind when faces close one of its ends: a flat or radiused floor, a drill
+/// Which ends of a hole faces close, the lower along its axis first. A hole with a closed
+/// end is blind. What closes one is a flat or radiused floor, a drill
 /// point or a ball end. They start at the hole's own circle at that end, lie wholly inside
 /// the bore beyond it, on the hole's own solid, and every other edge they have joins
 /// another of them, or a hole crossing from the side (a cross-drilled point stays closed).
-fn has_floor(model: &Model, edges: &[HashMap<u64, Vec<usize>>], cylinder: &Cylinder) -> bool {
+fn closed_ends(
+    model: &Model,
+    edges: &[HashMap<u64, Vec<usize>>],
+    cylinder: &Cylinder,
+) -> [bool; 2] {
     let size = cylinder.radius.max(1.0);
     let tol = 1e-7 * size;
     let on_axis = |p: Vec3| norm(cross(sub(p, cylinder.point), cylinder.direction));
     let height = |p: Vec3| dot(sub(p, cylinder.point), cylinder.direction);
     let solid = cylinder.solid;
     let (Some(faces), Some(map)) = (model.solids.get(solid), edges.get(solid)) else {
-        return false;
+        return [false; 2];
     };
     let closes = |end: f64, beyond: f64| {
         let rim = |curve: &Curve| match curve {
@@ -1703,7 +1747,7 @@ fn has_floor(model: &Model, edges: &[HashMap<u64, Vec<usize>>], cylinder: &Cylin
         }
         true
     };
-    closes(cylinder.low, -1.0) || closes(cylinder.high, 1.0)
+    [closes(cylinder.low, -1.0), closes(cylinder.high, 1.0)]
 }
 
 /// Chords per full turn when an arc is walked as a polygon.

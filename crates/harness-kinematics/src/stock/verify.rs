@@ -12,6 +12,7 @@ use super::{kinematic::JointMotion, Stock, VerifiedCutEnd, MAX_SWEEP_STEPS};
 use crate::{JointPose, Machine, Side, SolveError, ToolAssembly, Vec3, WorkOffset, Workpiece};
 
 pub use super::kinematic::BodyFrame;
+use collision::Replay;
 pub use collision::{Contact, Obstacle, ToolMember};
 pub use limits::LimitFinding;
 
@@ -94,6 +95,8 @@ pub enum VerificationError {
     WorkpieceCount,
     #[error("stock and target grids must agree to compare remaining material")]
     TargetGrid,
+    #[error("only a rapid traverse can be checked as the box its joints span")]
+    BoxMove,
 }
 
 /// A witness uses the inner material/tool bounds and a pose on the move.
@@ -159,6 +162,33 @@ impl<'a> VerificationSession<'a> {
         movement: JointMove<'_>,
         stock: &mut Stock,
     ) -> Result<InPlaceMoveReport, VerificationError> {
+        self.verify_in_place(movement, stock, false)
+    }
+
+    /// Verifies a rapid traverse whose joints each go from start to end at
+    /// their own pace, as a controller's uncoordinated rapid does: the tool
+    /// may be anywhere in the box the joints span, whatever the order. The
+    /// move is checked as one enclosure of that whole box, with only its two
+    /// ends as witnesses, so a contact anywhere else in the box is
+    /// `Possible`. A retract out of the last cut is allowed only when one
+    /// linear joint moves. Refuses a feed move or a cut.
+    pub fn verify_box_move_in_place(
+        &mut self,
+        movement: JointMove<'_>,
+        stock: &mut Stock,
+    ) -> Result<InPlaceMoveReport, VerificationError> {
+        if movement.mode != MotionMode::Rapid || movement.kind != MoveKind::Traverse {
+            return Err(VerificationError::BoxMove);
+        }
+        self.verify_in_place(movement, stock, true)
+    }
+
+    fn verify_in_place(
+        &mut self,
+        movement: JointMove<'_>,
+        stock: &mut Stock,
+        whole_box: bool,
+    ) -> Result<InPlaceMoveReport, VerificationError> {
         if !movement.duration_s.is_finite() || movement.duration_s <= 0.0 {
             return Err(VerificationError::Duration);
         }
@@ -187,15 +217,36 @@ impl<'a> VerificationSession<'a> {
         } else {
             movement.kind
         };
-        let allow_retract = kind == MoveKind::Traverse && movement.kind == MoveKind::Traverse;
+        let moving_joints = movement
+            .start
+            .linear_mm
+            .iter()
+            .zip(&movement.end.linear_mm)
+            .filter(|(a, b)| a != b)
+            .count();
+        let allow_retract = kind == MoveKind::Traverse
+            && movement.kind == MoveKind::Traverse
+            && (!whole_box || (moving_joints <= 1 && !motion.has_rotary_motion()));
+        let subdivisions = if whole_box {
+            1
+        } else {
+            self.setup.subdivisions
+        };
         self.undo.clear();
-        let contacts = self.prepared.check_in_place(
+        let replay = match kind {
+            MoveKind::Cut => Replay::Cut {
+                stock,
+                undo: Some(&mut self.undo),
+            },
+            MoveKind::Traverse => Replay::Traverse(stock),
+        };
+        let contacts = self.prepared.check(
             self.setup,
             &motion,
-            kind,
             allow_retract,
-            stock,
-            Some(&mut self.undo),
+            subdivisions,
+            replay,
+            true,
         );
         let applied = limits.is_empty() && contacts.is_empty();
         if applied {

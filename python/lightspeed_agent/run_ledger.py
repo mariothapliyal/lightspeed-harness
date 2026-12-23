@@ -9,6 +9,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Mapping
 
+from ._common import redact
 from .hub import Hub, Refused, ToolResult
 from .research import Evidence, ExperimentRunner, RunnerError, TrialRequest, TrialSource
 
@@ -65,7 +66,11 @@ class LedgerRunner(ExperimentRunner):
                 raise RunnerError(
                     f"run {self.run_id} is finished; use a new run id with resumes={self.run_id}"
                 )
-            raise RunnerError(f"run {self.run_id} already exists and is open")
+            raise RunnerError(
+                f"run {self.run_id} is already open. If another runner is working on it, leave it. If its runner was "
+                f"killed, close it with {_closing(self.run_id, runs[self.run_id])}, then use a new run id with "
+                f"resumes={self.run_id}"
+            )
         if self.resumes is not None and self.resumes not in runs:
             raise RunnerError(f"run {self.resumes} to resume was not found")
 
@@ -185,5 +190,14 @@ class LedgerRunner(ExperimentRunner):
             return super().promote(practice, statement, arm)
 
 
+def _closing(run_id: str, run: Mapping[str, Any]) -> str:
+    """The commands that close a run its runner left open."""
+    still_open = [step for step, attempts in run["attempts"].items() if attempts and attempts[-1]["finish"] is None]
+    commands = [f"`lsh run done --outcome failed --reason 'the runner was killed' {run_id} {step}`" for step in still_open]
+    return " and then ".join([*commands, f"`lsh run finish {run_id}`"])
+
+
 def _reason(text: str) -> str:
-    return text.replace("\0", " ").encode("utf-8")[:2000].decode("utf-8", "ignore")
+    """`text` as the hub takes a reason: without credentials, and cut to its size limit after that,
+    so that a key is not cut in half and missed."""
+    return redact(text).replace("\0", " ").encode("utf-8")[:2000].decode("utf-8", "ignore")

@@ -8,7 +8,7 @@ struct ShopPage: View {
     var body: some View {
         PageScaffold(title: "Shop", subtitle: "Machines and prices are declared, never assumed. Each declaration is a permanent, hashed record in the \(store.shopTenant) tenant.") {
             HStack(spacing: 8) {
-                Button { editingBook = BookDraft(book: store.priceBook, profiles: store.profiles.map(\.name)) } label: {
+                Button { editBook() } label: {
                     Label(store.priceBook == nil ? "Declare price book" : "Revise price book", systemImage: "dollarsign.square")
                 }
                 .buttonStyle(GhostButtonStyle())
@@ -34,13 +34,13 @@ struct ShopPage: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: Metric.gutter)], spacing: Metric.gutter) {
                     ForEach(store.profiles) { profile in
                         MachineCard(profile: profile, rate: store.priceBook?.machine_rate_cents_per_hour[profile.name]) {
-                            editingProfile = ProfileDraft(profile: profile)
+                            editingProfile = ProfileDraft(profile: profile, digest: store.shopState.machineProfiles[profile.name])
                         }
                     }
                 }
             }
             PriceBookPanel(book: store.priceBook) {
-                editingBook = BookDraft(book: store.priceBook, profiles: store.profiles.map(\.name))
+                editBook()
             }
         }
         .sheet(item: $editingProfile) { draft in
@@ -49,6 +49,10 @@ struct ShopPage: View {
         .sheet(item: $editingBook) { draft in
             PriceBookEditor(draft: draft).environmentObject(store)
         }
+    }
+
+    private func editBook() {
+        editingBook = BookDraft(book: store.priceBook, digest: store.shopState.priceBook, profiles: store.profiles.map(\.name))
     }
 }
 
@@ -249,6 +253,7 @@ private struct ProfileEditor: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            KeptFieldsNote(kept: draft.kept)
             DraftProblem(text: draft.problems.first)
             SheetFailure(banner: failure)
         } footer: {
@@ -268,7 +273,7 @@ private struct ProfileEditor: View {
                 failure = nil
                 Task {
                     // The sheet keeps what was typed until the shop has recorded it.
-                    if await store.declare(profile: profile) { dismiss() } else { failure = store.failureBanner }
+                    if await store.declare(profile: profile, basedOn: draft.basedOn) { dismiss() } else { failure = store.failureBanner }
                 }
             }
         } message: {
@@ -346,6 +351,7 @@ private struct PriceBookEditor: View {
                 LabeledField(label: "GST · %") { TextField("15", text: $draft.gstPercent).fieldStyle().font(Typeface.mono(12)) }
                 LabeledField(label: "Valid · days") { TextField("14", text: $draft.validity).fieldStyle().font(Typeface.mono(12)) }
             }
+            KeptFieldsNote(kept: draft.kept)
             DraftProblem(text: draft.problems.first)
             SheetFailure(banner: failure)
         } footer: {
@@ -365,7 +371,7 @@ private struct PriceBookEditor: View {
                 failure = nil
                 Task {
                     // The sheet keeps what was typed until the shop has recorded it.
-                    if await store.declare(priceBook: book) { dismiss() } else { failure = store.failureBanner }
+                    if await store.declare(priceBook: book, basedOn: draft.basedOn) { dismiss() } else { failure = store.failureBanner }
                 }
             }
         } message: {
@@ -381,6 +387,21 @@ private struct PriceBookEditor: View {
         draft.allowance = "1.5"
         draft.gstPercent = "15"
         draft.validity = "14"
+    }
+}
+
+/// What a revision keeps that this form cannot edit, so nobody thinks it is missing or gone.
+private struct KeptFieldsNote: View {
+    let kept: [String: JSON]
+
+    var body: some View {
+        if !kept.isEmpty {
+            LabeledField(label: "Also declared · kept as it is, edit with lsh") {
+                Text(KeptFields.text(kept).joined(separator: "\n"))
+                    .font(Typeface.mono(12)).foregroundStyle(Palette.secondary)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 

@@ -48,7 +48,11 @@ enum Sandbox {
     /// pin the worker, the folders it declares, and the system's libraries,
     /// and only its own program and a few named system tools may run.
     Macos,
-    /// Linux bubblewrap with private namespaces and an allowlisted filesystem.
+    /// The Linux sandbox (`crate::sandbox_linux`): Landlock lets the worker
+    /// write only inside its work area, read only what the macOS profile
+    /// lets it read (with the Linux system folders in place of the macOS
+    /// ones) and run only the same programs; a seccomp filter takes away its
+    /// sockets, so it has no network.
     Linux,
     /// No sandbox. Recorded on everything the worker produces.
     None,
@@ -82,7 +86,6 @@ pub struct ProcessWorker {
     sandbox: Sandbox,
     /// What the sandbox lets the worker read beyond the system's own folders.
     reads: Reads,
-    linux_files: BTreeMap<PathBuf, PathBuf>,
     timeout: Duration,
     /// How far the work area may grow, in bytes and entries (`AREA_GROWTH`).
     area_growth: (u64, u64),
@@ -166,7 +169,10 @@ const SYSTEM_FOLDERS: [&str; 5] = [
 ];
 
 /// The system programs a sandboxed worker may run, beyond its own program.
-/// Only these: the rest of `/bin` (`launchctl` among them) stays shut.
+/// Only these: the rest of `/bin` (`launchctl` among them) stays shut. On a
+/// Linux system whose core tools are one program under many names (Ubuntu
+/// 26.04), allowing `cat` allows the others too, such as `id`: they are the
+/// same file, and no less confined.
 const SYSTEM_RUNNABLE: [&str; 7] = [
     // The shell a script worker runs under.
     "/bin/sh",
@@ -197,6 +203,41 @@ const SYSTEM_FILES: [&str; 5] = [
 /// The top-level links to `/private`, followed on the way to a temporary
 /// folder (`/var/folders/..`) or a file under `/tmp`.
 const SYSTEM_LINKS: [&str; 3] = ["/var", "/tmp", "/etc"];
+
+/// System folders a worker in the Linux sandbox may read: the system's
+/// libraries (with an interpreter's standard library and packages kept under
+/// `/usr/lib`), the time zones, and what the kernel says about the
+/// processors. Not `/proc`: through it a worker could read the environment
+/// of `lsh` and of every other process of the same user (seen on Linux 6.18,
+/// where Landlock refused tracing them but not that read).
+#[cfg(target_os = "linux")]
+const LINUX_FOLDERS: [&str; 8] = [
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib32",
+    "/usr/lib64",
+    "/usr/share/zoneinfo",
+    "/sys/devices/system/cpu",
+];
+
+/// Single system files a worker in the Linux sandbox may read: what the
+/// program loader, the time and the user's name need, and the random and
+/// zero devices. `/dev/null` may be written too. The rest of `/etc` is shut,
+/// except its `python*` folders.
+#[cfg(target_os = "linux")]
+const LINUX_FILES: [&str; 9] = [
+    "/etc/ld.so.cache",
+    "/etc/ld.so.preload",
+    "/etc/localtime",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/nsswitch.conf",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/zero",
+];
 
 /// True when reading everything under `path` would open far more than one
 /// worker's own files: `/`, `/usr`, the home folder or any folder above it,
@@ -330,6 +371,17 @@ impl Reads {
         reads
             .programs
             .extend(SYSTEM_RUNNABLE.iter().map(PathBuf::from));
+        // The kernel runs each program's loader with it, so the loader must
+        // be runnable too.
+        #[cfg(target_os = "linux")]
+        {
+            let loaders: Vec<PathBuf> = reads
+                .programs
+                .iter()
+                .filter_map(|program| crate::sandbox_linux::interpreter(program))
+                .collect();
+            reads.programs.extend(loaders);
+        }
         reads.programs.sort();
         reads.programs.dedup();
         // Files the command names (its script) and the files that pin the
@@ -354,6 +406,46 @@ impl Reads {
         reads.files.sort();
         reads.files.dedup();
         Ok(reads)
+    }
+
+    /// What the Linux sandbox lets the worker do with each path: the same as
+    /// the macOS profile, with the Linux system folders. Paths the system
+    /// does not have are left out when it is applied.
+    #[cfg(target_os = "linux")]
+    fn linux_grants(&self, work: &Path) -> Vec<(PathBuf, crate::sandbox_linux::Grant)> {
+        use crate::sandbox_linux::Grant;
+        let mut grants: Vec<(PathBuf, Grant)> = LINUX_FOLDERS
+            .iter()
+            .chain(&LINUX_FILES)
+            .map(|path| (PathBuf::from(path), Grant::Read))
+            .collect();
+        grants.push((PathBuf::from("/dev/null"), Grant::Null));
+        // The interpreter's settings, as Debian keeps them (`/etc/python3.12`).
+        if let Ok(listing) = fs::read_dir("/etc") {
+            grants.extend(
+                listing
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with("python"))
+                    .map(|entry| (entry.path(), Grant::Read)),
+            );
+        }
+        for folder in self.installs.iter().chain(&self.folders) {
+            grants.push((folder.clone(), Grant::Read));
+        }
+        // A pinned or named file is read; its folder is listed, not read.
+        for file in &self.files {
+            let grant = if file.is_dir() {
+                Grant::List
+            } else {
+                Grant::Read
+            };
+            grants.push((file.clone(), grant));
+        }
+        for program in &self.programs {
+            grants.push((program.clone(), Grant::Run));
+        }
+        grants.push((work.to_path_buf(), Grant::Work));
+        grants
     }
 
     /// The sandbox profile: deny everything, then allow what is listed.
@@ -449,31 +541,25 @@ impl ProcessWorker {
         }
         if config.sandbox == Sandbox::Macos && !cfg!(target_os = "macos") {
             return Err(bad(
-                "the macos sandbox is declared, but this is not macOS".to_owned()
+                "the macos sandbox is declared, but this is not macOS; declare the sandbox this system has (\"linux\" on Linux)"
+                    .to_owned(),
             ));
         }
-        if config.sandbox == Sandbox::Linux && !cfg!(target_os = "linux") {
+        if config.sandbox == Sandbox::Linux {
+            #[cfg(target_os = "linux")]
+            crate::sandbox_linux::check()
+                .map_err(|why| bad(format!("the linux sandbox cannot be applied here: {why}")))?;
+            #[cfg(not(target_os = "linux"))]
             return Err(bad(
-                "the linux sandbox is declared, but this is not Linux".to_owned()
+                "the linux sandbox is declared, but this is not Linux; declare the sandbox this system has (\"macos\" on macOS)"
+                    .to_owned(),
             ));
         }
         let base = path.parent().unwrap_or(Path::new("."));
         let pins: Vec<PathBuf> = config.pin.iter().map(|pin| base.join(pin)).collect();
         let named: Vec<PathBuf> =
             named_files(config.command.get(1..).unwrap_or_default()).collect();
-        let mut linux_files = BTreeMap::new();
-        if config.sandbox == Sandbox::Linux {
-            let program = Path::new(&config.command[0]);
-            if !program.is_absolute() || !program.is_file() || !config.read.is_empty() {
-                return Err(bad(
-                    "the linux sandbox requires an absolute executable and does not allow additional read directories".to_owned(),
-                ));
-            }
-            for path in std::iter::once(program).chain(named.iter().map(PathBuf::as_path)) {
-                linux_files.insert(path.to_path_buf(), fs::canonicalize(path)?);
-            }
-        }
-        let reads = if config.sandbox == Sandbox::Macos {
+        let reads = if config.sandbox != Sandbox::None {
             Reads::of(&config, base, &pins, &named, what)?
         } else {
             Reads::default()
@@ -505,7 +591,6 @@ impl ProcessWorker {
             command: config.command,
             sandbox: config.sandbox,
             reads,
-            linux_files,
             timeout: Duration::from_secs(config.timeout_seconds),
             area_growth: AREA_GROWTH,
             pins,
@@ -548,8 +633,6 @@ impl ProcessWorker {
 
     /// The command to run, and `lsh`'s own handle to the worker's stderr file.
     fn command_in(&self, work: &Path) -> Result<(Command, fs::File), Error> {
-        let linux = self.sandbox == Sandbox::Linux;
-        let inside = if linux { Path::new("/work") } else { work };
         let work_text = work
             .to_str()
             .ok_or_else(|| self.bad("the work area path is not UTF-8"))?;
@@ -567,79 +650,13 @@ impl ProcessWorker {
             let profile = self.reads.profile(work, self.what)?;
             parts.extend(["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), profile]);
         }
-        if linux {
-            if !Path::new("/usr/bin/bwrap").is_file() {
-                return Err(
-                    self.bad("Linux isolation requires /usr/bin/bwrap; the worker was not started")
-                );
-            }
-            parts.extend(
-                [
-                    "/usr/bin/bwrap",
-                    "--unshare-all",
-                    "--unshare-user",
-                    "--die-with-parent",
-                    "--cap-drop",
-                    "ALL",
-                    "--dev",
-                    "/dev",
-                    "--bind",
-                    work_text,
-                    "/work",
-                ]
-                .map(str::to_owned),
-            );
-            for path in [
-                "/usr/lib",
-                "/usr/lib64",
-                "/lib",
-                "/lib64",
-                "/etc/ld.so.cache",
-            ] {
-                if Path::new(path).exists() {
-                    parts.extend(["--ro-bind", path, path].map(str::to_owned));
-                }
-            }
-            for (path, resolved) in &self.linux_files {
-                parts.push("--ro-bind".to_owned());
-                parts.push(
-                    resolved
-                        .to_str()
-                        .ok_or_else(|| self.bad("a worker file path is not UTF-8"))?
-                        .to_owned(),
-                );
-                parts.push(
-                    path.to_str()
-                        .ok_or_else(|| self.bad("a worker file path is not UTF-8"))?
-                        .to_owned(),
-                );
-            }
-            for path in ["source", "request.json"] {
-                let path = work.join(path);
-                if path.exists() {
-                    parts.push("--ro-bind".to_owned());
-                    parts.push(
-                        path.to_str()
-                            .ok_or_else(|| self.bad("a work area path is not UTF-8"))?
-                            .to_owned(),
-                    );
-                    parts.push(
-                        Path::new("/work")
-                            .join(path.file_name().unwrap_or_default())
-                            .display()
-                            .to_string(),
-                    );
-                }
-            }
-            parts.extend(["--remount-ro", "/", "--chdir", "/work", "--"].map(str::to_owned));
-        }
         parts.extend(self.command.iter().cloned());
-        parts.push(if linux { "/work" } else { work_text }.to_owned());
+        parts.push(work_text.to_owned());
         let (program, arguments) = parts
             .split_first()
             .ok_or_else(|| self.bad("it has no command"))?;
         let mut command = Command::new(program);
-        let scratch = inside.join("tmp");
+        let scratch = work.join("tmp");
         // `lsh` keeps a handle to the file it gives the worker as stderr and
         // reads the reason from that handle, never from the path: the worker
         // may replace `stderr.txt` with a link or a pipe.
@@ -677,6 +694,25 @@ impl ProcessWorker {
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         Ok((command, stderr))
+    }
+
+    /// Starts the command, in the Linux sandbox when it is declared.
+    fn spawn(&self, command: Command, work: &Path) -> Result<Child, Error> {
+        #[cfg(target_os = "linux")]
+        if self.sandbox == Sandbox::Linux {
+            return crate::sandbox_linux::spawn(command, &self.reads.linux_grants(work)).map_err(
+                |why| {
+                    self.bad(format!(
+                        "its command could not be started in the linux sandbox: {why}"
+                    ))
+                },
+            );
+        }
+        let _ = work;
+        let mut command = command;
+        command
+            .spawn()
+            .map_err(|error| self.bad(format!("its command could not be started: {error}")))
     }
 
     /// Runs the worker once: `prepare` fills the work area, the command
@@ -751,13 +787,11 @@ impl ProcessWorker {
                 bytes.saturating_add(self.area_growth.0),
                 entries.saturating_add(self.area_growth.1),
             );
-            let (mut command, mut stderr) = self.command_in(&work)?;
+            let (command, mut stderr) = self.command_in(&work)?;
             let deadline = Instant::now().checked_add(self.timeout).ok_or_else(|| {
                 self.bad("its timeout is too long; give timeout_seconds a number of seconds the clock can count, such as 600")
             })?;
-            let mut child = command
-                .spawn()
-                .map_err(|error| self.bad(format!("its command could not be started: {error}")))?;
+            let mut child = self.spawn(command, &work)?;
             sentinel.watch(&child);
             // The sentinel knows the group: the program may start.
             if let Some(mut gate) = child.stdin.take() {
@@ -1341,12 +1375,11 @@ mod tests {
             &script,
             format!(
                 "import os, pathlib, resource, sys\nw = pathlib.Path(sys.argv[1])\n\
-                 assert w == pathlib.Path('/work') and pathlib.Path(os.environ['HOME']) == w / 'tmp'\n\
+                 assert pathlib.Path(os.environ['HOME']) == w / 'tmp'\n\
                  assert set(os.environ) <= {{'PATH', 'PWD', 'LANG', 'LC_CTYPE', 'HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR', 'PYTHONNOUSERSITE', 'PYTHONDONTWRITEBYTECODE', 'PYTHONHASHSEED'}}, sorted(os.environ)\n\
-                 assert os.environ.get('PWD', '/work') == '/work'\n\
                  assert resource.getrlimit(resource.RLIMIT_AS) == (2**31, 2**31)\n\
                  assert resource.getrlimit(resource.RLIMIT_NOFILE) == (128, 128)\n\
-                 for path in {:?}:\n    assert not pathlib.Path(path).exists()\n\
+                 for path in {:?}:\n    try:\n        pathlib.Path(path).read_text()\n    except PermissionError:\n        continue\n    raise SystemExit('read ' + path)\n\
                  (w / 'out' / 'proof.step').write_text('ok')\n\
                  if (w / 'source' / 'link.sc').exists():\n    (w / 'out' / 'link.step').symlink_to({:?})\n",
                 canaries, canaries[0]
@@ -1372,23 +1405,9 @@ mod tests {
             })
         };
         assert!(rebuild("../other-tenant.step").is_err());
-        match rebuild("proof.sc") {
-            Ok(outputs) => {
-                assert_eq!(outputs["proof"], b"ok");
-                let error = rebuild("link.sc").unwrap_err().to_string();
-                assert!(error.contains("not a regular file"), "{error}");
-                eprintln!("bubblewrap isolated host files and refused a symlink output");
-            }
-            Err(error) => {
-                let error = error.to_string();
-                assert!(
-                    error.contains("requires /usr/bin/bwrap")
-                        || (error.contains("bwrap:") && error.contains("Operation not permitted")),
-                    "{error}"
-                );
-                eprintln!("Linux isolation unavailable, worker failed closed: {error}");
-            }
-        }
+        assert_eq!(rebuild("proof.sc").unwrap()["proof"], b"ok");
+        let error = rebuild("link.sc").unwrap_err().to_string();
+        assert!(error.contains("not a regular file"), "{error}");
     }
 
     #[cfg(unix)]
@@ -1504,9 +1523,17 @@ printf 'ISO-10303-21;\nEND-ISO-10303-21;\n' > "$1/out/p.step"
     }
 
     /// A worker that makes a folder `lsh` cannot list, to hide what it
-    /// writes there from the size check, is stopped.
+    /// writes there from the size check, is stopped. A process that can list
+    /// any folder (root, as most cloud agents run) sees inside the hidden
+    /// folder, so there the worker is stopped by the size check instead.
     #[test]
     fn a_worker_that_hides_a_folder_from_the_size_check_is_stopped() {
+        let probe = tempfile::tempdir().unwrap();
+        let shut = probe.path().join("shut");
+        fs::create_dir(&shut).unwrap();
+        fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0o300)).unwrap();
+        let lists_any_folder = fs::read_dir(&shut).is_ok();
+
         let folder = tempfile::tempdir().unwrap();
         let script = folder.path().join("worker.sh");
         fs::write(
@@ -1526,7 +1553,15 @@ printf 'ISO-10303-21;\nEND-ISO-10303-21;\n' > "$1/out/p.step"
         let refused = worker
             .run("design source", |_| Ok(()), |_| Ok(()))
             .unwrap_err();
-        assert!(refused.to_string().contains("cannot read"), "{refused}");
+        let text = refused.to_string();
+        if lists_any_folder {
+            assert!(
+                text.contains("cannot read") || text.contains("grew past"),
+                "{refused}"
+            );
+        } else {
+            assert!(text.contains("cannot read"), "{refused}");
+        }
         assert!(started.elapsed() < Duration::from_secs(10), "{refused}");
     }
 

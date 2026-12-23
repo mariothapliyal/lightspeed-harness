@@ -470,6 +470,43 @@ fn units_are_explicit_at_the_boundary() {
         .is_err());
 }
 
+/// A list that names one face, loop or edge over and over makes a small file
+/// stand for a huge model. It is refused while it is read, not after the
+/// model has been built in memory.
+#[test]
+fn a_small_file_that_repeats_its_faces_and_edges_is_refused_at_once() {
+    const TIMES: usize = 60;
+    let mut text = String::from_utf8(fixture("block.step")).unwrap();
+    let plain = text.len();
+    for list in ["CLOSED_SHELL('',(", "ADVANCED_FACE('',(", "EDGE_LOOP('',("] {
+        let mut repeated = String::new();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(list) {
+            let (before, from) = rest.split_at(at + list.len());
+            let (items, after) = from.split_at(from.find(')').unwrap());
+            repeated.push_str(before);
+            repeated.push_str(&vec![items; TIMES].join(","));
+            rest = after;
+        }
+        repeated.push_str(rest);
+        assert!(repeated.len() > text.len(), "{list} was not found");
+        text = repeated;
+    }
+    // 6 faces, 6 loops and 24 edges, each list 60 times over: about 5 million edges.
+    assert!(text.len() < plain * 40, "{} bytes", text.len());
+    let started = std::time::Instant::now();
+    let error = LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/step",
+            bytes: text.as_bytes(),
+            declared_unit: None,
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("over and over"), "{error}");
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
 #[test]
 fn a_shell_with_a_missing_face_is_invalid() {
     let text = String::from_utf8(fixture("block.step")).unwrap();

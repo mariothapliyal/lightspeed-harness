@@ -68,7 +68,7 @@ pub struct Closure {
 
 impl CapacitySpec {
     pub fn validate(&self) -> Result<()> {
-        if self.stations == 0 || self.stations > MAX_STATIONS {
+        if self.stations == 0 || crate::rules::over(self.stations as usize, MAX_STATIONS as usize) {
             return Err(Error::invalid(
                 "tool capacity stations",
                 format!("declare 1 to {MAX_STATIONS} stations"),

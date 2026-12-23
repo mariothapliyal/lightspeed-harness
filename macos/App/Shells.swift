@@ -353,7 +353,7 @@ struct ModelTree: View {
         let quotes = store.state.quotes.filter { $0.revision == revision.id }
         ForEach(quotes) { quote in
             row(depth: 2, disclosure: "", selected: false) {
-                statusSquare(store.quoteStatus[quote.id] == "valid" ? .positive : .neutral)
+                statusSquare(store.quoteAnswers[quote.id]?.standing == .valid ? .positive : .neutral)
                 Text("Quote \(Format.short(quote.id))").font(Typeface.ui(11.5))
                 Spacer()
                 if let total = quote.price?.total {

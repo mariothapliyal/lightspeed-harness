@@ -9,7 +9,7 @@ app="$scratch/Lightspeed Harness.app"
 codesign --verify --deep --strict "$app"
 
 xcrun swiftc -swift-version 6 -D HARNESS_SMOKE_TEST "$repo/macos/Harness.swift" "$repo/macos/HarnessModels.swift" \
-    "$repo"/macos/App/*.swift "$repo/macos/HarnessSmokeTest.swift" \
+    "$repo"/macos/App/*.swift "$repo/macos/HarnessSmokeTest.swift" "$repo/macos/HarnessAppTest.swift" \
     -o "$scratch/test-harness"
 (
     cd "$scratch"

@@ -718,8 +718,10 @@ fn a_tenant_without_products_keeps_the_state_shape_it_had_before() {
     assert!(state.get("products").is_none());
 }
 
+/// A size or text limit is checked when a command arrives, not when the log is
+/// read back: an entry written before a limit was tightened still replays.
 #[test]
-fn a_forged_revision_or_product_over_the_limits_fails_replay() {
+fn a_revision_or_product_over_the_limits_is_refused_by_the_hub_but_still_replays() {
     use harness_core::product::{ProductEvent, ProductRevisionContent};
     let revision = |lines: Vec<Line>| {
         let content = ProductRevisionContent {
@@ -751,35 +753,196 @@ fn a_forged_revision_or_product_over_the_limits_fails_replay() {
             "more than 1024 lines",
         ),
     ];
-    // Each forged log in its own folder: a forged entry stays on disk.
+    // Each log in its own folder: an appended entry stays on disk.
     let setup = || {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(dir.path());
         let ctx = context("lightspeed");
         let plate = part_revision(&hub, &ctx, "plate", None, b"plate");
         ok(create(&hub, &ctx, "box"));
-        (dir, plate)
+        (dir, hub, ctx, plate)
     };
     for (lines, needle) in cases {
-        let (dir, plate) = setup();
-        let error = forge(dir.path(), "mario", revision(lines(&plate)))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains(needle),
-            "{error} does not mention {needle:?}"
-        );
+        let (dir, hub, ctx, plate) = setup();
+        refused(&revise(&hub, &ctx, "box", None, lines(&plate)), needle);
+        let event = revision(lines(&plate));
+        let ProductEvent::RevisionCreated { revision: id, .. } = &event else {
+            unreachable!()
+        };
+        let id = id.clone();
+        let state = forge(dir.path(), "mario", event).unwrap();
+        assert!(state.products.revisions.contains_key(&id), "{needle}");
     }
-    let (dir, _) = setup();
-    let error = forge(
+    let (dir, hub, ctx, _) = setup();
+    let long = "x".repeat(300);
+    refused(
+        &hub.execute(
+            &ctx,
+            Command::Product(ProductCommand::Create {
+                product: product("long"),
+                name: long.clone(),
+            }),
+        ),
+        "product name",
+    );
+    let state = forge(
         dir.path(),
         "mario",
         ProductEvent::Created {
             product: product("long"),
-            name: "x".repeat(300),
+            name: long.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(state.products.products[&product("long")].name, long);
+    // The hub reads the entry back, verifies the log and takes new commands.
+    let verified = hub.verify(&ctx.tenant).unwrap();
+    assert_eq!(verified.products.products[&product("long")].name, long);
+    ok(create(&hub, &ctx, "after"));
+    // What keeps the state whole still holds on replay: a revision of a
+    // product that does not exist fails.
+    let (dir, _hub, _ctx, plate) = setup();
+    let content = ProductRevisionContent {
+        product: product("missing"),
+        parent: None,
+        lines: vec![made("P1", &plate, "1")],
+    };
+    let error = forge(
+        dir.path(),
+        "mario",
+        ProductEvent::RevisionCreated {
+            revision: content.id().unwrap(),
+            content,
         },
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("product name"), "{error}");
+    assert!(error.contains("missing"), "{error}");
+}
+
+#[test]
+fn a_revision_based_on_an_old_one_is_refused_naming_what_changed_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let (ada, ben) = (context("lightspeed"), context("lightspeed"));
+    let bracket = part_revision(&hub, &ada, "bracket", None, b"bracket v1");
+    let cover = part_revision(&hub, &ada, "cover", None, b"cover v1");
+    let foot = part_revision(&hub, &ada, "foot", None, b"foot v1");
+    ok(create(&hub, &ada, "stand"));
+    let first = revision_of(revise(
+        &hub,
+        &ada,
+        "stand",
+        None,
+        vec![
+            made("A1", &bracket, "1"),
+            made("A2", &cover, "1"),
+            made("A3", &foot, "4"),
+        ],
+    ));
+    // Two agents start from the same revision. The first adds a line, changes
+    // a count and drops the feet.
+    let second = revision_of(revise(
+        &hub,
+        &ada,
+        "stand",
+        Some(first.clone()),
+        vec![
+            made("A1", &bracket, "2"),
+            made("A2", &cover, "1"),
+            made("A4", &cover, "1"),
+        ],
+    ));
+    let before = hub.state(&ada.tenant).unwrap();
+    // The second, had it been recorded, would have undone all of that.
+    let own = vec![
+        made("A1", &bracket, "1"),
+        made("A2", &cover, "3"),
+        made("A3", &foot, "4"),
+    ];
+    let late = revise(&hub, &ben, "stand", Some(first.clone()), own);
+    assert!(!late.ok);
+    for said in [
+        format!("The latest is {second}"),
+        "A1 changed from 1 each to 2 each".to_owned(),
+        format!("A4 was added: 1 each of {cover}"),
+        format!("A3 was removed: 4 each of {foot}"),
+    ] {
+        assert!(late.summary.contains(&said), "{said}: {}", late.summary);
+    }
+    assert_eq!(late.metadata["latest"], second.as_str());
+    assert_eq!(late.metadata["changed_since"], json!(["A1", "A4", "A3"]));
+    assert_eq!(hub.state(&ada.tenant).unwrap(), before);
+    // The first agent sending its own command again is told it is recorded.
+    refused(
+        &revise(
+            &hub,
+            &ada,
+            "stand",
+            Some(first),
+            vec![
+                made("A1", &bracket, "2"),
+                made("A2", &cover, "1"),
+                made("A4", &cover, "1"),
+            ],
+        ),
+        "already exists",
+    );
+    // Its own change over the latest is taken.
+    revision_of(revise(
+        &hub,
+        &ben,
+        "stand",
+        Some(second),
+        vec![
+            made("A1", &bracket, "2"),
+            made("A2", &cover, "3"),
+            made("A4", &cover, "1"),
+        ],
+    ));
+}
+
+#[test]
+fn a_revision_too_large_for_the_log_is_refused_with_advice_that_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("lightspeed");
+    let part = part_revision(&hub, &ctx, "bracket", None, b"bracket v1");
+    let turned = |x: usize| {
+        serde_json::from_value(json!({
+            "at": [format!("{x}.123456"), "-20.654321", "10.5"],
+            "rotation": [["0.707107", "-0.707107", "0"], ["0.707107", "0.707107", "0"], ["0", "0", "1"]]
+        }))
+        .unwrap()
+    };
+    let lines = |count: usize| -> Vec<Line> {
+        (0..count)
+            .map(|at| {
+                let mut line = made(&format!("A{at:04}"), &part, "1");
+                line.placements = vec![turned(at)];
+                line
+            })
+            .collect()
+    };
+    ok(create(&hub, &ctx, "big"));
+    let refusal = revise(&hub, &ctx, "big", None, lines(1_024));
+    refused(&refusal, "Split it into sub-assemblies");
+    assert!(
+        refusal.summary.contains("its 1024 line(s)"),
+        "{}",
+        refusal.summary
+    );
+    // The advice works: two halves are recorded, and hold each other.
+    ok(create(&hub, &ctx, "half"));
+    let half = revision_of(revise(&hub, &ctx, "half", None, lines(512)));
+    revision_of(revise(&hub, &ctx, "big", None, vec![sub("S1", &half, "2")]));
+
+    // One line with too many copies is named.
+    ok(create(&hub, &ctx, "copies"));
+    let mut copies = made("A1", &part, "2500");
+    copies.placements = (0..2_500).map(turned).collect();
+    refused(
+        &revise(&hub, &ctx, "copies", None, vec![copies]),
+        "the largest, A1, takes",
+    );
 }

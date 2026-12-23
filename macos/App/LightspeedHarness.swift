@@ -16,6 +16,7 @@ enum LightspeedHarnessEntry {
 }
 
 struct LightspeedHarnessApp: App {
+    @NSApplicationDelegateAdaptor(HarnessAppDelegate.self) private var delegate
     @StateObject private var store = WorkspaceStore()
     @StateObject private var updates = MacUpdateController()
     @AppStorage(SettingsKey.theme) private var themeRaw = InterfaceTheme.studio.rawValue
@@ -33,7 +34,12 @@ struct LightspeedHarnessApp: App {
                 .environment(\.accent, spec.accent)
                 .tint(spec.accent)
                 .preferredColorScheme(spec.colorScheme)
-                .onAppear { NSApp.appearance = spec.nsAppearance }
+                .background(WindowReader { delegate.watch($0) })
+                .onAppear {
+                    NSApp.appearance = spec.nsAppearance
+                    delegate.store = store
+                    updates.delegate = delegate
+                }
                 .task { await updates.checkOnLaunch() }
         }
         .windowStyle(.hiddenTitleBar)
@@ -87,16 +93,16 @@ struct HarnessCommands: Commands {
             Button("Reveal Data Folder") { store.revealDataFolder() }
         }
         CommandGroup(after: .sidebar) {
-            Button("Overview") { store.route = .overview }.keyboardShortcut("1")
-            Button("Parts") { store.route = .parts }.keyboardShortcut("2")
-            Button("Products") { store.route = .products }.keyboardShortcut("3")
-            Button("Quotes") { store.route = .quotes }.keyboardShortcut("4")
-            Button("Shop") { store.route = .shop }.keyboardShortcut("5")
-            Button("Research") { store.route = .research }.keyboardShortcut("6")
-            Button("Activity") { store.route = .activity }.keyboardShortcut("7")
-            Button("Tools") { store.route = .tools }.keyboardShortcut("8")
-            Button("Jobs") { store.route = .jobs }.keyboardShortcut("9")
-            Button("Design") { store.route = .design }
+            Button("Overview") { store.open(.overview) }.keyboardShortcut("1")
+            Button("Parts") { store.open(.parts) }.keyboardShortcut("2")
+            Button("Products") { store.open(.products) }.keyboardShortcut("3")
+            Button("Quotes") { store.open(.quotes) }.keyboardShortcut("4")
+            Button("Shop") { store.open(.shop) }.keyboardShortcut("5")
+            Button("Research") { store.open(.research) }.keyboardShortcut("6")
+            Button("Activity") { store.open(.activity) }.keyboardShortcut("7")
+            Button("Tools") { store.open(.tools) }.keyboardShortcut("8")
+            Button("Jobs") { store.open(.jobs) }.keyboardShortcut("9")
+            Button("Design") { store.open(.design) }
             Button(store.designFullScreenTitle) { store.toggleDesignFullScreen() }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(store.route != .design)
@@ -104,7 +110,7 @@ struct HarnessCommands: Commands {
             Menu("Interface") {
                 ForEach(Array(InterfaceTheme.allCases.enumerated()), id: \.element) { index, theme in
                     Button(theme.isPrimary ? "\(theme.title) (default)" : theme.title) {
-                        UserDefaults.standard.set(theme.rawValue, forKey: SettingsKey.theme)
+                        store.setTheme(theme)
                     }
                     .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: [.command, .option])
                 }
@@ -443,7 +449,7 @@ struct Sidebar: View {
     }
 
     private var quoteBadge: String? {
-        let valid = store.quoteStatus.values.filter { $0 == "valid" }.count
+        let valid = store.quoteAnswers.values.filter { $0.standing == .valid }.count
         return valid > 0 ? "\(valid)" : nil
     }
 
@@ -640,7 +646,7 @@ struct TopBar: View {
         let state = store.state
         let failing = state.parts.compactMap { state.latestRevision(of: $0) }.flatMap { revision in
             ["geometry.inspect", "requirements.check", "dfm.check"].compactMap { state.latestEvidence($0, for: revision.id) }
-        }.filter { !$0.passed }.count
+        }.filter(store.needsAttention).count
         return failing + state.questions.filter { $0.answer == nil }.count + state.requirements.filter { !$0.isConfirmed }.count
     }
 

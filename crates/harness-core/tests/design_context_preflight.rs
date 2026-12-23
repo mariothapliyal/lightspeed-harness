@@ -8,15 +8,17 @@ use std::sync::{Arc, Barrier};
 
 use harness_core::design::{
     DesignCommand, DesignRequestDecision, DesignRequestInput, DesignRequestStatus, DesignTarget,
-    DesignWorker, FileBytes, Prediction, PreflightInput, ProposalInput, ProposalSource,
-    RebuildInput, SourceInput, SubmitInput, WorkerId,
+    DesignWorker, FileBytes, ParameterEdit, Prediction, PreflightInput, ProposalInput,
+    ProposalSource, RebuildInput, SourceInput, SubmitInput, WorkerId,
 };
 use harness_core::event::{EventKind, FsEventLog};
+use harness_core::gate::{Basis, GateCommand, GateEvent, Level};
 use harness_core::geometry::{GeometryInput, GeometryReport, GeometryWorker, Measurements};
 use harness_core::order::{HandoffContent, OrderCommand};
-use harness_core::product::{Line, ProductCommand};
+use harness_core::product::{Line, ProductCommand, ProductEvent};
 use harness_core::requirement::{QuestionContent, Source};
 use harness_core::shop::{MachineProfile, PriceBook, ServiceTier};
+use harness_core::state::TenantState;
 use harness_core::verification::{AssumptionContent, VerificationCommand};
 use harness_core::{
     ActorId, Command, Context, Digest, Error, Hub, LengthUnit, PartId, ProductId, Role,
@@ -102,6 +104,7 @@ impl GeometryWorker for StandInGeometry {
             }),
             features: Vec::new(),
             thin_sections: Vec::new(),
+            corners: Vec::new(),
             findings: Vec::new(),
         })
     }
@@ -206,6 +209,7 @@ fn design_proposal(
         },
         base: base.clone(),
         rationale: "Review a wider mounting plate".into(),
+        parameters: ParameterEdit::default(),
         predictions,
         request_id: None,
     }))
@@ -229,6 +233,7 @@ fn propose_bodies(hub: &Hub, base: &Digest, bodies: Value) -> ToolResult {
             },
             base: base.clone(),
             rationale: "Review updated bodies".into(),
+            parameters: ParameterEdit::default(),
             predictions: BTreeMap::new(),
             request_id: None,
         })),
@@ -251,7 +256,7 @@ fn submit_plate_and_pin(hub: &Hub) -> ToolResult {
                 )]),
                 entry: "design.json".into(),
             },
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             outputs: BTreeMap::from([
                 ("plate_body".into(), PartId::parse("plate").unwrap()),
                 ("pin_body".into(), PartId::parse("pin").unwrap()),
@@ -261,9 +266,10 @@ fn submit_plate_and_pin(hub: &Hub) -> ToolResult {
                 ("pin_body".into(), None),
             ]),
             materials: BTreeMap::from([
-                ("plate_body".into(), "6061-T6".into()),
-                ("pin_body".into(), "titanium-unsupported".into()),
+                ("plate_body".into(), Some("6061-T6".to_owned())),
+                ("pin_body".into(), Some("titanium-unsupported".to_owned())),
             ]),
+            quantities: BTreeMap::new(),
             predictions: BTreeMap::new(),
             claimed: BTreeMap::new(),
         })),
@@ -302,7 +308,7 @@ fn declare_approver(hub: &Hub) {
 }
 
 #[test]
-fn context_does_not_inherit_overrides_through_a_proposal_with_the_same_source() {
+fn context_gives_the_parameters_each_revision_was_built_with_also_through_a_proposal() {
     let (_root, hub, _) = setup_hub();
     declare_approver(&hub);
     let part = PartId::parse("plate").unwrap();
@@ -323,7 +329,8 @@ fn context_does_not_inherit_overrides_through_a_proposal_with_the_same_source() 
             parameters: serde_json::from_value(overrides.clone()).unwrap(),
             outputs: BTreeMap::from([(output.into(), part.clone())]),
             base_revisions: BTreeMap::from([(output.into(), None)]),
-            materials: BTreeMap::from([(output.into(), "6061-T6".into())]),
+            materials: BTreeMap::from([(output.into(), Some("6061-T6".to_owned()))]),
+            quantities: BTreeMap::new(),
             predictions: BTreeMap::new(),
             claimed: BTreeMap::new(),
         })),
@@ -342,14 +349,27 @@ fn context_does_not_inherit_overrides_through_a_proposal_with_the_same_source() 
     };
     let base_context = context(Some(base.clone()));
     assert_eq!(base_context["design_source"]["parameters"], overrides);
-    let proposal = digest(
-        &ok(design(
-            &hub,
-            "agent",
-            design_proposal(&base, 100.0, BTreeMap::new()),
-        )),
+    // One that says nothing is built with the base's; this one says none.
+    let DesignCommand::Propose(mut bare) = design_proposal(&base, 100.0, BTreeMap::new()) else {
+        panic!("not a proposal");
+    };
+    let kept = digest(
+        &ok(design(&hub, "agent", DesignCommand::Propose(bare.clone()))),
         "proposal",
     );
+    assert_eq!(
+        context(Some(kept))["design_source"]["parameters"],
+        overrides
+    );
+    bare.parameters = ParameterEdit::none();
+    let made = ok(design(&hub, "agent", DesignCommand::Propose(bare)));
+    assert!(
+        made.findings
+            .iter()
+            .any(|finding| finding.contains("wall = 20 mm, which this edit leaves out")),
+        "{made:#?}"
+    );
+    let proposal = digest(&made, "proposal");
     ok(design(
         &hub,
         "mario",
@@ -364,7 +384,7 @@ fn context_does_not_inherit_overrides_through_a_proposal_with_the_same_source() 
         adopted["design_source"]["tree"],
         base_context["design_source"]["tree"]
     );
-    assert_eq!(adopted["design_source"]["parameters"], Value::Null);
+    assert_eq!(adopted["design_source"]["parameters"], json!({}));
     assert_eq!(adopted["design_json"], source);
 
     let staff = actor("mario");
@@ -380,7 +400,7 @@ fn context_does_not_inherit_overrides_through_a_proposal_with_the_same_source() 
             units: revision.units,
         },
     ));
-    assert_eq!(context(None)["design_source"]["parameters"], Value::Null);
+    assert_eq!(context(None)["design_source"]["parameters"], json!({}));
     assert_eq!(
         context(Some(base))["design_source"]["parameters"],
         overrides
@@ -785,6 +805,7 @@ fn proposal_lifecycle_verifies_predictions_estimates_and_same_millisecond_feed()
                 revision: Some(base.clone()),
                 quote: None,
                 order: None,
+                again: None,
             },
         }),
     ));
@@ -1068,10 +1089,11 @@ fn submit_solidcraft(
                 files: BTreeMap::from([("design.json".into(), FileBytes(bytes))]),
                 entry: "design.json".into(),
             },
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             outputs: BTreeMap::from([(body_name.into(), PartId::parse(part).unwrap())]),
             base_revisions: BTreeMap::from([(body_name.into(), base)]),
-            materials: BTreeMap::from([(body_name.into(), "6061-T6".into())]),
+            materials: BTreeMap::from([(body_name.into(), Some("6061-T6".to_owned()))]),
+            quantities: BTreeMap::new(),
             predictions: BTreeMap::new(),
             claimed: BTreeMap::new(),
         }))),
@@ -1157,6 +1179,7 @@ fn design_context_returns_full_part_state_and_scopes_to_requested_revision() {
                 revision: Some(rev1.clone()),
                 quote: Some(quote_id.clone()),
                 order: None,
+                again: None,
             },
         }),
     ));
@@ -1276,7 +1299,8 @@ fn design_context_returns_full_part_state_and_scopes_to_requested_revision() {
     assert_eq!(ctx.metadata["dfm_findings"], json!([]));
     assert_eq!(ctx.metadata["open_questions"].as_array().unwrap().len(), 1);
     assert_eq!(ctx.metadata["current_quote"]["quote"], quote_id.as_str());
-    assert_eq!(ctx.metadata["current_quote"]["status"], "valid");
+    // The question was raised after the quote, so the price never saw it.
+    assert_eq!(ctx.metadata["current_quote"]["status"], "void");
 
     let fc = ctx.metadata["fieldcraft_results"].as_array().unwrap();
     assert_eq!(fc.len(), 1);
@@ -1356,7 +1380,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
             files: BTreeMap::from([("design.json".into(), FileBytes(edited_pass))]),
             entry: "design.json".into(),
             base: rev1.clone(),
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             output: None,
             material: None,
             quantity: Some(2),
@@ -1399,7 +1423,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
             files: BTreeMap::from([("design.json".into(), FileBytes(edited_oversized))]),
             entry: "design.json".into(),
             base: rev1.clone(),
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             output: None,
             material: None,
             quantity: None,
@@ -1441,7 +1465,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
             files: BTreeMap::from([("design.json".into(), FileBytes(stale_bytes))]),
             entry: "design.json".into(),
             base: rev1.clone(),
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             output: None,
             material: None,
             quantity: None,
@@ -1488,7 +1512,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
                 )]),
                 entry: "design.json".into(),
                 base: rev2,
-                parameters: BTreeMap::new(),
+                parameters: ParameterEdit::default(),
                 output: None,
                 material: None,
                 quantity: None,
@@ -1540,16 +1564,17 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
                 files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes.clone()))]),
                 entry: "design.json".into(),
             },
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             outputs: BTreeMap::from([
                 ("main_body".into(), primary_part.clone()),
                 ("plate".into(), sibling_part.clone()),
             ]),
             base_revisions: BTreeMap::from([("main_body".into(), None), ("plate".into(), None)]),
             materials: BTreeMap::from([
-                ("main_body".into(), "6061-T6".into()),
-                ("plate".into(), "titanium-unsupported".into()),
+                ("main_body".into(), Some("6061-T6".to_owned())),
+                ("plate".into(), Some("titanium-unsupported".to_owned())),
             ]),
+            quantities: BTreeMap::new(),
             predictions: BTreeMap::new(),
             claimed: BTreeMap::new(),
         }))),
@@ -1570,7 +1595,7 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
             files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes.clone()))]),
             entry: "design.json".into(),
             base: primary_rev.clone(),
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             output: None,
             material: None,
             quantity: None,
@@ -1603,7 +1628,7 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
                 files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes.clone()))]),
                 entry: "design.json".into(),
             },
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             outputs: BTreeMap::from([
                 ("main_body".into(), primary_part),
                 ("plate".into(), sibling_part),
@@ -1623,9 +1648,10 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
                 ),
             ]),
             materials: BTreeMap::from([
-                ("main_body".into(), "6061-T6".into()),
-                ("plate".into(), "6061-T6".into()),
+                ("main_body".into(), Some("6061-T6".to_owned())),
+                ("plate".into(), Some("6061-T6".to_owned())),
             ]),
+            quantities: BTreeMap::new(),
             predictions: BTreeMap::new(),
             claimed: BTreeMap::new(),
         }))),
@@ -1643,7 +1669,7 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
             files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes))]),
             entry: "design.json".into(),
             base: primary_rev2,
-            parameters: BTreeMap::new(),
+            parameters: ParameterEdit::default(),
             output: None,
             material: None,
             quantity: None,
@@ -1991,4 +2017,786 @@ fn design_context_includes_nested_and_inherited_product_assumptions() {
         questions.contains(&"Is top assembly outdoor-rated?"),
         "nested parent assembly assumption must appear in design.context: {questions:?}"
     );
+}
+
+/// A product with one confirmed requirement and one line for `plate`.
+fn product_of(hub: &Hub, plate: &Digest, route: &str) -> Digest {
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Create {
+            product: box_id(),
+            name: "Box".into(),
+        },
+    ));
+    require(
+        hub,
+        json!({ "product": "box", "statement": "At most 10 items.", "source": "Brief",
+                "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 10 } }),
+    );
+    digest(
+        &ok(product(
+            hub,
+            "agent",
+            ProductCommand::Revise {
+                product: box_id(),
+                parent: None,
+                change: None,
+                lines: serde_json::from_value(json!([{
+                    "designator": "P1", "item": { "part_revision": plate }, "route": route,
+                    "quantity": { "value": 1, "unit": "each" }, "placements": [{ "at": [0, 0, 0] }]
+                }]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    )
+}
+
+/// The keys of one gate's missing conditions.
+fn missing(hub: &Hub, revision: &Digest, level: Level) -> Vec<String> {
+    ok(product(
+        hub,
+        "agent",
+        ProductCommand::Gate(GateCommand::Check {
+            revision: revision.clone(),
+            level,
+        }),
+    ))
+    .metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|condition| condition["key"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Confirms that the plate is made of `spec`.
+fn need_material(hub: &Hub, spec: &str) {
+    let run = |command| ok(hub.execute(&actor("mario"), command));
+    let added = run(Command::AddRequirement {
+        content: serde_json::from_value(json!({
+            "part": "plate", "requirement": { "kind": "material", "spec": spec },
+            "source": { "from": "stated", "by": "mario", "text": "brief" }
+        }))
+        .unwrap(),
+    });
+    run(Command::ConfirmRequirement {
+        requirement: digest(&added, "requirement"),
+        feature: None,
+    });
+}
+
+/// Takes the plate through the part checks to a quote for one.
+fn quote_plate(hub: &Hub, plate: &Digest) {
+    need_material(hub, "6061-T6");
+    for command in [
+        Command::InspectGeometry {
+            revision: plate.clone(),
+            role: "geometry".into(),
+            cross_check: None,
+        },
+        Command::CheckDfm {
+            revision: plate.clone(),
+        },
+        Command::CheckRequirements {
+            revision: plate.clone(),
+        },
+        Command::RequestQuote {
+            revision: plate.clone(),
+            quantity: Some(1),
+            service_tier: None,
+        },
+    ] {
+        ok(hub.execute(&actor("mario"), command));
+    }
+}
+
+#[test]
+fn production_does_not_count_a_requirements_check_older_than_the_requirements() {
+    let (_root, hub, _) = setup_hub();
+    let plate = proposal_base(&hub);
+    let staff = actor("mario");
+    let run = |command| ok(hub.execute(&staff, command));
+    let need = |spec: &str| need_material(&hub, spec);
+    let recheck = || {
+        run(Command::CheckRequirements {
+            revision: plate.clone(),
+        })
+    };
+    quote_plate(&hub, &plate);
+    let revision = product_of(&hub, &plate, "make");
+    let not_yet = "level:pilot:not_passed".to_owned();
+    assert_eq!(
+        missing(&hub, &revision, Level::Production),
+        std::slice::from_ref(&not_yet)
+    );
+
+    // A question raised since: the check no longer counts until it is
+    // answered. The answer voids the quote, which rested on what was known.
+    let outdated = format!("part:{plate}:requirements.check:out_of_date");
+    let raised = run(Command::RaiseQuestion {
+        content: QuestionContent {
+            part: PartId::parse("plate").unwrap(),
+            text: "Is a food-safe finish needed?".into(),
+            source: Source::Stated {
+                by: ActorId::parse("mario").unwrap(),
+                text: "review".into(),
+            },
+        },
+    });
+    assert!(missing(&hub, &revision, Level::Production).contains(&outdated));
+    run(Command::AnswerQuestion {
+        question: digest(&raised, "question"),
+        answer: "No.".into(),
+    });
+    assert_eq!(
+        missing(&hub, &revision, Level::Production),
+        [not_yet.clone(), format!("part:{plate}:no_quote")],
+        "the open questions are again what the check judged"
+    );
+    run(Command::RequestQuote {
+        revision: plate.clone(),
+        quantity: Some(1),
+        service_tier: None,
+    });
+    assert_eq!(missing(&hub, &revision, Level::Production), [not_yet]);
+
+    // A requirement confirmed since, which the part does not meet.
+    need("7075-T6");
+    assert!(missing(&hub, &revision, Level::Production).contains(&outdated));
+    recheck();
+    assert!(missing(&hub, &revision, Level::Production)
+        .contains(&format!("part:{plate}:requirements.check:failed")));
+    // What a check was judged against is worked out again when the log is read.
+    let live = hub.state(&staff.tenant).unwrap();
+    assert_eq!(hub.verify(&staff.tenant).unwrap(), live);
+}
+
+#[test]
+fn a_proposal_nobody_adopted_is_no_line_no_offer_and_passes_no_gate() {
+    let (root, hub, _) = setup_hub();
+    let base = proposal_base(&hub);
+    let propose = |width: f64| {
+        digest(
+            &ok(design(
+                &hub,
+                "agent",
+                design_proposal(&base, width, BTreeMap::new()),
+            )),
+            "proposal",
+        )
+    };
+    let declined = propose(120.0);
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Decline {
+            proposal: declined.clone(),
+            reason: Some("Too wide: it fouls the door.".into()),
+        },
+    ));
+    let pending = propose(110.0);
+    let first = product_of(&hub, &base, "buy_custom");
+    let line_of = |plate: &Digest| {
+        json!([{
+            "designator": "P1", "item": { "part_revision": plate }, "route": "buy_custom",
+            "quantity": { "value": 1, "unit": "each" }, "placements": [{ "at": [0, 0, 0] }]
+        }])
+    };
+    let revise = |plate: &Digest| {
+        product(
+            &hub,
+            "agent",
+            ProductCommand::Revise {
+                product: box_id(),
+                parent: Some(first.clone()),
+                change: None,
+                lines: serde_json::from_value(line_of(plate)).unwrap(),
+            },
+        )
+    };
+    let offer_for = |plate: &Digest| {
+        product(
+            &hub,
+            "agent",
+            ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+                spec: serde_json::from_value(json!({
+                    "item": { "part_revision": plate }, "supplier": "cnc-co", "url": "https://example.com/plate",
+                    "price": { "minor_units": 5000, "currency": "NZD", "gst": "excluded" },
+                    "pack": { "value": 1, "unit": "each" }
+                }))
+                .unwrap(),
+                capture: b"<html>plate</html>".to_vec(),
+                capture_media_type: "text/html".into(),
+            }),
+        )
+    };
+    let before = seq(&hub);
+    for (plate, why) in [
+        (&declined, "was declined"),
+        (&pending, "waits for a named person"),
+    ] {
+        for refusal in [revise(plate), offer_for(plate)] {
+            refused(&refusal, why);
+            assert!(refusal.summary.contains(base.as_str()), "{refusal:#?}");
+        }
+    }
+    assert_eq!(seq(&hub), before);
+
+    // A line an earlier build recorded still reads; the gate names it, and
+    // where-used finds it.
+    let content = harness_core::product::ProductRevisionContent {
+        product: box_id(),
+        parent: Some(first.clone()),
+        lines: serde_json::from_value(line_of(&declined)).unwrap(),
+    };
+    let old = content.id().unwrap();
+    forge(
+        root.path(),
+        "agent",
+        harness_core::product::ProductEvent::RevisionCreated {
+            revision: old.clone(),
+            content,
+        },
+    )
+    .unwrap();
+    let key = format!("part:{declined}:not_adopted");
+    assert_eq!(
+        missing(&hub, &old, Level::Concept),
+        std::slice::from_ref(&key)
+    );
+    refused(
+        &product(
+            &hub,
+            "mario",
+            ProductCommand::Gate(GateCommand::Pass {
+                revision: old,
+                level: Level::Concept,
+            }),
+        ),
+        &key,
+    );
+    let used = ok(product(
+        &hub,
+        "agent",
+        ProductCommand::WhereUsed {
+            target: harness_core::product::Target::Part(PartId::parse("plate").unwrap()),
+        },
+    ));
+    assert_eq!(used.metadata["direct"].as_array().unwrap().len(), 2);
+
+    // Adopted, the other is a revision of the part like any other.
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: pending.clone(),
+        },
+    ));
+    let latest = hub.state(&actor("mario").tenant).unwrap().products.products[&box_id()]
+        .revisions
+        .last()
+        .cloned();
+    let adopted = digest(
+        &ok(product(
+            &hub,
+            "agent",
+            ProductCommand::Revise {
+                product: box_id(),
+                parent: latest,
+                change: None,
+                lines: serde_json::from_value(line_of(&pending)).unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    ok(offer_for(&pending));
+    assert_eq!(missing(&hub, &adopted, Level::Concept), [""; 0]);
+}
+
+/// A worker whose plate is as wide as its parameter says, 100 mm by default.
+/// Like SolidCraft, it refuses a parameter the design does not have.
+struct Parametric;
+
+impl DesignWorker for Parametric {
+    fn id(&self) -> WorkerId {
+        WorkerId {
+            name: "parametric".into(),
+            version: "1".into(),
+            sandboxed: true,
+        }
+    }
+
+    fn rebuild(&self, input: &RebuildInput<'_>) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        let doc: Value = serde_json::from_slice(&input.files[input.entry]).unwrap();
+        let mut size = doc["bodies"][0]["size"].clone();
+        for (name, parameter) in input.parameters {
+            if name != "width" || doc["fixed"] == true {
+                return Err(Error::invalid(
+                    "design worker",
+                    format!("the design has no parameter {name}"),
+                ));
+            }
+            size[0] = json!(parameter.value.as_f64());
+        }
+        Ok(BTreeMap::from([(
+            "plate_body".to_owned(),
+            serde_json::to_vec(&json!({ "body": "plate_body", "size": size })).unwrap(),
+        )]))
+    }
+}
+
+/// A 6061 plate saved 140 mm wide by a parameter, for 25 off, over a design
+/// that is 100 mm wide without it.
+fn parametric_plate() -> (tempfile::TempDir, Hub, Digest) {
+    let (root, hub, _) = setup_hub();
+    drop(hub);
+    let hub = Hub::with_clock(root.path(), Box::new(FixedClock))
+        .with_shop(TenantId::parse("shop").unwrap())
+        .with_geometry(Box::new(StandInGeometry))
+        .with_design_worker(Box::new(Parametric));
+    declare_approver(&hub);
+    let mut input = plate_edit(&solidcraft_doc("plate_body", [100.0, 60.0, 10.0]), None);
+    input.parameters =
+        serde_json::from_value(json!({ "width": { "value": 140, "unit": "mm" } })).unwrap();
+    input
+        .materials
+        .insert("plate_body".into(), Some("6061-T6".into()));
+    input.quantities.insert("plate_body".into(), Some(25));
+    let saved = ok(submit_input(&hub, input));
+    let base = body_revision(&saved, "plate_body");
+    (root, hub, base)
+}
+
+/// An edit of the plate that says nothing beyond its source.
+fn plate_edit(doc: &Value, base: Option<&Digest>) -> SubmitInput {
+    SubmitInput {
+        source: SourceInput::Script {
+            files: BTreeMap::from([(
+                "design.json".into(),
+                FileBytes(serde_json::to_vec(doc).unwrap()),
+            )]),
+            entry: "design.json".into(),
+        },
+        parameters: ParameterEdit::default(),
+        outputs: BTreeMap::from([("plate_body".into(), PartId::parse("plate").unwrap())]),
+        base_revisions: BTreeMap::from([("plate_body".into(), base.cloned())]),
+        materials: BTreeMap::new(),
+        quantities: BTreeMap::new(),
+        predictions: BTreeMap::new(),
+        claimed: BTreeMap::new(),
+    }
+}
+
+fn submit_input(hub: &Hub, input: SubmitInput) -> ToolResult {
+    design(hub, "agent", DesignCommand::Submit(Box::new(input)))
+}
+
+#[test]
+fn a_saved_edit_keeps_its_bases_parameters_material_and_quantity_and_says_so() {
+    let (_root, hub, base) = parametric_plate();
+    // 2 mm thicker, as the agent prompt says: edit the design JSON and submit.
+    let thicker = solidcraft_doc("plate_body", [100.0, 60.0, 12.0]);
+    let saved = ok(submit_input(&hub, plate_edit(&thicker, Some(&base))));
+    let output = &saved.metadata["outputs"]["plate_body"];
+    assert_eq!(output["measured"]["bbox_mm"], json!(["140", "60", "12"]));
+    assert!(
+        saved.summary.ends_with(
+            "Inherited from the base: width = 140 mm, material 6061-T6 of plate_body, quantity 25 of plate_body."
+        ),
+        "{}",
+        saved.summary
+    );
+    assert_eq!(
+        saved.metadata["inherited"]["parameters"]["width"]["value"],
+        "140"
+    );
+    let head = body_revision(&saved, "plate_body");
+    let content = hub.state(&actor("mario").tenant).unwrap().revisions[&head].clone();
+    assert_eq!(content.material.as_deref(), Some("6061-T6"));
+    assert_eq!(content.quantity, Some(25));
+
+    // What it does say wins: another width, no material, 5 off.
+    let mut changed = plate_edit(&thicker, Some(&head));
+    changed.parameters =
+        serde_json::from_value(json!({ "width": { "value": 150, "unit": "mm" } })).unwrap();
+    changed.materials.insert("plate_body".into(), None);
+    changed.quantities.insert("plate_body".into(), Some(5));
+    let saved = ok(submit_input(&hub, changed));
+    assert!(!saved.summary.contains("Inherited"), "{}", saved.summary);
+    let head = body_revision(&saved, "plate_body");
+    let content = hub.state(&actor("mario").tenant).unwrap().revisions[&head].clone();
+    assert_eq!((content.material, content.quantity), (None, Some(5)));
+    assert_eq!(
+        saved.metadata["outputs"]["plate_body"]["measured"]["bbox_mm"][0],
+        "150"
+    );
+
+    // An empty list, as the Mac app sends once the editor has applied them,
+    // is no parameter, and the reply says what it dropped.
+    let mut none = plate_edit(&thicker, Some(&head));
+    none.parameters = ParameterEdit::none();
+    let saved = ok(submit_input(&hub, none));
+    assert_eq!(
+        saved.metadata["outputs"]["plate_body"]["measured"]["bbox_mm"][0],
+        "100"
+    );
+    assert!(
+        saved.findings[0].contains("width = 150 mm, which this edit leaves out"),
+        "{saved:#?}"
+    );
+    assert_eq!(saved.metadata["predictions_hold"], true);
+}
+
+#[test]
+fn a_design_that_lost_an_inherited_parameter_is_refused_saying_where_it_came_from() {
+    let (_root, hub, base) = parametric_plate();
+    let mut fixed = solidcraft_doc("plate_body", [100.0, 60.0, 12.0]);
+    fixed["fixed"] = json!(true);
+    let before = seq(&hub);
+    let refusal = submit_input(&hub, plate_edit(&fixed, Some(&base)));
+    refused(&refusal, "no parameter width");
+    assert!(
+        refusal
+            .summary
+            .contains("width = 140 mm, inherited from the base"),
+        "{}",
+        refusal.summary
+    );
+    assert_eq!(seq(&hub), before);
+    let mut without = plate_edit(&fixed, Some(&base));
+    without.parameters = serde_json::from_value(json!({ "width": null })).unwrap();
+    ok(submit_input(&hub, without));
+}
+
+#[test]
+fn a_proposal_and_a_preflight_are_built_with_the_bases_parameters_or_those_given() {
+    let (_root, hub, base) = parametric_plate();
+    let thicker = solidcraft_doc("plate_body", [100.0, 60.0, 12.0]);
+    let files = BTreeMap::from([(
+        "design.json".to_owned(),
+        FileBytes(serde_json::to_vec(&thicker).unwrap()),
+    )]);
+    let propose = |parameters: ParameterEdit| {
+        ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Propose(Box::new(ProposalInput {
+                part: PartId::parse("plate").unwrap(),
+                source: ProposalSource {
+                    files: files.clone(),
+                    entry: "design.json".into(),
+                },
+                base: base.clone(),
+                rationale: "2 mm thicker".into(),
+                parameters,
+                predictions: BTreeMap::new(),
+                request_id: None,
+            })),
+        ))
+    };
+    let width = |result: &ToolResult| {
+        let size = &result.metadata["measurements"];
+        size["bbox_max_mm"][0].as_f64().unwrap() - size["bbox_min_mm"][0].as_f64().unwrap()
+    };
+    let kept = propose(ParameterEdit::default());
+    assert_eq!(width(&kept), 140.0);
+    assert!(
+        kept.summary
+            .contains("Inherited from the base: width = 140 mm"),
+        "{}",
+        kept.summary
+    );
+    let wider = propose(
+        serde_json::from_value(json!({ "width": { "value": 160, "unit": "mm" } })).unwrap(),
+    );
+    assert_eq!(width(&wider), 160.0);
+    // The record keeps what it was built with, and the next edit starts there.
+    let proposal = digest(&wider, "proposal");
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let recorded = &state.design_proposals[&proposal].content;
+    assert_eq!(
+        recorded.parameters.as_ref().unwrap()["width"]
+            .value
+            .to_string(),
+        "160"
+    );
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: proposal.clone(),
+        },
+    ));
+    let dry_run = ok(design(
+        &hub,
+        "agent",
+        DesignCommand::Preflight(Box::new(PreflightInput {
+            files: files.clone(),
+            entry: "design.json".into(),
+            base: proposal,
+            parameters: ParameterEdit::default(),
+            output: None,
+            material: None,
+            quantity: None,
+            predictions: BTreeMap::new(),
+        })),
+    ));
+    assert_eq!(width(&dry_run), 160.0);
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+/// `Parametric`, but every file ends in a space it did not have before, as
+/// an unrepeatable script's or a changed worker's would.
+struct Drifting;
+
+impl DesignWorker for Drifting {
+    fn id(&self) -> WorkerId {
+        WorkerId {
+            version: "2".into(),
+            ..Parametric.id()
+        }
+    }
+
+    fn rebuild(&self, input: &RebuildInput<'_>) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        let mut built = Parametric.rebuild(input)?;
+        for bytes in built.values_mut() {
+            bytes.push(b' ');
+        }
+        Ok(built)
+    }
+}
+
+#[test]
+fn an_adopted_proposal_is_rebuilt_like_a_submission_and_concept_judges_it() {
+    let (root, hub, base) = parametric_plate();
+    let thicker = solidcraft_doc("plate_body", [100.0, 60.0, 12.0]);
+    let proposal = digest(
+        &ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Propose(Box::new(ProposalInput {
+                part: PartId::parse("plate").unwrap(),
+                source: ProposalSource {
+                    files: BTreeMap::from([(
+                        "design.json".to_owned(),
+                        FileBytes(serde_json::to_vec(&thicker).unwrap()),
+                    )]),
+                    entry: "design.json".into(),
+                },
+                base,
+                rationale: "2 mm thicker".into(),
+                parameters: ParameterEdit::default(),
+                predictions: BTreeMap::new(),
+                request_id: None,
+            })),
+        )),
+        "proposal",
+    );
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: proposal.clone(),
+        },
+    ));
+    // The same design in another material: made by the same proposal.
+    let mut content = hub.state(&actor("mario").tenant).unwrap().revisions[&proposal].clone();
+    content.artifacts.remove("design_verification");
+    let harder = digest(
+        &ok(hub.execute(
+            &actor("mario"),
+            Command::CreateRevision {
+                part: content.part,
+                parent: Some(proposal.clone()),
+                artifacts: content.artifacts,
+                material: Some("7075-T6".into()),
+                quantity: content.quantity,
+                units: BTreeMap::new(),
+            },
+        )),
+        "revision",
+    );
+    let boxed = product_of(&hub, &harder, "make");
+    let concept = |hub: &Hub| {
+        ok(product(
+            hub,
+            "agent",
+            ProductCommand::Gate(GateCommand::Check {
+                revision: boxed.clone(),
+                level: Level::Concept,
+            }),
+        ))
+    };
+    let before = concept(&hub);
+    assert_eq!(before.metadata["passed"], true, "{before:#?}");
+    assert_eq!(before.metadata["basis"]["proposals"], json!([proposal]));
+    assert!(!before.metadata["met"].to_string().contains("imported"));
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Gate(GateCommand::Pass {
+            revision: boxed.clone(),
+            level: Level::Concept,
+        }),
+    ));
+
+    // Rebuilt with the parameters it was built with, by any of its names.
+    for named in [&proposal, &harder] {
+        let rebuilt = ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Rebuild {
+                submission: named.clone(),
+            },
+        ));
+        assert_eq!(rebuilt.metadata["passed"], true, "{rebuilt:#?}");
+        assert_eq!(rebuilt.metadata["proposal"], proposal.as_str());
+        assert_eq!(rebuilt.metadata["same_worker_version"], true);
+    }
+    let hub = Hub::with_clock(root.path(), Box::new(FixedClock))
+        .with_shop(TenantId::parse("shop").unwrap())
+        .with_geometry(Box::new(StandInGeometry))
+        .with_design_worker(Box::new(Drifting));
+    let drifted = ok(design(
+        &hub,
+        "agent",
+        DesignCommand::Rebuild {
+            submission: proposal.clone(),
+        },
+    ));
+    assert_eq!(drifted.metadata["passed"], false);
+    assert_eq!(drifted.metadata["same_worker_version"], false);
+    let after = concept(&hub);
+    assert_eq!(
+        after.metadata["missing"][0]["key"],
+        format!("proposal:{proposal}:rebuild_differs")
+    );
+    // The level it held no longer stands.
+    assert_eq!(
+        missing(&hub, &boxed, Level::Prototype)[0],
+        "level:concept:lapsed"
+    );
+    hub.verify(&actor("mario").tenant).unwrap();
+    refused(
+        &design(
+            &hub,
+            "agent",
+            DesignCommand::Rebuild {
+                submission: Digest::of(b"nothing"),
+            },
+        ),
+        "was not found",
+    );
+}
+
+#[test]
+fn a_forged_pass_that_rests_on_a_quote_which_had_expired_fails_replay() {
+    let (root, hub, _) = setup_hub();
+    let plate = proposal_base(&hub);
+    let staff = actor("mario");
+    quote_plate(&hub, &plate);
+    let revision = product_of(&hub, &plate, "make");
+    let state = hub.state(&staff.tenant).unwrap();
+    let (quote, content) = state.quotes.iter().next().unwrap();
+    let checked = ok(product(
+        &hub,
+        "agent",
+        ProductCommand::Gate(GateCommand::Check {
+            revision: revision.clone(),
+            level: Level::Concept,
+        }),
+    ));
+    let mut basis: Basis = serde_json::from_value(checked.metadata["basis"].clone()).unwrap();
+    basis.quotes = vec![quote.clone()];
+    basis.as_of_ms = content.expires_at_ms;
+    let error = TenantState::replay(&forged(
+        root.path(),
+        &honest(root.path()),
+        "mario",
+        content.expires_at_ms,
+        vec![ProductEvent::Gate {
+            record: GateEvent::Passed {
+                product_revision: revision,
+                level: Level::Concept,
+                approver: staff.actor,
+                basis: Box::new(basis),
+            },
+        }],
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(&format!(
+            "quote {quote} had expired when the gate was decided"
+        )),
+        "{error}"
+    );
+}
+
+#[test]
+fn declining_one_of_two_proposals_leaves_their_request_open_for_the_other() {
+    let (_root, hub, _) = setup_hub();
+    let base = proposal_base(&hub);
+    let request = digest(
+        &ok(design(
+            &hub,
+            "mario",
+            DesignCommand::Request(Box::new(DesignRequestInput {
+                part: PartId::parse("plate").unwrap(),
+                revision: base.clone(),
+                goal: "Make it wider".into(),
+                target: None,
+            })),
+        )),
+        "request_id",
+    );
+    let propose = |width: f64| {
+        let DesignCommand::Propose(mut input) = design_proposal(&base, width, BTreeMap::new())
+        else {
+            panic!("not a proposal");
+        };
+        input.request_id = Some(request.clone());
+        digest(
+            &ok(design(&hub, "agent", DesignCommand::Propose(input))),
+            "proposal",
+        )
+    };
+    let status = || {
+        let read = ok(design(
+            &hub,
+            "agent",
+            DesignCommand::Requests {
+                part: None,
+                status: None,
+            },
+        ));
+        read.metadata["requests"][0].clone()
+    };
+    let decline = |proposal: Digest| {
+        ok(design(
+            &hub,
+            "mario",
+            DesignCommand::Decline {
+                proposal,
+                reason: Some("The other is better".into()),
+            },
+        ))
+    };
+    let (one, two, three) = (propose(120.0), propose(130.0), propose(140.0));
+    assert!(decline(one).findings[0].contains("stays open"));
+    assert_eq!(status()["status"], "open");
+    ok(design(
+        &hub,
+        "mario",
+        DesignCommand::Adopt {
+            proposal: two.clone(),
+        },
+    ));
+    assert_eq!(status()["status"], "resolved");
+    assert_eq!(status()["resolved_by_proposal"], two.as_str());
+    // The last one, declined later, does not change what was resolved.
+    decline(three);
+    assert_eq!(status()["status"], "resolved");
 }

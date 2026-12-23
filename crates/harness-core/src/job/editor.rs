@@ -9,14 +9,17 @@
 //! never typed: the hub offers the machine setups of job versions already
 //! imported for the chosen shop machine.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use harness_kinematics::{ProfilePoint, ToolSegment};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::reads::quantity_text;
-use super::{check_import, CamEngine, JobFile, GRID_CAP, JOB_FILE_FORMAT};
+use super::records::{JobVersion, VersionIndex};
+use super::{check_import, sections_order_unsaid, CamEngine, JobFile, GRID_CAP, JOB_FILE_FORMAT};
 use super::{MAX_JOB_FILE_BYTES, MAX_LIBRARY_TOOLS};
 use crate::canonical;
 use crate::error::{Error, Result};
@@ -26,6 +29,7 @@ use crate::ids::{
 use crate::result::ToolResult;
 use crate::shop::MachineProfile;
 use crate::state::TenantState;
+use crate::tooling::engine::runs_to_a_point;
 
 use super::setup;
 use super::stock::StockShape;
@@ -190,8 +194,6 @@ pub struct StoredVersion {
     /// The whole job file as JSON.
     pub whole: Value,
     pub manifest: Value,
-    /// Precomputed digest of `whole`'s canonical meaning (spacing/key-order invariant).
-    content_digest: Digest,
 }
 
 impl StoredVersion {
@@ -215,7 +217,6 @@ impl StoredVersion {
             Some(_) => whole.get("manifest").cloned().unwrap_or(Value::Null),
             None => whole.clone(),
         };
-        let content_digest = meaning(&whole)?;
         Ok(Self {
             job,
             number,
@@ -223,14 +224,149 @@ impl StoredVersion {
             file,
             whole,
             manifest,
-            content_digest,
         })
     }
 
-    /// The digest of the file's meaning, whatever its spacing, key order or
-    /// the spelling of its numbers.
-    fn content(&self) -> &Digest {
-        &self.content_digest
+    /// The digests the import records, so that later answers need not open
+    /// the file to compare it.
+    pub fn index(&self) -> Result<VersionIndex> {
+        Ok(VersionIndex {
+            meaning: meaning(&self.whole)?,
+            setup: setup_of(self)?.map(|(_, digest, _)| digest),
+            forces: forces_of(self)?.map(|(digest, _)| digest),
+        })
+    }
+}
+
+/// One job version as the log has it, before its file is opened.
+struct Entry<'a> {
+    job: &'a JobId,
+    number: usize,
+    record: &'a JobVersion,
+}
+
+/// Reads one stored job version: its job, its number and its file's digest.
+pub type OpenVersion<'a> = dyn Fn(&JobId, usize, &Digest) -> Result<Arc<StoredVersion>> + 'a;
+
+/// The tenant's job versions. Each stored file is opened only when an answer
+/// needs what only the file holds, so an answer does not slow down with
+/// every version ever imported, and a damaged old file stops no draft.
+pub struct Versions<'a> {
+    state: &'a TenantState,
+    open: &'a OpenVersion<'a>,
+    /// Why each file that an answer needed could not be read.
+    unreadable: RefCell<BTreeMap<VersionRef, String>>,
+}
+
+impl<'a> Versions<'a> {
+    pub fn new(state: &'a TenantState, open: &'a OpenVersion<'a>) -> Self {
+        Self {
+            state,
+            open,
+            unreadable: RefCell::default(),
+        }
+    }
+
+    /// Every version, by job and oldest first. A job file imported again is
+    /// listed once, at its last place.
+    fn entries(&self) -> Vec<Entry<'a>> {
+        let mut out = Vec::new();
+        for (job, record) in &self.state.jobs.jobs {
+            let last: BTreeMap<&Digest, usize> = record
+                .versions
+                .iter()
+                .enumerate()
+                .map(|(at, version)| (&version.version, at))
+                .collect();
+            for (at, version) in record.versions.iter().enumerate() {
+                if last.get(&version.version) == Some(&at) {
+                    out.push(Entry {
+                        job,
+                        number: at + 1,
+                        record: version,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The version's file, or none when it cannot be read, which the answer
+    /// then says in a note.
+    fn read(&self, entry: &Entry) -> Option<Arc<StoredVersion>> {
+        match (self.open)(entry.job, entry.number, &entry.record.version) {
+            Ok(found) => Some(found),
+            Err(error) => {
+                self.unreadable
+                    .borrow_mut()
+                    .insert((entry.job.clone(), entry.number), error.to_string());
+                None
+            }
+        }
+    }
+
+    /// The place of the version of `job` whose file is `version`.
+    fn find(&self, job: &JobId, version: &Digest) -> Result<VersionRef> {
+        self.state
+            .jobs
+            .jobs
+            .get(job)
+            .and_then(|record| record.number(version))
+            .map(|number| (job.clone(), number))
+            .ok_or_else(|| Error::not_found("job version", version))
+    }
+
+    /// The version of `job` whose file is `version`, to fill a draft from.
+    pub fn named(&self, job: &JobId, version: &Digest) -> Result<Arc<StoredVersion>> {
+        let (_, number) = self.find(job, version)?;
+        (self.open)(job, number, version).map_err(|error| {
+            Error::invalid(
+                "job version",
+                format!("version {number} of job {job} cannot be read: {error}"),
+            )
+        })
+    }
+
+    /// A version by its place, or none when it cannot be read.
+    fn at(&self, (job, number): &VersionRef) -> Option<Arc<StoredVersion>> {
+        let record = self.state.jobs.jobs.get(job)?;
+        let version = record.versions.get(number.checked_sub(1)?)?;
+        self.read(&Entry {
+            job,
+            number: *number,
+            record: version,
+        })
+    }
+
+    /// The number of `job`'s latest version, when a file of digest
+    /// `meaning` means the same as it.
+    fn same_as_latest(&self, job: &JobId, meaning_of_draft: &Digest) -> Result<Option<usize>> {
+        let Some(record) = self.state.jobs.jobs.get(job) else {
+            return Ok(None);
+        };
+        let number = record.versions.len();
+        let Some(latest) = record.latest() else {
+            return Ok(None);
+        };
+        let meaning = match &latest.index {
+            Some(index) => index.meaning.clone(),
+            None => match self.at(&(job.clone(), number)) {
+                Some(stored) => meaning(&stored.whole)?,
+                None => return Ok(None),
+            },
+        };
+        Ok((&meaning == meaning_of_draft).then_some(number))
+    }
+
+    /// A note for each file an answer needed and could not read.
+    fn notes(&self) -> Vec<String> {
+        self.unreadable
+            .borrow()
+            .iter()
+            .map(|((job, number), why)| {
+                format!("Version {number} of job {job} cannot be read, so a machine setup or force data that only it carries is not offered: {why}.")
+            })
+            .collect()
     }
 }
 
@@ -243,7 +379,7 @@ pub struct EditorEnv<'a> {
     /// The shop's declared machines, by name.
     pub machines: Vec<MachineProfile>,
     /// Every job version of the tenant, oldest job first.
-    pub versions: &'a [std::sync::Arc<StoredVersion>],
+    pub versions: &'a Versions<'a>,
     pub cam: &'a dyn CamEngine,
     pub check: Option<&'a dyn ManifestCheck>,
     /// Reads a stored artifact of this tenant: the geometry inspection's
@@ -496,6 +632,16 @@ impl Field {
             use_text: None,
         });
         self
+    }
+
+    /// Not a value the hub fills in: what holds while nothing is said. `words`
+    /// stand for the empty choice.
+    fn unsaid(self, value: &str, words: &str, from: &str) -> Self {
+        let mut field = self.fill(value, from);
+        if let Some(fill) = &mut field.fill {
+            fill.title = Some(words.to_owned());
+        }
+        field
     }
 
     /// The note on a filled field the person typed another number into.
@@ -786,10 +932,16 @@ impl<'a> Reader<'a> {
     /// A toggle: blank or `false` is off, `true` is on, and anything else is
     /// a problem on its field, read as off.
     fn toggle(&mut self, key: &str, label: &str) -> bool {
+        self.said(key, label).unwrap_or(false)
+    }
+
+    /// What a person said under a key that takes yes or no: none while it is
+    /// blank, which is not the same as no.
+    fn said(&mut self, key: &str, label: &str) -> Option<bool> {
         match self.raw(key).map(str::to_owned) {
-            None => false,
-            Some(text) if text == TOGGLE_ON => true,
-            Some(text) if text == TOGGLE_OFF => false,
+            None => None,
+            Some(text) if text == TOGGLE_ON => Some(true),
+            Some(text) if text == TOGGLE_OFF => Some(false),
             Some(text) => {
                 self.problem(
                     Some(key),
@@ -797,7 +949,7 @@ impl<'a> Reader<'a> {
                         "\"{text}\" is not a value for \"{label}\": it is {TOGGLE_ON} or {TOGGLE_OFF}."
                     ),
                 );
-                false
+                None
             }
         }
     }
@@ -830,6 +982,138 @@ impl<'a> Reader<'a> {
 
 /// A typed number: finite, with -0 read as 0. None when the text is not one.
 /// What was typed under `key`, trimmed; blank reads as nothing typed.
+/// Puts a problem in `findings` for each value under a key none of
+/// `fields` has. A mistyped key was dropped without a word, and the record
+/// made without what the person meant. A key in `idle` is a field that only
+/// another choice shows; those with a value are returned, since the app
+/// keeps what was typed when a choice changes.
+fn unknown_keys<'v>(
+    values: &'v BTreeMap<String, String>,
+    known: &BTreeSet<&str>,
+    idle: &BTreeSet<&str>,
+    (section, item): (&'static str, Option<usize>),
+    findings: &mut Vec<Finding>,
+) -> Vec<&'v str> {
+    let mut unused = Vec::new();
+    for key in values.keys() {
+        let Some(value) = entered(values, key) else {
+            continue;
+        };
+        if known.contains(key.as_str()) {
+            continue;
+        }
+        if idle.contains(key.as_str()) {
+            unused.push(key.as_str());
+            continue;
+        }
+        findings.push(Finding::on(
+            section,
+            item,
+            None,
+            format!("No field here is named \"{key}\", so its value \"{value}\" would be left out. Correct the name or remove it."),
+        ));
+    }
+    unused
+}
+
+/// [`unknown_keys`] for a draft whose sections are all fields of its own
+/// `values`; the problem goes on the first section.
+pub(super) fn unknown_section_keys(
+    values: &BTreeMap<String, String>,
+    sections: &[Section],
+    findings: &mut Vec<Finding>,
+) {
+    let Some(first) = sections.first() else {
+        return;
+    };
+    let known = sections
+        .iter()
+        .flat_map(|section| &section.fields)
+        .map(|field| field.key.as_str())
+        .collect();
+    unknown_keys(
+        values,
+        &known,
+        &BTreeSet::new(),
+        (first.key, None),
+        findings,
+    );
+}
+
+/// Checks every key of a job draft against the form the answer shows, and
+/// gives a note for each value a choice made unused.
+fn draft_keys(draft: &Draft, sections: &[Section], findings: &mut Vec<Finding>) -> Vec<String> {
+    let mut notes = Vec::new();
+    let known = sections
+        .iter()
+        .flat_map(|section| &section.fields)
+        .map(|field| field.key.as_str())
+        .collect();
+    let refinement = BTreeSet::from(["band", "max_cell"]);
+    let unused = unknown_keys(&draft.values, &known, &refinement, ("job", None), findings);
+    if !unused.is_empty() {
+        notes.push(format!(
+            "Stock and grid: {} not used, because {REFINE_LABEL} is off.",
+            is_or_are(&unused)
+        ));
+    }
+    // Every field an operation of any kind has.
+    let of_any_kind: Vec<Field> = STRATEGIES
+        .iter()
+        .flat_map(|(kind, _)| operation_fields(Some(kind), &[]).0)
+        .collect();
+    let of_any_kind: BTreeSet<&str> = of_any_kind.iter().map(|f| f.key.as_str()).collect();
+    for section in sections {
+        let items = match section.key {
+            "fixtures" => &draft.fixtures,
+            "tools" => &draft.tools,
+            "operations" => &draft.operations,
+            _ => continue,
+        };
+        let forms = section.list.iter().flat_map(|list| &list.items);
+        for (index, (item, form)) in items.iter().zip(forms).enumerate() {
+            let mut known: BTreeSet<&str> = form.fields.iter().map(|f| f.key.as_str()).collect();
+            if let Some(stamp) = &form.stamp {
+                known.extend(stamp.keys.values().map(String::as_str));
+            }
+            let idle = match section.key {
+                "operations" => &of_any_kind,
+                // Shown only when the tool library does not say; the tools
+                // section says what decides instead.
+                "tools" => &BTreeSet::from(["centre_cutting"]),
+                _ => &BTreeSet::new(),
+            };
+            let unused = unknown_keys(
+                &item.values,
+                &known,
+                idle,
+                (section.key, Some(index)),
+                findings,
+            );
+            // Before a kind is chosen, its fields are not shown yet.
+            if section.key == "operations"
+                && !unused.is_empty()
+                && entered(&item.values, "kind").is_some()
+            {
+                notes.push(format!(
+                    "{}: {} not used. Another kind of operation has it.",
+                    form.title,
+                    is_or_are(&unused)
+                ));
+            }
+        }
+    }
+    notes
+}
+
+/// "peck_depth is" or "peck_depth and retract are".
+fn is_or_are(keys: &[&str]) -> String {
+    match keys {
+        [one] => format!("{one} is"),
+        _ => format!("{} are", keys.join(" and ")),
+    }
+}
+
 pub(super) fn entered<'v>(values: &'v BTreeMap<String, String>, key: &str) -> Option<&'v str> {
     values
         .get(key)
@@ -971,6 +1255,16 @@ fn setup_of(version: &StoredVersion) -> Result<Option<(String, Digest, Value)>> 
     Ok(Some((machine, id, value)))
 }
 
+/// The cutting force data a stored version carries, with its digest.
+fn forces_of(version: &StoredVersion) -> Result<Option<(Digest, Value)>> {
+    version
+        .manifest
+        .get("material_cutting")
+        .filter(|v| !v.is_null())
+        .map(|value| Ok((canonical::digest(value)?, value.clone())))
+        .transpose()
+}
+
 /// The machine and setup value a stored version declares, when it names a
 /// shop machine and a spindle nose.
 fn setup_value_of(version: &StoredVersion) -> Option<(String, Value)> {
@@ -996,17 +1290,32 @@ fn setup_value_of(version: &StoredVersion) -> Option<(String, Value)> {
 }
 
 /// What the stored versions offer: the value `pick` takes from each version,
-/// by its digest, each one once, from the first version that has it.
+/// by its digest, each one once, from the first version that has it. With
+/// `by_machine`, once for each shop machine. `indexed` is the same digest
+/// from the version's index: a file is opened only for a value not seen yet,
+/// or when the version has no index.
 fn offered<T>(
     env: &EditorEnv,
+    by_machine: bool,
+    indexed: impl Fn(&VersionIndex) -> Option<&Digest>,
     pick: impl Fn(&StoredVersion) -> Result<Option<(Digest, T)>>,
 ) -> Result<Vec<(Digest, T, VersionRef)>> {
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<(Option<&str>, Digest)> = BTreeSet::new();
     let mut out = Vec::new();
-    for version in env.versions {
-        if let Some((id, value)) = pick(version)? {
-            if seen.insert(id.clone()) {
-                out.push((id, value, (version.job.clone(), version.number)));
+    for entry in env.versions.entries() {
+        let machine = entry.record.machine.as_deref().filter(|_| by_machine);
+        if let Some(index) = &entry.record.index {
+            let new = indexed(index).is_some_and(|id| !seen.contains(&(machine, id.clone())));
+            if !new {
+                continue;
+            }
+        }
+        let Some(stored) = env.versions.read(&entry) else {
+            continue;
+        };
+        if let Some((id, value)) = pick(&stored)? {
+            if seen.insert((machine, id.clone())) {
+                out.push((id, value, (entry.job.clone(), entry.number)));
             }
         }
     }
@@ -1019,9 +1328,12 @@ fn offered<T>(
 /// and is offered only to a draft that names it already.
 fn setups(env: &EditorEnv) -> Result<Vec<Setup>> {
     let mut out = declared_setups(env)?;
-    let offered = offered(env, |version| {
-        Ok(setup_of(version)?.map(|(machine, id, value)| (id, (machine, value))))
-    })?;
+    let offered = offered(
+        env,
+        true,
+        |index| index.setup.as_ref(),
+        |version| Ok(setup_of(version)?.map(|(machine, id, value)| (id, (machine, value)))),
+    )?;
     for (id, (machine, value), from) in offered {
         let meaning = numbers_as_floats(&value);
         let twin = declared_like(&out, &machine, &meaning).and_then(declared_setup_id);
@@ -1170,7 +1482,30 @@ fn setup_facts(value: &Value) -> Vec<Fact> {
             .unwrap_or(false);
         facts.push(fact(
             "Tool length compensation",
-            if comp { "Used" } else { "Not used" },
+            if comp {
+                "Used"
+            } else {
+                "Not used: the job may use one tool only"
+            },
+        ));
+        facts.push(fact(
+            "Rapid moves",
+            if dialect.get("rapid_motion").and_then(Value::as_str) == Some("interpolated") {
+                "Straight line: the axes start and stop together"
+            } else {
+                super::setup::RAPID_MOVES
+            },
+        ));
+        facts.push(fact(
+            "Safe retract height",
+            match dialect
+                .get("safe_retract_machine_z_mm")
+                .and_then(Value::as_f64)
+            {
+                Some(z) => format!("machine Z {} mm (G53 G49 G00 Z)", word(z)),
+                None => "Not declared, so compile refuses the job: declare a new setup with it"
+                    .to_owned(),
+            },
         ));
     }
     facts
@@ -1219,14 +1554,7 @@ impl Material {
 /// offered only to a draft that names it already.
 fn materials(env: &EditorEnv) -> Result<Vec<Material>> {
     let mut out = declared_materials(env);
-    let offered = offered(env, |version| {
-        version
-            .manifest
-            .get("material_cutting")
-            .filter(|v| !v.is_null())
-            .map(|value| Ok((canonical::digest(value)?, value.clone())))
-            .transpose()
-    })?;
+    let offered = offered(env, false, |index| index.forces.as_ref(), forces_of)?;
     for (id, value, from) in offered {
         let meaning = numbers_as_floats(&value);
         let twin = declared_material_like(&out, &meaning).and_then(|m| match &m.source {
@@ -1497,7 +1825,13 @@ fn job_section(
     section.fields = vec![
         Field::text("job_id", "Job id").help("a to z, 0 to 9, - and _, up to 64 characters"),
         Field::choice("part", "Part", part_choices),
-        Field::choice("revision", "Revision", revision_choices),
+        match revision
+            .as_ref()
+            .and_then(|revision| env.state.superseded_text(revision))
+        {
+            Some(text) => Field::choice("revision", "Revision", revision_choices).help(text),
+            None => Field::choice("revision", "Revision", revision_choices),
+        },
     ];
     let ok = reader.ok;
     let result = match (ok, job, revision) {
@@ -1509,28 +1843,6 @@ fn job_section(
         _ => None,
     };
     (section, result)
-}
-
-/// What the editor says of a declared setup whose profile id and version a
-/// job version imported for the same machine also uses.
-enum Clash {
-    /// The qualification keys differ, so the steps are counted apart; only
-    /// the words name both the same.
-    Note(String),
-    /// The keys are the same but the spindle nose outline or the controller
-    /// settings differ, which the key does not hold: the steps recorded for
-    /// one would count for the other.
-    Problem(String),
-}
-
-/// The setup's spindle nose outline and its dialect without the work
-/// coordinate: the parts of a setup the qualification key does not hold.
-fn unkeyed_parts(value: &Value) -> Value {
-    let mut dialect = value.get("dialect").cloned().unwrap_or(Value::Null);
-    if let Value::Object(object) = &mut dialect {
-        object.remove("work_coordinate_code");
-    }
-    numbers_as_floats(&json!([value.get("spindle_nose_mm"), dialect]))
 }
 
 /// The qualification key's profile and post the engine gives `stored`'s
@@ -1568,16 +1880,15 @@ fn keys_of(
     Some((theirs, ours))
 }
 
-/// What to say of a declared setup whose profile id and version a job
-/// version imported for the same machine uses with other values. The
-/// declare rule cannot see other tenants, so the editor says it. When the
-/// two give different qualification keys it is a note. When they give the
-/// same key, because only the nose outline or the controller settings
-/// differ, it is a problem: the steps recorded for one would count for a
-/// setup that was never qualified. Values that differ only in how they are
+/// The note on a declared setup whose profile id and version a job version
+/// imported for the same machine uses with other values, in the profile, the
+/// spindle limits, the controller settings or the spindle nose outline. The
+/// declare rule cannot see other tenants, so the editor says it. The
+/// qualification key holds all of these, so the steps are counted apart; only
+/// the words name both the same. Values that differ only in how they are
 /// written, such as a missing `pole_cone_deg` against `null`, give the same
-/// key and the same parts, and nothing is said.
-fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Result<Option<Clash>> {
+/// key, and nothing is said.
+fn imported_clash(env: &EditorEnv, setups: &[Setup], chosen: &Setup) -> Option<String> {
     let text = |value: &Value, key: &str| {
         value
             .get(key)
@@ -1589,40 +1900,29 @@ fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Result<Option<Clash>> {
         text(&chosen.value, "machine_profile_id"),
         text(&chosen.value, "machine_profile_version"),
     );
-    let chosen_unkeyed = unkeyed_parts(&chosen.value);
-    let mut note = None;
-    for stored in env.versions {
-        // `setup_value_of` copies the machine and the profile id and
-        // version from these, so a version that differs is passed over
-        // before its setup is built.
-        if stored.file.machine.as_deref() != Some(chosen.machine.as_str())
-            || text(&stored.manifest, "machine_profile_id") != id
-            || text(&stored.manifest, "machine_profile_version") != version
+    // Every setup an imported version carries is in the list, each once.
+    setups.iter().find_map(|setup| {
+        let SetupSource::Imported(from) = &setup.source else {
+            return None;
+        };
+        if setup.machine != chosen.machine
+            || text(&setup.value, "machine_profile_id") != id
+            || text(&setup.value, "machine_profile_version") != version
+            || setup.meaning == chosen.meaning
         {
-            continue;
+            return None;
         }
-        let Some((_, value)) = setup_value_of(stored) else {
-            continue;
-        };
-        if numbers_as_floats(&value) == chosen.meaning {
-            continue;
-        }
-        let Some((theirs, ours)) = keys_of(env, stored, &chosen.value) else {
-            continue;
-        };
-        if theirs != ours {
-            note.get_or_insert_with(|| format!(
+        let stored = env.versions.at(from)?;
+        let (theirs, ours) = keys_of(env, &stored, &chosen.value)?;
+        let same = theirs == ours
+            && setup.meaning.get("spindle_nose_mm") == chosen.meaning.get("spindle_nose_mm");
+        (!same).then(|| {
+            format!(
                 "Version {} of job {} uses profile {id} version {version} with other values. Their qualification steps are counted apart, but the gate and the qualification words name both the same.",
                 stored.number, stored.job
-            ));
-        } else if unkeyed_parts(&value) != chosen_unkeyed {
-            return Ok(Some(Clash::Problem(format!(
-                "Version {} of job {} uses profile {id} version {version} with the same profile and spindle limits but another spindle nose outline or other controller settings. The qualification key holds neither, so the qualification steps recorded for that version would count for this setup. Declare this setup again with a new profile version.",
-                stored.number, stored.job
-            ))));
-        }
-    }
-    Ok(note.map(Clash::Note))
+            )
+        })
+    })
 }
 
 fn machine_section<'s>(
@@ -1727,11 +2027,7 @@ fn machine_section<'s>(
                     );
                 }
             }
-            match imported_clash(env, chosen)? {
-                Some(Clash::Note(note)) => help = Some(note),
-                Some(Clash::Problem(problem)) => reader.problem(Some("setup"), problem),
-                None => {}
-            }
+            help = imported_clash(env, setups, chosen);
         }
     }
     let setup_field = Field::choice("setup", "Machine setup", setup_choices).action(Action::new(
@@ -1770,6 +2066,10 @@ fn work_offset_section(
     section.facts.push(fact(
         "Tool axis",
         "+Z (0, 0, 1), the only axis the engine plans for",
+    ));
+    section.facts.push(fact(
+        "Directions",
+        "X (1, 0, 0) and Z (0, 0, 1), the machine's own: the post shifts the work zero and cannot turn it",
     ));
     let mut reader = Reader::new(&draft.values, "work_offset", None, findings);
     let codes = choices(&WORK_COORDINATES);
@@ -2071,7 +2371,7 @@ struct Target {
 
 fn target_section(draft: &Draft, findings: &mut Vec<Finding>) -> (Section, Option<Target>) {
     let mut section = Section::new("target", "Finished part envelope");
-    section.note = Some("The protected box must not be touched by any tool. Stock left outside the outer box at the end is reported as leftover when that is checked.".to_owned());
+    section.note = Some("The protected box must not be touched by any tool. Stock left outside the outer box at the end is reported as leftover when that is checked, so on each size it may be at most 0.1 mm larger than the inspected part.".to_owned());
     let mut reader = Reader::new(&draft.values, "target", None, findings);
     let inner_min = reader.xyz("inner_min", "Protected box lower corner");
     let inner_max = reader.xyz("inner_max", "Protected box upper corner");
@@ -2102,8 +2402,11 @@ fn target_section(draft: &Draft, findings: &mut Vec<Finding>) -> (Section, Optio
 /// section, so the person learns it before the job runs. Nothing is said
 /// when there is no size to compare; the gate says why.
 fn part_size_finding(env: &EditorEnv, job: &JobPart, target: &Target, findings: &mut Vec<Finding>) {
-    use crate::hub::{inspected_size, InspectedSize, INSPECT_CHECK};
-    let inspection = env.state.latest_check(&job.revision, INSPECT_CHECK);
+    use crate::hub::{inspected_size, InspectedSize};
+    let inspection = env
+        .state
+        .counted_inspection(&job.revision)
+        .map(|(_, found)| found);
     let InspectedSize::Size(part) = inspected_size(inspection, env.artifact) else {
         return;
     };
@@ -2230,6 +2533,40 @@ struct Tool {
     assembly: String,
     station: u32,
     sections: Vec<[f64; 4]>,
+    /// What the person says, where the tool library does not. None when they
+    /// say nothing: the plan then goes by the shape of the cutter's end.
+    centre_cutting: Option<bool>,
+}
+
+const CENTRE_LABEL: &str = "Cuts at its centre";
+const CENTRE_HELP: &str = "The tool library does not say. The maker does: a cutter whose edges stop short of its centre breaks when it is sent straight down into metal, as a pocket starts.";
+
+/// The question whether a cutter cuts at its centre, with what holds while
+/// nobody says. `to_a_point` is whether its edges run to a point on its axis.
+fn centre_field(to_a_point: bool) -> Field {
+    let field = Field::choice(
+        "centre_cutting",
+        CENTRE_LABEL,
+        choices(&[
+            (TOGGLE_ON, "Yes: it may go straight down into metal"),
+            (TOGGLE_OFF, "No: it is never sent straight down into metal"),
+        ]),
+    )
+    .optional()
+    .help(CENTRE_HELP);
+    if to_a_point {
+        field.unsaid(
+            TOGGLE_ON,
+            "Not said: it may go straight down into metal",
+            "Its edges run to a point on its axis, as a drill's do. Choose No if the maker says it cannot be plunged.",
+        )
+    } else {
+        field.unsaid(
+            TOGGLE_OFF,
+            "Not said: it is not sent straight down into metal",
+            "Its edges do not run to a point on its axis. Choose Yes only when the maker says it can be plunged.",
+        )
+    }
 }
 
 const SECTION_COLUMNS: [(&str, &str, Option<&str>); 4] = [
@@ -2306,12 +2643,14 @@ fn read_rows(
 
 /// The tools section, the tools when every one reads, and each tool's
 /// assembly and station as typed for the operations' tool choices: a tool
-/// with problems is still offered.
+/// with problems is still offered. `notes` takes a line for what a tool says
+/// that the tool library decides.
 fn tools_section(
     env: &EditorEnv,
     draft: &Draft,
     setup: Option<&Setup>,
     findings: &mut Vec<Finding>,
+    notes: &mut Vec<String>,
 ) -> (Section, Option<Vec<Tool>>, Vec<ToolName>) {
     let mut section = Section::new("tools", "Tools");
     section.note = Some("Each tool is an assembly of the shop's tool library, on the station the job expects. Structural sections are needed only for a deflection limit.".to_owned());
@@ -2340,7 +2679,12 @@ fn tools_section(
                         }
                         None => String::new(),
                     };
-                    (id.as_str().to_owned(), format!("{detail}{loaded}"))
+                    let centre = match cutter.and_then(|c| c.spec.centre_cutting) {
+                        Some(true) => "; cuts at its centre",
+                        Some(false) => "; does not cut at its centre",
+                        None => "",
+                    };
+                    (id.as_str().to_owned(), format!("{detail}{centre}{loaded}"))
                 })
                 .collect()
         })
@@ -2416,6 +2760,18 @@ fn tools_section(
                 }
             }
         }
+        let cutter = assembly
+            .as_ref()
+            .zip(env.shop)
+            .and_then(|(assembly, shop)| {
+                let id = ToolAssemblyId::parse(assembly).ok()?;
+                let record = shop.tooling.assembly(&id).ok()?;
+                shop.tooling.cutter(&record.spec.cutter).ok()
+            })
+            .map(|cutter| &cutter.spec);
+        // Asked only when the tool library does not know.
+        let asked = cutter.filter(|spec| !spec.kind.is_drill() && spec.centre_cutting.is_none());
+        let centre_cutting = asked.and_then(|_| reader.said("centre_cutting", CENTRE_LABEL));
         ok &= reader.ok;
         let rows = read_rows(item, "tools", index, "section", &labels, findings);
         ok &= rows.is_some();
@@ -2424,19 +2780,39 @@ fn tools_section(
                 assembly,
                 station,
                 sections: rows.into_iter().map(|r| [r[0], r[1], r[2], r[3]]).collect(),
+                centre_cutting,
             });
         }
         let title = match (&assembly, station) {
             (Some(assembly), Some(station)) => format!("Tool {}: T{station} {assembly}", index + 1),
             _ => format!("Tool {}", index + 1),
         };
+        let mut fields = vec![
+            Field::choice("assembly", "Tool assembly", assembly_choices.clone()),
+            Field::integer("station", "Station")
+                .help("The tool number the program calls, and the station it must be loaded in"),
+        ];
+        if let Some(spec) = asked {
+            fields.push(centre_field(runs_to_a_point(spec)));
+        } else if let Some(spec) =
+            cutter.filter(|_| entered(&item.values, "centre_cutting").is_some())
+        {
+            // The app keeps what was said for another tool, and a stored job
+            // may say what the library says too.
+            notes.push(format!(
+                "{title}: what is said here about cutting at its centre is not used. {}",
+                match spec.centre_cutting {
+                    None => format!("A {} always does.", spec.kind.as_str().replace('_', " ")),
+                    Some(does) => format!(
+                        "The record of its cutter in the tool library decides, and says that it {}.",
+                        if does { "does" } else { "does not" }
+                    ),
+                }
+            ));
+        }
         items.push(Item {
             title,
-            fields: vec![
-                Field::choice("assembly", "Tool assembly", assembly_choices.clone()),
-                Field::integer("station", "Station")
-                    .help("The tool number the program calls, and the station it must be loaded in"),
-            ],
+            fields,
             rows: Some(Rows {
                 key: "sections",
                 title: "Structural sections",
@@ -2450,7 +2826,7 @@ fn tools_section(
                     })
                     .collect(),
                 max: MAX_DRAFT_ROWS,
-                help: Some("From the gauge line down. Needed only when an operation sets a deflection limit."),
+                help: Some("From the tip up to the holder face, so the lengths add up to the stick-out. Needed only when an operation sets a deflection limit."),
             }),
             stamp: None,
         });
@@ -2771,11 +3147,8 @@ fn lookup<'a>(env: &EditorEnv<'a>, draft: &Draft) -> Lookup<'a> {
         .map(str::to_owned);
     let mut stored_cutters = BTreeMap::new();
     if let (Some(from), Some(tooling)) = (&draft.from, tooling) {
-        if let Some(source) = env
-            .versions
-            .iter()
-            .find(|v| v.job == from.job && v.version == from.version)
-        {
+        let source = env.versions.find(&from.job, &from.version).ok();
+        if let Some(source) = source.and_then(|place| env.versions.at(&place)) {
             for op in source
                 .manifest
                 .get("operations")
@@ -3405,6 +3778,9 @@ fn compose(
         .iter()
         .map(|tool| {
             let mut value = json!({"assembly": tool.assembly, "station": tool.station});
+            if let (Some(said), Value::Object(object)) = (tool.centre_cutting, &mut value) {
+                object.insert("centre_cutting".to_owned(), json!(said));
+            }
             if !tool.sections.is_empty() {
                 if let Value::Object(object) = &mut value {
                     object.insert(
@@ -3416,6 +3792,10 @@ fn compose(
                             })
                             .collect(),
                     );
+                    // The order matters only when there is one.
+                    if tool.sections.len() > 1 {
+                        object.insert("structural_sections_from".to_owned(), json!("tip"));
+                    }
                 }
             }
             value
@@ -3429,6 +3809,46 @@ fn compose(
         "manifest": manifest,
     });
     Ok((canonical::to_bytes(&file)?, file))
+}
+
+/// The section rows a new version takes from a stored tool, or why it takes
+/// none. Rows the form took from the gauge line down must not be read again
+/// as running from the tip up, so a list that does not say which it is has to
+/// be entered again.
+fn carried_sections(
+    tool: &super::LibraryToolSpec,
+) -> std::result::Result<Vec<Vec<String>>, String> {
+    let sections = &tool.structural_sections;
+    if sections_order_unsaid(sections, tool.structural_sections_from) {
+        let listed: Vec<String> = sections
+            .iter()
+            .map(|section| {
+                format!(
+                    "{} long and {} across",
+                    mm_text(section.length_mm.get()),
+                    mm_text(section.diameter_mm.get())
+                )
+            })
+            .collect();
+        return Err(format!(
+            "the structural sections of {} do not say which end they start from: the form used to ask for them from the gauge line down, and the check read them from the tip up. They are left out here. Enter them again from the tip up to the holder face. That version lists {}.",
+            tool.assembly,
+            listed.join(", then ")
+        ));
+    }
+    Ok(sections
+        .iter()
+        .map(|section| {
+            [
+                section.length_mm,
+                section.diameter_mm,
+                section.youngs_modulus_gpa,
+                section.poissons_ratio,
+            ]
+            .map(|number| format!("{}", number.get()))
+            .to_vec()
+        })
+        .collect())
 }
 
 /// Where an import refusal belongs, by what it names.
@@ -3453,6 +3873,7 @@ fn operation_key(field: &str) -> &'static str {
     match field {
         "spindle_rpm" => "spindle_rpm",
         "plunge_feed_mm_min" => "plunge_feed",
+        "retract_feed_mm_min" => "retract_feed",
         "feed_mm_min" => "feed",
         "max_deflection_mm" => "max_deflection",
         "heights" | "top_z_mm" | "retract_z_mm" | "clearance_z_mm" => "top_z",
@@ -3530,16 +3951,16 @@ fn check_composed(
         }
     };
     let content = meaning(file)?;
-    for version in env.versions {
-        if version.content() == &content {
-            findings.push(Finding::general(
-                "job",
-                format!(
-                    "This is the same job file as version {} of job {}: nothing has changed.",
-                    version.number, version.job
-                ),
-            ));
-        }
+    // Compared with the job's latest version only: a draft that is an
+    // earlier one again is how a person goes back to it.
+    let job = JobId::parse(&checked.summary.job_id)?;
+    if let Some(number) = env.versions.same_as_latest(&job, &content)? {
+        findings.push(Finding::general(
+            "job",
+            format!(
+                "This is the same job file as version {number} of job {job}: nothing has changed."
+            ),
+        ));
     }
     let (compiled, planned) = match env.check {
         Some(check) => {
@@ -3566,7 +3987,7 @@ pub fn answer(env: &EditorEnv, draft: &Draft) -> Result<ToolResult> {
 /// its notes are the ones filling it gave.
 pub fn answer_for_version(env: &EditorEnv, source: &StoredVersion) -> Result<ToolResult> {
     let (draft, notes) = draft_from(env, source)?;
-    answer_with(env, &draft, Some(headed_notes(source, notes)))
+    answer_with(env, &draft, Some(headed_notes(env, source, notes)))
 }
 
 /// `notes` are a new version's notes when the caller has them already;
@@ -3599,7 +4020,7 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
             ),
         ));
     }
-    let notes = match (notes, &draft.from) {
+    let mut notes = match (notes, &draft.from) {
         (Some(notes), _) => notes,
         (None, Some(from)) => source_notes(env, from)?,
         (None, None) => Vec::new(),
@@ -3617,7 +4038,8 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
         part_size_finding(env, job, target, &mut findings);
     }
     let (fixtures_form, fixtures) = fixtures_section(env, draft, setup, &mut findings);
-    let (tools_form, tools, tool_names) = tools_section(env, draft, setup, &mut findings);
+    let (tools_form, tools, tool_names) =
+        tools_section(env, draft, setup, &mut findings, &mut notes);
     let lookup = lookup(env, draft);
     let (operations_form, operations) =
         operations_section(draft, &tool_names, &lookup, &mut findings)?;
@@ -3631,6 +4053,14 @@ fn answer_with(env: &EditorEnv, draft: &Draft, notes: Option<Vec<String>>) -> Re
         tools_form,
         operations_form,
     ];
+    notes.extend(draft_keys(draft, &sections, &mut findings));
+    notes.extend(env.versions.notes());
+    // The field says it too; a caller that reads only the notes and problems
+    // is told as well.
+    notes.extend(
+        job.as_ref()
+            .and_then(|job| env.state.superseded_text(&job.revision)),
+    );
 
     let mut job_file = None;
     let mut compiled = None;
@@ -3761,28 +4191,47 @@ fn put_number(values: &mut BTreeMap<String, String>, key: &str, value: Option<&V
 /// what the editor could not carry over. Read again on every answer, so they
 /// stay in front of the person until the draft is recorded.
 fn source_notes(env: &EditorEnv, from: &DraftSource) -> Result<Vec<String>> {
-    let Some(source) = env
-        .versions
-        .iter()
-        .find(|v| v.job == from.job && v.version == from.version)
-    else {
-        return Err(Error::not_found("job version", &from.version));
+    let place = env.versions.find(&from.job, &from.version)?;
+    // One that cannot be read is a note of its own; the draft goes on.
+    let Some(source) = env.versions.at(&place) else {
+        return Ok(Vec::new());
     };
-    let (_, notes) = draft_from(env, source)?;
-    Ok(headed_notes(source, notes))
+    let (_, notes) = draft_from(env, &source)?;
+    Ok(headed_notes(env, &source, notes))
 }
 
 /// What filling from a stored version could not carry over, after the line
 /// that names the version.
-fn headed_notes(source: &StoredVersion, mut notes: Vec<String>) -> Vec<String> {
+fn headed_notes(env: &EditorEnv, source: &StoredVersion, mut notes: Vec<String>) -> Vec<String> {
     notes.insert(
         0,
         format!(
-            "Filled from version {} of job {}. Change what the next version changes, then record it.",
-            source.number, source.job
+            "Filled from version {} of job {}. {}Change what the next version changes, then record it.",
+            source.number,
+            source.job,
+            newer_text(env, source).unwrap_or_default()
         ),
     );
     notes
+}
+
+/// Which versions of the job were recorded after `source`, and by whom, for a
+/// draft filled from `source`: recorded as it is, it puts back what they
+/// changed. It is not refused, since that is how a person goes back.
+fn newer_text(env: &EditorEnv, source: &StoredVersion) -> Option<String> {
+    let versions = &env.state.jobs.jobs.get(&source.job)?.versions;
+    let last = versions.len();
+    let by = &versions.last().filter(|_| last > source.number)?.by;
+    Some(if last == source.number + 1 {
+        format!(
+            "Version {last} was recorded since, by {by}; what it changed is not filled in here. "
+        )
+    } else {
+        format!(
+            "Versions {} to {last} were recorded since, the last by {by}; what they changed is not filled in here. ",
+            source.number + 1
+        )
+    })
 }
 
 /// A draft filled from a stored version, and what the editor could not carry
@@ -3998,13 +4447,16 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
         let mut item = DraftItem::default();
         put(&mut item.values, "assembly", tool.assembly.as_str());
         put(&mut item.values, "station", tool.station.to_string());
-        for section in &tool.structural_sections {
-            item.rows.push(vec![
-                format!("{}", section.length_mm.get()),
-                format!("{}", section.diameter_mm.get()),
-                format!("{}", section.youngs_modulus_gpa.get()),
-                format!("{}", section.poissons_ratio.get()),
-            ]);
+        if let Some(said) = tool.centre_cutting {
+            put(
+                &mut item.values,
+                "centre_cutting",
+                if said { TOGGLE_ON } else { TOGGLE_OFF },
+            );
+        }
+        match carried_sections(tool) {
+            Ok(rows) => item.rows = rows,
+            Err(left_out) => notes.push(format!("In version {}, {left_out}", source.number)),
         }
         draft.tools.push(item);
     }
@@ -4116,4 +4568,63 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
         draft.operations.push(item);
     }
     Ok((draft, notes))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// Versions stored before the order was fixed: import refuses to make one
+    /// now, so the reading of them is tested here.
+    #[test]
+    fn stored_sections_are_carried_over_only_when_they_say_which_end_they_start_from() {
+        let tool = |from: Value, lengths: &[(f64, f64)]| -> super::super::LibraryToolSpec {
+            let sections: Vec<Value> = lengths
+                .iter()
+                .map(|(length, diameter)| {
+                    json!({"length_mm": length, "diameter_mm": diameter,
+                           "youngs_modulus_gpa": 600.0, "poissons_ratio": 0.22})
+                })
+                .collect();
+            let mut spec = json!({"assembly": "em10-a", "station": 1,
+                                  "structural_sections": sections});
+            if !from.is_null() {
+                spec["structural_sections_from"] = from;
+            }
+            serde_json::from_value(spec).unwrap()
+        };
+        let two = [(16.0, 8.0), (19.0, 10.0)];
+        let left_out = carried_sections(&tool(Value::Null, &two)).unwrap_err();
+        assert!(
+            left_out.contains("do not say which end they start from"),
+            "{left_out}"
+        );
+        assert!(
+            left_out
+                .ends_with("lists 16 mm long and 8 mm across, then 19 mm long and 10 mm across."),
+            "{left_out}"
+        );
+        // One that says, one with a single section, and one that reads the
+        // same from both ends.
+        let row = |length: &str, diameter: &str| {
+            [length, diameter, "600", "0.22"]
+                .map(str::to_owned)
+                .to_vec()
+        };
+        assert_eq!(
+            carried_sections(&tool(json!("tip"), &two)).unwrap(),
+            [row("16", "8"), row("19", "10")]
+        );
+        assert_eq!(
+            carried_sections(&tool(Value::Null, &[(35.0, 8.0)])).unwrap(),
+            [row("35", "8")]
+        );
+        let even = [(10.0, 8.0), (15.0, 9.0), (10.0, 8.0)];
+        assert_eq!(
+            carried_sections(&tool(Value::Null, &even)).unwrap().len(),
+            3
+        );
+    }
 }

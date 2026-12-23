@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::editor::{
-    choice, fact, numbers_as_floats, source_choices, word, Action, Choice, Fact, Field, Reader,
-    Section,
+    choice, fact, numbers_as_floats, source_choices, unknown_section_keys, word, Action, Choice,
+    Fact, Field, Reader, Section,
 };
 use super::stock::StockRecord;
 use crate::canonical;
@@ -473,6 +473,8 @@ pub fn answer(env: &ForcesEnv, draft: &ForcesDraft) -> Result<ToolResult> {
             .optional()
             .help(format!("The rubbing force per mm of edge in contact. From 0 to {} N/mm. Leave blank for none.", word(MAX_EDGE))),
     ];
+    let sections = vec![section];
+    unknown_section_keys(&draft.values, &sections, &mut findings);
     let declare = match (&id, &built) {
         (Some(id), Some(spec)) if findings.is_empty() => Some(json!({"forces": id, "spec": spec})),
         _ => None,
@@ -509,7 +511,7 @@ pub fn answer(env: &ForcesEnv, draft: &ForcesDraft) -> Result<ToolResult> {
     Ok(ToolResult::success(summary)
         .meta("words", words)
         .meta("draft", serde_json::to_value(draft)?)
-        .meta("sections", serde_json::to_value(vec![section])?)
+        .meta("sections", serde_json::to_value(&sections)?)
         .meta("findings", serde_json::to_value(&findings)?)
         .meta("notes", Vec::<String>::new())
         .meta("ready", ready)

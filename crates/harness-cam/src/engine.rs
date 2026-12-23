@@ -22,7 +22,7 @@ use crate::engine_revision::ENGINE_REVISION;
 use crate::manifest::{
     CompiledManifest, JobManifest, StockBlankShape, Strategy3Axis, ToolDeclaration,
 };
-use crate::plan::{move_bound, plan_job, PlannedJob};
+use crate::plan::{move_bound, plan_job, plan_toolpaths, PlannedJob};
 use crate::verify::CamFinding;
 use crate::{
     compare_decoded_to_plan, decode_program, export_release, post_program, DecodeAgreementReport,
@@ -248,6 +248,9 @@ fn operations(compiled: &CompiledManifest, plan: &PlannedJob) -> Value {
                 "axial_passes": summary.axial_passes,
                 "stepdown": mm(summary.actual_stepdown_mm),
                 "radial_engagement": summary.max_radial_engagement_mm.map(mm),
+                "axial_engagement": summary.max_axial_engagement_mm.map(mm),
+                "power_from": summary.power_cut.map(|cut| cut.to_string()),
+                "deflection_from": summary.force_cut.map(|cut| cut.to_string()),
                 "power": summary.cutting_power_kw.map(|kw| quantity(kw, "kW")),
                 "power_limit": quantity(limits.max_power_kw, "kW"),
                 "torque": summary.spindle_torque_nm.map(|nm| quantity(nm, "N·m")),
@@ -336,6 +339,10 @@ impl CamEngine for LocalCamEngine {
             machine_profile_digest: manifest
                 .machine_profile_digest()
                 .map_err(|error| invalid("job manifest", error))?,
+            controller_digest: manifest
+                .dialect
+                .settings_digest()
+                .map_err(|error| invalid("job manifest", error))?,
             machine_profile_id: manifest.machine_profile_id,
             machine_profile_version: manifest.machine_profile_version,
             dialect_id: manifest.dialect.dialect_id,
@@ -349,6 +356,7 @@ impl CamEngine for LocalCamEngine {
             let mut declared =
                 ToolDeclaration::from_library(&tool.record_id, tool.station, &tool.tool);
             declared.structural_sections = tool.structural_sections.iter().map(section).collect();
+            declared.structural_sections_from = tool.structural_sections_from;
             manifest.tools.push(declared);
         }
         // Canonical bytes, so their plain hash is the compiled manifest digest.
@@ -370,18 +378,22 @@ impl CamEngine for LocalCamEngine {
             // `as` saturates, and a saturated count is still over the cap.
             moves: move_bound(&compiled) as u64,
             subdivisions: manifest.verification_subdivisions,
+            metal: 0,
         };
         if bound.work() > WORK_CAP {
             return Ok(Some(bound));
         }
-        let Ok(plan) = plan_job(&compiled) else {
+        // The moves alone: the run finds the metal they meet, once.
+        let Ok(paths) = plan_toolpaths(&compiled) else {
             return Ok(None);
         };
-        let moves = plan.operations.iter().map(|op| op.moves.len() as u64).sum();
+        let Ok(metal) = paths.metal_work() else {
+            return Ok(None);
+        };
         Ok(Some(WorkEstimate {
-            cells,
-            moves,
-            subdivisions: manifest.verification_subdivisions,
+            moves: paths.move_count() as u64,
+            metal,
+            ..bound
         }))
     }
 
@@ -483,6 +495,22 @@ impl CamEngine for LocalCamEngine {
         let (compiled, plan) = compiled_with_plan(resolved, plan)?;
         let posted = post_program(&compiled, &plan).map_err(|error| invalid("program", error))?;
         Ok(Program::new(posted.text))
+    }
+
+    fn check_marked(&self, resolved: &[u8], plan: &[u8], text: &str) -> Result<()> {
+        let (compiled, plan) = compiled_with_plan(resolved, plan)?;
+        let decoded =
+            decode_program(&compiled, text).map_err(|error| invalid("marked program", error))?;
+        let agreement = compare_decoded_to_plan(&compiled, &plan, &decoded)
+            .map_err(|error| invalid("marked program", error))?;
+        if agreement.matched {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                "marked program",
+                "its moves are not the stored plan's",
+            ))
+        }
     }
 
     fn release(&self, input: &GateInput<'_>) -> Result<GateOutcome> {

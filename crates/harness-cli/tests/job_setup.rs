@@ -12,7 +12,7 @@ use common::editor::{
     choice_values, draft_from_nothing, field, findings, has_finding, section, setup_with_travel,
     values,
 };
-use common::{fixture, read_fixture, shop, shop_with_travel, Lsh};
+use common::{fixture, old_steps, read_fixture, shop, shop_with_travel, Lsh};
 use serde_json::{json, Value};
 
 /// The sample job file's machine fields as a person types them.
@@ -76,32 +76,6 @@ fn floats(value: &Value) -> Value {
             Value::Object(object.iter().map(|(k, v)| (k.clone(), floats(v))).collect())
         }
         other => other.clone(),
-    }
-}
-
-/// The four qualification steps, each with a stored evidence file.
-fn qualify(lsh: &Lsh, result: &str) {
-    for step in 1..=4 {
-        let path = lsh.write(
-            &format!("step-{step}.json"),
-            &json!({"step": step, "passed": true}),
-        );
-        let added = lsh.ok(
-            "acme",
-            &["add-artifact", &path, "--media-type", "application/json"],
-        );
-        lsh.ok(
-            "acme",
-            &[
-                "job",
-                "qualify",
-                result,
-                "--step",
-                &step.to_string(),
-                "--evidence",
-                added["artifacts"][0].as_str().unwrap(),
-            ],
-        );
     }
 }
 
@@ -235,6 +209,56 @@ fn the_empty_setup_form_comes_whole_from_the_hub_and_writes_nothing() {
 }
 
 #[test]
+fn the_safe_retract_height_is_filled_from_the_top_of_the_z_travel_and_checked_on_its_field() {
+    let lsh = Lsh::new();
+    shop_with_travel(&lsh, [400, 300, 300]);
+    let before = lsh.shop_seq();
+    // Filled from the typed Z travel less its margin, with its source named.
+    let answer = lsh.setup_form(&sample_setup());
+    let controller = section(&answer, "controller");
+    let safe_z = field(&controller["fields"], "safe_retract_z");
+    assert_eq!(safe_z["unit"], "mm");
+    assert_eq!(safe_z["fill"]["value"], "118");
+    assert_eq!(
+        safe_z["fill"]["from"],
+        "The top of the Z travel inside its margin"
+    );
+    assert!(safe_z["help"].as_str().unwrap().contains("G53 G00 Z"));
+    // The template does not ask how rapids move: they are read the safe way.
+    let rapids = controller["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["label"] == "Rapid moves")
+        .unwrap();
+    assert_eq!(
+        rapids["value"],
+        "Each axis at its own rate: each rapid is checked over the whole box between its ends"
+    );
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+    let spec = &answer["metadata"]["declare"]["spec"];
+    assert_eq!(spec["dialect"]["safe_retract_machine_z_mm"], json!(118.0));
+    // A typed height outside the travel, or past the linear decimals, is
+    // placed on its field and nothing is ready.
+    for (typed, needle) in [
+        (
+            "119",
+            "The safe retract height must be inside the Z travel less its margin, -118 to 118 mm.",
+        ),
+        (
+            "117.00001",
+            "The safe retract height must have at most 4 decimals, the linear decimals.",
+        ),
+    ] {
+        let mut draft = sample_setup();
+        draft["values"]["safe_retract_z"] = json!(typed);
+        let answer = lsh.setup_form(&draft);
+        has_finding(&answer, "controller", None, Some("safe_retract_z"), needle);
+    }
+    assert_eq!(lsh.shop_seq(), before);
+}
+
+#[test]
 fn the_sample_setup_typed_in_declares_the_sample_jobs_machine_fields() {
     let lsh = Lsh::new();
     shop_with_travel(&lsh, [400, 300, 300]);
@@ -263,13 +287,13 @@ fn the_sample_setup_typed_in_declares_the_sample_jobs_machine_fields() {
         assert_eq!(floats(&spec[key]), floats(&expected[key]), "{key}");
     }
     assert_eq!(spec["template"], "vmc-3-axis-iso");
-    assert_eq!(spec["template_version"], 1);
+    assert_eq!(spec["template_version"], 2);
 
     let (code, declared) = lsh.declare_setup(&draft);
     assert_eq!(code, 0, "{declared:#}");
     assert_eq!(
         declared["summary"],
-        "Declared machine setup mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.1.0."
+        "Declared machine setup mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.2.0."
     );
     // The same id again is refused word for word, and writes nothing.
     let before = lsh.shop_seq();
@@ -329,7 +353,7 @@ fn a_job_made_with_a_declared_setup_keys_the_same_qualification_as_the_imported_
     );
     let run = lsh.ok("acme", &["job", "run", "job-face-plate-01"]);
     let sample_result = run["metadata"]["result"].as_str().unwrap().to_owned();
-    qualify(&lsh, &sample_result);
+    old_steps(&lsh, &sample_result);
     let sample = lsh.ok("acme", &["job", "result", &sample_result]);
     let key = sample["metadata"]["qualification"]["key"].clone();
     assert_eq!(sample["metadata"]["qualification"]["status"], "qualified");
@@ -750,6 +774,9 @@ fn the_hubs_copies_of_the_limits_agree_with_the_engines_compile() {
         ("profile_id", &"P".repeat(64)),
         ("profile_version", "a.b-c_D"),
         ("max_rpm", "10000"),
+        ("safe_retract_z", "118"),
+        ("safe_retract_z", "-4"),
+        ("safe_retract_z", "117.0001"),
     ] {
         let mut draft = sample_setup();
         draft["values"][key] = json!(value);
@@ -779,6 +806,21 @@ fn the_hubs_copies_of_the_limits_agree_with_the_engines_compile() {
         ("/machine_profile_version", json!("1 0"), "profile_version"),
         ("/spindle_limits/min_rpm", json!(18001.0), "min_rpm"),
         ("/spindle_limits/max_power_kw", json!(0.0), "max_power_kw"),
+        (
+            "/dialect/safe_retract_machine_z_mm",
+            json!(118.0001),
+            "safe_retract_z",
+        ),
+        (
+            "/dialect/safe_retract_machine_z_mm",
+            json!(-118.0001),
+            "safe_retract_z",
+        ),
+        (
+            "/dialect/safe_retract_machine_z_mm",
+            json!(117.00001),
+            "safe_retract_z",
+        ),
     ] {
         let mut spec = sample.clone();
         *spec.pointer_mut(pointer).unwrap() = value.clone();
@@ -814,7 +856,7 @@ fn the_editor_offers_declared_setups_and_the_shop_lists_them_current_or_not() {
     assert_eq!(setups[0]["current"], true);
     assert_eq!(
         setups[0]["title"],
-        "mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.1.0"
+        "mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.2.0"
     );
     assert_eq!(
         setups[0]["facts"][1]["value"],
@@ -947,12 +989,10 @@ fn setup_problems(answer: &Value) -> Vec<String> {
 }
 
 #[test]
-fn a_declared_setup_with_the_key_of_an_imported_version_and_another_nose_or_decimals_is_a_problem()
-{
-    // The qualification key holds neither the nose outline nor the
-    // decimals, so the steps recorded for the imported version would count
-    // for the declared setup: a problem, not the note that says they are
-    // counted apart.
+fn a_declared_setup_named_as_an_imported_version_with_another_nose_or_decimals_gets_the_note() {
+    // The qualification key holds the nose outline and every controller
+    // setting, so the steps recorded for the imported version do not count
+    // for the declared setup, and only the shared name needs saying.
     for (case, change) in [
         (
             "another nose outline",
@@ -979,18 +1019,11 @@ fn a_declared_setup_with_the_key_of_an_imported_version_and_another_nose_or_deci
         assert_eq!(code, 0, "{case}: {declared:#}");
         let probe = draft_from_nothing("probe", &revision, "shop:mill-1-setup-1", "");
         let answer = lsh.draft(&probe);
-        has_finding(
-            &answer,
-            "machine",
-            None,
-            Some("setup"),
-            "Version 1 of job job-face-plate-01 uses profile mill-3x-v1 version 1.0.0 with the same profile and spindle limits but another spindle nose outline or other controller settings. The qualification key holds neither, so the qualification steps recorded for that version would count for this setup. Declare this setup again with a new profile version.",
-        );
-        let setup = field(&section(&answer, "machine")["fields"], "setup");
+        assert!(setup_problems(&answer).is_empty(), "{case}: {answer:#}");
         assert_eq!(
-            setup.get("help"),
-            None,
-            "{case}: no note that says otherwise"
+            field(&section(&answer, "machine")["fields"], "setup")["help"],
+            "Version 1 of job job-face-plate-01 uses profile mill-3x-v1 version 1.0.0 with other values. Their qualification steps are counted apart, but the gate and the qualification words name both the same.",
+            "{case}"
         );
     }
 }
@@ -1131,4 +1164,24 @@ fn a_stored_version_without_pole_cone_deg_keeps_its_own_setup_in_a_new_version()
         None,
         "same job file as version 1 of job job-face-plate-01",
     );
+}
+
+#[test]
+fn a_mistyped_key_of_a_setup_is_a_problem() {
+    let lsh = Lsh::new();
+    shop(&lsh);
+    let mut draft = sample_setup();
+    draft["values"]["setup_id"] = json!("mill-1-setup-1");
+    // Dropped without a word, this declared a setup whose tool length
+    // compensation was whatever the form fills in.
+    draft["values"]["tool_length_comp"] = json!("false");
+    let answer = lsh.setup_form(&draft);
+    has_finding(
+        &answer,
+        "setup",
+        None,
+        None,
+        "No field here is named \"tool_length_comp\", so its value \"false\" would be left out.",
+    );
+    assert_eq!(lsh.declare_setup(&draft).0, 1);
 }

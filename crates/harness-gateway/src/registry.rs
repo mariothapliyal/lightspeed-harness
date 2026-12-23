@@ -27,6 +27,9 @@ pub struct Identity {
     tenant: TenantId,
     actor: ActorId,
     role: Role,
+    /// The most the tenant may have stored, in bytes, before a call that
+    /// writes is refused. `None`: no limit.
+    storage_quota: Option<u64>,
 }
 
 impl Identity {
@@ -36,6 +39,7 @@ impl Identity {
             tenant,
             actor,
             role: Role::Customer,
+            storage_quota: None,
         }
     }
 
@@ -45,7 +49,16 @@ impl Identity {
             tenant,
             actor,
             role: Role::Staff,
+            storage_quota: None,
         }
+    }
+
+    /// The same identity, whose calls that write are refused once its
+    /// tenant has stored `bytes`. A call is checked before it runs, so one
+    /// call can take the tenant past the limit; the next is refused.
+    pub fn with_storage_quota(mut self, bytes: u64) -> Self {
+        self.storage_quota = Some(bytes);
+        self
     }
 
     pub fn tenant(&self) -> &TenantId {
@@ -84,41 +97,8 @@ pub fn tools() -> Value {
 }
 
 fn tool_annotations(tool: &Tool) -> Value {
-    let read_only = matches!(tool.action, ToolAction::Read(_))
-        || matches!(
-            tool.name,
-            "capabilities.get"
-                | "part.preflight"
-                | "geometry.summary"
-                | "quote.get"
-                | "quote.compare"
-                | "mandate.get"
-                | "order.get"
-                | "order.list"
-                | "handoff.list"
-                | "autonomy.show"
-                | "product.bom"
-                | "product.where_used"
-                | "product.impact"
-                | "product.export"
-                | "offer.show"
-                | "offer.list"
-                | "cost.roll_up"
-                | "build.as_built"
-                | "build.draft_procedure"
-                | "build.where_lot"
-                | "verification.matrix"
-                | "assumption.list"
-                | "design.show"
-                | "design.context"
-                | "design.preflight"
-                | "design.changes"
-                | "design.requests"
-                | "assembly.show"
-                | "study.show"
-                | "gate.check"
-                | "gate.show"
-        );
+    let read_only =
+        matches!(tool.action, ToolAction::Read(_)) || Command::is_read_only_kind(tool.hub_name);
     let idempotent = read_only
         || matches!(
             tool.name,
@@ -169,6 +149,19 @@ pub fn tools_for(role: Role) -> Value {
             .get_or_init(|| build_tools_json(Role::Staff))
             .clone(),
     }
+}
+
+/// `{"tools": [...]}` for a role, as the bytes that are sent. Written out
+/// once: every agent asks for the list first, and it is by far the largest
+/// thing the server says.
+pub(crate) fn tool_list(role: Role) -> &'static [u8] {
+    static CUSTOMER_LIST: OnceLock<Vec<u8>> = OnceLock::new();
+    static STAFF_LIST: OnceLock<Vec<u8>> = OnceLock::new();
+    match role {
+        Role::Customer => &CUSTOMER_LIST,
+        Role::Staff => &STAFF_LIST,
+    }
+    .get_or_init(|| json!({ "tools": tools_for(role) }).to_string().into_bytes())
 }
 
 /// Every tool in the registry as (tool name, hub command name, staff only).
@@ -243,15 +236,28 @@ pub fn call(
         ToolAction::Command(build) => {
             let command = build(&args, &identity.actor)?;
             runs_its_command(tool, &command)?;
-            map_hub_result(hub.try_execute_via_gateway(
-                &Context {
-                    tenant: identity.tenant.clone(),
-                    actor: identity.actor.clone(),
-                    role: identity.role,
-                    run: None,
-                },
-                command,
-            ))?
+            let context = Context {
+                tenant: identity.tenant.clone(),
+                actor: identity.actor.clone(),
+                role: identity.role,
+                run: None,
+            };
+            if identity.storage_quota.is_none() || command.is_read_only() {
+                map_hub_result(hub.try_execute_via_gateway(&context, command))?
+            } else {
+                // One write at a time: each sees what the one before it
+                // stored, so together they pass the limit by at most one
+                // request's body, however many arrive at once.
+                match hub.in_turn(&identity.tenant, || {
+                    if let Some(refused) = over_quota(hub, identity)? {
+                        return Ok(refused);
+                    }
+                    map_hub_result(hub.try_execute_via_gateway(&context, command))
+                }) {
+                    Ok(done) => done?,
+                    Err(error) => return Err(CallError::Fault(error.to_string())),
+                }
+            }
         }
         ToolAction::Read(read) => map_hub_result(read(hub, identity, &args)?)?,
     };
@@ -282,6 +288,27 @@ fn runs_its_command(tool: &Tool, command: &Command) -> Result<(), CallError> {
             "Tool {} does not run {}",
             tool.name, tool.hub_name
         )))
+    }
+}
+
+/// A refusal when the caller's tenant has stored as much as its identity's
+/// quota allows.
+fn over_quota(hub: &Hub, identity: &Identity) -> Result<Option<ToolResult>, CallError> {
+    let Some(quota) = identity.storage_quota else {
+        return Ok(None);
+    };
+    match hub.stored_bytes(&identity.tenant) {
+        Ok(stored) if stored >= quota => Ok(Some(ToolResult::refusal(
+            format!(
+                "Refused: this tenant has stored {stored} bytes, which reaches its limit of {quota} bytes. Nothing was changed."
+            ),
+            "Tools that only read still work. Ask Lightspeed for a full account to store more.",
+        ))),
+        Ok(_) => Ok(None),
+        Err(error) => Err(CallError::Internal(Box::new(ToolResult::refusal(
+            format!("Refused: the tenant's stored size could not be read: {error}"),
+            "This is a fault on the server, not in the request. Nothing was changed.",
+        )))),
     }
 }
 
@@ -330,7 +357,7 @@ fn customer_wording(text: &str) -> String {
     .replace("before saving with design.submit", "before sending a proposal with design.propose")
     .replace(
         "Call design.submit with the edited SolidCraft source and base_revisions to record a new revision while preserving CAD feature history.",
-        "Apply any preflight parameter overrides directly in the SolidCraft source and rerun design.preflight without overrides. Then call design.propose with that source and the current base for a named person to review.",
+        "Call design.propose with the same source, parameters and current base for a named person to review. Parameters you do not name are those the base was built with.",
     )
     .replace(
         "Run verify to see what was recorded",
@@ -723,9 +750,29 @@ fn requirement_list(
                 })
             })
             .collect();
+        let withdrawn: Vec<Value> = state
+            .withdrawn_requirements
+            .iter()
+            .filter(|(_, taken)| {
+                part_filter
+                    .as_ref()
+                    .is_none_or(|part| &taken.record.content.part == part)
+            })
+            .map(|(digest, taken)| {
+                json!({
+                    "requirement": digest,
+                    "part": taken.record.content.part,
+                    "requirement_kind": taken.record.content.requirement,
+                    "withdrawn_by": taken.withdrawn_by,
+                    "withdrawn_at_ms": taken.withdrawn_at_ms,
+                    "reason": taken.reason,
+                })
+            })
+            .collect();
         Ok(
             ToolResult::success(format!("Found {} requirements.", requirements.len()))
-                .meta("requirements", requirements),
+                .meta("requirements", requirements)
+                .meta("withdrawn", withdrawn),
         )
     })())
 }
@@ -942,9 +989,21 @@ fn registry() -> &'static [Tool] {
                 ],
                 add_requirement,
             ),
+            tool(
+                "requirement.withdraw",
+                "withdraw_requirement",
+                "Take back a requirement nobody has confirmed, saying why. Staff withdraw a confirmed one.",
+                &[("requirement", digest(), true), ("reason", text(), true)],
+                |a, _| {
+                    Ok(Command::WithdrawRequirement {
+                        requirement: a.digest("requirement")?,
+                        reason: a.text("reason")?.to_owned(),
+                    })
+                },
+            ),
             reader(
                 "requirement.list",
-                "List requirements recorded in the caller's tenant, optionally filtered by part.",
+                "List requirements recorded in the caller's tenant, and those withdrawn, optionally filtered by part.",
                 &[("part", name(), false)],
                 requirement_list,
             ),
@@ -1199,6 +1258,11 @@ fn registry() -> &'static [Tool] {
                         }),
                         false,
                     ),
+                    (
+                        "repeat",
+                        json!({"type": "boolean", "description": "Order the same quote again on purpose. Without it a second order of one quote is refused."}),
+                        false,
+                    ),
                 ],
                 |a, _| {
                     let delivery: DeliveryDetails =
@@ -1214,6 +1278,7 @@ fn registry() -> &'static [Tool] {
                         quote: a.digest("quote")?,
                         idempotency_key: a.idempotency_key()?,
                         delivery,
+                        repeat: a.maybe_bool("repeat")?.unwrap_or(false),
                         evidence_level,
                     }))
                 },
@@ -1309,7 +1374,8 @@ fn registry() -> &'static [Tool] {
                             revision: maybe_digest("revision")?,
                             quote: maybe_digest("quote")?,
                             order: maybe_digest("order")?,
-                        },
+ again: None,
+},
                     }))
                 },
             ),

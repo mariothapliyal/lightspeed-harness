@@ -7,11 +7,13 @@
 //! differences from the design are computed, never typed in. See
 //! `docs/19-product-development.md`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::SerialId;
 use crate::ids::{ActorId, BuildId, Digest, ProcedureId, ProductId, RunId, StepId};
@@ -34,7 +36,7 @@ pub enum Status {
 }
 
 impl Status {
-    fn first(route: Route) -> Self {
+    pub(crate) fn first(route: Route) -> Self {
         match route {
             Route::Make => Self::ToMake,
             Route::Buy | Route::BuyCustom => Self::ToGet,
@@ -142,6 +144,34 @@ impl BuildLine {
             .as_ref()
             .map_or(&self.planned.item, |substitution| &substitution.item)
     }
+
+    /// Whether its recorded deliveries come to less than it needs. A line set
+    /// in hand with no delivery recorded is taken at its word.
+    pub(crate) fn is_short(&self) -> bool {
+        !self.deliveries.is_empty() && self.received_micro() < u128::from(self.planned.need.micro())
+    }
+}
+
+impl BuildRecord {
+    /// The lines of a finished build that turned out short, in words. A
+    /// delivery corrected after the build was finished can leave one.
+    pub(crate) fn short_since_finished(&self) -> Option<String> {
+        self.finished.as_ref()?;
+        let short: Vec<String> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.is_short())
+            .map(|(index, line)| {
+                format!(
+                    "line {index} has {} of {}",
+                    micro_text(line.received_micro()),
+                    micro_text(u128::from(line.planned.need.micro()))
+                )
+            })
+            .collect();
+        (!short.is_empty()).then(|| crate::hub::bounded_list(&short, ", ", "line(s)"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +204,11 @@ pub enum BuildEvent {
         quantity: u32,
         run: Option<RunId>,
         lines: Vec<PlannedLine>,
+        /// The digest of the lines, which are then left empty here, when
+        /// they are too many for one entry. The product revision gives them
+        /// again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines_digest: Option<Digest>,
     },
     StatusSet {
         build: BuildId,
@@ -327,18 +362,28 @@ impl BuildState {
             .ok_or_else(|| Error::not_found("build", build))
     }
 
+    /// A line of a build that is not finished.
     pub(crate) fn open_line<'a>(
         &'a self,
         build: &BuildId,
         line: usize,
     ) -> Result<(&'a BuildRecord, &'a BuildLine)> {
-        let record = self.build(build)?;
-        if record.finished.is_some() {
+        let found = self.line(build, line)?;
+        if found.0.finished.is_some() {
             return Err(Error::invalid(
                 "build",
-                format!("{build} is finished and takes no more changes"),
+                format!("{build} is finished and takes no more changes, but for a correction or a replacement delivery with its reason"),
             ));
         }
+        Ok(found)
+    }
+
+    pub(crate) fn line<'a>(
+        &'a self,
+        build: &BuildId,
+        line: usize,
+    ) -> Result<(&'a BuildRecord, &'a BuildLine)> {
+        let record = self.build(build)?;
         let found = record
             .lines
             .get(line)
@@ -360,6 +405,7 @@ impl BuildState {
                 quantity,
                 run,
                 lines,
+                lines_digest,
             } => {
                 if self.builds.contains_key(build) {
                     return Err(Error::invalid(
@@ -372,7 +418,12 @@ impl BuildState {
                         return Err(Error::not_found("run", run));
                     }
                 }
-                if &planned_lines(products, product_revision, *quantity)? != lines {
+                let planned = planned_lines(products, product_revision, *quantity)?;
+                let same = match lines_digest {
+                    None => lines == &planned,
+                    Some(digest) => lines.is_empty() && digest == &canonical::digest(&planned)?,
+                };
+                if !same {
                     return Err(Error::invalid(
                         "build",
                         "its lines are not the product revision's flattened lines at this quantity",
@@ -397,7 +448,7 @@ impl BuildState {
                         ),
                     ));
                 }
-                if status.is_done() && !found.deliveries.is_empty() {
+                if status.is_done() && found.standing_deliveries().next().is_some() {
                     let need = u128::from(found.planned.need.micro());
                     if found.received_micro() < need {
                         return Err(Error::invalid(
@@ -436,7 +487,9 @@ impl BuildState {
                         format!("the line is already {}", found.status.as_str()),
                     ));
                 }
-                if !found.deliveries.is_empty() || !found.installed.is_empty() {
+                if found.standing_deliveries().next().is_some()
+                    || found.standing_installs().next().is_some()
+                {
                     return Err(Error::invalid(
                         "substitution",
                         "the line already has deliveries or installs of its item; a substitution is recorded before items arrive",
@@ -458,9 +511,7 @@ impl BuildState {
                         "a sub-assembly is built from its own lines; substitute those",
                     ));
                 }
-                if products.require_item(item, tenant).is_err() {
-                    return Err(Error::not_found("item", item.reference()));
-                }
+                products.require_usable(item, tenant)?;
                 nonblank("reason", reason)
             }
             BuildEvent::Finished { build } => {
@@ -499,6 +550,7 @@ impl BuildState {
                 quantity,
                 run,
                 lines,
+                ..
             } => {
                 self.builds.insert(
                     build.clone(),
@@ -553,6 +605,7 @@ impl BuildState {
                 reason,
             } => {
                 if let Some(found) = self.line_mut(build, *line) {
+                    found.keep_items();
                     found.substitution = (item != &found.planned.item).then(|| Substitution {
                         item: item.clone(),
                         reason: reason.clone(),
@@ -572,7 +625,7 @@ impl BuildState {
         }
     }
 
-    fn line_mut(&mut self, build: &BuildId, line: usize) -> Option<&mut BuildLine> {
+    pub(crate) fn line_mut(&mut self, build: &BuildId, line: usize) -> Option<&mut BuildLine> {
         self.builds.get_mut(build)?.lines.get_mut(line)
     }
 
@@ -657,6 +710,35 @@ pub(crate) fn build_procedure(
     })
 }
 
+/// The most lines the entry that starts a build lists, well inside the size
+/// of a log entry. A longer list is named by its digest.
+const MAX_LISTED_LINES: usize = 1_000;
+
+/// `record` with its lines, where its entry names them only by digest.
+pub(crate) fn with_lines<'a>(
+    products: &ProductState,
+    record: &'a BuildEvent,
+) -> Cow<'a, BuildEvent> {
+    let BuildEvent::Started {
+        product_revision,
+        quantity,
+        lines_digest: Some(_),
+        ..
+    } = record
+    else {
+        return Cow::Borrowed(record);
+    };
+    let mut full = record.clone();
+    // The check before this read the same lines, so they are there.
+    if let (BuildEvent::Started { lines, .. }, Ok(planned)) = (
+        &mut full,
+        planned_lines(products, product_revision, *quantity),
+    ) {
+        *lines = planned;
+    }
+    Cow::Owned(full)
+}
+
 /// The flattened lines of a product revision, with each amount for `quantity` units.
 fn planned_lines(
     products: &ProductState,
@@ -710,6 +792,11 @@ impl ProductState {
                 .meta("build", build.as_str())
                 .meta("product_revision", revision.as_str())
                 .next("Set each line's status with build.set_status as items are ordered, received or made.");
+                let (lines, lines_digest) = if lines.len() > MAX_LISTED_LINES {
+                    (Vec::new(), Some(canonical::digest(&lines)?))
+                } else {
+                    (lines, None)
+                };
                 Ok((
                     event(BuildEvent::Started {
                         build,
@@ -717,6 +804,7 @@ impl ProductState {
                         quantity,
                         run: env.run.cloned(),
                         lines,
+                        lines_digest,
                     }),
                     result,
                 ))
@@ -769,9 +857,14 @@ impl ProductState {
                 ))
             }
             BuildCommand::Finish { build } => {
-                let result = ToolResult::success(format!("Finished build {build}."))
+                let mut result = ToolResult::success(format!("Finished build {build}."))
                     .meta("build", build.as_str())
                     .next("Read what went into it with build.as_built.");
+                if let Some(untraced) = self.untraced(self.builds.build(&build)?, tenant) {
+                    result.findings.push(format!(
+                        "{untraced} A finished build takes no serial number or first install, so a recall cannot find these."
+                    ));
+                }
                 Ok((event(BuildEvent::Finished { build }), result))
             }
             BuildCommand::Units(command) => self.plan_units(command, tenant, env),
@@ -812,7 +905,7 @@ impl ProductState {
                 }));
                 entry["used"] = used;
             }
-            if !line.status.is_done() {
+            if !line.status.is_done() || line.is_short() {
                 open.push(json!({ "line": index, "name": name, "status": line.status }));
             }
             lines.push(entry);
@@ -851,7 +944,69 @@ impl ProductState {
                 difference["reason"].as_str().unwrap_or_default()
             ));
         }
+        if let Some(short) = record.short_since_finished() {
+            result.findings.push(format!(
+                "The build is finished, but short of what it needs: {short}."
+            ));
+            result = result.next(
+                "Record what did arrive with build.receive and a reason. Until then the build does not count at the pilot gate.",
+            );
+        }
+        for (index, line) in record.lines.iter().enumerate() {
+            for (what, at, correction) in line.corrections() {
+                result.findings.push(format!(
+                    "Line {index}: {what} {at} was corrected by {}. Reason: {}",
+                    correction.signed.by, correction.reason
+                ));
+            }
+        }
+        if complete && record.finished.is_none() {
+            if let Some(untraced) = self.untraced(record, tenant) {
+                result = result.next(format!(
+                    "{untraced} Record them with build.assign_serials and build.install before the build is finished, if a lot must be traced to its units."
+                ));
+            }
+        }
         Ok(result.meta("differences", differences))
+    }
+
+    /// What of a build no lot lookup could find: units with no serial
+    /// number, or lines whose units do not hold all they take. `None` when
+    /// every unit is accounted for.
+    fn untraced(&self, record: &BuildRecord, tenant: &TenantState) -> Option<String> {
+        if record.serials.is_empty() {
+            return Some(format!(
+                "None of the {} unit(s) has a serial number, so no lot is traced to a unit.",
+                record.quantity
+            ));
+        }
+        let short: Vec<String> = record
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let units: Vec<&str> = record
+                    .serials
+                    .iter()
+                    .filter(|serial| line.installed_in(serial) < record.per_unit(line))
+                    .map(|serial| serial.as_str())
+                    .collect();
+                let entry = self.describe(line.used(), tenant);
+                (!units.is_empty()).then(|| {
+                    format!(
+                        "line {index} ({}) of unit(s) {}",
+                        ProductState::label(&entry, line.used()),
+                        units.join(", ")
+                    )
+                })
+            })
+            .collect();
+        (!short.is_empty()).then(|| {
+            format!(
+                "No install, or not all of it, is recorded for {}.",
+                crate::hub::bounded_list(&short, "; ", "line(s)")
+            )
+        })
     }
 
     /// One step per line to get or make, then a step to finish. It is a

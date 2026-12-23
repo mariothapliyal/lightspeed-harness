@@ -137,6 +137,17 @@ struct DefineCutterSheet: View {
                     }
                 }
             }
+            if draft.takesCentreCutting {
+                FormGroup(title: "Plunging · optional",
+                          note: "Whether the maker says it cuts at its centre. Yes may be sent straight down into metal, No never is. Not said, only a cutter whose edges run to a point, such as a ball, may be.") {
+                    LabeledField(label: "Cuts at its centre") {
+                        Picker("", selection: $draft.centreCutting) {
+                            ForEach(CutterDraft.centreChoices, id: \.0) { choice in Text(choice.1).tag(choice.0) }
+                        }
+                        .labelsHidden().fixedSize()
+                    }
+                }
+            }
             FormGroup(title: "Material and maker") {
                 HStack(spacing: 12) {
                     FormField(label: "Substrate", example: "carbide", text: $draft.substrate, mono: false)

@@ -6,7 +6,7 @@
 //! change with it.
 
 use harness_cam::manifest::{CompileError, JobManifest};
-use harness_cam::{move_bound, plan_job, PlanError};
+use harness_cam::{move_bound, plan_toolpaths, PlanError};
 use harness_core::job::editor::{ManifestCheck, ManifestChecked, ManifestProblem, ProblemPlace};
 use harness_core::job::plain;
 use harness_core::job::toolpath::MAX_TOOLPATH_MOVES;
@@ -15,6 +15,10 @@ use harness_core::Error;
 /// The most moves the check plans: the toolpath read's bound. Above it the
 /// draft is compiled only, and the editor says travel is checked by the run.
 const MAX_DRAFT_PLAN_MOVES: usize = MAX_TOOLPATH_MOVES;
+/// The most work, in the unit of the hub's work cap, the check spends on
+/// finding the metal the moves meet: about a second. Above it the moves are
+/// planned, and the run finds the metal.
+const MAX_DRAFT_METAL_WORK: u64 = 250_000_000;
 
 /// The manifest fields an operation's compile refusal may name, longest
 /// first so that `plunge_feed_mm_min` is not read as `feed_mm_min`.
@@ -42,8 +46,12 @@ const OPERATION_FIELDS: [&str; 20] = [
 ];
 
 /// Phrases that name a field in words where a field name would otherwise
-/// be found first: "rapid hole retract" is about the retract, not the holes.
-const OPERATION_PHRASES: [(&str, &str); 1] = [("hole retract", "retract")];
+/// be found first: "rapid hole retract" is about the retract, not the holes,
+/// and a drill's retract has a feed of its own.
+const OPERATION_PHRASES: [(&str, &str); 2] = [
+    ("hole retract", "retract"),
+    ("retract feed_mm_min (", "retract_feed_mm_min"),
+];
 
 fn operation_field(reason: &str) -> Option<String> {
     if let Some((_, field)) = OPERATION_PHRASES
@@ -76,11 +84,18 @@ fn place(error: &CompileError) -> ProblemPlace {
         },
         CompileError::MachineProfile(_)
         | CompileError::MissingAxisRate { .. }
+        | CompileError::AxisDirection { .. }
+        | CompileError::AxisNames { .. }
+        | CompileError::PostVersion { .. }
         | CompileError::SpindleLimits(_)
         | CompileError::AllowedContact(..)
         | CompileError::RotaryWorkpieceCount { .. }
-        | CompileError::MissingRotaryWorkpiece { .. } => ProblemPlace::Setup,
-        CompileError::Dialect(_) | CompileError::WorkOffset(_) => ProblemPlace::WorkOffset,
+        | CompileError::MissingRotaryWorkpiece { .. }
+        | CompileError::ToolsWithoutLengthCompensation { .. }
+        | CompileError::SafeRetract(_) => ProblemPlace::Setup,
+        CompileError::Dialect(_)
+        | CompileError::WorkOffset(_)
+        | CompileError::RotatedWorkOffset { .. } => ProblemPlace::WorkOffset,
         CompileError::Pose(_) => ProblemPlace::Home,
         CompileError::Tool { record_id, .. } => ProblemPlace::Tool(record_id.clone()),
         CompileError::DuplicateTool(_) => ProblemPlace::Tool(String::new()),
@@ -115,16 +130,21 @@ fn place(error: &CompileError) -> ProblemPlace {
 /// Where a planning refusal sits: on the operation it names.
 fn plan_place(error: &PlanError) -> ProblemPlace {
     match error {
-        PlanError::MissingTool { op_id, .. } => ProblemPlace::Operation {
-            id: op_id.clone(),
-            field: Some("tool_record_id".to_owned()),
-        },
+        PlanError::MissingTool { op_id, .. } | PlanError::NotCentreCutting { op_id, .. } => {
+            ProblemPlace::Operation {
+                id: op_id.clone(),
+                field: Some("tool_record_id".to_owned()),
+            }
+        }
         PlanError::Motion { op_id, .. }
         | PlanError::CuttingPhysics { op_id, .. }
         | PlanError::EmptyOperation { op_id } => ProblemPlace::Operation {
             id: op_id.clone(),
             field: None,
         },
+        // The home position is the job's, and the safe height the setup's:
+        // the job's own value is the one to look at first.
+        PlanError::RetractNotAboveHome { .. } => ProblemPlace::Home,
         PlanError::Canonical(_) => ProblemPlace::Job,
     }
 }
@@ -154,10 +174,16 @@ impl ManifestCheck for CompileCheck {
         if move_bound(&compiled) > MAX_DRAFT_PLAN_MOVES as f64 {
             return Ok(ManifestChecked::default());
         }
-        Ok(match plan_job(&compiled) {
-            Ok(_) => ManifestChecked {
+        let judged = plan_toolpaths(&compiled).and_then(|paths| {
+            if paths.metal_work()? > MAX_DRAFT_METAL_WORK {
+                return Ok(false);
+            }
+            paths.into_plan().map(|_| true)
+        });
+        Ok(match judged {
+            Ok(planned) => ManifestChecked {
                 problem: None,
-                planned: true,
+                planned,
             },
             Err(error) => {
                 let engine = error.to_string();
@@ -179,6 +205,8 @@ impl ManifestCheck for CompileCheck {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]
@@ -213,5 +241,61 @@ mod tests {
             Some("holes")
         );
         assert_eq!(operation_field("something else"), None);
+    }
+
+    /// The editor asks on every change of a draft, so passes so close that
+    /// finding the metal between them would take long leave that to the run.
+    #[test]
+    fn a_draft_with_very_close_passes_is_checked_for_travel_and_not_followed() {
+        let sample = include_str!("../tests/fixtures/job-face-plate-typed-tool.json");
+        let sample: serde_json::Value = serde_json::from_str(sample).unwrap();
+        let check = |stepover: f64, home_x: f64| {
+            let mut manifest = sample["manifest"].clone();
+            manifest["operations"][0]["strategy"]["stepover_mm"] = stepover.into();
+            manifest["operations"][0]["strategy"]["max_stepdown_mm"] = 2.0.into();
+            manifest["home_position_part_mm"][0] = home_x.into();
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            let start = std::time::Instant::now();
+            let found = CompileCheck.check(&bytes).unwrap();
+            // Following these passes takes minutes in a debug build.
+            assert!(start.elapsed().as_secs() < 30);
+            found
+        };
+        let usual = check(5.0, 0.0);
+        assert_eq!((usual.problem, usual.planned), (None, true));
+        let close = check(0.004, 0.0);
+        assert_eq!((close.problem, close.planned), (None, false));
+        // Its moves are still planned: a home out of travel is a problem.
+        let out = check(0.004, 149.0);
+        assert!(out.problem.is_some(), "{out:?}");
+    }
+
+    #[test]
+    fn a_safe_retract_refusal_is_placed_on_the_setup_and_one_below_home_on_home() {
+        assert_eq!(
+            place(&CompileError::SafeRetract("no height".into())),
+            ProblemPlace::Setup
+        );
+        assert_eq!(
+            plan_place(&PlanError::RetractNotAboveHome {
+                op_id: "op1".into(),
+                tool_number: 1,
+                home_machine_z_mm: -5.0,
+                safe_machine_z_mm: -10.0,
+            }),
+            ProblemPlace::Home
+        );
+    }
+
+    #[test]
+    fn tools_without_length_compensation_are_placed_on_the_machine_setup() {
+        // Whether the controller uses G43 is part of the machine setup, so
+        // the editor shows the refusal there, not on an operation.
+        assert_eq!(
+            place(&CompileError::ToolsWithoutLengthCompensation {
+                tool_numbers: vec![1, 2],
+            }),
+            ProblemPlace::Setup
+        );
     }
 }

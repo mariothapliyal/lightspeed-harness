@@ -125,7 +125,7 @@ extension WorkspaceStore {
     /// Asks the hub whether every tool named is loaded on the machine and usable. Writes nothing.
     func checkJob(machine: String, tools: [JobToolPick]) async -> Reply? {
         guard let shopClient else { return nil }
-        let reply: Reply? = await perform("tools:check", "Checking the job's tools…", as: shopClient, changesState: false) { client in
+        let reply: Reply? = await perform("tools:check", "Checking the job's tools…", as: shopClient) { client in
             try client.checkJob(machine: machine, tools: tools)
         }
         if let reply { banner = Banner(kind: reply.checkPassed ? .success : .info, title: reply.summary) }

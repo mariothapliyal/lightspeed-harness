@@ -1,0 +1,190 @@
+# The one place the build status of each area is written.
+#
+# `python3 scripts/status.py` renders it into the tables between
+# `<!-- status:begin -->` and `<!-- status:end -->` in README.md and
+# docs/README.md. `python3 scripts/status.py --check` (run in CI) fails when
+# a rendered table differs from this file. Edit this file, then render.
+#
+# Fields:
+#   name       the area, as people say it
+#   doc        the design document, a path from the repository root
+#   state      built | partly built | designed | not started
+#   built      what is built, in a few words
+#   not_built  what is designed but not built ("" when nothing)
+#   decisions  pending | approved | not stated (as the document says)
+#   prs        pull requests that built it, where known (optional)
+#   updated    the date this row was last checked, YYYY-MM-DD
+#
+# Write only what was observed. A row says nothing about a real machine,
+# controller or model unless one was used; none has been yet.
+
+[[area]]
+name = "Foundations (phase 0)"
+doc = "docs/13-roadmap.md"
+state = "built"
+built = "Artifact store, hash-chained event log per tenant, revision graph, hub, units"
+not_built = ""
+decisions = "not stated"
+updated = "2026-12-22"
+
+[[area]]
+name = "Part understanding (phase 1)"
+doc = "docs/05-geometry-and-cad.md"
+state = "built"
+built = "STEP and STL reading, measurement, features, SVG views, requirements and intake"
+not_built = "Faces other than planes and cylinders; drawings and AP242 PMI intake"
+decisions = "not stated"
+updated = "2026-12-22"
+
+[[area]]
+name = "Advise and quote (phase 2)"
+doc = "docs/08-customer-agents.md"
+state = "built"
+built = "DFM against declared shop capability (size, material, holes, thin sections, inside corners), options, revision-bound quotes over MCP and HTTP"
+not_built = "DFM of slots and pockets narrower than a tool, holes and pockets at the bottom of a deeper pocket, walls taller than a tool reaches and fillets along a floor; prices for threads, finishes, tolerances and inspection"
+decisions = "not stated"
+updated = "2026-12-22"
+
+[[area]]
+name = "Multi-axis engine"
+doc = "docs/15-multi-axis-engine.md"
+state = "partly built"
+built = "Steps 1-3 (stock model, kinematics, move verifier) and step 4 (3-axis CAM, ISO post, independent reader, release gate)"
+not_built = "4-axis, 3+2 and simultaneous 5-axis programs"
+decisions = "not stated"
+prs = [92]
+updated = "2026-12-22"
+
+[[area]]
+name = "Cutting maths"
+doc = "docs/15-multi-axis-engine.md"
+state = "built"
+built = "Chip thickness, Kienzle forces, spindle power and torque, tool deflection"
+not_built = ""
+decisions = "not stated"
+updated = "2026-12-22"
+
+[[area]]
+name = "R&D harness"
+doc = "docs/16-rnd-harness.md"
+state = "built"
+built = "Experiments, trials with evidence, hub-computed verdicts, promoted practices"
+not_built = ""
+decisions = "not stated"
+updated = "2026-12-22"
+
+[[area]]
+name = "Run ledger"
+doc = "docs/17-run-ledger.md"
+state = "partly built"
+built = "Steps 1-7 and the step 8 tooling"
+not_built = "The ledger-value (measures) experiment has not been run"
+decisions = "not stated"
+updated = "2026-12-22"
+
+[[area]]
+name = "FieldCraft analysis"
+doc = "docs/18-fieldcraft.md"
+state = "partly built"
+built = "Steps 1-3: the worker, known-answer cases, simulated block trials, advisory thin-section DFM"
+not_built = "Later steps; no real FieldCraft run has been used"
+decisions = "approved"
+updated = "2026-12-22"
+
+[[area]]
+name = "Product development"
+doc = "docs/19-product-development.md"
+state = "partly built"
+built = "Steps 1-10, 3b and 11 (gateway tools for staff, Mac app Products screens)"
+not_built = "Steps 12 and 13"
+decisions = "not stated"
+prs = [56, 57, 58, 59, 60, 61]
+updated = "2026-12-22"
+
+[[area]]
+name = "Tool management"
+doc = "docs/20-tool-management.md"
+state = "built"
+built = "Steps 1-9: hub records, lsh tooling, the harness-cam bridge, Mac app Tools section"
+not_built = ""
+decisions = "pending"
+prs = [94]
+updated = "2026-12-22"
+
+[[area]]
+name = "Jobs and setup sheets"
+doc = "docs/21-jobs-and-setup-sheets.md"
+state = "built"
+built = "Steps A1, A2, B, C and D: job records, the release gate, export, setup sheets, Mac app Jobs and Gate tab"
+not_built = ""
+decisions = "pending"
+prs = [96, 97, 105, 106]
+updated = "2026-12-22"
+
+[[area]]
+name = "Job editor"
+doc = "docs/22-job-editor.md"
+state = "built"
+built = "Steps M1, M2, S, C and O: new jobs and versions, machine setups, cutting and force data, launch options"
+not_built = ""
+decisions = "pending"
+prs = [99, 100]
+updated = "2026-12-22"
+
+[[area]]
+name = "Toolpath tab"
+doc = "docs/21-jobs-and-setup-sheets.md"
+state = "built"
+built = "The job.toolpath read and the Mac app's top, side and height views"
+not_built = ""
+decisions = "pending"
+prs = [103, 104]
+updated = "2026-12-22"
+
+[[area]]
+name = "Design tab"
+doc = "docs/23-design-tab.md"
+state = "built"
+built = "Steps D1-D4.6: SolidCraft editor, saves through the hub, proposals from staff and customer agents, inboxes, design requests, the Design agent prompt bar"
+not_built = ""
+decisions = "not stated"
+prs = [112, 113, 114, 121, 122, 123, 125, 126, 127, 128]
+updated = "2026-12-22"
+
+[[area]]
+name = "Live ordering and agent conversion"
+doc = "docs/24-live-ordering-and-agent-conversion.md"
+state = "built"
+built = "Orders, mandates with totals, lead times, the shop queue and inbox, and fulfillment over serve-mcp and serve-http; per-address connection limits and a header deadline"
+not_built = ""
+decisions = "pending"
+prs = [119, 120, 124]
+updated = "2026-12-22"
+
+[[area]]
+name = "Preflight, onboarding and physics quotes"
+doc = "docs/25-preflight-onboarding-and-physics-quotes.md"
+state = "built"
+built = "Stateless preflight, atomic quote submission, trial onboarding with per-address sign-up and per-token call and storage limits, thin-wall physics DFM and pricing"
+not_built = ""
+decisions = "pending"
+prs = [119, 124]
+updated = "2026-12-22"
+
+[[area]]
+name = "Signed acts"
+doc = "docs/decisions/0004-named-person-identity.md"
+state = "built"
+built = "Person and recovery keys; every entry in an approver's name signed over its content and checked on replay; lsh --sign-key and --sign-with-caller; Mac Secure Enclave signing"
+not_built = "SSH keys and hardware keys other than the Secure Enclave"
+decisions = "approved"
+updated = "2026-12-22"
+
+[[area]]
+name = "Agent-first codebase"
+doc = "docs/26-agent-first-codebase.md"
+state = "partly built"
+built = "Steps 1-12, 14 and 18: status file, AGENTS.md map, one check command, docs checks, command catalogue, recipes, glossary, Swift checks on Linux, working in parallel"
+not_built = "Steps 13 and 15-17: generated clients, smaller documents, the rest of the hand-kept lists, .mailmap"
+decisions = "pending"
+updated = "2026-12-22"

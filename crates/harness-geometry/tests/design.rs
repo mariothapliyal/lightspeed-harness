@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use harness_core::design::{
-    DesignCommand, DesignEvent, DesignWorker, FileBytes, Parameter, Prediction, RebuildInput,
-    SourceInput, SourceKind, SubmissionContent, SubmitInput, WorkerId,
+    DesignCommand, DesignEvent, DesignWorker, FileBytes, Parameter, ParameterEdit, Prediction,
+    RebuildInput, SourceInput, SourceKind, SubmissionContent, SubmitInput, WorkerId,
 };
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::geometry::{GeometryInput, GeometryReport, GeometryWorker};
@@ -142,7 +142,7 @@ fn script(entry: &str, outputs: &[(&str, &str)]) -> SubmitInput {
             ]),
             entry: "main.py".to_owned(),
         },
-        parameters: BTreeMap::new(),
+        parameters: ParameterEdit::default(),
         outputs: outputs
             .iter()
             .map(|(name, part)| ((*name).to_owned(), PartId::parse(part).unwrap()))
@@ -152,6 +152,7 @@ fn script(entry: &str, outputs: &[(&str, &str)]) -> SubmitInput {
             .map(|(name, _)| ((*name).to_owned(), None))
             .collect(),
         materials: BTreeMap::new(),
+        quantities: BTreeMap::new(),
         predictions: BTreeMap::new(),
         claimed: BTreeMap::new(),
     }
@@ -236,7 +237,12 @@ fn the_same_source_and_versions_give_the_same_digests_and_only_the_rebuild_count
         .iter()
         .map(|(name, output)| (name.clone(), Some(output.revision.clone())))
         .collect();
-    refused(&submit(&hub, same.clone()), "identical submission");
+    // Saved again with nothing changed, it names what is recorded and adds nothing.
+    let before = hub.state(&actor("mario").tenant).unwrap();
+    let again = ok(submit(&hub, same.clone()));
+    assert_eq!(again.metadata["unchanged"], true);
+    assert_eq!(again.metadata["submission"], submission.as_str());
+    assert_eq!(hub.state(&actor("mario").tenant).unwrap(), before);
     let rebuilt = ok(design(
         &hub,
         &actor("agent-1"),
@@ -249,9 +255,7 @@ fn the_same_source_and_versions_give_the_same_digests_and_only_the_rebuild_count
 
     // A changed parameter is a new candidate: new files, and a new revision that names the old one.
     let mut changed = same;
-    changed
-        .parameters
-        .insert("blind".to_owned(), parameter("1"));
+    changed.parameters.set("blind", parameter("1"));
     let second = ok(submit(&hub, changed));
     assert_ne!(digest(&second, "submission"), submission);
     let state = hub.state(&actor("mario").tenant).unwrap();
@@ -273,6 +277,7 @@ fn the_same_source_and_versions_give_the_same_digests_and_only_the_rebuild_count
     honest
         .base_revisions
         .insert("plate".into(), Some(newer.revision.clone()));
+    honest.parameters = ParameterEdit::none();
     honest
         .claimed
         .insert("bracket".to_owned(), Digest::of(PLATE));
@@ -329,8 +334,8 @@ fn parameter_only_saves_advance_the_base_even_when_step_bytes_do_not_change() {
         .base_revisions
         .insert("plate".into(), Some(base.clone()));
     let mut stale = edited.clone();
-    stale.parameters.insert("another".into(), parameter("1"));
-    edited.parameters.insert("unused".into(), parameter("1"));
+    stale.parameters.set("another", parameter("1"));
+    edited.parameters.set("unused", parameter("1"));
     let second = ok(submit(&hub, edited.clone()));
     let current = &second.metadata["outputs"]["plate"];
     assert_eq!(current["geometry"], first_output["geometry"]);
@@ -346,7 +351,7 @@ fn parameter_only_saves_advance_the_base_even_when_step_bytes_do_not_change() {
         "plate".into(),
         Some(Digest::parse(current["revision"].as_str().unwrap()).unwrap()),
     );
-    edited.parameters.clear();
+    edited.parameters = ParameterEdit::none();
     let cleared = ok(submit(&hub, edited));
     assert_eq!(
         cleared.metadata["outputs"]["plate"]["geometry"],
@@ -419,7 +424,7 @@ fn an_unchanged_save_keeps_the_cross_checked_revision_but_a_recipe_edit_does_not
     }
 
     let bases = input.base_revisions.clone();
-    input.parameters.insert("unused".into(), parameter("1"));
+    input.parameters.set("unused", parameter("1"));
     let edited = ok(submit(&hub, input));
     let after = hub.state(&who.tenant).unwrap();
     for (name, base) in &bases {
@@ -565,7 +570,7 @@ fn a_prediction_that_misses_is_a_finding_and_a_worker_that_drifts_is_caught() {
     assert!(!state.products.designs.submissions[&submission].rebuilds[0].reproduced);
 
     // Exact geometry is accepted and labelled: it has no recipe, takes no parameters and cannot be rebuilt.
-    let exact = |parameters: BTreeMap<String, Parameter>| SubmitInput {
+    let exact = |parameters: ParameterEdit| SubmitInput {
         source: SourceInput::Exact {
             outputs: BTreeMap::from([("spacer".to_owned(), FileBytes(BLIND.to_vec()))]),
         },
@@ -573,17 +578,21 @@ fn a_prediction_that_misses_is_a_finding_and_a_worker_that_drifts_is_caught() {
         outputs: BTreeMap::from([("spacer".to_owned(), PartId::parse("spacer").unwrap())]),
         base_revisions: BTreeMap::from([("spacer".to_owned(), None)]),
         materials: BTreeMap::new(),
+        quantities: BTreeMap::new(),
         predictions: BTreeMap::new(),
         claimed: BTreeMap::new(),
     };
     refused(
         &submit(
             &hub,
-            exact(BTreeMap::from([("blind".to_owned(), parameter("1"))])),
+            exact(ParameterEdit(Some(BTreeMap::from([(
+                "blind".to_owned(),
+                Some(parameter("1")),
+            )])))),
         ),
         "takes no parameters",
     );
-    let taken = ok(submit(&hub, exact(BTreeMap::new())));
+    let taken = ok(submit(&hub, exact(ParameterEdit::default())));
     assert_eq!(taken.metadata["kind"], "exact");
     assert_eq!(taken.metadata["worker"], Value::Null);
     assert!(taken
@@ -648,13 +657,13 @@ fn a_prediction_that_misses_is_a_finding_and_a_worker_that_drifts_is_caught() {
     );
     refused(
         &with(&|input| {
-            input.parameters.insert("blind".to_owned(), parameter("2"));
+            input.parameters.set("blind", parameter("2"));
         }),
         "outside its declared range",
     );
     refused(
         &with(&|input| {
-            input.parameters.insert(
+            input.parameters.set(
                 "wall".to_owned(),
                 Parameter {
                     value: number("3"),
@@ -697,6 +706,7 @@ impl GeometryWorker for Unmeasured {
             measurements: None,
             features: Vec::new(),
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         })
     }
 
@@ -861,7 +871,7 @@ fn a_stand_in_agent_takes_a_brief_to_a_checked_candidate() {
         "plate\nspacer\n",
         &[("plate", "plate"), ("spacer", "spacer")],
     );
-    input.parameters.insert("blind".to_owned(), parameter("0"));
+    input.parameters.set("blind", parameter("0"));
     let submitted = ok(submit(&hub, input));
     let revision = |name: &str| {
         submitted.metadata["outputs"][name]["revision"]
@@ -950,7 +960,7 @@ type Change = dyn Fn(&mut SubmissionContent);
 #[test]
 fn a_forged_submission_that_planning_would_refuse_fails_replay() {
     let number = |text: &str| Decimal::parse(text).unwrap();
-    let cases: [(&str, Box<Change>); 4] = [
+    let cases: [(&str, Box<Change>); 5] = [
         (
             "outside its declared range",
             Box::new(|content| {
@@ -981,6 +991,13 @@ fn a_forged_submission_that_planning_would_refuse_fails_replay() {
                         max: None,
                     },
                 );
+            }),
+        ),
+        (
+            // Its geometry is not what its part revision holds.
+            "output plate does not match its part revision",
+            Box::new(|content| {
+                content.outputs.get_mut("plate").unwrap().geometry = Digest::of(BLIND);
             }),
         ),
         (
@@ -1072,13 +1089,13 @@ fn parameters_have_a_count_and_unit_length_limit() {
     let hub = hub(dir.path(), Some(StandIn::new(false)));
     let mut many = script("plate\n", &[("plate", "plate")]);
     for index in 0..65 {
-        many.parameters.insert(format!("p{index}"), parameter("0"));
+        many.parameters.set(format!("p{index}"), parameter("0"));
     }
     refused(&submit(&hub, many), "at most 64 parameters");
     let mut long = script("plate\n", &[("plate", "plate")]);
     let mut wide = parameter("0");
     wide.unit = "m".repeat(300);
-    long.parameters.insert("wall".to_owned(), wide);
+    long.parameters.set("wall", wide);
     refused(&submit(&hub, long), "unit");
 }
 

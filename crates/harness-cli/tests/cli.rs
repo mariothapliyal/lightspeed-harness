@@ -688,6 +688,46 @@ fn deliveries_lots_and_serial_numbers_are_recorded_from_the_command_line() {
         "--quantity",
         "4",
     ]);
+    // Typed on the wrong unit, and put right.
+    lsh.ok(&[
+        "build",
+        "correct-install",
+        "b1",
+        "--catalogue",
+        "m5-screw",
+        "--install",
+        "0",
+        "--serial",
+        "sn-2",
+        "--reason",
+        "Typed on the wrong unit.",
+    ]);
+    lsh.ok(&[
+        "build",
+        "correct-install",
+        "b1",
+        "--catalogue",
+        "m5-screw",
+        "--install",
+        "1",
+        "--serial",
+        "sn-1",
+        "--reason",
+        "It was sn-1 after all.",
+    ]);
+    lsh.ok(&[
+        "build",
+        "correct-delivery",
+        "b1",
+        "--catalogue",
+        "m5-screw",
+        "--delivery",
+        "1",
+        "--quantity",
+        "4",
+        "--reason",
+        "Counted again.",
+    ]);
     let found = lsh.ok(&["build", "where-lot", "lot-a"]);
     assert_eq!(found["metadata"]["units"], serde_json::json!(["sn-1"]));
     assert_eq!(
@@ -1142,6 +1182,41 @@ fn an_assumption_is_not_both_confirmed_and_answered_differently() {
         assert_eq!(code, 2, "{args:?}: {value:#}");
         assert_eq!(value, Value::Null, "{args:?}");
     }
+}
+
+/// A runner reads its experiment before and after every trial, so it asks for
+/// that one and not for the whole tenant.
+#[test]
+fn research_show_prints_one_experiment_as_the_state_holds_it() {
+    let lsh = Lsh::new();
+    let spec = lsh.write(
+        "spec.json",
+        serde_json::json!({
+            "title": "Pockets", "hypothesis": "Adaptive is faster.", "subject": "strategy",
+            "conditions": { "material": "6061-T6" },
+            "metrics": { "cycle_time_s": { "unit": "s", "better": "lower" } },
+            "arms": { "offset": { "path": "offset" }, "adaptive": { "path": "adaptive" } },
+            "baseline": "offset",
+            "criterion": { "primary": "cycle_time_s", "min_improvement_percent": 10, "min_trials": 3,
+                           "max_failed_trials": 0, "limits": [], "evidence": "measured" }
+        }),
+    );
+    lsh.ok(&["research", "open", "pockets", &spec]);
+    lsh.ok(&["research", "open", "other", &spec]);
+    let (code, shown) = lsh.run(&["research", "show", "pockets"]);
+    assert_eq!(code, 0, "{shown:#}");
+    let (_, state) = lsh.run(&["state"]);
+    assert_eq!(shown, state["research"]["experiments"]["pockets"]);
+    assert_eq!(shown["spec"]["title"], "Pockets");
+
+    let (code, missing) = lsh.run(&["research", "show", "nothing"]);
+    assert_eq!(code, 1);
+    assert_eq!(missing["ok"], false);
+    let summary = missing["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("experiment nothing was not found"),
+        "{summary}"
+    );
 }
 
 #[test]

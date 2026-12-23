@@ -8,7 +8,7 @@ extension Tone {
     /// The colour for a job or result state word from the hub.
     static func forJobState(_ state: String) -> Tone {
         switch state {
-        case "clean", "gate_passed", "released": .positive
+        case "clean", "released": .positive
         case "findings": .warning
         case "stopped": .critical
         default: .neutral

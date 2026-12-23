@@ -7,26 +7,24 @@ extension WorkspaceStore {
     var failureBanner: Banner? { commandFailure }
 }
 
-/// The refusal that kept a sheet open, shown inside the sheet.
+/// The refusal that kept a sheet open, shown inside the sheet in full, each of the hub's findings on its own line.
 struct SheetFailure: View {
     let banner: Banner?
 
     var body: some View {
         if let banner {
-            AlertRow(text: banner.title, tone: .critical, detail: banner.detail)
+            JobRefusal(banner: banner)
         }
     }
 }
 
 /// The foot of a sheet that runs a command: the refusal that kept it open, Cancel, and the action. The action is
 /// off while the command runs; the sheet closes only when the command succeeds, else the refusal is shown here.
-/// `enabled` is the sheet's own condition, without the running state. `showsFindings` shows the refusal in full,
-/// each of the hub's findings on its own line, as the job sheets do.
+/// `enabled` is the sheet's own condition, without the running state.
 struct SheetActions: View {
     let title: String
     let systemImage: String
     var enabled = true
-    var showsFindings = false
     let submit: () async -> Bool
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
@@ -34,11 +32,7 @@ struct SheetActions: View {
     @State private var failure: Banner?
 
     var body: some View {
-        if showsFindings {
-            if let failure { JobRefusal(banner: failure) }
-        } else {
-            SheetFailure(banner: failure)
-        }
+        SheetFailure(banner: failure)
         HStack {
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
@@ -441,6 +435,8 @@ struct PolicyForm: View {
     @State private var days: String
     @State private var gst: String
     @State private var approvers: String
+    /// The policy as it was when the form opened, not as it is when the view is drawn again.
+    @State private var started: JSON?
     @State private var sending = false
 
     /// Starts from the declared `policy` when changing it; empty when declaring the first one.
@@ -448,6 +444,7 @@ struct PolicyForm: View {
         self.cancel = cancel
         self.declared = declared
         self.showsRefusal = showsRefusal
+        _started = State(initialValue: policy)
         _days = State(initialValue: policy?["offer_validity_days"]?.int.map(String.init) ?? "")
         _gst = State(initialValue: policy?["gst_basis_points"]?.int.map { Format.percentText(basisPoints: $0) } ?? "")
         _approvers = State(initialValue: (policy?["approvers"]?.strings ?? []).joined(separator: ", "))
@@ -457,12 +454,11 @@ struct PolicyForm: View {
         "You act as \(actor), who is not named here. The hub will refuse your approvals, receipts, confirmations and finished builds."
     }
 
-    /// The approvers as typed, or nil when one is not a valid actor name. Names are checked, never rewritten.
-    private var people: [String]? {
-        let named = approvers.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        guard named.allSatisfy(Format.isIdentifier) else { return nil }
-        return named.isEmpty ? [store.actor] : named
+    private var named: (names: [String]?, problem: String?) {
+        SourcingPolicyForm.approvers(typed: approvers, actor: store.actor, changing: started != nil)
     }
+
+    private var people: [String]? { named.names }
 
     private var validity: Int? {
         OfferDraft.leadDays(days).flatMap { $0 > 0 ? $0 : nil }
@@ -476,15 +472,15 @@ struct PolicyForm: View {
                 LabeledField(label: "Offers valid · days") { TextField("30", text: $days).textFieldStyle(.plain).fieldStyle().frame(width: 190) }
                 LabeledField(label: "GST · percent") { TextField("15", text: $gst).textFieldStyle(.plain).fieldStyle().frame(width: 110) }
                 LabeledField(label: "People who may approve · comma separated") {
-                    TextField(store.actor, text: $approvers).textFieldStyle(.plain).fieldStyle()
+                    TextField(started == nil ? store.actor : "", text: $approvers).textFieldStyle(.plain).fieldStyle()
                 }
                 if let cancel { Button("Cancel", action: cancel).buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction) }
                 Button { declare() } label: { BusyLabel(title: "Declare", systemImage: "checkmark.seal", busy: sending) }
                     .buttonStyle(AccentButtonStyle())
                     .disabled(validity == nil || gstPoints == nil || people == nil || sending || store.isBusy("sourcing"))
             }
-            if people == nil {
-                Text("A name may use only a to z, 0 to 9, - and _, up to 64 characters. It must be exactly the name the person acts under.")
+            if let problem = named.problem {
+                Text(problem)
                     .font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
             } else if let people, !people.contains(store.actor) {
                 Text(Self.notApproverText(store.actor)).font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
@@ -506,7 +502,8 @@ struct PolicyForm: View {
         Task {
             sending = true
             failure = nil
-            let done = await store.declareSourcingPolicy(validityDays: validity, gstBasisPoints: gstPoints, approvers: people)
+            let done = await store.declareSourcingPolicy(validityDays: validity, gstBasisPoints: gstPoints, approvers: people,
+                                                         startedFrom: started)
             sending = false
             if done { declared() } else { failure = store.failureBanner }
         }

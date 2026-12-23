@@ -8,299 +8,38 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harness_core::assembly::AssemblyCommand;
-use harness_core::build::{BuildCommand, LineRef, Source, Status};
-use harness_core::design::{DesignCommand, DesignWorker, RebuildInput, WorkerId};
+use harness_core::build::{BuildCommand, Source, Status};
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{
-    AcceptanceContent, Basis, ChangeRequest, GateCommand, GateEvent, GateTarget, Level,
+    AcceptanceContent, Basis, ChangeContent, ChangeRequest, GateCommand, GateEvent, GateTarget,
+    Level,
 };
-use harness_core::product::{Item, ProductCommand, ProductEvent};
+use harness_core::product::{Item, ProductCommand, ProductEvent, ProductRevisionContent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
 use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    ActorId, BuildId, CatalogueId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role,
-    StudyId, TenantId, ToolResult,
+    ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, PartId, ProductId, Role, StudyId,
+    TenantId,
 };
 use serde_json::{json, Value};
 
 mod common;
+use common::gates::{
+    accept, accept_unchecked_lines, answer, assembly_check, assume, build_one, check,
+    cost_requirement, define_joint, flat_requirement, gate, inspect, keys, line, matrix_state,
+    open, pass, ready_for_pilot, rebuild, revise, set, world, Designer, World, UNCHECKED_LINES,
+};
 use common::*;
 
 const DAY: u64 = 86_400_000;
-
-/// Builds one plate. When `drift` is set, the bytes differ, as an
-/// unrepeatable script's would.
-struct Designer {
-    drift: Arc<AtomicBool>,
-}
-
-impl DesignWorker for Designer {
-    fn id(&self) -> WorkerId {
-        WorkerId {
-            name: "plate-stand-in".into(),
-            version: "1".into(),
-            sandboxed: true,
-        }
-    }
-
-    fn rebuild(&self, _input: &RebuildInput<'_>) -> Result<BTreeMap<String, Vec<u8>>, Error> {
-        let mut bytes = serde_json::to_vec(&json!({ "size": [100.0, 60.0, 10.0] })).unwrap();
-        if self.drift.load(Ordering::Relaxed) {
-            bytes.push(b' ');
-        }
-        Ok(BTreeMap::from([("plate".to_owned(), bytes)]))
-    }
-}
-
-struct World {
-    hub: Hub,
-    clock: Arc<AtomicU64>,
-    drift: Arc<AtomicBool>,
-    root: tempfile::TempDir,
-}
-
-fn world() -> World {
-    let root = tempfile::tempdir().unwrap();
-    let clock = Arc::new(AtomicU64::new(START));
-    let drift = Arc::new(AtomicBool::new(false));
-    let hub = open(root.path(), &clock, &drift);
-    World {
-        hub,
-        clock,
-        drift,
-        root,
-    }
-}
-
-fn open(root: &Path, clock: &Arc<AtomicU64>, drift: &Arc<AtomicBool>) -> Hub {
-    Hub::with_clock(root, Box::new(ControlledClock(Arc::clone(clock))))
-        .with_shop(TenantId::parse("shop").unwrap())
-        .with_assembly_worker(Box::new(Boxes))
-        .with_design_worker(Box::new(Designer {
-            drift: Arc::clone(drift),
-        }))
-}
-
-fn gate(hub: &Hub, who: &str, command: GateCommand) -> ToolResult {
-    product(hub, who, ProductCommand::Gate(command))
-}
-
-fn check(hub: &Hub, revision: &Digest, level: Level) -> ToolResult {
-    ok(gate(
-        hub,
-        "agent-1",
-        GateCommand::Check {
-            revision: revision.clone(),
-            level,
-        },
-    ))
-}
-
-fn pass(hub: &Hub, who: &str, revision: &Digest, level: Level) -> ToolResult {
-    gate(
-        hub,
-        who,
-        GateCommand::Pass {
-            revision: revision.clone(),
-            level,
-        },
-    )
-}
-
-fn accept(hub: &Hub, who: &str, revision: &Digest, level: Level, key: &str) -> ToolResult {
-    gate(
-        hub,
-        who,
-        GateCommand::Accept {
-            revision: revision.clone(),
-            level,
-            key: key.to_owned(),
-            reason: "The cost is checked by analysis from offers; a unit cannot measure it."
-                .to_owned(),
-        },
-    )
-}
-
-/// The two findings an assembly check gives for a line the hub cannot open,
-/// such as the catalogue screws of the fixture.
-const UNCHECKED_LINES: [&str; 2] = [
-    "assembly:completeness:uncertain",
-    "assembly:interference:uncertain",
-];
-
-/// A named person accepts that the hub could not check the bought lines.
-fn accept_unchecked_lines(hub: &Hub, revision: &Digest) {
-    for key in UNCHECKED_LINES {
-        ok(accept(hub, "mario", revision, Level::Prototype, key));
-    }
-}
-
-fn keys(result: &ToolResult, which: &str) -> BTreeSet<String> {
-    result.metadata[which]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|condition| condition["key"].as_str().unwrap().to_owned())
-        .collect()
-}
-
-fn set(items: &[&str]) -> BTreeSet<String> {
-    items.iter().map(|item| (*item).to_owned()).collect()
-}
-
-fn revise(
-    hub: &Hub,
-    parent: Option<&Digest>,
-    lines: Value,
-    change: Option<ChangeRequest>,
-) -> ToolResult {
-    product(
-        hub,
-        "agent-1",
-        ProductCommand::Revise {
-            product: box_id(),
-            parent: parent.cloned(),
-            lines: serde_json::from_value(lines).unwrap(),
-            change,
-        },
-    )
-}
-
-fn cost_requirement() -> Value {
-    json!({ "product": "box", "statement": "Costs at most $100.00 ex GST to buy one.", "source": "Brief",
-            "method": "analysis", "check": { "check": "cost_at_most", "build_quantity": 1, "cents_ex_gst": 10000 } })
-}
-
-fn flat_requirement() -> Value {
-    json!({ "product": "box", "statement": "The plate is flat within 0.1 mm.", "source": "Brief", "method": "inspection" })
-}
-
-fn assume(hub: &Hub, question: &str, revision: &Digest) -> Digest {
-    digest(
-        &ok(product(
-            hub,
-            "agent-1",
-            ProductCommand::Verify(VerificationCommand::RecordAssumption {
-                content: serde_json::from_value(
-                    json!({ "product": "box", "question": question, "assumed": "Yes." }),
-                )
-                .unwrap(),
-                revisions: vec![revision.clone()],
-            }),
-        )),
-        "assumption",
-    )
-}
-
-fn answer(hub: &Hub, assumption: &Digest, answer: Option<&str>) {
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Verify(VerificationCommand::AnswerAssumption {
-            assumption: assumption.clone(),
-            answer: answer.map(str::to_owned),
-        }),
-    ));
-}
-
-fn rebuild(hub: &Hub, submission: &Digest) -> ToolResult {
-    ok(product(
-        hub,
-        "agent-1",
-        ProductCommand::Design(DesignCommand::Rebuild {
-            submission: submission.clone(),
-        }),
-    ))
-}
-
-fn assembly_check(hub: &Hub, revision: &Digest) -> ToolResult {
-    product(
-        hub,
-        "agent-1",
-        ProductCommand::Assembly(AssemblyCommand::Check {
-            revision: revision.clone(),
-        }),
-    )
-}
-
-fn line(item: Item) -> LineRef {
-    LineRef {
-        item,
-        unit: None,
-        route: None,
-    }
-}
-
-/// Builds one unit of a revision, every line received against an offer.
-fn build_one(hub: &Hub, id: &str, revision: &Digest, offers: &[(Item, &Digest)]) -> BuildId {
-    let build = BuildId::parse(id).unwrap();
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Build(BuildCommand::Start {
-            build: build.clone(),
-            revision: revision.clone(),
-            quantity: 1,
-        }),
-    ));
-    for (item, offer) in offers {
-        ok(product(
-            hub,
-            "mario",
-            ProductCommand::Build(BuildCommand::SetStatus {
-                build: build.clone(),
-                line: line(item.clone()),
-                status: Status::Received,
-                source: Some(Source::Offer {
-                    offer: (*offer).clone(),
-                    order_reference: None,
-                }),
-            }),
-        ));
-    }
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Build(BuildCommand::Finish {
-            build: build.clone(),
-        }),
-    ));
-    build
-}
-
-fn inspect(hub: &Hub, requirement: &Digest, revision: &Digest, build: &BuildId, passed: bool) {
-    let data = ok(hub.execute(
-        &actor("agent-1"),
-        Command::AddArtifact {
-            bytes: format!("flatness of {build}: passed {passed}").into_bytes(),
-            media_type: "text/csv".into(),
-            name: None,
-        },
-    ))
-    .artifacts[0]
-        .clone();
-    ok(product(
-        hub,
-        "agent-1",
-        ProductCommand::Verify(VerificationCommand::RecordResult {
-            content: serde_json::from_value(json!({
-                "requirement": requirement, "product_revision": revision, "passed": passed,
-                "finding": if passed { "0.04 mm across the face." } else { "0.30 mm across the face." },
-                "build": build, "artifact": data
-            }))
-            .unwrap(),
-        }),
-    ));
-}
 
 #[test]
 fn each_level_lists_what_is_missing_refuses_until_it_holds_and_passes_in_order() {
@@ -847,6 +586,49 @@ fn a_change_after_a_baseline_needs_a_reason_and_marks_exactly_the_dependent_evid
 }
 
 #[test]
+fn a_revision_past_an_earlier_baseline_is_a_change_until_one_is_recorded() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let on = |hub: &Hub, parent: Option<&Digest>, screws, change| {
+        revise(hub, parent, lines(&f.plate, screws), change)
+    };
+    let first = digest(&ok(on(hub, None, 4, None)), "product_revision");
+    let second = digest(&ok(on(hub, Some(&first), 6, None)), "product_revision");
+    // The first passes only now, so neither the latest revision nor the
+    // parent of the next holds a level.
+    require(hub, cost_requirement());
+    ok(pass(hub, "mario", &first, Level::Concept));
+    refused(
+        &on(hub, Some(&second), 8, None),
+        &format!("revision {first} holds concept"),
+    );
+
+    // An older build took it with no reason, and its log still reads.
+    let content = ProductRevisionContent {
+        product: box_id(),
+        parent: Some(second),
+        lines: serde_json::from_value(lines(&f.plate, 8)).unwrap(),
+    };
+    let third = content.id().unwrap();
+    let record = ProductEvent::RevisionCreated {
+        revision: third.clone(),
+        content,
+    };
+    forge(w.root.path(), "agent-1", record).unwrap();
+    let hub = &open(w.root.path(), &w.clock, &w.drift);
+    refused(&on(hub, Some(&third), 10, None), "needs a reason");
+    let reason = Some(ChangeRequest {
+        reason: "Ten screws hold it.".into(),
+        closes: Vec::new(),
+    });
+    let fourth = digest(&ok(on(hub, Some(&third), 10, reason)), "product_revision");
+    // The change is on record, so going on with it needs no other.
+    ok(on(hub, Some(&fourth), 12, None));
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
 fn a_forged_pass_whose_gate_was_not_met_fails_replay() {
     let w = world();
     let hub = &w.hub;
@@ -1035,51 +817,6 @@ fn another_tenant_cannot_read_or_pass_a_gate() {
         .passes
         .is_empty());
     ok(pass(hub, "mario", &first, Level::Concept));
-}
-
-/// A revision that holds prototype, with a finished build, a measured pass
-/// for the flatness requirement and a cost requirement verified by analysis
-/// that a named person accepted. Returns the revision and the cost requirement.
-fn ready_for_pilot(hub: &Hub, f: &BoxFixture) -> (Digest, Digest) {
-    let first = digest(
-        &ok(revise(hub, None, lines(&f.plate, 4), None)),
-        "product_revision",
-    );
-    let cost = require(hub, cost_requirement());
-    let flat = require(hub, flat_requirement());
-    ok(pass(hub, "mario", &first, Level::Concept));
-    ok(assembly_check(hub, &first));
-    accept_unchecked_lines(hub, &first);
-    ok(pass(hub, "mario", &first, Level::Prototype));
-    let unit = build_one(
-        hub,
-        "unit-1",
-        &first,
-        &[
-            (Item::PartRevision(f.plate.clone()), &f.plate_offer),
-            (
-                Item::Catalogue(CatalogueId::parse("screw").unwrap()),
-                &f.screw_offer,
-            ),
-        ],
-    );
-    inspect(hub, &flat, &first, &unit, true);
-    ok(product(
-        hub,
-        "agent-1",
-        ProductCommand::Verify(VerificationCommand::RunChecks {
-            revision: first.clone(),
-        }),
-    ));
-    ok(accept(
-        hub,
-        "mario",
-        &first,
-        Level::Pilot,
-        &format!("requirement:{cost}:not_measured"),
-    ));
-    assert_eq!(check(hub, &first, Level::Pilot).metadata["passed"], true);
-    (first, cost)
 }
 
 #[test]
@@ -1380,10 +1117,42 @@ fn impact_between_sibling_revisions_keeps_shared_assumptions_and_shows_no_other_
         &ok(revise(hub, Some(&first), lines(&f.plate, 6), reason())),
         "product_revision",
     );
-    let c = digest(
-        &ok(revise(hub, Some(&first), lines(&f.plate, 8), reason())),
-        "product_revision",
+    // One revised from the first as well is refused today. Earlier builds
+    // recorded such a revision, so it is appended as they wrote it.
+    let content = ProductRevisionContent {
+        product: box_id(),
+        parent: Some(first.clone()),
+        lines: serde_json::from_value(lines(&f.plate, 8)).unwrap(),
+    };
+    let c = content.id().unwrap();
+    let change = ChangeContent {
+        product: box_id(),
+        from: first,
+        to: c.clone(),
+        reason: "Try another screw count.".into(),
+        closes: Vec::new(),
+    };
+    let state = TenantState::replay(&forged(
+        w.root.path(),
+        &honest(w.root.path()),
+        "agent-1",
+        START,
+        vec![
+            ProductEvent::Gate {
+                record: GateEvent::ChangeRecorded { content: change },
+            },
+            ProductEvent::RevisionCreated {
+                revision: c.clone(),
+                content,
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        state.products.products[&box_id()].revisions.last(),
+        Some(&c)
     );
+    let hub = &open(w.root.path(), &w.clock, &w.drift);
     let impact = ok(product(
         hub,
         "agent-1",
@@ -1497,25 +1266,6 @@ fn an_acceptance_counts_only_for_its_exact_revision() {
 }
 
 /// The matrix state of one requirement on one revision.
-fn matrix_state(hub: &Hub, revision: &Digest, requirement: &Digest) -> String {
-    let matrix = ok(product(
-        hub,
-        "agent-1",
-        ProductCommand::Verify(VerificationCommand::Matrix {
-            revision: revision.clone(),
-        }),
-    ));
-    matrix.metadata["requirements"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["requirement"] == json!(requirement))
-        .unwrap()["state"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
 /// `ready_for_pilot` plus a mass requirement the hub checks from the
 /// assembly check, accepted at pilot. Returns the revision and the mass
 /// requirement.
@@ -1543,19 +1293,6 @@ fn ready_for_pilot_with_mass(hub: &Hub, f: &BoxFixture) -> (Digest, Digest) {
     ));
     assert_eq!(check(hub, &first, Level::Pilot).metadata["passed"], true);
     (first, mass)
-}
-
-fn define_joint(hub: &Hub, holes: u32) {
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Assembly(AssemblyCommand::DefineInterface {
-            content: serde_json::from_value(
-                json!({ "product": "box", "name": "joint", "a": "P1", "b": "F1", "holes": holes }),
-            )
-            .unwrap(),
-        }),
-    ));
 }
 
 /// The matrix calls the mass result stale and pilot reports it stale, not
@@ -2135,7 +1872,7 @@ fn the_packet_says_when_a_finalists_assembly_check_predates_the_interfaces() {
     define_joint(hub, 4);
     let packet = packet_of(hub, "fit", &first);
     assert!(
-        packet.contains("the assembly check was run before the product's interfaces last changed"),
+        packet.contains("the assembly check is out of date: the product's interfaces changed"),
         "{packet}"
     );
 }

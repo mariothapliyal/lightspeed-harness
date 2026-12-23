@@ -538,14 +538,14 @@ impl ProductState {
         doc: ImportDoc,
         tenant: &TenantState,
     ) -> Result<(Vec<ProductEvent>, ToolResult)> {
-        let record = self.product(&product)?;
+        self.product(&product)?;
         if doc.rows.len() > MAX_LINES {
             return Err(Error::invalid(
                 "import file",
                 format!("has more than {MAX_LINES} rows"),
             ));
         }
-        let parent = record.revisions.last().cloned();
+        let parent = self.head(&product).cloned();
         let mut lines: Vec<Line> = match &parent {
             Some(parent) => self
                 .revisions

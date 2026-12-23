@@ -580,25 +580,26 @@ fn measured_verdict_excludes_a_stock_trial() {
         .as_str()
         .unwrap()
         .contains("kept but not counted"));
-    let measured = h.file(
-        "measurement.json",
-        &json!({"fixture": "measurement report"}),
-    );
-    let report = h.run(
-        &[
-            "add-artifact",
-            measured.to_str().unwrap(),
-            "--media-type",
-            "application/json",
-        ],
-        true,
-    );
     for (arm, value) in [("base", "2"), ("candidate", "1")] {
         let measure = format!("{POSSIBLE}={value}");
         // The stock trial above was the candidate's first try.
         let taken = u32::from(arm == "candidate");
         for round in 1..=3 {
             let attempt = (taken + round).to_string();
+            // One measurement is one trial, so each has a report of its own.
+            let measured = h.file(
+                "measurement.json",
+                &json!({"fixture": "measurement report", "arm": arm, "cut": round}),
+            );
+            let report = h.run(
+                &[
+                    "add-artifact",
+                    measured.to_str().unwrap(),
+                    "--media-type",
+                    "application/json",
+                ],
+                true,
+            );
             h.run(
                 &[
                     "research",

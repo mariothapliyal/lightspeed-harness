@@ -1738,3 +1738,50 @@ fn the_form_facts_the_overview_gives_are_the_rules_the_hub_checks() {
     body(most).unwrap();
     assert!(body(most + 1).is_err());
 }
+
+/// Whether a cutter cuts at its centre is the maker's word: recorded when
+/// said, unknown when not, and not a question for a drill.
+#[test]
+fn a_cutter_may_say_whether_it_cuts_at_its_centre_and_a_drill_always_does() {
+    let flat = |said: Value| {
+        let mut value = flat_json();
+        if !said.is_null() {
+            value["centre_cutting"] = said;
+        }
+        cutter_spec(value)
+    };
+    for (said, read) in [
+        (Value::Null, None),
+        (json!(true), Some(true)),
+        (json!(false), Some(false)),
+    ] {
+        let spec = flat(said);
+        spec.validate().unwrap();
+        assert_eq!(spec.centre_cutting, read);
+    }
+    // A record written before the field existed keeps its digest.
+    assert!(!serde_json::to_string(&flat(Value::Null))
+        .unwrap()
+        .contains("centre_cutting"));
+    let drill = with(
+        flat_json(),
+        json!({"kind": "drill", "point_angle_deg": 118.0}),
+    );
+    cutter_spec(drill.clone()).validate().unwrap();
+    let refused = cutter_spec(with(drill, json!({"centre_cutting": false})))
+        .validate()
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("always cuts at its centre"), "{refused}");
+    for facts in harness_core::tooling::form_facts()["cutter_kinds"]
+        .as_array()
+        .unwrap()
+    {
+        let kind = facts["kind"].as_str().unwrap();
+        assert_eq!(
+            facts["centre_cutting"],
+            json!(!matches!(kind, "drill" | "spot_drill")),
+            "{kind}"
+        );
+    }
+}

@@ -9,8 +9,10 @@ request as JSON on standard input and prints the trial as JSON:
      "evidence": [{"path": "sim.log", "media_type": "text/plain"}]}
 
 or `{"truth": "measured", "failed": "tool broke"}`. Evidence paths are relative
-to the trial's folder. The runner prints one JSON report and exits 0 only if the hub
-concluded the experiment and any promotion asked for was made.
+to the trial's folder. A command that exits with another code than 0, is ended by a
+signal or runs past its time has made a try that failed, and is recorded as one. The
+runner prints one JSON report and exits 0 only if the hub concluded the experiment and
+any promotion asked for was made.
 """
 
 from __future__ import annotations
@@ -19,17 +21,25 @@ import argparse
 import dataclasses
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
+from ._common import redact, run_program
 from .hub import Hub, HubError, Refused
 from .research import Evidence, ExperimentRunner, RunnerError, TrialOutput, TrialRequest
 from .run_ledger import LedgerRunner
 
-PLAN_KEYS = {"experiment", "spec", "trial_command", "max_attempts_per_arm", "promote", "run", "tiers"}
+PLAN_KEYS = {
+    "experiment", "spec", "trial_command", "trial_env", "max_attempts_per_arm", "promote", "run", "tiers",
+}
+# What a shell exits with when it cannot run a program (126) or find it (127).
+_NOT_STARTED = (126, 127)
 TRIAL_KEYS = {"truth", "measurements", "evidence", "failed", "note"}
 _SAFE_TRIAL_ENV_KEYS = frozenset((
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPDIR", "TEMP", "TMP",
@@ -37,37 +47,70 @@ _SAFE_TRIAL_ENV_KEYS = frozenset((
 ))
 
 
-def _trial_env(folder: Path) -> dict[str, str]:
-    """Minimal environment for a trial command without leaking hub or secret env vars."""
+def _trial_env(folder: Path, allowed: Mapping[str, str]) -> dict[str, str]:
+    """Minimal environment for a trial command without leaking hub or secret env vars,
+    plus the variables the plan names."""
     env = {
         key: value
         for key, value in os.environ.items()
         if key in _SAFE_TRIAL_ENV_KEYS or key.startswith("LC_")
     }
+    env.update(allowed)
     env["LSH_TRIAL_DIR"] = str(folder)
     return env
 
 
-def command_source(command: Sequence[str], work: Path, timeout_s: float):
+def _named_variables(names: Any) -> dict[str, str]:
+    """The variables a plan hands to its trial command by name, so a key need not be an argument."""
+    if names is None:
+        return {}
+    if not isinstance(names, list) or not all(isinstance(name, str) and name for name in names):
+        raise RunnerError("trial_env lists the names of environment variables")
+    own = sorted(name for name in names if name.startswith("LSH_"))
+    if own:
+        raise RunnerError(f"the trial command may not be given the hub's own variables: {', '.join(own)}")
+    unset = sorted(name for name in names if name not in os.environ)
+    if unset:
+        raise RunnerError(f"trial_env names variables that are not set: {', '.join(unset)}")
+    return {name: os.environ[name] for name in names}
+
+
+def command_source(
+    command: Sequence[str], work: Path, timeout_s: float, allowed: Mapping[str, str] | None = None
+):
     """A trial source that runs `command` once per trial, each with its own evidence
-    folder under `work`, named to the command in `LSH_TRIAL_DIR`."""
+    folder under `work`, named to the command in `LSH_TRIAL_DIR`. `allowed` holds
+    environment variables the command is given; their values are kept out of messages."""
+    allowed = dict(allowed or {})
 
     def run(request: TrialRequest) -> TrialOutput:
+        def broken(why: str) -> TrialOutput:
+            # The try was made, so it is a failed trial. Left out, a plan run again until it
+            # finished would show an arm that breaks every other time as one that never fails.
+            return TrialOutput(truth=request.truth, failed=_clipped(why))
+
         folder = Path(tempfile.mkdtemp(prefix=f"{request.arm}-{request.attempt}-", dir=work))
         try:
-            done = subprocess.run(
+            done = run_program(
                 list(command),
                 input=json.dumps(dataclasses.asdict(request)).encode(),
-                capture_output=True,
-                env=_trial_env(folder),
-                timeout=timeout_s,
-                check=False,
+                env=_trial_env(folder, allowed),
+                timeout_s=timeout_s,
             )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise RunnerError(f"the trial command could not be run: {error}") from error
+        except OSError as error:
+            raise RunnerError(f"the trial command could not be started: {error}") from error
+        except subprocess.TimeoutExpired:
+            return broken(
+                f"the trial command ran past {timeout_s:g} s and was stopped, with everything it had started"
+            )
         if done.returncode != 0:
-            detail = done.stderr.decode("utf-8", "replace").strip()[-500:]
-            raise RunnerError(f"the trial command exited {done.returncode}: {detail}")
+            detail = redact(done.stderr.decode("utf-8", "replace").strip(), allowed.values())[-500:]
+            said = f": {detail}" if detail else ""
+            if done.returncode in _NOT_STARTED:
+                raise RunnerError(f"the trial command could not be started (exit {done.returncode}){said}")
+            if done.returncode < 0:
+                return broken(f"the trial command was ended by signal {-done.returncode}{said}")
+            return broken(f"the trial command exited {done.returncode}{said}")
         try:
             told = json.loads(done.stdout)
         except ValueError as error:
@@ -98,11 +141,22 @@ def command_source(command: Sequence[str], work: Path, timeout_s: float):
             truth=told["truth"],
             measurements=told.get("measurements") or {},
             evidence=evidence,
-            failed=told.get("failed"),
-            note=told.get("note"),
+            failed=_clipped(_without(allowed, told.get("failed"))),
+            note=_without(allowed, told.get("note")),
         )
 
     return run
+
+
+def _clipped(reason: str | None, limit: int = 2000) -> str | None:
+    """A failure reason within the hub's size limit, so that a long one does not lose the trial."""
+    if reason is None or len(reason.encode()) <= limit:
+        return reason
+    return reason.encode()[: limit - 3].decode("utf-8", "ignore") + "…"
+
+
+def _without(allowed: Mapping[str, str], text: str | None) -> str | None:
+    return None if text is None else redact(text, allowed.values())
 
 
 def _same_promotion(held: Any, runner: ExperimentRunner, arm: str, wanted: Any) -> bool:
@@ -135,6 +189,7 @@ def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, 
     command = plan["trial_command"]
     if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command):
         raise RunnerError("trial_command is a list holding the program and its arguments")
+    _named_variables(plan.get("trial_env"))
     wanted = plan.get("promote")
     if wanted is not None and (
         not isinstance(wanted, dict)
@@ -162,7 +217,7 @@ def _execute_plan(
     command, wanted = plan["trial_command"], plan.get("promote")
     with tempfile.TemporaryDirectory(prefix="lsh-run-", dir=hub.scratch()) as work:
         report = runner.run(
-            command_source(command, Path(work), timeout_s),
+            command_source(command, Path(work), timeout_s, _named_variables(plan.get("trial_env"))),
             max_attempts_per_arm=plan.get("max_attempts_per_arm"),
         )
     out: dict[str, Any] = {
@@ -196,6 +251,30 @@ def _execute_plan(
     return out, done
 
 
+class Stopped(BaseException):
+    """Asked to end with SIGTERM, as a CI job is when it is cancelled. Not an Exception, so that
+    nothing on the way takes it for a failure it can carry on from."""
+
+
+@contextmanager
+def _ends_on_request():
+    """Turns SIGTERM into `Stopped`, so that the run, the attempt and the trial command are closed
+    as they are on Ctrl-C. Python itself would end at once and leave them open."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(_number: int, _frame: Any) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # Closing up is not cut short by a second one.
+        raise Stopped("SIGTERM")
+
+    before = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lsh-research-run",
@@ -212,17 +291,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     for name in ("root", "tenant", "actor"):
         if not getattr(args, name):
             parser.error(f"--{name} or LSH_{name.upper()} is required")
+    stopped = None
     try:
-        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
-        hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
-        out, done = run_plan(hub, plan, args.trial_timeout_s)
+        with _ends_on_request():
+            plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+            hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
+            out, done = run_plan(hub, plan, args.trial_timeout_s)
+    except (KeyboardInterrupt, Stopped) as error:
+        # The codes a shell gives for the two signals.
+        stopped, why = (143, "SIGTERM") if isinstance(error, Stopped) else (130, "an interrupt")
+        out, done = {"error": f"stopped by {why}; the trials already recorded are kept, so run the plan again"}, False
+        receipt = getattr(error, "run_receipt", None)
+        if receipt is not None:
+            out["run"] = receipt
+            out["error"] += f" with a new run id and resumes={receipt['id']}"
     except (OSError, ValueError, TypeError, KeyError, HubError, RunnerError, Refused) as error:
-        out, done = {"error": f"{type(error).__name__}: {error}"}, False
+        out, done = {"error": redact(f"{type(error).__name__}: {error}")}, False
         receipt = getattr(error, "run_receipt", None)
         if receipt is not None:
             out["run"] = receipt
     print(json.dumps(out, indent=2, sort_keys=True))
-    return 0 if done else 1
+    return stopped or (0 if done else 1)
 
 
 if __name__ == "__main__":

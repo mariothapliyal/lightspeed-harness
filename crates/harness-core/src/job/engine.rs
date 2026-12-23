@@ -79,6 +79,22 @@ impl Stage {
     }
 }
 
+/// The end a tool's structural sections are listed from. There is one: the
+/// maths, the job file and the form all list them from the tip up. A list
+/// that does not say was written before this was fixed, when the form asked
+/// for them the other way round, so which end it starts from is not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionsFrom {
+    Tip,
+}
+
+/// Whether a list of sections could mean two tools: it does not say which end
+/// it starts from, and read from the other end it is another list.
+pub fn sections_order_unsaid<T: PartialEq>(sections: &[T], from: Option<SectionsFrom>) -> bool {
+    from.is_none() && !sections.iter().eq(sections.iter().rev())
+}
+
 /// One section of a tool for the deflection check, as `harness-cutting` takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +114,7 @@ pub struct LibraryTool {
     pub station: u32,
     pub tool: EngineTool,
     pub structural_sections: Vec<StructuralSection>,
+    pub structural_sections_from: Option<SectionsFrom>,
 }
 
 /// One linear axis of the manifest's kinematic profile.
@@ -260,6 +277,11 @@ pub struct ProfileIdentity {
     pub machine_profile_digest: Digest,
     pub dialect_id: String,
     pub post_version: String,
+    /// The digest of every other controller setting the manifest declares,
+    /// and of the two above: the whole dialect but its work coordinate, which
+    /// each job chooses. What a controller does with them is proven only by
+    /// qualifying it, so a step counts for one set of them.
+    pub controller_digest: Digest,
 }
 
 /// The size of a run, worked out after compile and before verify.
@@ -273,12 +295,21 @@ pub struct WorkEstimate {
     /// [`super::WORK_CAP`], the engine does not plan and gives that bound.
     pub moves: u64,
     pub subdivisions: u32,
+    /// Finding the metal each move meets, for the force checks, in the same
+    /// unit as the rest. It grows with the moves and with how close together
+    /// the passes lie.
+    pub metal: u64,
 }
 
 impl WorkEstimate {
-    /// Cells times moves times subdivisions, twice for stage 8: the number
-    /// the work cap is set against.
+    /// Cells times moves times subdivisions, twice for stage 8, and finding
+    /// the metal: the number the work cap is set against.
     pub fn work(&self) -> f64 {
+        self.simulation() + self.metal as f64
+    }
+
+    /// The part that moves the tool through the stock grid.
+    pub fn simulation(&self) -> f64 {
         self.cells as f64 * self.moves as f64 * f64::from(self.subdivisions) * 2.0
     }
 }
@@ -374,6 +405,11 @@ pub trait CamEngine: Send + Sync {
     /// returns the program text. The hub compares its digest with the one
     /// the run recorded, uses it, and drops it. Writes nothing.
     fn post(&self, resolved: &[u8], plan: &[u8]) -> Result<Program>;
+
+    /// Reads `text` back with the engine's own reader and requires every move
+    /// to be the stored plan's. For the marked program of a qualification
+    /// step, whose comments are not the post's. Writes nothing.
+    fn check_marked(&self, resolved: &[u8], plan: &[u8], text: &str) -> Result<()>;
 
     /// Runs the release gate on a result's stored outputs, the program text
     /// from [`Self::post`] and the hub's evidence. Refuses a program that is

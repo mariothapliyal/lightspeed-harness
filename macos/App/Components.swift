@@ -198,6 +198,22 @@ struct StatusPill: View {
     }
 }
 
+/// A stored check's verdict, or that it must be run again because something it rested on has changed.
+struct CheckPill: View {
+    let passed: Bool
+    let stale: String?
+    let pass: String
+    let fail: String
+
+    var body: some View {
+        if let stale {
+            StatusPill(text: "CHECK AGAIN", tone: .warning).help(stale)
+        } else {
+            StatusPill(text: passed ? pass : fail, tone: passed ? .positive : .warning)
+        }
+    }
+}
+
 /// A thin horizontal meter with a label and value, used for envelope and reach checks.
 struct Meter: View {
     let label: String
@@ -548,8 +564,13 @@ struct AlertRow: View {
                     .foregroundStyle(Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+                // In full: it is often the hub's "what to do next", which one line of capitals cut short.
                 if let detail {
-                    MonoLabel(detail)
+                    Text(detail)
+                        .font(Typeface.caption)
+                        .foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
             }
             Spacer(minLength: 0)

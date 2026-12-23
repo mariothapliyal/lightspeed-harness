@@ -1,13 +1,38 @@
 # Guide for AI agents
 
-This repository is the Lightspeed engineering-agent harness: a standalone product of Lightspeed Metal Limited. Phases 0 (foundations), 1 (part understanding) and 2 (advise and quote), multi-axis engine steps 1–3 (`crates/harness-kinematics`), the phase 4 / step 4 3-axis CAM, ISO post/decode and release-gate library (`crates/harness-cam`), cutting maths (`crates/harness-cutting`), the R&D harness records ([docs/16-rnd-harness.md](docs/16-rnd-harness.md)), steps 1–7 and the step 8 tooling of the [run ledger](docs/17-run-ledger.md), steps 1–3 of the [FieldCraft plan](docs/18-fieldcraft.md) (the worker, its known-answer cases, simulated block trials and the advisory thin-section DFM check), and steps 1–10, 3b and both halves of step 11 of [product development](docs/19-product-development.md) (the gateway tools for staff credentials, and the Mac app Products screens) are built in `crates/`, `python/` and `macos/`. Steps 1 to 9 of [tool management](docs/20-tool-management.md) (hub records in `crates/harness-core/src/tooling/`, `lsh tooling` commands and the `harness-cam` bridge) and a Tools section in the Mac app are built; its decisions are pending. Step A1 of [jobs and setup sheets](docs/21-jobs-and-setup-sheets.md) is built: job records in `crates/harness-core/src/job/`, the `CamEngine` trait with `harness_cam::LocalCamEngine`, and `lsh job` import, run, recheck and reads. So are the halves of steps B and C that need only A1: a Jobs section in the Mac app that imports, runs, stops, rechecks and reads jobs, and a setup sheet built by the engine and the hub (`lsh job setup-sheet`), shown in the app and printed or saved as PDF on A4, marked "Not released: do not run". So is step D: Mac app forms to define cutters and holders, declare a tool capacity, record cutting data and attach evidence to a measurement, each sending existing hub commands (one each, and two for evidence), with the form rules read from the hub. The first two parts of its step A2 are built in Rust and `lsh`: stock and fixture records in the shop, and a named person's finding acceptances, approvals and qualification steps (`lsh job declare-stock`, `declare-fixture`, `shop-records`, `accept-finding`, `approve` and `qualify`); then the release gate read, `lsh job gate`, which answers condition by condition from the hub's records and the hub's checks before the gate, and exits 3 until it passes (`crates/harness-core/src/job/release_gate.rs`, with `CamEngine::post` and `release`). The read never returns or stores the program text. The last part of A2 and the Rust half of step C are built too, in `lsh`: `lsh job export <result> --out <path>` runs the gate again under the locks and, only when it passes, stores the program, release record, evidence bundle and full setup sheet with `job_released` in one commit, writes the program to the file and reads it back (`crates/harness-core/src/hub/job_export.rs`); after release `lsh job setup-sheet` returns the stored sheet, and `lsh verify` re-derives each release. A refused export stores nothing. A fix pass after review made a release name its shop tenant and engine revision, refused an export when the clock reads earlier than an approval, cleared a partly written file, and gave the Gate tab the hub's state of the gate now. The rest of step B and step C are built in the Mac app: a Gate tab on the job page that shows the gate's answer and what is still needed, sheets to accept a finding, approve, record a qualification step and declare stock and fixtures (each one hub command, a refusal shown word for word), Export G-code (offered only when the hub allows it; `lsh` writes the file), and the stored released sheet after release, with a smoke test from import to export against the packaged `lsh`. Its decisions are pending. Steps M1 and M2 of the [job editor](docs/22-job-editor.md) are built on branch `feat/job-editor`: the hub reads `job.draft` and `job.draft_from` (`crates/harness-core/src/job/editor.rs`) describe every field and place each problem, `lsh job draft --record` imports exactly the job file the hub composed through `job.import`, and the Mac app has New job and New version, with a fix pass after review; its design is pending. Its step S is built on branch `feat/job-machine-setups`: machine setups declared in the shop (`crates/harness-core/src/job/setup.rs`, `lsh job setup-form`, `--from`, `--declare`), offered by the editor, and declared in the Mac app from the Tools page's Machines tab or from the editor, which also declares stock and fixtures. So is its step C: the editor fills each operation's cutting numbers from the tool library's cutting data with the source named, notes a number typed over and refuses numbers typed for another cutter, and material force data is a declared shop record (`crates/harness-core/src/job/forces.rs`, `lsh job material-form`, `--declare`) offered by the editor and declared from the Library tab or the editor. So is its step O: a launch option (`-openRoute`, `-openTab`, `-openSheet`, parsed by `LaunchTarget` in `macos/HarnessModels.swift`) that opens the Mac app at a page, tab and sheet, used by the run skill's `driver.py launch --open --tab --sheet`, whose seed now declares a setup, cutting data and force data; the Tools page fits the smallest window. The screens of steps S and C were looked at in Studio light and dark with it, and again after a fix pass after review of the three steps. A Toolpath tab on the job page is built on branch `feat/job-toolpath-preview`: the hub read `job.toolpath` (`lsh job toolpath`, `crates/harness-core/src/job/toolpath.rs`) gives a result's stored plan in part coordinates, and the tab draws top and side views and a height strip with one marked move ([docs/21](docs/21-jobs-and-setup-sheets.md#the-toolpath-tab-and-its-read)); its decisions are pending. Steps 12 and 13 of product development are not started. [Built so far](docs/19-product-development.md#built-so-far) names the modules, and [Limits](docs/19-product-development.md#limits) lists what they do not do. No real model and no real FieldCraft run has been used ([limits of proof](docs/19-product-development.md#limits-of-proof)). The ledger-value experiment has not been run; everything else in the docs is design only.
+This repository is the Lightspeed engineering-agent harness, a standalone product of Lightspeed Metal Limited. It lets AI agents and people design, check, quote, plan and release machined parts, and develop whole products, with every result tied to evidence.
 
-Steps D1 through D3 of the [Design tab](docs/23-design-tab.md) are built: the worker accepts design JSON and the pinned macOS CLI, and the Mac app embeds the pinned browser editor offline. The Design tab opens saved design JSON from a part revision and saves through the hub's design submission command. Its results panel shows the hub's recorded results for each body of the last save or open and links to the exact Part and Product revisions.
-Steps D4.0 through D4.2 are built: stale design saves are refused, staff can read context and dry-run edits, and the hub records checked, non-current proposals and serves a sequence-based design change feed. Only a named person on the hub can adopt a proposal, and only while its base remains current.
-Step D4.3 adds a live Design tab proposal inbox, separate SolidCraft tabs for previews, person-controlled adoption and decline, and opening adopted revisions from the revision picker.
-Step D4.4 adds staff-only, revision-pinned design requests with optional SolidCraft geometry, a live Design tab request inbox, and stored measurements and DFM for reopened adopted revisions.
-Step D4.5 opens tenant-local design context, preflight, proposals and changes to authenticated customer agents. Gateway source rebuilds require a sandboxed SolidCraft worker (Linux bubblewrap or macOS sandbox-exec); only a named person on the hub can adopt.
-Step D4.6 adds the Design agent prompt bar, a configurable MCP client command and a copy-only fallback. The prompt files the request through MCP and gives the runner a local stdio MCP configuration scoped to one saved part, revision and request. The runner records a non-current proposal, never an editor operation, and review still happens in the proposal inbox.
+This page is a map. What is built, and what is not, is kept in one place: [docs/status.toml](docs/status.toml), shown as a table in [README.md](README.md#status). No real model, machine, controller or FieldCraft run has been used ([limits of proof](docs/19-product-development.md#limits-of-proof)).
+
+## Start here
+
+1. Read [docs/README.md](docs/README.md): what a harness is, and the design documents in reading order.
+2. Read the design document for the area you are changing (the status table links each one).
+3. Find how to make your kind of change in [docs/recipes/](docs/recipes/README.md).
+4. Look up a word in the [glossary](docs/glossary.md).
+5. Run `bash scripts/check.sh` before you push. It runs what the `rust` and `docs` workflows run on Linux.
+
+## Where things are
+
+| Folder | What it owns |
+|---|---|
+| `crates/harness-core` | The hub, the only way to change anything: typed commands, the append-only hash-chained event log per tenant, state rebuilt by replay, content-addressed artifacts, and every domain's records (parts, quotes, orders, tooling, jobs, products, designs, the run ledger, R&D) |
+| `crates/harness-geometry` | Reads STEP and STL, checks the solid, measures it, finds features, draws SVG views |
+| `crates/harness-kinematics` | Declared machines and tools, forward and inverse kinematics, the multi-axis move verifier |
+| `crates/harness-cam` | The 3-axis CAM engine: job manifest compiler, planners, move-by-move verification, ISO RS-274 post, an independent reader of the program, and the release gate's checks |
+| `crates/harness-cutting` | Cutting maths: chip thickness, forces, spindle power and torque, tool deflection |
+| `crates/harness-measurements` | Reads measurement and simulation reports into named values with units |
+| `crates/harness-experiment-design` | Expands a parameter grid into a bounded list of experiment arms |
+| `crates/harness-gateway` | The tools outside agents call, over MCP (stdio) and HTTP with bearer tokens |
+| `crates/harness-cli` | `lsh`, the command-line client for the hub and launcher of both gateway transports; also runs outside workers in a sandbox |
+| `python/` | The agent side: the R&D runner, the run ledger client, agent conversion suites, and the SolidCraft, FieldCraft, Specify PMI and build123d workers. All of it calls `lsh` |
+| `macos/` | The Mac app (SwiftUI) over `lsh`. Its screens are in `macos/App/`; `macos/HarnessModels.swift` reads `lsh` answers |
+| `docs/` | Design documents (numbered), [recipes](docs/recipes/README.md), the [glossary](docs/glossary.md), [decisions](docs/decisions/README.md), research |
+| `scripts/` | The one check command, the docs and status checks, Mac app build and test scripts |
+| `schema/` | `schema/commands.json`: every `lsh` command and flag, hub command and gateway tool, written by `lsh commands` |
+| `.claude/skills/` | The run skill: builds `lsh` and the Mac app, seeds a sample workspace, opens a screen and takes screenshots |
+
+How a change flows: a caller (`lsh`, the gateway, the Mac app through `lsh`, a Python agent through `lsh`) sends a typed command to the hub. The hub checks it against the tenant's state, appends events, and returns one result shape (`ok`, `summary`, `findings`, `artifacts`, `next_actions`, `recovery_hint`, `metadata`). Reads change nothing. Workers (geometry, design, analysis) run outside the hub and their outputs come back as artifacts and evidence.
 
 ## Rules
 
@@ -16,9 +41,38 @@ Step D4.6 adds the Design agent prompt bar, a configurable MCP client command an
 - Share only links that were opened and confirmed real.
 - The harness is customer-agnostic, from hobbyists to industry professionals. Do not design for, or name, a guessed customer segment.
 - Any costing shows all costs, ex GST first with incl GST alongside.
-- Every document under `docs/` starts with YAML frontmatter: `title`, `status`, `last_updated_utc`.
+- Every document under `docs/` starts with YAML frontmatter: `title`, `status`, `last_updated_utc`. `status` is one word: Current, Approved, Proposed, Draft or Superseded. Build status goes in [docs/status.toml](docs/status.toml), then `python3 scripts/status.py` copies it into the READMEs.
 - Production Rust code never panics: no `unwrap`, `expect`, `panic` or `unsafe` outside tests. Clippy enforces this.
 - Nothing is edited in place and every record has a tenant. State changes only by appending an event through the hub.
+- A stored event is read forever: never rename or remove a field of one. The golden workspace tests (`crates/harness-core/tests/golden.rs`) fail if old logs stop reading.
 - Tests come with the change and fail without it.
-- The Mac app (`macos/`) has six interface themes. **Studio is the primary theme and the default: every UI change must be built, checked and polished in Studio, light and dark.** The other five (Drawing sheet, Workstation, Inspection report, Field console, Watch station) are secondary; they share Studio's screens and differ only in `ThemeSpec` tokens, navigation shell and viewport style, so keep new screens shared rather than per-theme. Engineering UI stays sober: no glow, colour only for meaning. For changes under `macos/`, run `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
-- Changes land through pull requests. Before pushing, run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and `python3 scripts/check_docs.py`. For changes under `python/`, also run `cargo build -p harness-cli` then `python3 -m unittest discover -t . -s tests` from `python/`.
+- Any change to `crates/harness-cam`, `crates/harness-cutting` or `crates/harness-kinematics` source needs a new engine revision in `crates/harness-cam/src/engine_revision.rs`; the failing test `engine_revision_names_the_source` prints the digest.
+- The Mac app (`macos/`) has six interface themes. **Studio is the primary theme and the default: every UI change must be built, checked and polished in Studio, light and dark.** The other five (Drawing sheet, Workstation, Inspection report, Field console, Watch station) are secondary; they share Studio's screens and differ only in `ThemeSpec` tokens, navigation shell and viewport style, so keep new screens shared rather than per-theme. Engineering UI stays sober: no glow, colour only for meaning. For changes under `macos/`, run `bash scripts/check_swift.sh` anywhere, and on a Mac `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
+- Changes land through pull requests. Before pushing, run `bash scripts/check.sh` (it runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, the docs and status checks and their tests, and the command catalogue check). For changes under `python/`, run `bash scripts/check.sh --python`, which also builds `lsh` and runs `python3 -m unittest discover -t . -s tests` from `python/`.
+
+## Checking a change
+
+| Command | What it runs |
+|---|---|
+| `bash scripts/check.sh` | What the `rust` and `docs` workflows run on Linux, in the same order |
+| `bash scripts/check.sh --fast harness-cam` | Format, clippy and tests of one crate, for quick feedback while working |
+| `bash scripts/check.sh --python` | Also builds `lsh` and runs the Python suite (the `python` workflow's first job) |
+| `bash scripts/check_swift.sh` | Without a Mac: compiles the Mac app's screens and its test against stand-ins for Apple's modules, builds the client and models, and runs their smoke test against `lsh`. `--fast` only checks types |
+| `cargo test -p harness-core --test golden` | One test file |
+| `cargo test -p harness-cli --test job -- gate` | Tests in one file whose names contain a word |
+
+[Run tests fast](docs/recipes/run-tests-fast.md) lists the test files of each crate. A test that needs a Mac, a pinned outside engine or network says so when it skips.
+
+## Making a change
+
+- A new hub command, event kind, gateway tool, Mac screen or worker: follow its [recipe](docs/recipes/README.md).
+- A command's name is written once, in its domain's `command_names!` list (`crates/harness-core/src/job.rs`, `tooling.rs`, `order.rs`, `auth.rs`), and the hub's own commands in `crates/harness-core/src/hub.rs`.
+- After changing an `lsh` command, flag or gateway tool, run `LSH_BLESS=1 cargo test -p harness-cli --test commands` to rewrite `schema/commands.json`, and commit it. CI fails when the file is stale, and `scripts/check_clients.py` fails when Python or the Mac app calls a command or flag that no longer exists.
+- A decision that needs Mario goes in [docs/decisions/](docs/decisions/README.md) and the design document's decisions section.
+- A user-visible change adds a line to [CHANGELOG.md](CHANGELOG.md) under Unreleased.
+
+## Commits and pull requests
+
+- Commit subject: imperative, at most 72 characters, saying what changed ("Refuse a work offset the post cannot run"). The body says why, and what was run.
+- One concern per pull request, about 1,000 changed lines or fewer, not counting fixtures and generated files.
+- Fill in the pull request template: what changed, why, what was run (with the commit), and the acceptance criteria.

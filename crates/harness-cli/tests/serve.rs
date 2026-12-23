@@ -546,7 +546,9 @@ fn serve_http_refuses_an_unsandboxed_design_worker_for_more_than_one_tenant() {
 }
 
 /// The shop is not a customer tenant: one customer with --shop and an
-/// unsandboxed design worker is still a one-tenant server, and starts.
+/// unsandboxed design worker is still a one-tenant server. It starts only
+/// when told that an unsandboxed worker is meant (for local development);
+/// without that, it is refused.
 #[test]
 fn serve_http_with_one_customer_and_a_shop_starts_with_an_unsandboxed_design_worker() {
     use std::io::{BufRead, BufReader};
@@ -571,20 +573,45 @@ fn serve_http_with_one_customer_and_a_shop_starts_with_an_unsandboxed_design_wor
         r#"{"buyer-tok":{"tenant":"buyer","actor":"agent"}}"#,
     )
     .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lsh"))
-        .arg("--root")
-        .arg(dir.path().join("root"))
-        .arg("--design-worker")
-        .arg(&declaration)
-        .args([
-            "serve-http",
-            "--shop",
-            "shop",
-            "--bind",
-            "127.0.0.1:0",
-            "--credentials",
-        ])
-        .arg(&credentials)
+    let serve = |extra: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lsh"));
+        command
+            .arg("--root")
+            .arg(dir.path().join("root"))
+            .arg("--design-worker")
+            .arg(&declaration)
+            .args([
+                "serve-http",
+                "--shop",
+                "shop",
+                "--bind",
+                "127.0.0.1:0",
+                "--credentials",
+            ])
+            .arg(&credentials)
+            .args(extra);
+        command
+    };
+    let mut refused = serve(&[])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A server that started would never exit, so wait a bounded time.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while refused.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            refused.kill().unwrap();
+            panic!("serve-http started with an unsandboxed design worker");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let refused = refused.wait_with_output().unwrap();
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("--allow-unsandboxed-workers"), "{said}");
+    let mut child = serve(&["--allow-unsandboxed-workers"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

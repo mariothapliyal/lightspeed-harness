@@ -177,10 +177,12 @@ fn old_unassociated_links_replay_without_creating_attempt_evidence() {
             step: StepId::parse("unknown-step").unwrap(),
             attempt: 2,
         }),
+        signed: None,
     };
     let event = Event {
         digest: canonical::digest(&body).unwrap(),
         body,
+        content: None,
     };
     let replayed = TenantState::replay(&[event]).unwrap();
     assert!(replayed.parts.contains_key(&part));

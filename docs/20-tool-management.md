@@ -1,14 +1,14 @@
 ---
 title: "Harness: tool management"
-status: Steps 1 to 9, a Mac app Tools section and its tool forms built; decisions pending
-last_updated_utc: "2026-12-12"
+status: Proposed
+last_updated_utc: "2026-12-22"
 ---
 
 # Tool management: spec and plan
 
 Tool management is the shop's record of its cutting tools. The hub holds it like every other record, so that planning, posting, simulation and machine set-up all agree on which tool is which. It is a module of this repository, `crates/harness-core/src/tooling.rs`, on the same hub, event log, artifact store and tenant boundary as everything else.
 
-**Status: steps 1 to 9 and a Tools section in the Mac app built on branch `feat/tool-management`, merged into `main` at `d85ba19`. The Mac app forms to define cutters and holders, declare a tool capacity, record cutting data and attach evidence are built on branch `feat/jobs-mac-app`, as [step D of jobs and setup sheets](21-jobs-and-setup-sheets.md#step-d-the-tool-forms); not merged.** This page was written on 2026-12-10 from the documents and code on `main` at `afedbfb`, then corrected to match what was built. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise, and the code follows those defaults. [Built so far](#built-so-far) says what exists, and [Limits](#limits) says what it does not do.
+**Status: steps 1 to 9 and a Tools section in the Mac app built on branch `feat/tool-management`, merged into `main` at `d85ba19`. The Mac app forms to define cutters and holders, declare a tool capacity, record cutting data and attach evidence are built as [step D of jobs and setup sheets](21-jobs-and-setup-sheets.md#step-d-the-tool-forms), merged into `main` by PR 96.** This page was written on 2026-12-10 from the documents and code on `main` at `afedbfb`, then corrected to match what was built. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise, and the code follows those defaults. [Built so far](#built-so-far) says what exists, and [Limits](#limits) says what it does not do.
 
 This is records, rules and commands only. Nothing here writes G-code, talks to a machine or changes the machining engine.
 
@@ -63,6 +63,7 @@ So today nothing says that tool 3 on a machine is a particular 6 mm carbide flat
 | `corner_radius_mm` | Required for `bull_nose`, more than zero and less than the radius. Not allowed for other kinds |
 | `point_angle_deg` | Required for `drill`, `spot_drill`, `chamfer` and `engraving`: the included angle, more than 0 and less than 180 |
 | `tip_diameter_mm` | Optional for `chamfer` and `engraving`, at least 0 and less than the diameter |
+| `centre_cutting` | Optional, true or false: whether the end cuts right across to the centre, so the tool can go straight down into metal. The maker says. Left out, it is not known, and the job may say. When neither says, the shape of the end decides: a cutter whose edges run to a point on its axis (a ball, or a chamfer or engraving cutter with no flat at its tip) may be sent straight down into metal, and any other is not. So say false for a ball that the maker says cannot be plunged. A drill or spot drill always cuts at its centre, so false is refused for it |
 | `substrate`, `coating`, `maker`, `part_number`, `note` | Text. Substrate is required, the rest optional |
 | `mass_g` | Optional |
 
@@ -90,7 +91,7 @@ So today nothing says that tool 3 on a machine is a particular 6 mm carbide flat
 
 ## Rules the hub enforces
 
-Every rule is checked when the command is planned and again when the event is replayed, so the live state and the replayed state follow the same rules.
+Every rule is checked when the command is planned. Replay checks each rule again, except size and text limits: the most flutes, stations and holder body points, and how long or blank a note or reason may be. Those are checked when planned only, so a tighter limit never stops an older log from reading.
 
 | Command | Refused when |
 |---|---|

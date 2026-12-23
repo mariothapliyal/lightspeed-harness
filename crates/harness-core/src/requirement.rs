@@ -64,6 +64,42 @@ pub enum RequirementKind {
     },
 }
 
+impl RequirementKind {
+    /// The requirement in words, such as "thread M6" or "dimension 20 mm +0.021 mm/0 mm".
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Dimension {
+                nominal,
+                upper,
+                lower,
+                measure,
+            } => {
+                let what = match measure {
+                    Some(Measure::Diameter) => "diameter",
+                    Some(Measure::Length) => "length",
+                    None => "dimension",
+                };
+                let signed = |deviation: &Length| {
+                    let sign = if deviation.value > 0.0 { "+" } else { "" };
+                    format!("{sign}{deviation}")
+                };
+                format!("{what} {nominal} {}/{}", signed(upper), signed(lower))
+            }
+            Self::SurfaceFinish { ra_max } => format!("surface finish Ra at most {ra_max}"),
+            Self::Thread { designation } => format!("thread {designation}"),
+            Self::Material { spec } => format!("material {spec}"),
+            Self::Quantity { count } => format!("quantity {count} off"),
+            Self::Note { text } => match text.char_indices().nth(MAX_NOTE_CHARS) {
+                Some((cut, _)) => format!("note \"{}...\"", &text[..cut]),
+                None => format!("note \"{text}\""),
+            },
+        }
+    }
+}
+
+/// How much of a note [`RequirementKind::describe`] quotes.
+const MAX_NOTE_CHARS: usize = 160;
+
 /// Where a requirement or question came from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "from", rename_all = "snake_case")]
@@ -258,6 +294,20 @@ mod tests {
             .is_err());
         assert!(dimension("0 mm", "0.05 mm", "0 mm").validate().is_err());
         assert!(dimension("1 mm", "0 mm", "-2 mm").validate().is_err());
+    }
+
+    #[test]
+    fn a_requirement_is_described_in_words() {
+        let kind = |text: &str| dimension("20 mm", "0.021 mm", text).requirement.describe();
+        assert_eq!(kind("0 mm"), "dimension 20 mm +0.021 mm/0 mm");
+        assert_eq!(kind("-0.02 mm"), "dimension 20 mm +0.021 mm/-0.02 mm");
+        let note = RequirementKind::Note {
+            text: "é".repeat(MAX_NOTE_CHARS + 1),
+        };
+        assert_eq!(
+            note.describe(),
+            format!("note \"{}...\"", "é".repeat(MAX_NOTE_CHARS))
+        );
     }
 
     #[test]

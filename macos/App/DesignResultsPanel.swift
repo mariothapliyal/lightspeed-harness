@@ -25,9 +25,6 @@ struct DesignResultsPanel: View {
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Proposal inbox").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
-                        if let error = store.designSyncError {
-                            AlertRow(text: "Live design updates could not sync: \(error)", tone: .warning)
-                        }
                         if store.designProposals.isEmpty {
                             Text("No open proposals.").font(Typeface.caption).foregroundStyle(Palette.secondary)
                         }
@@ -321,7 +318,9 @@ private struct DesignBodyResults: View {
     private func manufacturability(_ revision: RevisionRecord, verification: DesignProposalVerification?) -> some View {
         section("DFM", revision: revision, step: .manufacture) {
             if let evidence = store.state.latestEvidence("dfm.check", for: revision.id) {
-                StatusPill(text: evidence.passed ? "MAKEABLE" : "BLOCKED", tone: evidence.passed ? .positive : .warning)
+                let stale = store.staleManufacturability(revision)
+                CheckPill(passed: evidence.passed, stale: stale, pass: "MAKEABLE", fail: "BLOCKED")
+                if let stale { note(stale) }
                 if let report = store.dfm(for: revision.id) {
                     ForEach(report.profiles) { profile in
                         KeyValueRow(key: profile.id, value: profile.capable ? "Capable" : "Blocked", mono: false)
@@ -352,7 +351,8 @@ private struct DesignBodyResults: View {
                                    outcome: outcomes.first { $0["requirement"]?.string == requirement.id })
             }
             if let evidence = store.state.latestEvidence("requirements.check", for: revision.id) {
-                RecordedFindings(findings: evidence.findings, tone: evidence.passed ? .neutral : .warning)
+                if let stale = store.staleRequirements(revision) { note("\(stale) Check the requirements again.") }
+                RecordedFindings(findings: evidence.findings, tone: store.needsAttention(evidence) ? .warning : .neutral)
             } else if !requirements.isEmpty {
                 note("Requirements check not run yet.")
             }
@@ -364,7 +364,7 @@ private struct DesignBodyResults: View {
     private func quote(_ revision: RevisionRecord) -> some View {
         section("Quote", revision: revision, step: .quote) {
             if let quote = store.state.quotes.first(where: { $0.revision == revision.id }) {
-                QuoteCard(quote: quote, status: store.quoteStatus[quote.id], compact: true)
+                QuoteCard(quote: quote, answer: store.quoteAnswers[quote.id], compact: true)
             } else {
                 note("No quote requested yet.")
             }
@@ -389,7 +389,7 @@ private struct DesignBodyResults: View {
                               systemImage: "arrow.up.right")
                     }
                     .buttonStyle(GhostButtonStyle(compact: true))
-                    ProductResultReadout(level: model.heldLevel(of: productRevision.id),
+                    ProductResultReadout(revision: productRevision.id,
                                          structural: model.structuralResults.filter {
                                              $0.productRevision == productRevision.id && $0.partRevision == revision.id
                                          })

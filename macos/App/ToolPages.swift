@@ -797,7 +797,8 @@ private struct JobCheckTab: View {
     @State private var machine = ""
     @State private var picked: Set<String> = []
     @State private var stations: [String: String] = [:]
-    @State private var result: Reply?
+    /// The last answer, with what was asked for it.
+    @State private var answered: (request: JobCheckRequest, reply: Reply)?
 
     private var candidates: [ToolRow] { overview.tools.filter { !$0.dismantled } }
     /// Until one is chosen: the first machine with a tool capacity, as only those can hold a tool.
@@ -821,13 +822,17 @@ private struct JobCheckTab: View {
         return out
     }
 
+    private var request: JobCheckRequest? { picks.map { JobCheckRequest(machine: chosenMachine, tools: $0) } }
+    /// Nil once the machine, a tick or a station differs from what was asked.
+    private var result: Reply? { answered.flatMap { $0.request == request ? $0.reply : nil } }
+
     var body: some View {
         HStack(alignment: .top, spacing: Metric.gutter) {
             Panel("Tools the job names", subtitle: "Tick each tool, and type the station the job expects when it expects one.") {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 10) {
                         MonoLabel("Machine")
-                        Picker("", selection: Binding(get: { chosenMachine }, set: { machine = $0; result = nil })) {
+                        Picker("", selection: Binding(get: { chosenMachine }, set: { machine = $0 })) {
                             ForEach(overview.machines) { Text($0.id).tag($0.id) }
                         }
                         .labelsHidden().fixedSize()
@@ -835,9 +840,11 @@ private struct JobCheckTab: View {
                         Spacer()
                         CommandButton("Run the check", systemImage: "checklist", key: "tools:check",
                                       enabled: !chosenMachine.isEmpty && !(picks?.isEmpty ?? true)) {
-                            guard let picks else { return }
-                            let machine = chosenMachine
-                            Task { result = await store.checkJob(machine: machine, tools: picks) ?? result }
+                            guard let request else { return }
+                            Task {
+                                guard let reply = await store.checkJob(machine: request.machine, tools: request.tools) else { return }
+                                answered = (request, reply)
+                            }
                         }
                         .buttonStyle(PrimaryButtonStyle())
                     }
@@ -855,7 +862,7 @@ private struct JobCheckTab: View {
                     if picks == nil {
                         Text("Type an expected station as a whole number, or leave it empty.").font(Typeface.caption).foregroundStyle(Palette.warning)
                     }
-                    Text("There is no job record yet, so the job is this list. The hub checks that each tool is loaded on the machine, in the station expected, its cutter in service and under its life limit, its latest measurement inside tolerance, and the machine's tool capacity current. The check writes nothing.")
+                    Text("This checks the list ticked here, for a job still being planned; running a job checks the tools its own file names. The hub checks that each tool is loaded on the machine, in the station expected, its cutter in service and under its life limit, its latest measurement inside tolerance, and the machine's tool capacity current. The check writes nothing.")
                         .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -868,7 +875,6 @@ private struct JobCheckTab: View {
         HStack(spacing: 10) {
             Toggle("", isOn: Binding(get: { picked.contains(tool.id) }, set: { on in
                 if on { picked.insert(tool.id) } else { picked.remove(tool.id) }
-                result = nil
             }))
             .toggleStyle(.checkbox).labelsHidden()
             .accessibilityLabel("Include \(tool.id)")
@@ -881,7 +887,7 @@ private struct JobCheckTab: View {
             // The label over its field, so neither is cut off in the smallest window.
             VStack(alignment: .trailing, spacing: 4) {
                 MonoLabel("Expects station").fixedSize()
-                TextField("any", text: Binding(get: { stations[tool.id] ?? "" }, set: { stations[tool.id] = $0; result = nil }))
+                TextField("any", text: Binding(get: { stations[tool.id] ?? "" }, set: { stations[tool.id] = $0 }))
                     .textFieldStyle(.plain).fieldStyle().frame(width: 60)
                     .disabled(!picked.contains(tool.id))
             }

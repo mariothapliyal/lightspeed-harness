@@ -1,6 +1,6 @@
 //! The current view of one tenant, built only by applying events in order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,10 +11,12 @@ use crate::error::{Error, Result};
 use crate::event::{Event, EventKind, RunLink};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId};
-use crate::job::{JobEnv, JobState};
+use crate::job::approval::ApprovalBasis;
+use crate::job::{JobEnv, JobEvent, JobState};
 use crate::ledger::{LedgerEvent, LedgerState};
 use crate::order::OrderState;
-use crate::product::ProductState;
+use crate::person_key::{LogPoint, SignedEntry, MAX_ENTRIES_WHILE_SIGNING};
+use crate::product::{ProductEvent, ProductState};
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchState;
 use crate::revision::RevisionContent;
@@ -26,8 +28,12 @@ pub const MAX_FIELD_LEN: usize = 256;
 /// Maximum number of artifact entries attached to a single revision.
 pub const MAX_REVISION_ARTIFACTS: usize = 64;
 
-/// Refuses text that is blank or longer than `max` bytes.
+/// Refuses text that is blank or longer than `max` bytes. A text rule is
+/// checked when a command arrives, not on replay (see [`crate::rules`]).
 pub(crate) fn check_text(what: &'static str, value: &str, max: usize) -> Result<()> {
+    if !crate::rules::admitting() {
+        return Ok(());
+    }
     if value.trim().is_empty() {
         return Err(Error::invalid(what, "it is empty"));
     }
@@ -54,7 +60,7 @@ pub(crate) fn statement(what: &'static str, value: &str) -> Result<()> {
 }
 
 fn check_field_len(what: &'static str, value: &str) -> Result<()> {
-    if value.len() > MAX_FIELD_LEN {
+    if crate::rules::over(value.len(), MAX_FIELD_LEN) {
         return Err(Error::invalid(
             what,
             format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
@@ -77,6 +83,9 @@ pub struct ArtifactInfo {
     pub name: Option<String>,
 }
 
+/// The role of a revision's file that is the part itself.
+pub const GEOMETRY_ROLE: &str = "geometry";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequirementRecord {
     pub content: RequirementContent,
@@ -84,6 +93,15 @@ pub struct RequirementRecord {
     pub confirmed_by: Option<ActorId>,
     /// The feature it applies to: stated with it, or named when confirmed.
     pub feature: Option<String>,
+}
+
+/// A requirement that no longer applies, kept with who took it back and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WithdrawnRequirement {
+    pub record: RequirementRecord,
+    pub withdrawn_by: ActorId,
+    pub withdrawn_at_ms: u64,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +121,11 @@ pub struct TenantState {
     pub parts: BTreeMap<PartId, Part>,
     pub artifacts: BTreeMap<Digest, ArtifactInfo>,
     pub revisions: BTreeMap<Digest, RevisionContent>,
+    /// The requirements that apply now.
     pub requirements: BTreeMap<Digest, RequirementRecord>,
+    /// Requirements taken back. They stop nothing and are checked by nothing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub withdrawn_requirements: BTreeMap<Digest, WithdrawnRequirement>,
     pub questions: BTreeMap<Digest, QuestionRecord>,
     pub evidence: BTreeMap<Digest, EvidenceContent>,
     /// Evidence identifiers in the order they were recorded.
@@ -140,8 +162,22 @@ pub struct TenantState {
     pub design_proposals: BTreeMap<Digest, ProposalRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub design_requests: BTreeMap<Digest, DesignRequest>,
+    /// The keys that sign named people's acts (decision 0004).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::person_key::PersonKeys::is_empty"
+    )]
+    pub person_keys: crate::person_key::PersonKeys,
+    /// The newest entries' numbers and digests, for checking what a person
+    /// had seen when they signed.
+    #[serde(skip)]
+    pub(crate) heads: VecDeque<LogPoint>,
     /// Number of events applied.
     pub seq: u64,
+    /// What each part requirements check was judged against, by evidence.
+    /// Worked out while the log is read, never stored or shown.
+    #[serde(skip)]
+    pub(crate) requirements_judged: BTreeMap<Digest, crate::currency::PartDemands>,
 }
 
 impl TenantState {
@@ -196,14 +232,36 @@ impl TenantState {
             revisions: &self.revisions,
             artifacts: &self.artifacts,
             machine_profiles: &self.machine_profiles,
+            basis: ApprovalBasis::default(),
+            signed: false,
         }
     }
 
+    /// What an approval that `record` makes would rest on in this state.
+    /// Empty for any other record, and for a result that is not recorded,
+    /// which the record's own check refuses.
+    fn approval_basis(&self, record: &JobEvent) -> Result<ApprovalBasis> {
+        let JobEvent::JobApproved { result, .. } = record else {
+            return Ok(ApprovalBasis::default());
+        };
+        self.jobs
+            .results
+            .get(result)
+            .map_or(Ok(ApprovalBasis::default()), |found| {
+                ApprovalBasis::of(self, &found.content)
+            })
+    }
+
+    /// The state the events leave, read back from the log: held to the
+    /// rules of replay, not those of a new command (see [`crate::rules`]).
     pub fn replay(events: &[Event]) -> Result<Self> {
         let mut state = Self::default();
+        state.person_keys.defer();
         for event in events {
             state.apply(event)?;
         }
+        state.person_keys.check_pending()?;
+        state.person_keys.check_whole()?;
         Ok(state)
     }
 
@@ -258,11 +316,15 @@ impl TenantState {
             | EventKind::EvidenceRecorded { .. }
             | EventKind::Ledger { .. }
             | EventKind::PriceBookDeclared { .. } => {}
+            EventKind::RequirementWithdrawn { reason, .. } => {
+                statement("withdrawal reason", reason)?;
+            }
             EventKind::Research { record } => ResearchState::check_limits(record)?,
             EventKind::Product { record } => ProductState::check_limits(record)?,
             EventKind::Tooling { record } => ToolingState::check_limits(record)?,
             EventKind::Job { record } => JobState::check_limits(record)?,
             EventKind::Order { record } => OrderState::check_limits(record)?,
+            EventKind::PersonKey { .. } => {}
             EventKind::Auth { record } => match record {
                 crate::auth::AuthEvent::TokenIssued { client_name, .. } => {
                     crate::auth::validate_client_name(client_name.as_deref())?;
@@ -276,7 +338,8 @@ impl TenantState {
     }
 
     /// Checks that `kind` is allowed in this state. Used before an event is
-    /// written and again when it is replayed, so both follow the same rules.
+    /// written and again when it is replayed. On replay, size and text limits
+    /// are not checked again (see [`crate::rules`]); everything else is.
     pub fn check(&self, kind: &EventKind) -> Result<()> {
         match kind {
             EventKind::PartCreated { part, name } => {
@@ -311,6 +374,9 @@ impl TenantState {
             EventKind::DesignProposed { proposal, content } => {
                 statement("proposal rationale", &content.rationale)?;
                 crate::design::check_output_name(&content.output)?;
+                if let Some(parameters) = &content.parameters {
+                    crate::design::check_parameters(parameters)?;
+                }
                 self.check_revision(proposal, &content.revision)?;
                 self.check_proposal_base(&content.revision)?;
                 if let Some(request_id) = &content.request_id {
@@ -440,6 +506,11 @@ impl TenantState {
                 }
                 content.validate()?;
                 self.check_part_and_source(&content.part, content.source.artifact())?;
+            }
+            EventKind::RequirementWithdrawn { requirement, .. } => {
+                if !self.requirements.contains_key(requirement) {
+                    return Err(Error::not_found("requirement", requirement));
+                }
             }
             EventKind::RequirementConfirmed {
                 requirement,
@@ -598,6 +669,7 @@ impl TenantState {
             EventKind::Job { record } => self.jobs.check(record, &self.job_env())?,
             EventKind::Order { record } => self.orders.check(record, &self.quotes)?,
             EventKind::Auth { record } => self.auth.check(record)?,
+            EventKind::PersonKey { record } => self.person_keys.check(record)?,
         }
         Ok(())
     }
@@ -639,6 +711,20 @@ impl TenantState {
 
     /// Whether a newer revision of `revision`'s part is recorded. The hub
     /// quotes only a part's latest revision.
+    /// What a job for a superseded revision cannot do, in words; nothing for
+    /// the part's latest revision.
+    pub(crate) fn superseded_text(&self, revision: &Digest) -> Option<String> {
+        let part = &self.revisions.get(revision)?.part;
+        let revisions = &self.parts.get(part)?.revisions;
+        let number = revisions.iter().position(|found| found == revision)? + 1;
+        self.is_superseded(revision).then(|| {
+            format!(
+                "Revision {number} of {} of part {part} is not the latest, so a job for it can run but cannot be released. Make the job for the latest revision.",
+                revisions.len()
+            )
+        })
+    }
+
     pub fn is_superseded(&self, revision: &Digest) -> bool {
         self.revisions.get(revision).is_some_and(|content| {
             self.parts
@@ -666,6 +752,70 @@ impl TenantState {
             .find(|(_, e)| &e.revision == revision && e.check == check)
     }
 
+    /// The geometry inspection that counts for a revision, with its
+    /// identifier: the latest of its file in the role [`GEOMETRY_ROLE`].
+    /// An inspection of another file of the revision says nothing about the
+    /// part. A cross-check that failed stands until a cross-check passes, so
+    /// measuring by one method again does not undo a disagreement.
+    pub fn counted_inspection(&self, revision: &Digest) -> Option<(&Digest, &EvidenceContent)> {
+        let geometry = self.revisions.get(revision)?.artifacts.get(GEOMETRY_ROLE)?;
+        let mut latest = None;
+        // Whether a cross-check that agreed was seen: it settles older ones.
+        let mut settled = false;
+        for (id, found) in self
+            .evidence_order
+            .iter()
+            .rev()
+            .filter_map(|id| self.evidence.get_key_value(id))
+            .filter(|(_, e)| &e.revision == revision && e.check == crate::hub::INSPECT_CHECK)
+        {
+            // The files an inspection read are its inputs: the one measured,
+            // then the one it was compared with.
+            let compared = found.inputs.len() > 1 && found.inputs.contains(geometry);
+            if compared && !found.passed {
+                if settled {
+                    continue;
+                }
+                return Some((id, found));
+            }
+            settled |= compared;
+            if latest.is_none() && found.inputs.first() == Some(geometry) {
+                latest = Some((id, found));
+            }
+            if settled && latest.is_some() {
+                break;
+            }
+        }
+        latest
+    }
+
+    /// The geometry inspection that counts for a revision, or why there is
+    /// none that passed and what settles it.
+    pub fn passed_inspection(
+        &self,
+        revision: &Digest,
+    ) -> std::result::Result<&EvidenceContent, String> {
+        match self.counted_inspection(revision) {
+            Some((_, found)) if found.passed => Ok(found),
+            Some((id, found)) if found.inputs.len() > 1 => Err(format!(
+                "two files of {revision} disagree about the part (cross-check {id}), and inspecting one of them again does not settle it; record a revision with the right files and units, or cross-check it against another file"
+            )),
+            Some((id, _)) => Err(format!(
+                "the geometry inspection of {revision} did not pass ({id}); read its findings, then record a revision with a corrected file"
+            )),
+            None => Err(format!(
+                "{revision} has no geometry inspection of its file in the role {GEOMETRY_ROLE}; run inspect_geometry on that role first"
+            )),
+        }
+    }
+
+    /// The inspection to show for a revision: the one that counts or, when
+    /// its part file was never inspected, the latest of any of its files.
+    pub fn shown_inspection(&self, revision: &Digest) -> Option<(&Digest, &EvidenceContent)> {
+        self.counted_inspection(revision)
+            .or_else(|| self.latest_check_with_id(revision, crate::hub::INSPECT_CHECK))
+    }
+
     /// Requirements of a part, in identifier order.
     pub fn requirements_of<'a>(
         &'a self,
@@ -674,6 +824,37 @@ impl TenantState {
         self.requirements
             .iter()
             .filter(move |(_, record)| &record.content.part == part)
+    }
+
+    /// The digest of what applies to a part beside its revision: each
+    /// requirement, whether it is confirmed and for which feature, and each
+    /// question with its answer. A quote holds it, so a change voids the quote.
+    pub fn requirements_digest(&self, part: &PartId) -> Result<Digest> {
+        let requirements: Vec<_> = self
+            .requirements_of(part)
+            .map(|(id, record)| {
+                serde_json::json!({
+                    "requirement": id,
+                    "confirmed": record.confirmed_by.is_some(),
+                    "feature": record.feature,
+                })
+            })
+            .collect();
+        let questions: Vec<_> = self
+            .questions
+            .iter()
+            .filter(|(_, record)| &record.content.part == part)
+            .map(|(id, record)| {
+                serde_json::json!({
+                    "question": id,
+                    "answer": record.answer.as_ref().map(|answer| &answer.text),
+                })
+            })
+            .collect();
+        crate::canonical::digest(&serde_json::json!({
+            "requirements": requirements,
+            "questions": questions,
+        }))
     }
 
     /// Questions about a part that nobody has answered yet.
@@ -802,6 +983,7 @@ impl TenantState {
         Ok(())
     }
 
+    /// Applies an event read back from the log, under the rules of replay.
     pub fn apply(&mut self, event: &Event) -> Result<()> {
         let body = &event.body;
         if let EventKind::DesignRequestCreated { tenant, .. } = &body.kind {
@@ -812,18 +994,50 @@ impl TenantState {
                 ));
             }
         }
-        self.apply_entry(
-            &body.kind,
-            &body.actor,
-            body.at_ms,
-            body.run.as_ref(),
-            body.seq,
-        )?;
-        self.record_submission_event(event);
+        let admitted = self.person_keys.admit(
+            SignedEntry {
+                tenant: &body.tenant,
+                actor: &body.actor,
+                run: body.run.as_ref(),
+                at_ms: body.at_ms,
+                seq: body.seq,
+                kind: &body.kind,
+                content: event.content.as_ref(),
+                signed: body.signed.as_ref(),
+            },
+            &self.products.sourcing,
+            &self.heads,
+        );
+        admitted.map_err(|error| Error::DamagedLog {
+            seq: body.seq,
+            reason: error.to_string(),
+        })?;
+        crate::rules::under(crate::rules::Rules::Replay, || {
+            self.apply_entry(
+                &body.kind,
+                &body.actor,
+                body.at_ms,
+                body.run.as_ref(),
+                body.seq,
+            )
+        })?;
+        self.record_event(event);
         Ok(())
     }
 
-    pub(crate) fn record_submission_event(&mut self, event: &Event) {
+    /// Keeps what only the written entry says: its number and digest.
+    pub(crate) fn record_event(&mut self, event: &Event) {
+        self.record_submission_event(event);
+        if self.heads.len() >= MAX_ENTRIES_WHILE_SIGNING {
+            self.heads.pop_front();
+        }
+        self.heads.push_back(LogPoint {
+            seq: event.body.seq,
+            digest: event.digest.clone(),
+        });
+    }
+
+    fn record_submission_event(&mut self, event: &Event) {
         if let EventKind::QuoteSubmissionRecorded { key, .. } = &event.body.kind {
             if let Some((_, result)) = self.quote_submissions.get_mut(key) {
                 result
@@ -848,6 +1062,27 @@ impl TenantState {
             // Who signed it decides what an agent may do: design autonomy.
             self.products.check_actor(record, actor, self)?;
         }
+        if let EventKind::PersonKey { record } = kind {
+            self.person_keys
+                .check_actor(record, actor, &self.products.sourcing)?;
+        }
+        if let EventKind::Product {
+            record:
+                ProductEvent::Sourcing {
+                    record: crate::sourcing::SourcingEvent::PolicyDeclared { content },
+                },
+        } = kind
+        {
+            // A policy whose approvers have no key among them could never be
+            // changed again, nor anything approved under it.
+            let signs = |approver: &ActorId| !self.person_keys.of(approver).is_empty();
+            if self.person_keys.signing() && !content.approvers.iter().any(signs) {
+                return Err(Error::invalid(
+                    "approvers",
+                    "name nobody who has a signing key, so nobody could approve anything or register one; keep an approver who has a key",
+                ));
+            }
+        }
         if matches!(kind, EventKind::DesignAdopted { .. }) {
             self.products
                 .sourcing
@@ -855,8 +1090,12 @@ impl TenantState {
         }
         if let EventKind::Job { record } = kind {
             // Accept, approve and qualify are a named person's acts.
-            self.jobs
-                .check_actor(record, actor, &self.products.sourcing)?;
+            self.jobs.check_actor(
+                record,
+                actor,
+                &self.products.sourcing,
+                &self.approval_basis(record)?,
+            )?;
         }
         self.check(kind)?;
         if let EventKind::Product { record } = kind {
@@ -1012,6 +1251,22 @@ impl TenantState {
                     },
                 );
             }
+            EventKind::RequirementWithdrawn {
+                requirement,
+                reason,
+            } => {
+                if let Some(record) = self.requirements.remove(requirement) {
+                    self.withdrawn_requirements.insert(
+                        requirement.clone(),
+                        WithdrawnRequirement {
+                            record,
+                            withdrawn_by: actor.clone(),
+                            withdrawn_at_ms: at_ms,
+                            reason: reason.clone(),
+                        },
+                    );
+                }
+            }
             EventKind::RequirementConfirmed {
                 requirement,
                 feature,
@@ -1046,9 +1301,13 @@ impl TenantState {
                     .insert(evidence.clone(), content.clone())
                     .is_some();
                 if existed {
-                    self.evidence_order.retain(|id| id != evidence);
+                    // A repeat is nearly always of something recent.
+                    if let Some(at) = self.evidence_order.iter().rposition(|id| id == evidence) {
+                        self.evidence_order.remove(at);
+                    }
                 }
                 self.evidence_order.push(evidence.clone());
+                self.note_requirements_check(evidence, content);
             }
             EventKind::Research { record } => self.research.apply(record, actor, at_ms)?,
             EventKind::Ledger { record } => self.ledger.apply(record, actor, run, seq)?,
@@ -1073,7 +1332,11 @@ impl TenantState {
             EventKind::Product { record } => self.products.apply(record, actor, at_ms),
             EventKind::Tooling { record } => self.tooling.apply(record, actor, at_ms)?,
             EventKind::Job { record } => {
+                let basis = self.approval_basis(record)?;
+                let signed = self.person_keys.must_sign(actor, &self.products.sourcing);
                 let env = JobEnv {
+                    basis,
+                    signed,
                     revisions: &self.revisions,
                     artifacts: &self.artifacts,
                     machine_profiles: &self.machine_profiles,
@@ -1082,6 +1345,11 @@ impl TenantState {
             }
             EventKind::Order { record } => self.orders.apply(record, actor, at_ms, seq)?,
             EventKind::Auth { record } => self.auth.apply(record, actor, at_ms)?,
+            EventKind::PersonKey { record } => {
+                self.person_keys.apply(record, actor, seq);
+                self.products.sourcing.signing = self.person_keys.signing();
+                self.products.sourcing.keyed = self.person_keys.current.keys().cloned().collect();
+            }
         }
         Ok(())
     }

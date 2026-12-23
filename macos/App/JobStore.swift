@@ -89,6 +89,33 @@ extension WorkspaceStore {
         return hubInfo("job-sheet:\(tenant):\(result)") { try $0.jobSetupSheet(result) }
     }
 
+    /// The setup sheet to print or save, asked for now and never taken from the answer on screen: paper
+    /// keeps what it said, and a tool may have been measured again since the screen was read. Nil when
+    /// the hub refused or could not be asked; nothing is then printed, and the banner says why.
+    func setupSheetForPaper(_ result: String) async -> PaperSheet? {
+        let asked = Date()
+        let reply: Reply? = await perform(Self.paperKey(result), "Reading the setup sheet…") {
+            try $0.jobSetupSheet(result)
+        }
+        return reply.map { PaperSheet(sheet: JobSetupSheet(metadata: $0.metadata, findings: $0.findings), readAt: asked) }
+    }
+
+    /// True when the hub named nothing changed since the sheet's release, or the person, told what has,
+    /// wants the paper all the same.
+    func mayUse(_ paper: PaperSheet) -> Bool {
+        guard let warning = paper.warning else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "This released sheet no longer matches the shop."
+        alert.informativeText = warning + "\n\nThe page prints these lines under the release. Its other figures stay as released."
+        // The first button is the one Return presses, so it is the one that makes no paper.
+        alert.addButton(withTitle: "Not Now")
+        alert.addButton(withTitle: "Go On Anyway").hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    nonisolated static func paperKey(_ result: String) -> String { "job-sheet:\(result)" }
+
     /// The planned toolpath of one result, as the hub reads it from the stored plan and manifest.
     func jobToolpathAnswer(_ result: String) -> JSON? {
         let tenant = tenant
@@ -155,6 +182,10 @@ extension WorkspaceStore {
         await jobRecord("Approving the result…") { try $0.jobApprove(result) }
     }
 
+    func withdrawApproval(result: String, reason: String) async -> Bool {
+        await jobRecord("Taking the approval back…") { try $0.jobWithdrawApproval(result, reason: reason) }
+    }
+
     /// Stores the evidence file in the workspace, then records the step naming its digest, in this one action.
     func qualifyJob(result: String, step: Int, evidence: URL, note: String) async -> Bool {
         let note = note.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -211,9 +242,27 @@ extension WorkspaceStore {
         panel.message = "Choose where to write the released program. The hub runs the release gate again first; nothing is written unless it passes."
         panel.nameFieldStringValue = "\(job).nc"
         guard panel.runModal() == .OK, let file = panel.url else { return }
+        await export(result, "Exporting \(job)…") { try $0.jobExport(result, to: file) }
+    }
+
+    /// Asks where to save the program for the machine's next qualification step only, then asks the hub
+    /// for it. Not a release: the suggested name, the file and the setup sheet each say what it is for.
+    func saveStepProgram(job: String, result: String, step: Int) async {
+        let panel = NSSavePanel()
+        panel.message = step == 2
+            ? "Choose where to write the program for a dry run only: no stock in the machine. It is not released for cutting parts."
+            : "Choose where to write the program for a test cut only: soft test material. It is not released for cutting parts."
+        panel.nameFieldStringValue = step == 2 ? "\(job)-DRY-RUN-ONLY.nc" : "\(job)-TEST-CUT-ONLY.nc"
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        await export(result, "Saving the program for step \(step) of \(job)…") {
+            try $0.jobQualificationExport(result, step: step, to: file)
+        }
+    }
+
+    private func export(_ result: String, _ message: String, _ work: @escaping @Sendable (HarnessClient) throws -> Reply) async {
         let key = exportKey(result)
         jobExports[key] = nil
-        let reply: Reply? = await perform("job-export:\(key)", "Exporting \(job)…") { try $0.jobExport(result, to: file) }
+        let reply: Reply? = await perform("job-export:\(key)", message, work)
         guard let reply else {
             // The refusal, as perform worded it from the hub's answer: summary, each failure, the hint.
             // The Gate tab shows it in full under Last export, so it is not repeated over the page.

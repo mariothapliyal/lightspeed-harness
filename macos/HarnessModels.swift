@@ -208,6 +208,8 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
     let tree: String
     let geometry: String
     let material: String?
+    /// What it was built with, for the editor to apply when it is opened.
+    let parameters: [String: JSON]
     let proposedAt: Int
     let decision: String?
 
@@ -229,6 +231,7 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
         self.tree = tree
         self.geometry = geometry
         self.material = revision["material"]?.string
+        self.parameters = content["parameters"]?.object ?? [:]
         self.proposedAt = proposedAt
         if let decision = record["decision"], !decision.isNull {
             guard let status = decision.array?.first?["status"]?.string else { return nil }
@@ -250,7 +253,7 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
         materials[output] = material
         let results = DesignResults(outputs: .object([output: .object(["revision": .string(id)])]), findings: [])
         return DesignSourceRecord(tree: tree, outputs: outputs, baseRevisions: bases,
-                                  materials: materials, parameters: [:], results: results)
+                                  materials: materials, parameters: parameters, results: results)
     }
 }
 
@@ -574,6 +577,14 @@ struct SolidCraftDocuments: Equatable {
     }
 }
 
+extension SolidCraftDocuments {
+    /// How many designs hold edits the harness does not. A proposal's preview is a copy that cannot be
+    /// saved, so it is not counted.
+    func unsaved(besides previews: Set<String>) -> Int {
+        dirtyIDs.filter { !previews.contains($0) }.count
+    }
+}
+
 struct SolidCraftRecords<Record> {
     private var duplicatedIDs: Set<String> = []
     private var openIDs: Set<String> = []
@@ -823,6 +834,82 @@ struct QuestionRecord: Identifiable, Sendable, Equatable {
     }
 }
 
+/// The service a quote was priced for and the days it promises, as the hub worked them out. Two quotes for
+/// the same part and quantity can differ only in this and the price. The promise is counted from the day the
+/// quote is confirmed, so it has no date of its own (`QuoteAnswer.shipsAt`).
+struct LeadTime: Sendable, Equatable {
+    /// "standard" or "expedite".
+    let tier: String
+    let workingDays: Int
+
+    /// Nil when the price book the quote was priced from declares no lead times.
+    init?(_ json: JSON?) {
+        guard let json, let tier = json["service_tier"]?.string, let days = json["total_business_days"]?.int else { return nil }
+        self.tier = tier
+        workingDays = days
+    }
+
+    /// Such as "Expedite · 6 working days from confirmation".
+    var text: String { "\(tier.capitalized) · \(Format.counted(workingDays, "working day")) from confirmation" }
+}
+
+/// What the hub says of a quote when it is asked (`quote.get`): a quote never changes, and what became of it does.
+struct QuoteAnswer: Sendable, Equatable {
+    enum Standing: String, Sendable {
+        case valid, expired, void
+        /// Still valid, but the shop's backlog has grown past the days it promised, so the hub refuses its order.
+        case requote
+        /// The hub could not be asked. It never reads as valid.
+        case unknown
+
+        /// It runs out at the time the quote carries.
+        var canExpire: Bool { self == .valid || self == .requote }
+        var label: String { self == .requote ? "Quote again" : rawValue.capitalized }
+    }
+
+    let standing: Standing
+    /// When it would ship if it were confirmed when the hub was asked.
+    let shipsAt: Date?
+    let askedAt: Date
+    /// Why it cannot be ordered and what to do, in the hub's words.
+    let findings: [String]
+    let nextActions: [String]
+
+    static let unknown = QuoteAnswer(.unknown)
+
+    init(_ standing: Standing) {
+        self.standing = standing
+        shipsAt = nil
+        askedAt = .distantPast
+        findings = []
+        nextActions = []
+    }
+
+    /// Nil when the answer gives no status. `reply` is the hub's whole result.
+    init?(reply: JSON?, askedAt: Date) {
+        guard let reply, let metadata = reply["metadata"], let status = metadata["status"]?.string else { return nil }
+        let standing = Standing(rawValue: status) ?? .unknown
+        self.standing = standing == .valid && metadata["orderable"]?.bool == false ? .requote : standing
+        shipsAt = self.standing == .valid
+            ? metadata["current_lead_time"]?["estimated_ship_at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) } : nil
+        self.askedAt = askedAt
+        findings = reply["findings"]?.strings ?? []
+        nextActions = reply["next_actions"]?.strings ?? []
+    }
+
+    /// The date with the day it holds for, such as "30 Dec 2026 if confirmed 22 Dec 2026".
+    var shipText: String? {
+        shipsAt.map { "\(Self.day($0)) if confirmed \(Self.day(askedAt))" }
+    }
+
+    /// Such as "valid", or why a valid quote cannot be ordered.
+    var statusText: String {
+        standing == .requote ? "valid, but it cannot be ordered. " + findings.joined(separator: " ") : standing.rawValue
+    }
+
+    private static func day(_ date: Date) -> String { date.formatted(date: .abbreviated, time: .omitted) }
+}
+
 struct QuoteRecord: Identifiable, Sendable, Equatable {
     let id: String
     let revision: String
@@ -832,9 +919,11 @@ struct QuoteRecord: Identifiable, Sendable, Equatable {
     let expiresAt: Date?
     let assumptions: [String]
     let price: PriceBreakdown?
+    let leadTime: LeadTime?
 
     init(id: String, json: JSON) {
         self.id = id
+        leadTime = LeadTime(json["lead_time"])
         revision = json["revision"]?.string ?? ""
         shop = json["shop"]?.string ?? ""
         profileName = json["profile_name"]?.string ?? ""
@@ -846,12 +935,9 @@ struct QuoteRecord: Identifiable, Sendable, Equatable {
 }
 
 extension QuoteRecord {
-    /// What the app records when the hub could not be asked about a quote. It never reads as valid.
-    static let unknownStatus = "unknown"
-
-    /// When the next quote the hub last called valid runs out, so its status is asked again then.
-    static func nextExpiry(_ quotes: [QuoteRecord], statuses: [String: String]) -> Date? {
-        quotes.filter { statuses[$0.id] == "valid" }.compactMap(\.expiresAt).min()
+    /// When the next quote the hub last called valid runs out, so it is asked again then.
+    static func nextExpiry(_ quotes: [QuoteRecord], answers: [String: QuoteAnswer]) -> Date? {
+        quotes.filter { answers[$0.id]?.standing.canExpire == true }.compactMap(\.expiresAt).min()
     }
 }
 
@@ -874,6 +960,10 @@ struct WorkspaceState: Sendable, Equatable {
     let machineProfiles: [String: String]
     let priceBook: String?
     let products: ProductsModel
+    /// Each person's registered signing key, as uncompressed SEC1 hex (decision 0004).
+    let personKeys: [String: [String]]
+    /// The digest of every signing key ever registered, revoked ones too: none is registered twice.
+    let knownKeys: Set<String>
     /// The newest evidence id for each revision and check, built once when the state is read.
     private let latestByCheck: [String: String]
     private let partsByID: [String: PartRecord]
@@ -887,6 +977,8 @@ struct WorkspaceState: Sendable, Equatable {
     init(json: JSON) {
         seq = json["seq"]?.int ?? 0
         products = ProductsModel(json: json["products"] ?? .null)
+        personKeys = (json["person_keys"]?["current"]?.object ?? [:]).mapValues { ($0.array ?? []).compactMap { $0["public_key"]?.string } }
+        knownKeys = Set((json["person_keys"]?["known"]?.object ?? [:]).keys)
         let submissions = json["products"]?["designs"]?["submissions"]?.object ?? [:]
         var sources: [String: DesignSourceRecord] = [:]
         for (_, record) in submissions.sorted(by: {
@@ -964,6 +1056,9 @@ struct WorkspaceState: Sendable, Equatable {
         var latest: [String: String] = [:]
         for id in order {
             if let record = evidenceMap[id] { latest["\(record.revision)\n\(record.check)"] = id }
+        }
+        for (revision, id) in Self.countedInspections(json, order: order, evidence: evidenceMap, revisions: revisions) {
+            latest["\(revision)\ngeometry.inspect"] = id
         }
         latestByCheck = latest
         var evByRev: [String: [EvidenceRecord]] = [:]
@@ -1132,7 +1227,33 @@ struct WorkspaceState: Sendable, Equatable {
     /// True when the revision is its part's newest. New revisions are made from the latest one only.
     func isLatest(_ revision: RevisionRecord) -> Bool { part(revision.part)?.revisions.last == revision.id }
 
-    /// The most recent evidence of one kind for a revision.
+    /// The inspection that counts for each revision, as the hub picks it (`TenantState::counted_inspection`): the
+    /// latest of the part's own file, while a cross-check that failed stands until one passes. A revision whose own
+    /// file was never inspected has none.
+    private static func countedInspections(_ json: JSON, order: [String], evidence: [String: EvidenceRecord],
+                                           revisions: [String: RevisionRecord]) -> [String: String] {
+        var counted: [String: String] = [:]
+        var settled = Set<String>(), done = Set<String>()
+        for id in order.reversed() {
+            guard let record = evidence[id], record.check == "geometry.inspect", !done.contains(record.revision),
+                  let geometry = revisions[record.revision]?.artifacts["geometry"] else { continue }
+            let inputs = json["evidence"]?[id]?["inputs"]?.strings ?? []
+            let compared = inputs.count > 1 && inputs.contains(geometry)
+            if compared, !record.passed {
+                // A later cross-check that agreed settles it; otherwise it stands.
+                if settled.contains(record.revision) { continue }
+                counted[record.revision] = id
+                done.insert(record.revision)
+                continue
+            }
+            if compared { settled.insert(record.revision) }
+            if counted[record.revision] == nil, inputs.first == geometry { counted[record.revision] = id }
+            if settled.contains(record.revision), counted[record.revision] != nil { done.insert(record.revision) }
+        }
+        return counted
+    }
+
+    /// The most recent evidence of one kind for a revision; of its inspections, the one that counts.
     func latestEvidence(_ check: String, for revision: String) -> EvidenceRecord? {
         latestByCheck["\(revision)\n\(check)"].flatMap { evidence[$0] }
     }
@@ -1275,9 +1396,14 @@ struct DFMReport: Sendable, Equatable {
     let assumptions: [String]
     let profiles: [Profile]
     let shop: String
+    /// What the check rested on: the inspection's evidence and the shop's price book, by digest.
+    let inspection: String?
+    let priceBook: String?
 
     init(json: JSON) {
         let report = json["report"] ?? json
+        inspection = report["inspection"]?.string
+        priceBook = report["price_book"]?.string
         assumptions = report["assumptions"]?.strings ?? []
         shop = report["shop"]?.string ?? ""
         profiles = (report["profiles"]?.object ?? [:]).map { name, value in
@@ -1291,6 +1417,115 @@ struct DFMReport: Sendable, Equatable {
     }
 
     var capableProfiles: [String] { profiles.filter(\.capable).map(\.id) }
+}
+
+/// What to tell the person once an inspection or check they asked for has run. One that does not pass is
+/// recorded and its command works, so the hub's verdict is read from the reply, never taken from success.
+struct InspectionNotice: Sendable, Equatable {
+    let passed: Bool
+    let title: String
+    let detail: String?
+
+    private init(_ reply: Reply, passed done: String, failed: String, next: String? = nil) {
+        passed = reply.checkPassed
+        title = passed ? done : failed
+        detail = passed ? next : (reply.findings.isEmpty ? reply.nextActions.first : reply.findings.joined(separator: " "))
+    }
+
+    /// A requirements check, in the hub's words: a part can hold a requirement it cannot check, which is
+    /// neither met nor not met.
+    static func requirementsChecked(_ reply: Reply) -> InspectionNotice {
+        InspectionNotice(reply, passed: reply.summary, failed: reply.summary)
+    }
+
+    static func inspected(_ reply: Reply) -> InspectionNotice {
+        InspectionNotice(reply, passed: "Inspection passed and recorded", failed: "The inspection did not pass")
+    }
+
+    static func crossChecked(_ reply: Reply) -> InspectionNotice {
+        InspectionNotice(reply, passed: "Created a revision with the mesh, and the two methods agree",
+                         failed: "Created a revision with the mesh, but the cross-check did not pass")
+    }
+
+    static func revised(_ revision: String, _ reply: Reply) -> InspectionNotice {
+        InspectionNotice(reply, passed: "Created revision \(Format.short(revision))",
+                         failed: "Created revision \(Format.short(revision)), but its inspection did not pass",
+                         next: "Run the requirement and manufacturability checks on it before quoting.")
+    }
+}
+
+/// Why a stored check no longer says how things stand, or nil while nothing it rested on has moved.
+/// What a requirements check says about quoting the part. The hub cannot check a thread, a finish or a note: that
+/// stops no quote, and the quote names each one.
+enum RequirementsVerdict: Sendable, Equatable {
+    case met
+    /// Nothing stops a quote, and the hub could not check this many requirements.
+    case notChecked(Int)
+    case notMet
+
+    /// `report` is the check's stored report. One from before it listed what stops a quote says only met or not met.
+    init(passed: Bool, report: JSON?) {
+        if passed {
+            self = .met
+        } else if report?["blockers"]?.array?.isEmpty == true {
+            self = .notChecked(report?["counts"]?["not_checked"]?.int ?? 0)
+        } else {
+            self = .notMet
+        }
+    }
+
+    var allowsQuote: Bool { self != .notMet }
+
+    /// One sentence for people; nil when the check's own findings say it better.
+    var text: String? {
+        switch self {
+        case .met: "This revision meets every confirmed requirement."
+        case .notChecked(0): "The part has no requirements. A quote assumes standard shop tolerances and says so."
+        case .notChecked(1): "Nothing stops a quote. The hub cannot check one requirement: the quote names it and does not price it."
+        case .notChecked(let count): "Nothing stops a quote. The hub cannot check \(count) requirements: the quote names each and does not price it."
+        case .notMet: nil
+        }
+    }
+}
+
+/// Evidence is never changed, so a check that passed still says so after a requirement, the shop or the
+/// inspection has. The hub looks at the same things before it prices a part (`plan_quote` and
+/// `current_dfm` in crates/harness-core/src/hub/shop_commands.rs).
+enum StaleCheck {
+    private static let inspectedAgain = "The revision was inspected again after this check."
+
+    /// `inspection` is the evidence of the revision's latest inspection.
+    static func requirements(report: JSON, requirements: [RequirementRecord], questions: [QuestionRecord],
+                             inspection: String?) -> String? {
+        if let used = report["inspection_evidence"]?.string, used != inspection { return inspectedAgain }
+        var checked: [String: Bool] = [:]
+        for outcome in report["outcomes"]?.array ?? [] {
+            if let id = outcome["requirement"]?.string { checked[id] = outcome["confirmed"]?.bool ?? false }
+        }
+        var now: [String: Bool] = [:]
+        for requirement in requirements { now[requirement.id] = requirement.isConfirmed }
+        if checked != now {
+            if now.allSatisfy({ checked[$0.key] == $0.value }) { return "A requirement was withdrawn after this check." }
+            return checked.keys.allSatisfy({ now[$0] != nil }) ? "A requirement was added or confirmed after this check."
+                : "Requirements were withdrawn, and added or confirmed, after this check."
+        }
+        let open = Set(questions.filter { $0.answer == nil }.map(\.id))
+        if Set(report["open_questions"]?.strings ?? []) != open { return "A question was raised or answered after this check." }
+        return nil
+    }
+
+    /// `profiles` and `priceBook` are the digests the shop holds now.
+    static func manufacturability(report: DFMReport, inspection: String?, shop: String, profiles: [String: String],
+                                  priceBook: String?) -> String? {
+        if report.inspection != inspection { return inspectedAgain }
+        if report.shop != shop { return "This check was made against shop \(report.shop)." }
+        var checked: [String: String] = [:]
+        for profile in report.profiles { checked[profile.id] = profile.digest }
+        if checked != profiles || report.priceBook != priceBook {
+            return "The shop's machines or price book changed after this check."
+        }
+        return nil
+    }
 }
 
 struct DesignOption: Identifiable, Sendable, Equatable {
@@ -1350,6 +1585,26 @@ struct Characteristic: Identifiable, Sendable {
         guard let stated, let measured, let nominal = stated.nominal.mm, let upper = stated.upper.mm,
               let lower = stated.lower.mm, upper - lower > 1e-12 else { return nil }
         return (measured - (nominal + lower)) / (upper - lower)
+    }
+
+    /// The lower and upper limits in millimetres; empty without a requirement, or with a unit that is not known.
+    private var limitsMM: [Double] {
+        guard let stated, let nominal = stated.nominal.mm, let upper = stated.upper.mm, let lower = stated.lower.mm else { return [] }
+        return [nominal + lower, nominal + upper]
+    }
+
+    /// The measurement with its unit, such as "20.01 mm", with enough decimals to agree with the verdict beside it.
+    var measuredText: String? {
+        measured.map { "\(Format.measured($0, limits: limitsMM, decimals: 3)) mm" }
+    }
+
+    /// The same measurement in the unit the requirement is stated in, when that is not mm, such as "0.7878 in".
+    var measuredAsStated: String? {
+        guard let measured, let stated, stated.nominal.unit != "mm", !limitsMM.isEmpty,
+              let scale = Tolerance.mmPerUnit(stated.nominal.unit) else { return nil }
+        let decimals = [stated.nominal, stated.upper, stated.lower]
+            .filter { $0.unit == stated.nominal.unit }.map { Format.decimals($0.value) }.max() ?? 0
+        return "\(Format.measured(measured / scale, limits: limitsMM.map { $0 / scale }, decimals: decimals)) \(stated.nominal.unit)"
     }
 
     /// Builds the rows from the inspection, the part's requirements and the latest check outcomes.
@@ -1788,25 +2043,107 @@ enum ColorMath {
 
 // MARK: - Shop declarations
 
-struct MachineProfile: Identifiable, Sendable, Equatable, Codable {
-    struct Tool: Sendable, Equatable, Codable, Hashable {
+/// The fields of a declared record that the app has no editor for. A declaration replaces the
+/// whole record, so a revision that left them out would delete them: they are read, carried
+/// through the editor and written back as the shop holds them.
+enum KeptFields {
+    private struct Name: CodingKey {
+        let stringValue: String
+        let intValue: Int? = nil
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
+    static func read<Known: CodingKey & CaseIterable>(_ decoder: Decoder, besides known: Known.Type) throws -> [String: JSON] {
+        let names = Set(known.allCases.map(\.stringValue))
+        let container = try decoder.container(keyedBy: Name.self)
+        var kept: [String: JSON] = [:]
+        for key in container.allKeys where !names.contains(key.stringValue) {
+            kept[key.stringValue] = try container.decode(JSON.self, forKey: key)
+        }
+        return kept
+    }
+
+    static func write(_ kept: [String: JSON], to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: Name.self)
+        for (name, value) in kept { try container.encode(value, forKey: Name(stringValue: name)) }
+    }
+
+    /// The kept fields for a person to read, such as "Min wall thickness mm: 2" and "Lead time".
+    static func text(_ kept: [String: JSON]) -> [String] {
+        kept.sorted { $0.key < $1.key }.map { name, value in
+            let words = name.replacingOccurrences(of: "_", with: " ")
+            let title = words.prefix(1).uppercased() + words.dropFirst()
+            if let number = value.double { return "\(title): \(Format.exact(number))" }
+            if let text = value.string { return "\(title): \(text)" }
+            return title
+        }
+    }
+}
+
+struct MachineProfile: Identifiable, Sendable, Equatable {
+    struct Tool: Sendable, Equatable {
         var diameter_mm: Double
         var reach_mm: Double
+        var kept: [String: JSON] = [:]
     }
 
     var name: String
     var travel_mm: [Double]
     var materials: [String]
     var tools: [Tool]
+    /// Declared fields the app has no editor for (`KeptFields`).
+    var kept: [String: JSON] = [:]
 
     var id: String { name }
 }
 
-struct PriceBook: Sendable, Equatable, Codable {
-    struct Material: Sendable, Equatable, Codable {
+extension MachineProfile: Codable {
+    private enum Field: String, CodingKey, CaseIterable { case name, travel_mm, materials, tools }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Field.self)
+        name = try fields.decode(String.self, forKey: .name)
+        travel_mm = try fields.decode([Double].self, forKey: .travel_mm)
+        materials = try fields.decode([String].self, forKey: .materials)
+        tools = try fields.decode([Tool].self, forKey: .tools)
+        kept = try KeptFields.read(decoder, besides: Field.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try KeptFields.write(kept, to: encoder)
+        var fields = encoder.container(keyedBy: Field.self)
+        try fields.encode(name, forKey: .name)
+        try fields.encode(travel_mm, forKey: .travel_mm)
+        try fields.encode(materials, forKey: .materials)
+        try fields.encode(tools, forKey: .tools)
+    }
+}
+
+extension MachineProfile.Tool: Codable {
+    private enum Field: String, CodingKey, CaseIterable { case diameter_mm, reach_mm }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Field.self)
+        diameter_mm = try fields.decode(Double.self, forKey: .diameter_mm)
+        reach_mm = try fields.decode(Double.self, forKey: .reach_mm)
+        kept = try KeptFields.read(decoder, besides: Field.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try KeptFields.write(kept, to: encoder)
+        var fields = encoder.container(keyedBy: Field.self)
+        try fields.encode(diameter_mm, forKey: .diameter_mm)
+        try fields.encode(reach_mm, forKey: .reach_mm)
+    }
+}
+
+struct PriceBook: Sendable, Equatable {
+    struct Material: Sendable, Equatable {
         var density_kg_m3: Double
         var price_per_kg_cents: Int
         var removal_rate_mm3_min: Double
+        var kept: [String: JSON] = [:]
     }
 
     var materials: [String: Material]
@@ -1816,9 +2153,77 @@ struct PriceBook: Sendable, Equatable, Codable {
     var stock_allowance_mm_per_side: Double
     var gst_basis_points: Int
     var validity_days: Int
+    /// Declared fields the app has no editor for (`KeptFields`).
+    var kept: [String: JSON] = [:]
+}
+
+extension PriceBook: Codable {
+    private enum Field: String, CodingKey, CaseIterable {
+        case materials, machine_rate_cents_per_hour, setup_cents, per_hole_minutes
+        case stock_allowance_mm_per_side, gst_basis_points, validity_days
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Field.self)
+        materials = try fields.decode([String: Material].self, forKey: .materials)
+        machine_rate_cents_per_hour = try fields.decode([String: Int].self, forKey: .machine_rate_cents_per_hour)
+        setup_cents = try fields.decode(Int.self, forKey: .setup_cents)
+        per_hole_minutes = try fields.decode(Double.self, forKey: .per_hole_minutes)
+        stock_allowance_mm_per_side = try fields.decode(Double.self, forKey: .stock_allowance_mm_per_side)
+        gst_basis_points = try fields.decode(Int.self, forKey: .gst_basis_points)
+        validity_days = try fields.decode(Int.self, forKey: .validity_days)
+        kept = try KeptFields.read(decoder, besides: Field.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try KeptFields.write(kept, to: encoder)
+        var fields = encoder.container(keyedBy: Field.self)
+        try fields.encode(materials, forKey: .materials)
+        try fields.encode(machine_rate_cents_per_hour, forKey: .machine_rate_cents_per_hour)
+        try fields.encode(setup_cents, forKey: .setup_cents)
+        try fields.encode(per_hole_minutes, forKey: .per_hole_minutes)
+        try fields.encode(stock_allowance_mm_per_side, forKey: .stock_allowance_mm_per_side)
+        try fields.encode(gst_basis_points, forKey: .gst_basis_points)
+        try fields.encode(validity_days, forKey: .validity_days)
+    }
+}
+
+extension PriceBook.Material: Codable {
+    private enum Field: String, CodingKey, CaseIterable { case density_kg_m3, price_per_kg_cents, removal_rate_mm3_min }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Field.self)
+        density_kg_m3 = try fields.decode(Double.self, forKey: .density_kg_m3)
+        price_per_kg_cents = try fields.decode(Int.self, forKey: .price_per_kg_cents)
+        removal_rate_mm3_min = try fields.decode(Double.self, forKey: .removal_rate_mm3_min)
+        kept = try KeptFields.read(decoder, besides: Field.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try KeptFields.write(kept, to: encoder)
+        var fields = encoder.container(keyedBy: Field.self)
+        try fields.encode(density_kg_m3, forKey: .density_kg_m3)
+        try fields.encode(price_per_kg_cents, forKey: .price_per_kg_cents)
+        try fields.encode(removal_rate_mm3_min, forKey: .removal_rate_mm3_min)
+    }
 }
 
 // MARK: - Shop declaration drafts
+
+/// What a declaration may replace. It replaces the whole record, so one that began from an older
+/// record would undo what somebody else declared since, and say nothing. The app asks what is declared
+/// now before it sends one. The hub is not told which record the form began from, so another writer can
+/// still land between that question and the declaration.
+enum DeclarationBasis {
+    /// Refuses a declaration that began from `started` when `now` is what is declared. Nil is no record.
+    static func check<Record: Equatable>(_ record: String, started: Record?, now: Record?) throws {
+        guard started != now else { return }
+        throw HarnessError.refused(
+            summary: started == nil ? "\(record) is already declared." : "\(record) was declared again while this form was open.",
+            hint: "Nothing was sent. Keep a note of what you typed, close this form, and start again from what is declared now.",
+            findings: [])
+    }
+}
 
 /// What a person types to declare or revise a machine. Fields are written in full in
 /// POSIX form, and everything the hub would refuse is refused here, with a reason.
@@ -1827,6 +2232,7 @@ struct ProfileDraft: Identifiable, Sendable {
         let id = UUID()
         var diameter = ""
         var reach = ""
+        var kept: [String: JSON] = [:]
     }
 
     let id = UUID()
@@ -1836,19 +2242,25 @@ struct ProfileDraft: Identifiable, Sendable {
     var tools: [ToolRow] = [ToolRow()]
     /// The declared name a revision keeps, exactly as the hub holds it.
     private(set) var originalName: String?
+    /// The digest of the declaration a revision began from.
+    private(set) var basedOn: String?
+    /// The declared fields a revision keeps because the form does not show them.
+    private(set) var kept: [String: JSON] = [:]
 
     var isRevision: Bool { originalName != nil }
 
     init() {}
 
-    init(profile: MachineProfile) {
+    init(profile: MachineProfile, digest: String? = nil) {
         name = profile.name
+        basedOn = digest
         originalName = profile.name
+        kept = profile.kept
         if profile.travel_mm.count == 3 {
             x = Format.exact(profile.travel_mm[0]); y = Format.exact(profile.travel_mm[1]); z = Format.exact(profile.travel_mm[2])
         }
         materials = profile.materials.joined(separator: ", ")
-        tools = profile.tools.map { ToolRow(diameter: Format.exact($0.diameter_mm), reach: Format.exact($0.reach_mm)) }
+        tools = profile.tools.map { ToolRow(diameter: Format.exact($0.diameter_mm), reach: Format.exact($0.reach_mm), kept: $0.kept) }
     }
 
     /// A new machine's name as typed, trimmed; a revision's name unchanged.
@@ -1871,7 +2283,7 @@ struct ProfileDraft: Identifiable, Sendable {
             if blank { continue }
             guard let diameter = Format.decimal(row.diameter), let reach = Format.decimal(row.reach),
                   diameter > 0, reach > 0 else { return nil }
-            list.append(MachineProfile.Tool(diameter_mm: diameter, reach_mm: reach))
+            list.append(MachineProfile.Tool(diameter_mm: diameter, reach_mm: reach, kept: row.kept))
         }
         return list
     }
@@ -1892,7 +2304,7 @@ struct ProfileDraft: Identifiable, Sendable {
 
     var profile: MachineProfile? {
         guard problems.isEmpty, let travel, let tools = toolList else { return nil }
-        return MachineProfile(name: declaredName, travel_mm: travel, materials: materialList, tools: tools)
+        return MachineProfile(name: declaredName, travel_mm: travel, materials: materialList, tools: tools, kept: kept)
     }
 }
 
@@ -1904,6 +2316,7 @@ struct BookDraft: Identifiable, Sendable {
         var density = ""
         var pricePerKg = ""
         var removalRate = ""
+        var kept: [String: JSON] = [:]
 
         var isBlank: Bool { [name, density, pricePerKg, removalRate].allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty } }
     }
@@ -1924,14 +2337,21 @@ struct BookDraft: Identifiable, Sendable {
     var validity = "14"
     /// True when it starts from a declared price book; the example numbers are only for a first one.
     private(set) var isRevision = false
+    /// The digest of the price book it began from.
+    private(set) var basedOn: String?
+    /// The declared fields a revision keeps because the form does not show them.
+    private(set) var kept: [String: JSON] = [:]
 
-    init(book: PriceBook?, profiles: [String]) {
+    init(book: PriceBook?, digest: String? = nil, profiles: [String]) {
         isRevision = book != nil
+        if isRevision { basedOn = digest }
         if let book {
+            kept = book.kept
             materials = book.materials.keys.sorted().compactMap { name in
                 book.materials[name].map {
                     MaterialRow(name: name, density: Format.exact($0.density_kg_m3),
-                                pricePerKg: Format.money(cents: $0.price_per_kg_cents), removalRate: Format.exact($0.removal_rate_mm3_min))
+                                pricePerKg: Format.money(cents: $0.price_per_kg_cents), removalRate: Format.exact($0.removal_rate_mm3_min),
+                                kept: $0.kept)
                 }
             }
             setup = Format.money(cents: book.setup_cents)
@@ -1968,7 +2388,8 @@ struct BookDraft: Identifiable, Sendable {
                 continue
             }
             if let price, !name.isEmpty {
-                materialMap[name] = PriceBook.Material(density_kg_m3: density, price_per_kg_cents: price, removal_rate_mm3_min: rate)
+                materialMap[name] = PriceBook.Material(density_kg_m3: density, price_per_kg_cents: price,
+                                                               removal_rate_mm3_min: rate, kept: row.kept)
             }
         }
         if materials.allSatisfy(\.isBlank) { add("Price at least one material.") }
@@ -1994,7 +2415,7 @@ struct BookDraft: Identifiable, Sendable {
         guard found.isEmpty, let setupCents, let perHoleMinutes, let allowanceMM, let gst, let days else { return (nil, found) }
         return (PriceBook(materials: materialMap, machine_rate_cents_per_hour: rateMap, setup_cents: setupCents,
                           per_hole_minutes: perHoleMinutes, stock_allowance_mm_per_side: allowanceMM,
-                          gst_basis_points: gst, validity_days: days), [])
+                          gst_basis_points: gst, validity_days: days, kept: kept), [])
     }
 
     var problems: [String] { checked.problems }
@@ -2012,6 +2433,10 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
     /// The digest of the entry before this one, as the hub chains them.
     let prev: String
     let kind: JSON
+    /// The digest of the key that signed this entry, when its person has one (decision 0004).
+    let signedBy: String?
+    /// For a later entry of one act: the entry whose signature covers it.
+    let signedWith: Int?
 
     var id: Int { seq }
 
@@ -2024,6 +2449,8 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         type = kind["type"]?.string ?? "event"
         digest = json["digest"]?.string ?? ""
         prev = json["prev"]?.string ?? ""
+        signedBy = json["signed"]?["key"]?.string
+        signedWith = json["signed"]?["with"]?.int
     }
 
     var category: Category {
@@ -2062,6 +2489,12 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "quote_recorded": return "Recorded a quote on \(kind["content"]?["profile_name"]?.string ?? "the shop")"
         case "product": return productTitle
         case "job": return jobTitle
+        case "person_key":
+            let record = kind["record"] ?? .null
+            let person = record["person"]?.string ?? ""
+            let key = Format.short(record["key"]?.string ?? "")
+            return record["kind"]?.string == "revoked" ? "Revoked \(person)'s signing key \(key)"
+                : "Registered signing key \(key) for \(person)"
         default: return type.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
@@ -2078,8 +2511,12 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "job_finding_accepted":
             return "Accepted finding \(Format.short(record["finding"]?.string ?? "")) of job result \(Format.short(record["result"]?.string ?? ""))"
         case "job_approved": return "Approved job result \(Format.short(record["result"]?.string ?? "")) for release"
+        case "job_approval_withdrawn":
+            return "Took back the approval of job result \(Format.short(record["result"]?.string ?? ""))"
         case "job_qualification_recorded":
             return "Recorded qualification step \(record["step"]?.int.map(String.init) ?? "") for shop machine \(record["key"]?["machine"]?.string ?? "")"
+        case "job_qualification_exported":
+            return "Saved the program of job result \(Format.short(record["result"]?.string ?? "")) for qualification step \(record["step"]?.int.map(String.init) ?? "") only"
         case "job_released":
             return "Released job result \(Format.short(record["result"]?.string ?? "")), program \(Format.short(record["program"]?.string ?? ""))"
         default: return "Job record"
@@ -2117,8 +2554,16 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
     /// The hub commits entries by naming the newest one in `events.head`, and cuts the log back to
     /// that point before it appends, so lines past the head may be replaced. Like the hub, this reads
     /// the head first and keeps only the entries it commits; with no readable head it keeps every entry.
+    ///
+    /// A log longer than one segment goes on in `events.1.jsonl`, `events.2.jsonl` and so on, one
+    /// hash chain across them. Such a log is read whole, every segment in order, whenever its last
+    /// segment changed.
     static func readIncremental(from url: URL, cache: LedgerLogCache) -> LedgerLogCache {
-        let committed = committedSeq(beside: url)
+        let segments = segmentURLs(of: url)
+        if segments.count > 1 {
+            return readSegments(segments, of: url, cache: cache)
+        }
+        let committed = LogHead.read(beside: url)?.seq
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let sizeNum = attrs[.size] as? NSNumber else {
             return LedgerLogCache(url: url)
@@ -2126,28 +2571,13 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         let fileSize = sizeNum.uint64Value
         let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
         let modTime = attrs[.modificationDate] as? Date
-        if cache.url == url, cache.inode == inode, fileSize == cache.offset, cache.offset > 0, modTime == cache.modTime {
+        if cache.url == url, cache.segment == 0, cache.inode == inode, fileSize == cache.offset, cache.offset > 0,
+           modTime == cache.modTime {
             return cache
         }
-        if cache.url == url, cache.inode == inode, fileSize > cache.offset, cache.offset > 0,
-           let last = cache.events.last, committed.map({ $0 >= last.seq }) ?? true,
-           let handle = try? FileHandle(forReadingFrom: url) {
-            defer { try? handle.close() }
-            // Read from one byte early: the cached part must still end at a line break here.
-            if (try? handle.seek(toOffset: cache.offset - 1)) != nil,
-               let data = try? handle.readToEnd(),
-               data.first == UInt8(ascii: "\n"),
-               let tail = continuation(of: last, in: data.dropFirst(), committed: committed) {
-                var next = cache
-                next.offset = cache.offset + UInt64(tail.bytes)
-                next.modTime = modTime
-                next.events.reserveCapacity(next.events.count + tail.events.count)
-                for event in tail.events {
-                    next.indexBySeq[event.seq] = next.events.count
-                    next.events.append(event)
-                }
-                return next
-            }
+        if cache.url == url, cache.segment == 0, cache.inode == inode, fileSize > cache.offset, cache.offset > 0,
+           let next = readTail(of: url, after: cache, committed: committed, modTime: modTime) {
+            return next
         }
         guard let data = try? Data(contentsOf: url) else { return LedgerLogCache(url: url) }
         var parsed: [LedgerEvent] = []
@@ -2169,12 +2599,93 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         )
     }
 
-    /// The newest committed entry's number from the `events.head` beside the log, or nil when
-    /// there is no head to read.
-    private static func committedSeq(beside log: URL) -> Int? {
-        let head = log.deletingLastPathComponent().appendingPathComponent("events.head")
-        guard let data = try? Data(contentsOf: head), let json = try? JSON.parse(data) else { return nil }
-        return json["seq"]?.int
+    /// The log's segment files in order: `url` itself, then `<name>.1.jsonl`, `<name>.2.jsonl` and
+    /// so on, up to the first that is missing.
+    static func segmentURLs(of url: URL) -> [URL] {
+        var urls = [url]
+        let folder = url.deletingLastPathComponent()
+        let name = url.lastPathComponent
+        guard name.hasSuffix(".jsonl") else { return urls }
+        let stem = String(name.dropLast(".jsonl".count))
+        var number = 1
+        while true {
+            let next = folder.appendingPathComponent("\(stem).\(number).jsonl")
+            guard FileManager.default.fileExists(atPath: next.path) else { return urls }
+            urls.append(next)
+            number += 1
+        }
+    }
+
+    /// The cache with the entries appended to `file` after `cache.offset`, or nil when they do not
+    /// provably continue the cached ones, so the caller reads the whole log again.
+    private static func readTail(
+        of file: URL, after cache: LedgerLogCache, committed: Int?, modTime: Date?
+    ) -> LedgerLogCache? {
+        guard let last = cache.events.last, committed.map({ $0 >= last.seq }) ?? true,
+              let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        // Read from one byte early: the cached part must still end at a line break here.
+        guard (try? handle.seek(toOffset: cache.offset - 1)) != nil,
+              let data = try? handle.readToEnd(),
+              data.first == UInt8(ascii: "\n"),
+              let tail = continuation(of: last, in: data.dropFirst(), committed: committed) else { return nil }
+        var next = cache
+        next.offset = cache.offset + UInt64(tail.bytes)
+        next.modTime = modTime
+        next.events.reserveCapacity(next.events.count + tail.events.count)
+        for event in tail.events {
+            next.indexBySeq[event.seq] = next.events.count
+            next.events.append(event)
+        }
+        return next
+    }
+
+    /// Reads a log of more than one segment. While the number of segments is unchanged, only what
+    /// was appended to the last one is read, as for a one-file log; otherwise every segment is read
+    /// again in order. Like the hub, it keeps only the entries the head commits, and stops at a line
+    /// that does not follow the one before it.
+    private static func readSegments(_ segments: [URL], of url: URL, cache: LedgerLogCache) -> LedgerLogCache {
+        let committed = LogHead.read(beside: url)?.seq
+        let lastIndex = segments.count - 1
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: segments[lastIndex].path),
+              let sizeNum = attrs[.size] as? NSNumber else {
+            return LedgerLogCache(url: url)
+        }
+        let size = sizeNum.uint64Value
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        let modTime = attrs[.modificationDate] as? Date
+        // A head that commits fewer entries than are cached means the log was cut back: read it again.
+        let cutBack = committed.map { $0 < (cache.events.last?.seq ?? 0) } ?? false
+        if cache.url == url, cache.segment == lastIndex, cache.inode == inode, cache.offset > 0, !cutBack {
+            if size == cache.offset, modTime == cache.modTime {
+                return cache
+            }
+            if size > cache.offset,
+               let next = readTail(of: segments[lastIndex], after: cache, committed: committed, modTime: modTime) {
+                return next
+            }
+        }
+        var parsed: [LedgerEvent] = []
+        var index: [Int: Int] = [:]
+        // Where the entries read end in the last segment, so the next read goes on from there.
+        var offset = 0
+        reading: for (number, segment) in segments.enumerated() {
+            guard let data = try? Data(contentsOf: segment) else { break }
+            for (line, end) in completeLines(data[...]) {
+                guard let event = LedgerEvent(line: Data(line)) else { continue }
+                if let committed, event.seq > committed { break reading }
+                if let previous = parsed.last, event.seq != previous.seq + 1 || event.prev != previous.digest {
+                    break reading
+                }
+                index[event.seq] = parsed.count
+                parsed.append(event)
+                if number == lastIndex { offset = end }
+            }
+        }
+        return LedgerLogCache(
+            url: url, inode: inode, modTime: modTime, offset: UInt64(offset),
+            events: parsed, indexBySeq: index, segment: lastIndex
+        )
     }
 
     /// The new entries in `data`, read after the cached entry `last`, and the bytes they take up.
@@ -2217,10 +2728,123 @@ struct LedgerLogCache: Sendable, Equatable {
     var offset: UInt64 = 0
     var events: [LedgerEvent] = []
     var indexBySeq: [Int: Int] = [:]
+    /// Which segment `inode`, `modTime` and `offset` describe: 0 for `events.jsonl`, k for
+    /// `events.k.jsonl`, the last one when the log has more than one.
+    var segment: Int = 0
 
     func event(seq: Int) -> LedgerEvent? {
         guard let idx = indexBySeq[seq], idx < events.count else { return nil }
         return events[idx]
+    }
+}
+
+/// The newest entry a log commits, from the `events.head` beside it.
+struct LogHead: Sendable, Equatable {
+    let seq: Int
+    let digest: String
+
+    /// Nil when there is no head to read, as before anyone has written.
+    static func read(beside log: URL) -> LogHead? {
+        let head = log.deletingLastPathComponent().appendingPathComponent("events.head")
+        guard let data = try? Data(contentsOf: head), let json = try? JSON.parse(data),
+              let seq = json["seq"]?.int else { return nil }
+        return LogHead(seq: seq, digest: json["digest"]?.string ?? "")
+    }
+}
+
+/// Where the logs stood when the quotes' statuses were last asked for. A quote becomes void when its part or
+/// the shop's prices or machine change, and each of those moves a log; it expires at a time it carries. So
+/// the hub is asked again only then, and for a quote whose status is not known.
+struct QuoteStatusRead: Sendable, Equatable {
+    let workspace: String
+    let heads: LogHeads
+
+    func isOld(workspace: String, heads: LogHeads, quotes: [QuoteRecord], answers: [String: QuoteAnswer], now: Date) -> Bool {
+        guard self == QuoteStatusRead(workspace: workspace, heads: heads) else { return true }
+        return quotes.contains { quote in
+            guard let standing = answers[quote.id]?.standing, standing != .unknown else { return true }
+            return standing.canExpire && quote.expiresAt.map { $0 <= now } ?? false
+        }
+    }
+}
+
+/// The heads of the workspace's log and the shop's. The app is not the only writer: an agent, a
+/// script or another person may write to either. The heads the screens were read at are compared with
+/// the heads now, and the screens are read again when either differs, whatever kind of entry it was.
+/// Comparing runs no command.
+struct LogHeads: Sendable, Equatable {
+    var workspace: LogHead?
+    var shop: LogHead?
+
+    static func read(workspace: URL, shop: URL) -> LogHeads {
+        LogHeads(workspace: LogHead.read(beside: workspace), shop: LogHead.read(beside: shop))
+    }
+}
+
+// MARK: - Leaving
+
+/// What is open and not finished, and so what the person loses by leaving now. The one rule for every
+/// way out: the app asks when `lost(by:)` gives a line, and does not when it gives none.
+struct OpenWork: Sendable, Equatable {
+    enum Step: Sendable, CaseIterable {
+        /// Quit, or close the only window.
+        case quit
+        /// Restart to install an update.
+        case update
+        /// Another tenant, shop or data folder.
+        case workspace
+        /// Another page, from a menu command.
+        case page
+        /// Another interface theme, which builds the window again.
+        case theme
+
+        var question: String {
+            switch self {
+            case .quit: "Quit Lightspeed Harness?"
+            case .update: "Restart to install the update?"
+            case .workspace: "Change workspace?"
+            case .page: "Leave this page?"
+            case .theme: "Change the interface?"
+            }
+        }
+
+        /// The button that goes on and loses what is listed.
+        var goOn: String {
+            switch self {
+            case .quit: "Quit Anyway"
+            case .update: "Restart Anyway"
+            case .workspace, .theme: "Change Anyway"
+            case .page: "Leave Anyway"
+            }
+        }
+    }
+
+    /// Designs in the Design tab with edits the harness does not hold.
+    var unsavedDesigns = 0
+    /// A form or a question is open over the main window.
+    var formOpen = false
+    /// What the commands running now are doing, as the app words it on screen.
+    var commands: [String] = []
+    /// A design agent started from the Design tab is still at work.
+    var agentRunning = false
+
+    /// One line for each thing `step` loses. A page or theme change closes the form over the page and
+    /// nothing else: the designs, the commands and the agent go on. Commands also go on, and report, when
+    /// the workspace changes.
+    func lost(by step: Step) -> [String] {
+        var lines: [String] = []
+        let leavesApp = step == .quit || step == .update
+        if formOpen { lines.append("A form is open. What you typed in it is not saved.") }
+        if leavesApp || step == .workspace {
+            if unsavedDesigns > 0 {
+                lines.append("\(Format.counted(unsavedDesigns, "design")) \(unsavedDesigns == 1 ? "has" : "have") changes that are not saved to the harness.")
+            }
+            if agentRunning { lines.append("A design agent is still running. Its answer would not be shown.") }
+        }
+        if leavesApp {
+            lines += commands.map { "Still running: \($0) Leaving now can leave it half done." }
+        }
+        return lines
     }
 }
 
@@ -2414,6 +3038,30 @@ enum Format {
         return Decimal(string: text).map { NSDecimalNumber(decimal: $0).stringValue } ?? text
     }
 
+    /// How many decimals a figure has when it is written in full.
+    static func decimals(_ value: Double) -> Int {
+        let parts = exact(value).split(separator: ".")
+        return parts.count == 2 ? parts[1].count : 0
+    }
+
+    /// A measured figure to `decimals` places, or to as many more as it takes not to round onto or past a
+    /// limit the figure itself is clear of: 20.0214 against 20.021 shows "20.0214", not "20.021". A figure
+    /// that is not zero never shows as zero.
+    static func measured(_ value: Double, limits: [Double], decimals: Int) -> String {
+        func side(_ figure: Double, of limit: Double) -> Int {
+            abs(figure - limit) <= 1e-9 * max(abs(limit), 1) ? 0 : (figure < limit ? -1 : 1)
+        }
+        let marks = limits + [0]
+        var places = decimals
+        while places < decimals + 6 {
+            let scale = pow(10, Double(places))
+            let shown = (value * scale).rounded(.toNearestOrEven) / scale
+            if marks.allSatisfy({ side(shown, of: $0) == side(value, of: $0) }) { break }
+            places += 1
+        }
+        return value.formatted(.number.precision(.fractionLength(0...places)))
+    }
+
     /// The largest magnitude a Double holds with every whole number exact.
     static let exactLimit = 9_007_199_254_740_992.0
 
@@ -2589,6 +3237,7 @@ struct ProductLine: Identifiable, Sendable, Equatable {
 struct ProductRevisionRecord: Identifiable, Sendable, Equatable {
     let id: String
     let product: String
+    let parent: String?
     let lines: [ProductLine]
 }
 
@@ -2668,6 +3317,38 @@ struct BuildRecord: Identifiable, Sendable, Equatable {
     var inHand: Int { lines.filter(\.inHand).count }
 }
 
+/// Where one product revision stands at the gates, from `lsh gate show`. A level that was passed lapses when
+/// something it rested on changes, and holds again once that is put right.
+struct GateStanding: Sendable, Equatable {
+    struct Lapsed: Identifiable, Sendable, Equatable {
+        let level: String
+        /// Why the revision would not pass it now, in the hub's words.
+        let reasons: [String]
+        var id: String { level }
+    }
+
+    /// The highest level it passed.
+    let holds: String?
+    /// The highest level it passed and would pass now.
+    let standsAt: String?
+    let lapsed: [Lapsed]
+
+    /// Nil when the answer does not name the revision.
+    init?(metadata: JSON, revision: String) {
+        guard let row = metadata["revisions"]?.array?.first(where: { $0["product_revision"]?.string == revision }) else { return nil }
+        holds = row["holds"]?.string
+        standsAt = row["stands_at"]?.string
+        lapsed = (row["levels"]?.array ?? []).filter { $0["stands"]?.bool == false }.map { level in
+            Lapsed(level: level["level"]?.string ?? "", reasons: (level["lapsed_because"]?.array ?? []).compactMap { $0["text"]?.string })
+        }
+    }
+
+    var text: String {
+        if let standsAt { return standsAt.capitalized }
+        return holds == nil ? "No level passed yet" : "No level stands now"
+    }
+}
+
 /// Products and everything recorded about them, read tolerantly from the workspace state.
 struct ProductsModel: Sendable, Equatable {
     let products: [ProductRecord]
@@ -2678,6 +3359,8 @@ struct ProductsModel: Sendable, Equatable {
     let builds: [BuildRecord]
     /// The highest gate level each product revision holds.
     let heldLevels: [String: String]
+    /// The revisions recorded as a change, with its reason.
+    private let changedRevisions: Set<String>
     let structuralResults: [StructuralResult]
     private let productsByItem: [ItemRef: Set<String>]
     /// Offers approved or rejected, requirements confirmed and assumptions answered, as the state now shows.
@@ -2702,6 +3385,7 @@ struct ProductsModel: Sendable, Equatable {
         revisions = (json["revisions"]?.object ?? [:]).reduce(into: [:]) { result, entry in
             result[entry.key] = ProductRevisionRecord(
                 id: entry.key, product: entry.value["product"]?.string ?? "",
+                parent: entry.value["parent"]?.string,
                 lines: (entry.value["lines"]?.array ?? []).compactMap(ProductLine.init(json:))
             )
         }
@@ -2760,6 +3444,7 @@ struct ProductsModel: Sendable, Equatable {
             held[revision] = level
         }
         heldLevels = held
+        changedRevisions = Set((json["gates"]?["changes"]?.object ?? [:]).keys)
         var settled: Set<String> = []
         func settle(_ records: JSON?, when fields: [String]) {
             for (id, record) in records?.object ?? [:] where fields.contains(where: { !(record[$0]?.isNull ?? true) }) {
@@ -2778,7 +3463,8 @@ struct ProductsModel: Sendable, Equatable {
 
     func product(_ id: String) -> ProductRecord? { productsByID[id] }
 
-    /// The highest gate level a product revision holds, if any.
+    /// The highest gate level a product revision passed, if any: what the hub goes by when it asks for a
+    /// change's reason. Whether the level still stands is the hub's to say (`GateStanding`).
     func heldLevel(of revision: String) -> String? {
         heldLevels[revision]
     }
@@ -2795,10 +3481,22 @@ struct ProductsModel: Sendable, Equatable {
         }
     }
 
-    /// Whether a new revision of this product is a change that needs a reason:
-    /// the hub asks for one once the latest revision holds a gate level.
+    /// The revision whose gate level makes a new revision of this product a change that needs a reason, as
+    /// the hub asks for it: the latest or one it came from, unless a change was recorded since. Where the
+    /// latest came from none that holds a level, any other revision of the product that does.
+    func baseline(of product: ProductRecord) -> String? {
+        var next = product.revisions.last
+        var seen: Set<String> = []
+        while let id = next, seen.insert(id).inserted {
+            if heldLevels[id] != nil { return id }
+            if changedRevisions.contains(id) { return nil }
+            next = revisions[id]?.parent
+        }
+        return product.revisions.last { heldLevels[$0] != nil }
+    }
+
     func changeNeedsReason(_ product: ProductRecord) -> Bool {
-        product.revisions.last.map { heldLevels[$0] != nil } ?? false
+        baseline(of: product) != nil
     }
 
     func latestRevision(of product: ProductRecord) -> ProductRevisionRecord? {
@@ -2942,6 +3640,18 @@ enum SourcingPolicyForm {
         fields["gst_basis_points"] = .number(Double(gstBasisPoints))
         fields["approvers"] = .array(approvers.map(JSON.string))
         return .object(fields)
+    }
+
+    /// The approvers as typed, separated by commas, or why they cannot be sent. Names are checked, never
+    /// rewritten. In a first policy an empty field names the person declaring it, as its placeholder shows.
+    /// A change that clears the field would hand every approval to one person unasked, so it is not sent.
+    static func approvers(typed: String, actor: String, changing: Bool) -> (names: [String]?, problem: String?) {
+        let names = typed.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard names.allSatisfy(Format.isIdentifier) else {
+            return (nil, "A name may use only a to z, 0 to 9, - and _, up to 64 characters. It must be exactly the name the person acts under.")
+        }
+        if names.isEmpty { return changing ? (nil, "Name at least one person who may approve.") : ([actor], nil) }
+        return (names, nil)
     }
 }
 
@@ -3188,6 +3898,12 @@ struct JobToolPick: Sendable, Equatable {
     var option: LshOption { .value("tool", station.map { "\(assembly)@\($0)" } ?? assembly) }
 }
 
+/// What a job check was asked: its answer is shown only while the same machine, tools and stations are chosen.
+struct JobCheckRequest: Sendable, Equatable {
+    let machine: String
+    let tools: [JobToolPick]
+}
+
 /// The new-assembly form: one physical cutter in one holder at one stick-out.
 struct AssemblyDraft: Sendable, Equatable {
     var id = ""
@@ -3277,6 +3993,8 @@ struct ToolFormFacts: Sendable, Equatable {
         let cornerRadius: Bool
         let pointAngle: Bool
         let tipDiameter: Bool
+        /// Whether a cutter of this kind must be said to cut at its centre before it may plunge. False from an older hub.
+        let centreCutting: Bool
     }
 
     let cutterKinds: [String: CutterKind]
@@ -3297,7 +4015,8 @@ struct ToolFormFacts: Sendable, Equatable {
         for kind in kinds {
             guard let name = kind["kind"]?.string, let corner = kind["corner_radius"]?.bool,
                   let point = kind["point_angle"]?.bool, let tip = kind["tip_diameter"]?.bool else { return nil }
-            read[name] = CutterKind(cornerRadius: corner, pointAngle: point, tipDiameter: tip)
+            read[name] = CutterKind(cornerRadius: corner, pointAngle: point, tipDiameter: tip,
+                                    centreCutting: kind["centre_cutting"]?.bool ?? false)
         }
         cutterKinds = read
         fewestBodyRows = fewest
@@ -3307,6 +4026,15 @@ struct ToolFormFacts: Sendable, Equatable {
     }
 
     func cutter(_ kind: String) -> CutterKind? { cutterKinds[kind] }
+
+    /// Whether a defined cutter is said to cut at its centre, and so may be sent straight down into metal.
+    /// Nil for a kind the hub does not ask it of.
+    func centreCutting(_ spec: JSON) -> String? {
+        let said = spec["centre_cutting"]?.bool
+        guard said != nil || cutter(spec["kind"]?.string ?? "")?.centreCutting == true else { return nil }
+        let choice = said.map { $0 ? "true" : "false" } ?? ""
+        return CutterDraft.centreChoices.first { $0.0 == choice }?.1
+    }
 }
 
 /// The refusal before sending when the app has not read the hub's form facts.
@@ -3319,12 +4047,15 @@ struct CutterDraft: Sendable, Equatable {
         ("flat", "FLAT"), ("ball", "BALL"), ("bull_nose", "BULL-NOSE"), ("drill", "DRILL"),
         ("spot_drill", "SPOT DRILL"), ("chamfer", "CHAMFER"), ("engraving", "ENGRAVING")
     ]
+    /// What the maker says about plunging. The empty choice leaves it unsaid.
+    static let centreChoices: [(String, String)] = [("", "Not said"), ("true", "Yes"), ("false", "No")]
 
     /// The hub's facts for the kind chosen; nil until a kind is chosen and the facts are read.
     private var kindFacts: ToolFormFacts.CutterKind? { facts?.cutter(kind) }
     var takesCornerRadius: Bool { kindFacts?.cornerRadius ?? false }
     var takesPointAngle: Bool { kindFacts?.pointAngle ?? false }
     var takesTipDiameter: Bool { kindFacts?.tipDiameter ?? false }
+    var takesCentreCutting: Bool { kindFacts?.centreCutting ?? false }
 
     /// From the hub's overview; without it the form sends nothing.
     var facts: ToolFormFacts?
@@ -3346,6 +4077,8 @@ struct CutterDraft: Sendable, Equatable {
     var partNumber = ""
     var mass = ""
     var note = ""
+    /// One of `centreChoices`.
+    var centreCutting = ""
 
     private var built: SpecFields {
         var out = SpecFields()
@@ -3372,6 +4105,7 @@ struct CutterDraft: Sendable, Equatable {
         if takesTipDiameter {
             out.optionalNumber("tip_diameter_mm", tipDiameter, "Type the tip diameter in millimetres, digits only, or leave it empty.")
         }
+        if takesCentreCutting && !centreCutting.isEmpty { out.set("centre_cutting", .bool(centreCutting == "true")) }
         out.text("substrate", substrate, "Name the cutter's material, such as carbide or HSS.")
         out.optionalText("coating", coating)
         out.optionalText("maker", maker)
@@ -3642,7 +4376,7 @@ struct JobAllowed: Sendable, Equatable {
     /// For `declare_stock` and `declare_fixture`: the record id the gate wants, and the shop tenant.
     let recordID: String?
     let tenant: String?
-    /// For `qualify`: the step the hub records next.
+    /// For `qualify`: the step the hub records next. For `qualification_export`: the step the program is for.
     let step: Int?
     /// The hub says there is nothing left to do for this action, so the app does not offer it.
     let done: Bool
@@ -3721,6 +4455,8 @@ struct JobRow: Identifiable, Sendable, Equatable {
 /// One imported version of a job, as `lsh job show` lists them, oldest first.
 struct JobVersionRow: Identifiable, Sendable, Equatable {
     let id: String
+    /// Its place among the job's versions, 1 for the first.
+    let number: Int
     let revision: String
     let machine: String?
     let libraryTools: [JSON]
@@ -3728,8 +4464,9 @@ struct JobVersionRow: Identifiable, Sendable, Equatable {
     let at: JSON
     let latest: Bool
 
-    init(json: JSON) {
+    init(json: JSON, number: Int) {
         id = json["version"]?.string ?? ""
+        self.number = number
         revision = json["revision"]?.string ?? ""
         machine = json["machine"]?.string
         libraryTools = json["library_tools"]?.array ?? []
@@ -3767,7 +4504,9 @@ struct JobDeclaration: Sendable, Equatable {
         fixtures = metadata["fixtures"]?.array ?? []
         tools = metadata["tools"]?.array ?? []
         operations = metadata["operations"]?.array ?? []
-        versions = (metadata["versions"]?.array ?? []).map(JobVersionRow.init(json:))
+        // A job file imported again to go back to it is listed once, at its last place.
+        let imported = (metadata["versions"]?.array ?? []).enumerated().map { JobVersionRow(json: $1, number: $0 + 1) }
+        versions = imported.filter { row in !imported.contains { $0.id == row.id && $0.number > row.number } }
         results = (metadata["results"]?.array ?? []).map(JobResultBrief.init(json:))
     }
 
@@ -3980,6 +4719,13 @@ struct SheetFixture: Sendable, Equatable {
         convertedText = JobText.of(json["converted_text"])
         recordText = JobText.of(json["record_text"])
     }
+
+    /// The corners converted to the machine, under the frame the hub names for them, such as "machine
+    /// coordinates": they are not measured from the work offset. Or why the hub did not convert them.
+    var convertedCorners: String {
+        guard let frame = convertedFrameText, let min = convertedMinText, let max = convertedMaxText else { return convertedText }
+        return "In \(frame):\n\(min)\nto \(max)"
+    }
 }
 
 /// One tool on the setup sheet: as the program was verified with it, and as the shop has it now.
@@ -3991,6 +4737,10 @@ struct SheetTool: Sendable, Equatable {
     let holder: String
     let stickOut: String
     let declaredGauge: String
+    /// How the program takes the tool's length: "G43 H1", or "No G43". Empty in an older sheet.
+    let lengthComp: String
+    /// The diameter measured with that length, or empty when none was.
+    let diameterAtRun: String
     let measuredAtRun: String
     let statusAtRun: String
     let measuredNow: String
@@ -4007,6 +4757,8 @@ struct SheetTool: Sendable, Equatable {
         holder = JobText.of(json["holder"])
         stickOut = JobText.of(json["stick_out"])
         declaredGauge = JobText.of(json["declared_gauge_length"])
+        lengthComp = json["length_comp"]?["short"]?.string ?? ""
+        diameterAtRun = json["at_run"]?["measured_diameter"]?["text"]?.string ?? ""
         measuredAtRun = JobText.of(json["at_run"]?["measured_text"])
         statusAtRun = JobText.of(json["at_run"]?["status_text"])
         let now = json["now"].flatMap { $0.isNull ? nil : $0 }
@@ -4059,8 +4811,16 @@ struct JobSetupSheet: Sendable, Equatable {
     let sheetDigest: String
     /// The release digest after release; nil before.
     let releaseDigest: String?
-    /// What the hub says beside the sheet, such as a tool that changed since the run.
+    /// What the hub says beside the sheet, such as a tool that changed since the run, or since the release.
     let findings: [String]
+    /// The qualification step this sheet was stored for, with the program saved for that step only.
+    let qualificationStep: Int?
+    /// Whether the hub stored this sheet earlier, so its measurements are from then.
+    var isStored: Bool { released || qualificationStep != nil }
+    /// What the "now" column holds: a stored sheet's was read when it was stored.
+    var nowTitle: String {
+        released ? "Measured at the release, status" : isStored ? "Measured when the program was saved, status" : "Measured now, status"
+    }
 
     init(metadata: JSON, findings: [String] = []) {
         let sheet = metadata["sheet"] ?? .null
@@ -4083,13 +4843,22 @@ struct JobSetupSheet: Sendable, Equatable {
         self.stockRows = stockRows
         let zero = sheet["work_zero"] ?? .null
         let frame = zero["frame_text"]?.string
-        workZeroRows = [
-            SheetRow(label: "Work offset", value: JobText.of(zero["code"])),
+        var workZeroRows = [SheetRow(label: "Work offset", value: JobText.of(zero["code"]))]
+        // What the controller must hold, apart from where the part is. A sheet stored before the
+        // hub gave it has neither row.
+        if let register = zero["register"]?["text"]?.string {
+            workZeroRows.append(SheetRow(label: "Controller register", value: register))
+        }
+        if let assumes = zero["register"]?["assumes"]?.string {
+            workZeroRows.append(SheetRow(label: "Register assumes", value: assumes))
+        }
+        workZeroRows += [
             SheetRow(label: "Planned origin", value: JobText.of(zero["origin_text"]) + (frame.map { ", in \($0)" } ?? "")),
             SheetRow(label: "Part X axis", value: JobText.of(zero["x_axis_text"])),
             SheetRow(label: "Part Z axis", value: JobText.of(zero["z_axis_text"])),
             SheetRow(label: "Part origin", value: JobText.of(zero["part_origin"]?["text"])),
         ]
+        self.workZeroRows = workZeroRows
         workZeroRule = JobText.of(zero["rule"])
         fixtures = (sheet["fixtures"]?.array ?? []).map(SheetFixture.init(json:))
         tools = (sheet["tools"]?.array ?? []).map(SheetTool.init(json:))
@@ -4101,7 +4870,33 @@ struct JobSetupSheet: Sendable, Equatable {
         footer = SheetRow.rows(sheet["footer"])
         sheetDigest = metadata["sheet_digest"]?.string ?? ""
         releaseDigest = sheet["release"]?["digest"]?.string
+        qualificationStep = sheet["qualification_export"]?["step"]?.int
         self.findings = findings
+    }
+}
+
+/// A setup sheet to print or save, with the time the hub was asked for it.
+struct PaperSheet: Sendable, Equatable {
+    let sheet: JobSetupSheet
+    let readAt: Date
+
+    /// At the head of every page. Paper does not change when the shop does, so it says how old it is. A
+    /// released sheet is as old as its release, however lately it was read: the hub stored it then.
+    var readLine: String {
+        let read = JobText.localTime(readAt)
+        guard sheet.isStored else {
+            return "Read from the hub \(read). A tool, work offset or release changed since then is not on this page."
+        }
+        let then = sheet.released ? "the release" : "when the program was saved"
+        return sheet.findings.isEmpty
+            ? "Measurements are from \(then), not from today. When read on \(read), the hub named no tool changed since."
+            : "Measurements are from \(then), not from today. Page 1 says what the hub named as changed by \(read)."
+    }
+
+    /// What to say before this goes to paper: why a stored sheet is not how the shop stands, in the
+    /// hub's words. Nil when the hub said nothing.
+    var warning: String? {
+        sheet.isStored && !sheet.findings.isEmpty ? sheet.findings.joined(separator: "\n") : nil
     }
 }
 
@@ -4207,9 +5002,12 @@ struct JobRelease: Identifiable, Sendable, Equatable {
     let by: String
     let at: String
     let atMs: JSON
+    /// That the approval behind it was taken back since, in the hub's words; nil when it was not.
+    let withdrawnText: String?
 
     init(json: JSON, position: Int) {
         id = position
+        withdrawnText = json["approval_withdrawn_text"]?.string
         release = json["release"]?.string ?? ""
         shop = json["shop"]?.string ?? ""
         atMs = json["at_ms"] ?? .null
@@ -4257,6 +5055,8 @@ struct JobGate: Sendable, Equatable {
     /// What is still needed before export, one line each in the hub's words.
     let needed: [String]
     let approvals: [JSON]
+    /// The part's requirements the hub could not check, in its words: an approval covers them.
+    let requirementsNotChecked: [String]
     let acceptances: [JSON]
     let qualification: JobQualification
     let allowed: [JobAllowed]
@@ -4283,6 +5083,7 @@ struct JobGate: Sendable, Equatable {
         conditions = (metadata["conditions"]?.array ?? []).map(JobGateCondition.init(json:))
         needed = metadata["needed"]?.strings ?? []
         approvals = metadata["approvals"]?.array ?? []
+        requirementsNotChecked = metadata["requirements_not_checked"]?.array?.compactMap(\.string) ?? []
         acceptances = metadata["acceptances"]?.array ?? []
         qualification = JobQualification(json: metadata["qualification"] ?? .null)
         allowed = (metadata["allowed"]?.array ?? []).map(JobAllowed.init(json:))
@@ -4296,7 +5097,7 @@ struct JobGate: Sendable, Equatable {
     /// Nil when the reader is named in the sourcing policy, or no named person's act is left to do (a
     /// released, finished gate does not ask); otherwise how the reader can become an approver.
     var approverRoute: ApproverRoute? {
-        let waiting = allowed.contains { ["accept_finding", "approve", "qualify"].contains($0.action) && !$0.done }
+        let waiting = allowed.contains { ["accept_finding", "approve", "qualify", "qualification_export"].contains($0.action) && !$0.done }
         guard !readerIsApprover, waiting else { return nil }
         return approvers.map { .ask($0) } ?? .declare
     }

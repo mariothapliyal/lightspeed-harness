@@ -9,7 +9,9 @@ import SwiftUI
 /// One sheet of a job page, with what it acts on. Each opens only from an entry of the hub's `allowed`.
 enum JobSheet: Identifiable {
     case accept(result: String, finding: JobFinding)
-    case approve(result: String, manifest: String, program: String?)
+    /// `notChecked` are the part's requirements the hub could not check, which the approval covers.
+    case approve(result: String, manifest: String, program: String?, notChecked: [String])
+    case withdrawApproval(result: String, givenBy: [String], released: Bool)
     case qualify(result: String, step: Int, qualification: JobQualification)
     case declareStock(id: String)
     case declareFixture(id: String)
@@ -23,7 +25,8 @@ enum JobSheet: Identifiable {
     var id: String {
         switch self {
         case .accept(let result, let finding): "accept:\(result):\(finding.id)"
-        case .approve(let result, _, _): "approve:\(result)"
+        case .approve(let result, _, _, _): "approve:\(result)"
+        case .withdrawApproval(let result, _, _): "withdraw-approval:\(result)"
         case .qualify(let result, let step, _): "qualify:\(result):\(step)"
         case .declareStock(let id): "stock:\(id)"
         case .declareFixture(let id): "fixture:\(id)"
@@ -41,7 +44,10 @@ struct JobSheetView: View {
     var body: some View {
         switch sheet {
         case .accept(let result, let finding): AcceptFindingSheet(result: result, finding: finding)
-        case .approve(let result, let manifest, let program): ApproveSheet(result: result, manifest: manifest, program: program)
+        case .approve(let result, let manifest, let program, let notChecked):
+            ApproveSheet(result: result, manifest: manifest, program: program, notChecked: notChecked)
+        case .withdrawApproval(let result, let givenBy, let released):
+            WithdrawApprovalSheet(result: result, givenBy: givenBy, released: released)
         case .qualify(let result, let step, let qualification): QualifySheet(result: result, step: step, qualification: qualification)
         case .declareStock(let id): DeclareStockSheet(draft: StockDraft(id: id, facts: store.jobRecordFormFacts))
         case .declareFixture(let id): DeclareFixtureSheet(draft: FixtureDraft(id: id, facts: store.jobRecordFormFacts))
@@ -55,14 +61,15 @@ struct JobSheetView: View {
 /// The hub's refusal in full: its summary, each finding on its own line and what it says to do next.
 struct JobRefusal: View {
     let banner: Banner
+    var tone: Tone = .critical
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "xmark.octagon")
+            Image(systemName: tone == .critical ? "xmark.octagon" : "exclamationmark.triangle")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Palette.critical)
+                .foregroundStyle(tone.color)
                 .frame(width: 22, height: 22)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.critical.opacity(0.12)))
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tone.color.opacity(0.12)))
             VStack(alignment: .leading, spacing: 4) {
                 Text(banner.title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
                 ForEach(banner.findings, id: \.self) { finding in
@@ -134,7 +141,7 @@ private struct AcceptFindingSheet: View {
                     .lineLimit(2...5).textFieldStyle(.plain).fieldStyle()
             }
             SheetActions(title: "Accept finding", systemImage: "checkmark",
-                         enabled: !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, showsFindings: true) {
+                         enabled: !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                 await store.acceptJobFinding(result: result, finding: finding.id,
                                              reason: reason.trimmingCharacters(in: .whitespacesAndNewlines))
             }
@@ -148,11 +155,12 @@ private struct ApproveSheet: View {
     let result: String
     let manifest: String
     let program: String?
+    let notChecked: [String]
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
         ToolSheetFrame(title: "Approve this result for release",
-                       message: "A named person approves this manifest and its program. The approval names both digests: a run on a changed manifest needs approving again. Approving releases nothing; the gate still decides at export.", width: 540) {
+                       message: "A named person approves this manifest and its program. The approval names both digests: a run on a changed manifest needs approving again, and so does a change to the part's requirements, answers or inspection. Approving releases nothing; the gate still decides at export.", width: 540) {
             VStack(spacing: 8) {
                 DigestRow(label: "Result", digest: result)
                 DigestRow(label: "Manifest", digest: manifest)
@@ -161,8 +169,53 @@ private struct ApproveSheet: View {
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
-            SheetActions(title: "Approve", systemImage: "checkmark.seal", showsFindings: true) {
+            if !notChecked.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("The hub cannot check these requirements of the part, so your approval covers them:")
+                        .font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                    ForEach(Array(notChecked.enumerated()), id: \.offset) { _, requirement in
+                        Text(requirement).font(Typeface.caption).foregroundStyle(Palette.text)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            SheetActions(title: "Approve", systemImage: "checkmark.seal") {
                 await store.approveJob(result: result)
+            }
+        }
+    }
+}
+
+// MARK: - Take an approval back
+
+private struct WithdrawApprovalSheet: View {
+    let result: String
+    let givenBy: [String]
+    let released: Bool
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var reason = ""
+
+    var body: some View {
+        let reason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        ToolSheetFrame(title: "Take back the approval",
+                       message: "The program cannot be exported until a named person approves it again. The approval, who took it back and why stay on record.", width: 540) {
+            VStack(spacing: 8) {
+                DigestRow(label: "Result", digest: result)
+                KeyValueRow(key: "Approved by", value: givenBy.joined(separator: ", "))
+                ActingAs()
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+            if released {
+                AlertRow(text: "This program was released already. Taking the approval back does not stop a file that has left the hub: find it and take it off the machine.", tone: .warning)
+            }
+            LabeledField(label: "Reason") {
+                TextField("e.g. The vise jaw is cracked", text: $reason, axis: .vertical)
+                    .lineLimit(2...5).textFieldStyle(.plain).fieldStyle()
+            }
+            SheetActions(title: "Take back approval", systemImage: "arrow.uturn.backward", enabled: !reason.isEmpty) {
+                await store.withdrawApproval(result: result, reason: reason)
             }
         }
     }
@@ -209,7 +262,7 @@ private struct QualifySheet: View {
             FormField(label: "Note · optional", example: noteExample, text: $note, mono: false)
             Text("The evidence file is stored in this workspace first, then the step names its digest. If the hub refuses the step, the stored file stays and nothing else changes.")
                 .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
-            SheetActions(title: "Record step \(step)", systemImage: "checkmark", enabled: evidence != nil, showsFindings: true) {
+            SheetActions(title: "Record step \(step)", systemImage: "checkmark", enabled: evidence != nil) {
                 guard let evidence else { return false }
                 return await store.qualifyJob(result: result, step: step, evidence: evidence, note: note)
             }
@@ -281,7 +334,7 @@ private struct DeclareStockSheet: View {
                 FormField(label: "Note · optional", example: "Sawn to length", text: $draft.note, mono: false)
             }
             if touched { Problems(problems: shown.problems) }
-            SheetActions(title: "Declare stock", systemImage: "shippingbox", enabled: shown.spec != nil, showsFindings: true) {
+            SheetActions(title: "Declare stock", systemImage: "shippingbox", enabled: shown.spec != nil) {
                 await store.declareStock(shown)
             }
         }
@@ -324,7 +377,7 @@ private struct DeclareFixtureSheet: View {
             FormField(label: "Description", example: "Vise jaw, 100 mm machine vise", text: $draft.description, mono: false)
             FormField(label: "Note · optional", example: "Soft jaws", text: $draft.note, mono: false)
             if touched { Problems(problems: shown.problems) }
-            SheetActions(title: "Declare fixture", systemImage: "square.stack.3d.up", enabled: shown.spec != nil, showsFindings: true) {
+            SheetActions(title: "Declare fixture", systemImage: "square.stack.3d.up", enabled: shown.spec != nil) {
                 await store.declareFixture(shown)
             }
         }

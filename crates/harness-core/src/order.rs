@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, JobId, PartId, SetupId, TenantId};
-use crate::shop::{LeadTimeEstimate, PriceBreakdown, ServiceTier};
+use crate::requirement::RequirementKind;
+use crate::shop::{
+    Amount, LeadTimeEstimate, LeadTimeSchedule, PriceBreakdown, QueueAhead, ServiceTier, DAY_MS,
+};
 use crate::state::{check_text, nonblank, statement, MAX_FIELD_LEN};
 
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -21,24 +24,6 @@ pub const MAX_REFERENCE_LEN: usize = 128;
 pub const MAX_TOPIC_LEN: usize = 64;
 pub const MAX_TRACKING_LEN: usize = 128;
 pub const MAX_EVIDENCE_ARTIFACTS: usize = 32;
-
-/// Command kinds implemented by the ordering subsystem, registered in
-/// [`crate::hub::Command::is_known_kind`].
-pub const COMMAND_KINDS: &[&str] = &[
-    "order.declare_mandate",
-    "order.mandate",
-    "order.intent",
-    "order.confirm",
-    "order.cancel",
-    "order.get",
-    "order.list",
-    "order.advance",
-    "order.queue",
-    "order.job_draft",
-    "handoff.request",
-    "handoff.list",
-    "handoff.resolve",
-];
 
 /// Evidence & traceability level requested by the customer on an order.
 #[derive(
@@ -61,6 +46,19 @@ impl EvidenceLevel {
         }
     }
 
+    /// What this level still needs, given whether an evidence file and a
+    /// released job result are recorded.
+    pub fn missing(self, file: bool, release: bool) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self >= Self::InspectionReport && !file {
+            missing.push("an evidence file recorded at the quality check or at dispatch");
+        }
+        if self >= Self::FullTraceability && !release {
+            missing.push("the released result of the job that made the parts");
+        }
+        missing
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         match text {
             "finished_part_only" => Ok(Self::FinishedPartOnly),
@@ -72,6 +70,11 @@ impl EvidenceLevel {
             )),
         }
     }
+}
+
+/// Whether files recorded at this milestone are evidence of the finished parts.
+pub fn carries_evidence(status: OrderStatus) -> bool {
+    matches!(status, OrderStatus::QualityCheck | OrderStatus::Dispatched)
 }
 
 /// How the finished part leaves the shop.
@@ -131,6 +134,9 @@ impl DeliveryDetails {
     }
 }
 
+/// The longest period a mandate's total runs over.
+pub const MAX_TOTAL_PERIOD_DAYS: u32 = 366;
+
 /// Pre-agreed autonomous ordering limits declared for a tenant by an authorised
 /// person. A tenant without a declared mandate defaults to $0 (every order
 /// requires a person to confirm via `lsh order confirm`).
@@ -140,6 +146,18 @@ pub struct OrderMandateContent {
     /// Maximum single-order value ex GST in NZD cents that an agent may
     /// autonomously confirm. `0` means manual person confirmation for every order.
     pub max_order_ex_gst_cents: u64,
+    /// The most an agent may confirm in all, ex GST in NZD cents, over the
+    /// last `total_period_days`. Without it only each order is limited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_ex_gst_cents: Option<u64>,
+    /// The rolling period of `max_total_ex_gst_cents`, in days. The two are
+    /// declared together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_period_days: Option<u32>,
+    /// The most orders confirmed under a mandate that may be open at once:
+    /// confirmed, and not yet dispatched or cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_open_orders: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_quantity: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,6 +188,22 @@ impl OrderMandateContent {
             return Err(Error::invalid(
                 "order mandate",
                 "max_quantity must be positive when set",
+            ));
+        }
+        match (self.max_total_ex_gst_cents, self.total_period_days) {
+            (None, None) => {}
+            (Some(_), Some(days)) if (1..=MAX_TOTAL_PERIOD_DAYS).contains(&days) => {}
+            _ => {
+                return Err(Error::invalid(
+                    "order mandate",
+                    format!("declare max_total_ex_gst_cents and total_period_days together, the period from 1 to {MAX_TOTAL_PERIOD_DAYS} days"),
+                ))
+            }
+        }
+        if self.max_open_orders == Some(0) {
+            return Err(Error::invalid(
+                "order mandate",
+                "max_open_orders must be positive when set",
             ));
         }
         if let Some(materials) = &self.allowed_materials {
@@ -215,16 +249,61 @@ pub struct MandateEvaluation {
     pub reasons: Vec<String>,
 }
 
+/// The order a mandate is asked about.
+pub struct MandateAsk<'a> {
+    pub actor: &'a ActorId,
+    pub total: Amount,
+    pub quantity: u32,
+    pub material: &'a str,
+    pub evidence_level: EvidenceLevel,
+    /// The order itself, when it is recorded, so that it is not counted twice.
+    pub order: Option<&'a Digest>,
+}
+
+/// What has been confirmed under a tenant's mandates, whichever was in force.
+/// Declaring a new mandate does not start the count again; a cancelled order
+/// does not count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MandateSpend {
+    pub ex_gst_cents: i64,
+    pub gst_cents: i64,
+    pub incl_gst_cents: i64,
+    /// Orders confirmed under a mandate and not yet dispatched or cancelled.
+    #[serde(skip)]
+    pub open_orders: u32,
+}
+
+/// "$47.08 ex GST ($54.14 incl GST)".
+pub(crate) fn nzd(ex_gst_cents: i64, incl_gst_cents: i64) -> String {
+    let dollars = |cents: i64| {
+        let sign = if cents < 0 { "-" } else { "" };
+        format!(
+            "{sign}{}",
+            crate::sourcing::dollars_text(cents.unsigned_abs())
+        )
+    };
+    format!(
+        "{} ex GST ({} incl GST)",
+        dollars(ex_gst_cents),
+        dollars(incl_gst_cents)
+    )
+}
+
 impl OrderMandateRecord {
-    pub fn evaluate(
+    fn evaluate(
         &self,
-        actor: &ActorId,
-        total_ex_gst_cents: i64,
-        quantity: u32,
-        material: &str,
-        evidence_level: EvidenceLevel,
+        ask: &MandateAsk<'_>,
+        spent: MandateSpend,
         now_ms: u64,
     ) -> MandateEvaluation {
+        let MandateAsk {
+            actor,
+            quantity,
+            material,
+            evidence_level,
+            ..
+        } = *ask;
+        let total_ex_gst_cents = ask.total.ex_gst_cents;
         let mut reasons = Vec::new();
         if !self.content.active {
             reasons.push("The tenant's spending mandate is paused/inactive.".to_owned());
@@ -241,6 +320,26 @@ impl OrderMandateRecord {
                 "Order total ({total_ex_gst_cents} cents ex GST) exceeds the mandate limit of {} cents ex GST.",
                 self.content.max_order_ex_gst_cents
             ));
+        }
+        if let (Some(limit), Some(days)) = (
+            self.content.max_total_ex_gst_cents,
+            self.content.total_period_days,
+        ) {
+            let after = spent.ex_gst_cents.saturating_add(total_ex_gst_cents);
+            if u64::try_from(after).is_err() || after as u64 > limit {
+                reasons.push(format!(
+                    "{} is already confirmed under the mandate in the last {days} day(s). This order would bring it to {after} cents ex GST, over the mandate's total of {limit} cents ex GST.",
+                    nzd(spent.ex_gst_cents, spent.incl_gst_cents)
+                ));
+            }
+        }
+        if let Some(limit) = self.content.max_open_orders {
+            if spent.open_orders >= limit {
+                reasons.push(format!(
+                    "{} order(s) confirmed under the mandate are still open, and it allows {limit} at once.",
+                    spent.open_orders
+                ));
+            }
         }
         if let Some(max_qty) = self.content.max_quantity {
             if quantity > max_qty {
@@ -285,37 +384,6 @@ impl OrderMandateRecord {
             mandate: Some(self.mandate.clone()),
             reasons,
         }
-    }
-}
-
-/// Evaluates an optional mandate record; absence of a mandate defaults to manual
-/// confirmation ($0 autonomous limit).
-pub fn evaluate_mandate(
-    mandate: Option<&OrderMandateRecord>,
-    actor: &ActorId,
-    total_ex_gst_cents: i64,
-    quantity: u32,
-    material: &str,
-    evidence_level: EvidenceLevel,
-    now_ms: u64,
-) -> MandateEvaluation {
-    match mandate {
-        Some(record) => record.evaluate(
-            actor,
-            total_ex_gst_cents,
-            quantity,
-            material,
-            evidence_level,
-            now_ms,
-        ),
-        None => MandateEvaluation {
-            covered: false,
-            mandate: None,
-            reasons: vec![
-                "No autonomous spending mandate is declared for this tenant (default limit: 0 cents ex GST; manual confirmation required)."
-                    .to_owned(),
-            ],
-        },
     }
 }
 
@@ -427,6 +495,9 @@ pub struct OrderIntentContent {
     pub lead_time: Option<LeadTimeEstimate>,
     pub delivery: DeliveryDetails,
     pub evidence_level: EvidenceLevel,
+    /// Another order of a quote that is already ordered, on purpose.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat: bool,
 }
 
 impl OrderIntentContent {
@@ -448,7 +519,7 @@ impl OrderIntentContent {
 
 pub fn validate_idempotency_key(key: &str) -> Result<()> {
     if key.is_empty()
-        || key.len() > MAX_IDEMPOTENCY_KEY_LEN
+        || crate::rules::over(key.len(), MAX_IDEMPOTENCY_KEY_LEN)
         || !key.bytes().all(|b| b.is_ascii_graphic())
     {
         return Err(Error::invalid(
@@ -494,6 +565,9 @@ pub struct FulfillmentUpdate {
     /// Structured guidance shown to the customer agent if an order is placed OnHold or needs attention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_required: Option<String>,
+    /// Why an order was dispatched without the evidence it asked for. The customer sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_evidence: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -524,12 +598,92 @@ impl OrderRecord {
             .saturating_mul(u64::from(self.content.quantity))
     }
 
+    /// Whether the shop has started to cut it, whatever its status is now.
+    pub fn production_started(&self) -> bool {
+        self.fulfillment.iter().any(|update| {
+            matches!(
+                update.status,
+                OrderStatus::InProduction | OrderStatus::QualityCheck
+            )
+        })
+    }
+
+    /// The files that count as evidence of the finished parts, with the
+    /// milestone each is on: those recorded at the quality check or at
+    /// dispatch. A picture of the vise taken earlier is not one, and nor is
+    /// a report from before the order last went back into production.
+    pub fn evidence_files(&self) -> impl Iterator<Item = (&FulfillmentUpdate, &Digest)> {
+        let made = self
+            .fulfillment
+            .iter()
+            .rposition(|update| update.status == OrderStatus::InProduction)
+            .unwrap_or(0);
+        self.fulfillment
+            .iter()
+            .skip(made)
+            .filter(|update| carries_evidence(update.status))
+            .flat_map(|update| {
+                update
+                    .evidence_artifacts
+                    .iter()
+                    .map(move |file| (update, file))
+            })
+    }
+
+    /// The released job result recorded last on a milestone.
+    pub fn release_result(&self) -> Option<&Digest> {
+        self.fulfillment
+            .iter()
+            .rev()
+            .find_map(|update| update.release_result.as_ref())
+    }
+
+    /// What the customer asked for with the parts and nobody has recorded,
+    /// as words for a sentence.
+    pub fn missing_evidence(&self) -> Vec<&'static str> {
+        self.content.evidence_level.missing(
+            self.evidence_files().next().is_some(),
+            self.release_result().is_some(),
+        )
+    }
+
+    /// Why it was dispatched without the evidence it was ordered with.
+    pub fn without_evidence(&self) -> Option<&str> {
+        self.fulfillment
+            .iter()
+            .find_map(|update| update.without_evidence.as_deref())
+    }
+
     pub fn service_tier(&self) -> ServiceTier {
         self.content
             .lead_time
             .as_ref()
             .map_or(ServiceTier::Standard, |lt| lt.service_tier)
     }
+}
+
+/// A requirement of the ordered part as it stood when the order was confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderedRequirement {
+    /// The requirement's id in the customer's records.
+    pub requirement: Digest,
+    pub kind: RequirementKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<String>,
+    pub confirmed_by: ActorId,
+    /// What the customer said, as recorded.
+    pub said: String,
+    /// Whether the hub checked it against the geometry. One it did not check
+    /// was not priced. Neither was holding the tolerance of a dimension it
+    /// did: the check says only that the model is drawn inside it.
+    pub checked: bool,
+}
+
+/// A question about the ordered part, with the customer's answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderedAnswer {
+    pub question: String,
+    pub answer: String,
 }
 
 /// Auto-drafted shop-floor CAM brief generated when a customer order confirms.
@@ -559,6 +713,27 @@ pub struct ShopJobBrief {
     /// Shop-tenant artifact digest holding the pre-filled `lightspeed-job-draft-1` JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_artifact: Option<Digest>,
+    /// What the draft leaves out, one line each: a hole that does not open
+    /// upward, or that runs off the Z axis, needs another setup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub another_setup: Vec<String>,
+    /// The part's requirements when the order was confirmed. The shop's copy
+    /// of the part carries them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<OrderedRequirement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<OrderedAnswer>,
+}
+
+impl ShopJobBrief {
+    /// Names the set of requirements ordered, or none when there were none.
+    /// Orders of one revision with other requirements get a part of their own
+    /// in the shop.
+    pub fn requirement_set(&self) -> Result<Option<Digest>> {
+        (!self.requirements.is_empty())
+            .then(|| canonical::digest(&self.requirements))
+            .transpose()
+    }
 }
 
 /// Non-IP scheduling entry stored in the shop tenant's event log so live
@@ -573,10 +748,33 @@ pub struct ShopQueueEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promised_ship_at_ms: Option<u64>,
     pub status: OrderStatus,
+    /// The working days it was confirmed with, and the work ahead of it then.
+    /// Entries from before this was recorded have none; the customer's record
+    /// of the confirmation does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_time: Option<LeadTimeEstimate>,
+    /// What the customer asked to be sent with the parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_level: Option<EvidenceLevel>,
     pub queued_at_ms: u64,
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_brief: Option<ShopJobBrief>,
+}
+
+/// A confirmed standard order that no longer fits the date it was promised,
+/// because expedite orders confirmed after it go ahead of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Overrun {
+    pub order: Digest,
+    pub customer: TenantId,
+    pub profile_name: String,
+    pub queued_at_ms: u64,
+    pub promised_ship_at_ms: u64,
+    pub promised_business_days: u32,
+    /// The working days from its confirmation it needs now, and the date.
+    pub needed_business_days: u32,
+    pub expected_ship_at_ms: u64,
 }
 
 /// Recorded human escalation / handoff request.
@@ -592,6 +790,10 @@ pub struct HandoffContent {
     pub quote: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<Digest>,
+    /// Which time this same request is made, from 2. The hub sets it when an
+    /// earlier one was resolved, so that asking again asks again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<u32>,
 }
 
 impl HandoffContent {
@@ -664,10 +866,12 @@ pub enum OrderEvent {
         evidence_artifacts: Vec<Digest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         action_required: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        without_evidence: Option<String>,
     },
     /// Recorded in the shop tenant when an order is confirmed and enters production backlog.
     ShopQueueAdded {
-        entry: ShopQueueEntry,
+        entry: Box<ShopQueueEntry>,
     },
     /// Recorded in the shop tenant when a queued order advances or cancels.
     ShopQueueUpdated {
@@ -702,6 +906,9 @@ pub enum OrderCommand {
         idempotency_key: String,
         delivery: DeliveryDetails,
         evidence_level: EvidenceLevel,
+        /// Orders the same quote again on purpose. Without it a second order
+        /// of one quote is refused.
+        repeat: bool,
     },
     /// Confirm a recorded order intent (autonomously under mandate via gateway, or directly as staff via CLI).
     Confirm { order: Digest },
@@ -726,9 +933,14 @@ pub enum OrderCommand {
         tracking_number: Option<String>,
         evidence_artifacts: Vec<Digest>,
         action_required: Option<String>,
+        /// Why an order is dispatched without the evidence it asked for.
+        without_evidence: Option<String>,
     },
     /// Staff reads the shop's live production queue and committed backlog by profile.
     ShopQueue,
+    /// Staff reads what waits for a person across every customer: open
+    /// handoff requests, and orders waiting to be confirmed.
+    ShopInbox,
     /// Staff reads the auto-drafted CAM job brief and `lightspeed-job-draft-1`
     /// artifact prepared for a confirmed order.
     JobDraft {
@@ -743,39 +955,34 @@ pub enum OrderCommand {
     ResolveHandoff { handoff: Digest, resolution: String },
 }
 
-impl OrderCommand {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::DeclareMandate { .. } => "order.declare_mandate",
-            Self::GetMandate => "order.mandate",
-            Self::RecordIntent { .. } => "order.intent",
-            Self::Confirm { .. } => "order.confirm",
-            Self::Cancel { .. } => "order.cancel",
-            Self::Get { .. } => "order.get",
-            Self::List { .. } => "order.list",
-            Self::Advance { .. } => "order.advance",
-            Self::ShopQueue => "order.queue",
-            Self::JobDraft { .. } => "order.job_draft",
-            Self::RequestHandoff { .. } => "handoff.request",
-            Self::ListHandoffs { .. } => "handoff.list",
-            Self::ResolveHandoff { .. } => "handoff.resolve",
-        }
+command_names! {
+    OrderCommand {
+        Self::DeclareMandate { .. } => "order.declare_mandate",
+        Self::GetMandate => "order.mandate" reads,
+        Self::RecordIntent { .. } => "order.intent",
+        Self::Confirm { .. } => "order.confirm",
+        Self::Cancel { .. } => "order.cancel",
+        Self::Get { .. } => "order.get" reads,
+        Self::List { .. } => "order.list" reads,
+        Self::Advance { .. } => "order.advance",
+        Self::ShopQueue => "order.queue" reads,
+        Self::ShopInbox => "order.inbox" reads,
+        Self::JobDraft { .. } => "order.job_draft" reads,
+        Self::RequestHandoff { .. } => "handoff.request",
+        Self::ListHandoffs { .. } => "handoff.list" reads,
+        Self::ResolveHandoff { .. } => "handoff.resolve",
     }
+}
 
-    pub fn is_read_only(&self) -> bool {
+impl OrderCommand {
+    pub fn reads_shop(&self) -> bool {
         matches!(
             self,
-            Self::GetMandate
-                | Self::Get { .. }
-                | Self::List { .. }
-                | Self::ShopQueue
-                | Self::JobDraft { .. }
-                | Self::ListHandoffs { .. }
+            Self::RecordIntent { .. }
+                | Self::Confirm { .. }
+                | Self::DeclareMandate { .. }
+                | Self::GetMandate
         )
-    }
-
-    pub fn reads_shop(&self) -> bool {
-        matches!(self, Self::RecordIntent { .. } | Self::Confirm { .. })
     }
 }
 
@@ -809,6 +1016,74 @@ impl OrderState {
             && self.handoffs.is_empty()
     }
 
+    /// Whether a handoff request is open or an order waits to be confirmed.
+    pub fn needs_person(&self) -> bool {
+        self.handoffs.values().any(|h| h.resolved_by.is_none())
+            || self
+                .orders
+                .values()
+                .any(|order| order.status == OrderStatus::IntentRecorded)
+    }
+
+    /// What has been confirmed under a mandate, leaving out `except`: over the
+    /// mandate's period when it has one, else in all.
+    pub fn mandate_spend(&self, except: Option<&Digest>, now_ms: u64) -> MandateSpend {
+        let since = self
+            .mandate
+            .as_ref()
+            .and_then(|record| record.content.total_period_days)
+            .map(|days| now_ms.saturating_sub(u64::from(days) * DAY_MS));
+        let mut spend = MandateSpend::default();
+        for record in self.orders.values() {
+            let Some(confirmation) = record.confirmation.as_ref().filter(|confirmation| {
+                confirmation.via_mandate.is_some()
+                    && record.status != OrderStatus::Cancelled
+                    && Some(&record.order) != except
+            }) else {
+                continue;
+            };
+            if record.status.occupies_queue() {
+                spend.open_orders += 1;
+            }
+            if since.is_none_or(|since| confirmation.confirmed_at_ms > since) {
+                let total = record.content.price.total;
+                spend.ex_gst_cents = spend.ex_gst_cents.saturating_add(total.ex_gst_cents);
+                spend.gst_cents = spend.gst_cents.saturating_add(total.gst_cents);
+                spend.incl_gst_cents = spend.incl_gst_cents.saturating_add(total.incl_gst_cents);
+            }
+        }
+        spend
+    }
+
+    /// Whether the tenant's mandate covers an order now. Without a mandate
+    /// every order waits for a person.
+    pub fn evaluate_mandate(&self, ask: &MandateAsk<'_>, now_ms: u64) -> MandateEvaluation {
+        match &self.mandate {
+            Some(record) => record.evaluate(ask, self.mandate_spend(ask.order, now_ms), now_ms),
+            None => MandateEvaluation {
+                covered: false,
+                mandate: None,
+                reasons: vec![
+                    "No autonomous spending mandate is declared for this tenant (default limit: 0 cents ex GST; manual confirmation required)."
+                        .to_owned(),
+                ],
+            },
+        }
+    }
+
+    /// Another order of the same quote that still stands, the confirmed one
+    /// first.
+    pub fn order_of_quote(&self, quote: &Digest, except: Option<&Digest>) -> Option<&OrderRecord> {
+        self.orders
+            .values()
+            .filter(|record| {
+                &record.content.quote == quote
+                    && record.status != OrderStatus::Cancelled
+                    && Some(&record.order) != except
+            })
+            .min_by_key(|record| record.confirmation.is_none())
+    }
+
     /// Total committed machining load (in micro-minutes) currently occupying `profile_name`.
     pub fn active_queue_micro_minutes(&self, profile_name: &str) -> u64 {
         self.queue_entries()
@@ -816,6 +1091,112 @@ impl OrderState {
             .fold(0_u64, |acc, entry| {
                 acc.saturating_add(entry.machining_micro_minutes_total)
             })
+    }
+
+    /// Committed work on `profile_name` that a new order waits behind, by tier.
+    pub fn queue_ahead(&self, profile_name: &str) -> QueueAhead {
+        let mut ahead = QueueAhead::default();
+        for entry in self
+            .queue_entries()
+            .filter(|entry| entry.profile_name == profile_name && entry.status.occupies_queue())
+        {
+            let slot = match entry.service_tier {
+                ServiceTier::Expedite => &mut ahead.expedite,
+                ServiceTier::Standard => &mut ahead.standard,
+            };
+            *slot = slot.saturating_add(entry.machining_micro_minutes_total);
+        }
+        ahead
+    }
+
+    /// The standard orders still in the queue that expedite orders have pushed
+    /// past their promised date, the earliest promised first. Each is counted
+    /// again as it was when it was confirmed: the work ahead of it then, less
+    /// what was cancelled since, and the expedite work that has gone ahead.
+    /// `lead_time_of` gives what an order was confirmed with.
+    pub(crate) fn overruns(
+        &self,
+        schedule: &LeadTimeSchedule,
+        lead_time_of: impl Fn(&ShopQueueEntry) -> Option<LeadTimeEstimate>,
+    ) -> Result<Vec<Overrun>> {
+        let sum = |keep: &dyn Fn(&ShopQueueEntry) -> bool| {
+            self.queue_entries()
+                .filter(|entry| keep(entry))
+                .map(|entry| u128::from(entry.machining_micro_minutes_total))
+                .sum::<u128>()
+        };
+        let waits = |entry: &ShopQueueEntry, profile: &str| {
+            entry.profile_name == profile
+                && entry.service_tier == ServiceTier::Standard
+                && entry.status.occupies_queue()
+        };
+        let mut overruns = Vec::new();
+        for order in self
+            .queue_entries()
+            .filter(|entry| waits(entry, &entry.profile_name))
+        {
+            let profile = order.profile_name.as_str();
+            let at_ms = order.queued_at_ms;
+            // Nothing goes ahead of a job that is on the machine.
+            let started_at_ms = matches!(
+                order.status,
+                OrderStatus::InProduction | OrderStatus::QualityCheck
+            )
+            .then_some(order.updated_at_ms);
+            let ahead = sum(&|entry| {
+                entry.profile_name == profile
+                    && entry.service_tier == ServiceTier::Expedite
+                    && entry.status != OrderStatus::Cancelled
+                    && entry.queued_at_ms > at_ms
+                    && started_at_ms.is_none_or(|started| entry.queued_at_ms < started)
+            });
+            // An expedite order waits behind the share of the standard work it
+            // does not bypass, so it delays only what is further back.
+            let standard = sum(&|entry| waits(entry, profile));
+            let through = sum(&|entry| waits(entry, profile) && entry.queued_at_ms <= at_ms);
+            let not_bypassed = standard * u128::from(10_000 - schedule.queue_bypass()) / 10_000;
+            if ahead == 0 || through <= not_bypassed {
+                continue;
+            }
+            let (Some(promised_ship_at_ms), Some(confirmed)) =
+                (order.promised_ship_at_ms, lead_time_of(order))
+            else {
+                continue;
+            };
+            let cancelled = sum(&|entry| {
+                entry.profile_name == profile
+                    && entry.status == OrderStatus::Cancelled
+                    && entry.queued_at_ms <= at_ms
+                    && entry.updated_at_ms > at_ms
+            });
+            let work = (u128::from(confirmed.queue_micro_minutes) + ahead)
+                .saturating_sub(cancelled)
+                + u128::from(confirmed.job_machining_micro_minutes);
+            let needed_business_days = [
+                confirmed.handling_business_days,
+                confirmed.material_lead_days,
+                confirmed.queue_buffer_business_days,
+            ]
+            .into_iter()
+            .fold(schedule.production_days(work)?, u32::saturating_add);
+            if needed_business_days <= confirmed.total_business_days {
+                continue;
+            }
+            overruns.push(Overrun {
+                order: order.order.clone(),
+                customer: order.customer.clone(),
+                profile_name: order.profile_name.clone(),
+                queued_at_ms: at_ms,
+                promised_ship_at_ms,
+                promised_business_days: confirmed.total_business_days,
+                needed_business_days,
+                expected_ship_at_ms: schedule
+                    .ship_at_ms(at_ms, needed_business_days)
+                    .ok_or_else(|| Error::invalid("lead time", "the ship date is out of range"))?,
+            });
+        }
+        overruns.sort_by_key(|order| order.promised_ship_at_ms);
+        Ok(overruns)
     }
 
     /// Active queue load summed by machine profile name (in micro-minutes).
@@ -869,6 +1250,7 @@ impl OrderState {
                 tracking_number,
                 evidence_artifacts,
                 action_required,
+                without_evidence,
                 ..
             } => {
                 if let Some(note) = note {
@@ -888,6 +1270,9 @@ impl OrderState {
                 }
                 if let Some(action) = action_required {
                     statement("action_required", action)?;
+                }
+                if let Some(reason) = without_evidence {
+                    statement("without_evidence", reason)?;
                 }
                 Ok(())
             }
@@ -1125,6 +1510,7 @@ impl OrderState {
                 tracking_number,
                 evidence_artifacts,
                 action_required,
+                without_evidence,
             } => {
                 if let Some(record) = self.orders.get_mut(order) {
                     record.status = *status;
@@ -1141,6 +1527,7 @@ impl OrderState {
                         tracking_number: tracking_number.clone(),
                         evidence_artifacts: evidence_artifacts.clone(),
                         action_required: action_required.clone(),
+                        without_evidence: without_evidence.clone(),
                     });
                 }
             }
@@ -1148,7 +1535,7 @@ impl OrderState {
                 self.shop_queue
                     .entry(entry.customer.clone())
                     .or_default()
-                    .insert(entry.order.clone(), entry.clone());
+                    .insert(entry.order.clone(), entry.as_ref().clone());
             }
             OrderEvent::ShopQueueUpdated {
                 order,

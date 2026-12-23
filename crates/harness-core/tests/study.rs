@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harness_core::build::BuildCommand;
-use harness_core::product::{ProductCommand, ProductEvent};
+use harness_core::event::EventKind;
+use harness_core::exchange::{self, Format};
+use harness_core::gate::{ChangeRequest, GateCommand, Level};
+use harness_core::product::{ProductCommand, ProductEvent, ProductRevisionContent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
 use harness_core::study::{Evaluation, Reported, Spend, StudyCommand, StudyContent, StudyEvent};
@@ -886,7 +889,7 @@ fn a_forged_candidate_is_refused_on_replay() {
 
     // The same evaluation and its result, inside the study's time: replays.
     replay(START, true, honest_evaluation.clone()).unwrap();
-    // A note is held to the same rules as a line note, on replay too.
+    // A note's text rules are checked when it is written, not on replay.
     let with_note = |note: &str| {
         TenantState::replay(&forged(
             dir.path(),
@@ -913,8 +916,8 @@ fn a_forged_candidate_is_refused_on_replay() {
         .map(|_| ())
     };
     with_note("Lighter plate.").unwrap();
-    refused_with(with_note("   "), "candidate note");
-    refused_with(with_note(&"x".repeat(300)), "candidate note");
+    with_note("   ").unwrap();
+    with_note(&"x".repeat(300)).unwrap();
     // After the study's time.
     refused_with(
         replay(START + 61 * 60_000, true, honest_evaluation.clone()),
@@ -1073,6 +1076,7 @@ fn a_forged_conclusion_is_refused_on_replay() {
                 finalists: vec![second],
                 unranked: Vec::new(),
                 packet,
+                lists: None,
             },
         },
     )
@@ -1164,4 +1168,301 @@ fn a_lead_time_measure_is_not_known_while_a_line_uses_a_stale_offer() {
     assert_eq!(added.metadata["ranked"], false, "{:?}", added.metadata);
     let evaluation = added.metadata["evaluation"].to_string();
     assert!(evaluation.contains("stale offer"), "{evaluation}");
+}
+
+#[test]
+fn a_study_with_more_candidates_than_one_entry_lists_is_still_concluded_and_chosen_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let first = revise(&hub, None, design(0).lines);
+    ok(open_study(
+        &hub,
+        "wide",
+        json!({
+            "product": "stand", "question": "How many screws?", "fixed": [],
+            "measures": [{ "measure": "distinct_items", "better": "lower" }],
+            "budget": { "max_candidates": 2000, "wall_minutes": 600 }
+        }),
+    ));
+    ok(add(&hub, "wide", &first, Spend::default()));
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let evaluation = state.products.studies.studies[&id("wide")].candidates[0]
+        .evaluation
+        .clone();
+    // The rest go straight into the log, as the hub would write them: every
+    // one has as many distinct items as the first, so all tie.
+    let mut parent = first;
+    let mut records = Vec::new();
+    for count in 0..1_999u32 {
+        let mut lines = design(0).lines;
+        lines[0]["quantity"]["value"] = json!(count + 100);
+        let content = ProductRevisionContent {
+            product: ProductId::parse("stand").unwrap(),
+            parent: Some(parent),
+            lines: serde_json::from_value(lines).unwrap(),
+        };
+        let revision = content.id().unwrap();
+        parent = revision.clone();
+        records.push(ProductEvent::RevisionCreated {
+            revision: revision.clone(),
+            content,
+        });
+        records.push(ProductEvent::Study {
+            record: StudyEvent::CandidateAdded {
+                study: id("wide"),
+                revision,
+                evaluation: evaluation.clone(),
+                spend: Spend::default(),
+                note: None,
+            },
+        });
+    }
+    append_forged(dir.path(), "agent-1", START, records);
+
+    let hub = open(dir.path(), &clock);
+    let concluded = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Conclude { study: id("wide") },
+    ));
+    assert_eq!(
+        concluded.metadata["finalists"].as_array().unwrap().len(),
+        2_000
+    );
+    // The entry names its lists by digest, and they are read back in full.
+    let last = honest(dir.path()).pop().unwrap();
+    let EventKind::Product {
+        record:
+            ProductEvent::Study {
+                record: StudyEvent::Concluded { ranking, lists, .. },
+            },
+    } = &last.body.kind
+    else {
+        panic!("not a conclusion: {last:?}");
+    };
+    assert!(ranking.is_empty() && lists.is_some());
+    let shown = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Show { study: id("wide") },
+    ));
+    assert_eq!(shown.metadata["ranking"], concluded.metadata["ranking"]);
+    let chosen: Digest =
+        serde_json::from_value(concluded.metadata["finalists"][1_500].clone()).unwrap();
+    ok(study(
+        &hub,
+        "mario",
+        StudyCommand::Choose {
+            study: id("wide"),
+            revision: chosen,
+        },
+    ));
+
+    // A digest of other lists than the evaluations give is refused.
+    let mut forged = honest(dir.path());
+    let packet = concluded.artifacts[0].clone();
+    forged.truncate(forged.len() - 2);
+    let state = TenantState::replay(&forged).unwrap();
+    let error = state
+        .products
+        .studies
+        .check(
+            &StudyEvent::Concluded {
+                study: id("wide"),
+                ranking: Vec::new(),
+                finalists: Vec::new(),
+                unranked: Vec::new(),
+                packet: packet.clone(),
+                lists: Some(packet),
+            },
+            &state.products,
+            &state.artifacts,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("not what the recorded evaluations give"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_candidate_added_before_its_price_is_judged_again_the_way_the_hub_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    // It holds a bracket, which nobody has priced.
+    let lines = design(10).lines;
+    let first = revise(&hub, None, lines.clone());
+    ok(open_study(&hub, "price", content(&[], 5)));
+    let added = ok(add(&hub, "price", &first, Spend::default()));
+    assert_eq!(added.metadata["ranked"], false);
+    let advice = "record them as a new revision with product.revise";
+    assert!(added.next_actions.join(" ").contains(advice), "{added:#?}");
+    offer(
+        &hub,
+        json!({
+            "item": { "catalogue": "bracket" }, "supplier": "fastener-co", "url": "https://example.com/bracket",
+            "price": { "minor_units": 500, "currency": "NZD", "gst": "included" },
+            "pack": { "value": 1, "unit": "each" }, "lead_time_days": 3,
+            "attributes": { "size": { "text": "M5" } }
+        }),
+        "<html>bracket</html>",
+    );
+    refused(&add(&hub, "price", &first, Spend::default()), advice);
+    // Doing what it says works.
+    let again = revise(&hub, Some(first), lines);
+    let judged = ok(add(&hub, "price", &again, Spend::default()));
+    assert_eq!(judged.metadata["ranked"], true, "{judged:#?}");
+}
+
+/// Two variants, one made from the other, in a concluded study. The first is
+/// cheaper and the second has more items, so both are finalists.
+fn two_variants(hub: &Hub) -> (Digest, Digest) {
+    fixture(hub);
+    let first = revise(hub, None, design(9).lines);
+    let second = revise(hub, Some(first.clone()), design(8).lines);
+    ok(open_study(hub, "s1", content(&[], 5)));
+    for revision in [&first, &second] {
+        ok(add(hub, "s1", revision, Spend::default()));
+    }
+    ok(study(
+        hub,
+        "agent-1",
+        StudyCommand::Conclude { study: id("s1") },
+    ));
+    (first, second)
+}
+
+fn choose(hub: &Hub, revision: &Digest) -> ToolResult {
+    ok(study(
+        hub,
+        "mario",
+        StudyCommand::Choose {
+            study: id("s1"),
+            revision: revision.clone(),
+        },
+    ))
+}
+
+fn change(reason: &str) -> Option<ChangeRequest> {
+    Some(ChangeRequest {
+        reason: reason.into(),
+        closes: Vec::new(),
+    })
+}
+
+/// Sends `lines` on `parent` as an agent would, with or without a reason.
+fn send(hub: &Hub, parent: &Digest, lines: Value, change: Option<ChangeRequest>) -> ToolResult {
+    product(
+        hub,
+        "agent-1",
+        ProductCommand::Revise {
+            change,
+            product: stand(),
+            parent: Some(parent.clone()),
+            lines: serde_json::from_value(lines).unwrap(),
+        },
+    )
+}
+
+#[test]
+fn a_fix_of_the_variant_a_study_chose_goes_on_from_it_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let (first, second) = two_variants(&hub);
+    let chosen = choose(&hub, &first);
+    assert!(
+        chosen.next_actions[0].contains(&format!("revision of product stand is {first}")),
+        "{chosen:#?}"
+    );
+    let read = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Bom {
+            revision: second.clone(),
+            flatten: false,
+        },
+    ));
+    assert_eq!(read.metadata["is_latest"], false);
+    assert!(read.findings[0].contains(&format!("Study s1 chose revision {first}")));
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Gate(GateCommand::Pass {
+            revision: first.clone(),
+            level: Level::Concept,
+        }),
+    ));
+
+    // Sent on the other variant, it is refused with what works.
+    let fix = design(19).lines;
+    let refusal = send(&hub, &second, fix.clone(), None);
+    refused(&refusal, &format!("study s1 chose {first}"));
+    let hint = refusal.recovery_hint.unwrap();
+    assert!(
+        hint.contains(&format!("with parent {first} and a reason (--reason)")),
+        "{hint}"
+    );
+    refused(&send(&hub, &first, fix.clone(), None), "needs a reason");
+    let fixed = ok(send(&hub, &first, fix, change("Twenty screws hold it.")));
+    assert_eq!(fixed.metadata["change"]["from"], json!(first));
+    assert!(fixed
+        .findings
+        .iter()
+        .any(|said| said.contains("which study s1 chose")));
+    let third = digest(&fixed, "product_revision");
+
+    // From here on the fix is the latest, for the next agent too.
+    refused(
+        &send(&hub, &first, design(3).lines, change("Four screws.")),
+        &format!("The latest is {third}"),
+    );
+    ok(send(&hub, &third, design(3).lines, None));
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
+fn an_import_goes_on_from_the_variant_a_study_chose() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let (first, _) = two_variants(&hub);
+    choose(&hub, &first);
+    let imported = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Import {
+            product: stand(),
+            doc: exchange::parse(Format::Csv, "Name,Qty\nLabel,1\n").unwrap(),
+            change: None,
+        },
+    ));
+    let revision = digest(&imported, "product_revision");
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let recorded = &state.products.revisions[&revision];
+    assert_eq!(recorded.parent.as_ref(), Some(&first));
+    // Ten screws and the label, without the other variant's washers.
+    assert_eq!(recorded.lines.len(), 2);
+}
+
+#[test]
+fn a_choice_made_after_the_product_moved_on_does_not_take_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let (first, second) = two_variants(&hub);
+    let later = revise(&hub, Some(second), design(3).lines);
+    let chosen = choose(&hub, &first);
+    assert!(chosen.next_actions.is_empty(), "{chosen:#?}");
+    assert!(chosen.findings[0].contains("goes on from its latest revision"));
+    refused(
+        &send(&hub, &first, design(4).lines, None),
+        &format!("The latest is {later}"),
+    );
+    ok(send(&hub, &later, design(4).lines, None));
 }

@@ -587,9 +587,6 @@ class BlockSpec:
                    tuple(parsed_supports), tuple(parsed_loads), modes)
         return spec
 
-    def total_force(self) -> tuple[float, float, float]:
-        return tuple(sum(force[axis] for _, force in self.loads) for axis in range(3))
-
     def script(self, refinement: int) -> list[tuple[str, dict]]:
         faces = {FACES[face]: face for face, _ in (*self.supports, *self.loads)}
         divisions = [n * refinement for n in self.divisions]
@@ -627,34 +624,30 @@ def solve_block(binary: Path, spec: BlockSpec, refinement: int, *, sha256: str, 
     by_command: dict[str, list] = {}
     for (command, _), reply in zip(script, replies):
         by_command.setdefault(command, []).append(reply)
-    total = spec.total_force()
-    length = math.hypot(*total)
-    if length > 0:
-        along = [component / length for component in total]
-        deflections = [sum(mean(probe, "displacement", axis) * along[axis] for axis in range(3))
-                       for probe in by_command["solve.probe"]]
-    else:
-        # Balanced opposing loads (for example symmetric clamping): project each face's mean
-        # displacement along its own applied force direction.
-        deflections = []
-        for (_, force), probe in zip(spec.loads, by_command["solve.probe"]):
-            flen = math.hypot(*force)
-            along = [component / flen for component in force]
-            deflections.append(sum(mean(probe, "displacement", axis) * along[axis] for axis in range(3)))
+    # Each loaded face is judged by how far it moved itself. Averaged over the faces, or taken along the net
+    # force, a second load would hide the first: a pair of clamp forces cancels out and adds two still faces.
+    faces = []
+    for (face, force), probe in zip(spec.loads, by_command["solve.probe"]):
+        moved = [mean(probe, "displacement", axis) for axis in range(3)]
+        faces.append({"face": face, "moved_mm": math.hypot(*moved),
+                      "along_force_mm": sum(m * f for m, f in zip(moved, force)) / math.hypot(*force)})
     solved = by_command["solve.static"][0]
-    results = {"deflection_mm": sum(deflections) / len(deflections),
+    results = {"deflection_mm": max(face["moved_mm"] for face in faces),
                "max_displacement_mm": peak(solved, "max_displacement"),
                "peak_von_mises_mpa": peak(solved, "max_von_mises")}
     if spec.modes:
         results["first_frequency_hz"] = first_frequency(by_command["solve.frequency"][0])
     return {"refinement": refinement, "script": [{"command": c, "params": p} for c, p in script],
-            "static": solved, "frequency": by_command.get("solve.frequency", [None])[0], "results": results}
+            "static": solved, "frequency": by_command.get("solve.frequency", [None])[0], "loaded_faces": faces,
+            "results": results}
 
 
 def simulate(binary: Path, spec: BlockSpec, *, sha256: str = FIELDCRAFT_SHA256,
              timeout_s: float = DEFAULT_TIMEOUT_S, scratch: str | None = None) -> dict:
     """Solves the declared block at its divisions and at twice them; reports the fine mesh.
 
+    `deflection_mm` is how far the loaded face that moved most moved: the size of its mean displacement.
+    Each face's own movement, and its part along the force on that face, is under `loaded_faces`.
     Deflection and frequency must change by at most 1% between the two meshes. Peak stress
     is reported with its change but not held to it: at a fixed edge it grows with refinement.
     """
@@ -693,11 +686,120 @@ def spec_json(spec: BlockSpec) -> dict:
             "loads": [{"face": f, "force_n": list(v)} for f, v in spec.loads], "modes": spec.modes}
 
 
+def physics(spec: BlockSpec) -> dict:
+    """What decides a block's answer. The mesh, the names and the number of modes do not: solved on another
+    converged mesh, the same block gives the same result."""
+    held = spec_json(spec)
+    return {"size_mm": held["size_mm"], "material": held["material"],
+            "supports": sorted(held["supports"], key=lambda support: support["face"]),
+            "loads": sorted(held["loads"], key=lambda load: load["face"])}
+
+
+def _force_n(spec: BlockSpec) -> float:
+    if len(spec.loads) != 1:
+        raise FieldCraftError("force_n is the size of a block's one force, and this block has several loads")
+    return math.hypot(*spec.loads[0][1])
+
+
+# The arm parameters a block can be checked against, by name.
+ARM_FIELDS: dict[str, Callable[[BlockSpec], float | str]] = {
+    "thickness": lambda spec: min(spec.size_mm), "thickness_mm": lambda spec: min(spec.size_mm),
+    "size_x_mm": lambda spec: spec.size_mm[0], "size_y_mm": lambda spec: spec.size_mm[1],
+    "size_z_mm": lambda spec: spec.size_mm[2], "force_n": _force_n,
+    "young_mpa": lambda spec: spec.material.young_mpa, "poisson": lambda spec: spec.material.poisson,
+    "density_t_per_mm3": lambda spec: spec.material.density,
+    "revision": lambda spec: spec.revision, "part_revision": lambda spec: spec.revision,
+    "feature": lambda spec: spec.feature,
+}
+
+
+def varied(arms: Mapping[str, Mapping[str, str]]) -> set[str]:
+    """The parameters that differ between the arms, or that some arm leaves out."""
+    names = {name for parameters in arms.values() for name in parameters}
+    return {name for name in names if len({parameters.get(name) for parameters in arms.values()}) > 1}
+
+
+def check_arm(spec: BlockSpec, arm: str, arms: Mapping[str, Mapping[str, str]]) -> None:
+    """Refuses a block that is not the one the arm names."""
+    unseen = sorted(varied(arms) - set(ARM_FIELDS))
+    if unseen:
+        raise RunnerError(f"the arms differ in {', '.join(unseen)}, which a block cannot show, so a solve would not be "
+                          f"a result of arm {arm}. A block shows {', '.join(sorted(ARM_FIELDS))}; nothing was recorded")
+    for name, stated in arms[arm].items():
+        if name not in ARM_FIELDS:
+            continue
+        has = ARM_FIELDS[name](spec)
+        try:
+            same = has == stated if isinstance(has, str) else math.isclose(float(stated), has, rel_tol=1e-9)
+        except ValueError:
+            raise RunnerError(f"arm {arm} gives {name} as {stated!r}, which is not a plain number to check the block "
+                              "against; nothing was recorded") from None
+        if not same:
+            shown = has if isinstance(has, str) else f"{has:g}"
+            raise RunnerError(f"arm {arm} has {name} {stated}, but the block has {shown}; nothing was recorded")
+
+
+def case_of(block: Mapping[str, Any], names: set[str]) -> dict:
+    """The block apart from what the arms vary: the case both arms must be solved for to be compared."""
+    size, loads = list(block["size_mm"]), block["loads"]
+    axes = {"size_x_mm": 0, "size_y_mm": 1, "size_z_mm": 2}
+    dropped = {axes[name] for name in names if name in axes}
+    if names & {"thickness", "thickness_mm"}:
+        dropped.add(size.index(min(size)))
+    if "force_n" in names:
+        loads = [{**load, "force_n": [round(c / math.hypot(*load["force_n"]), 9) for c in load["force_n"]]}
+                 for load in loads]
+    return {"size_mm": [None if axis in dropped else value for axis, value in enumerate(size)], "loads": loads,
+            "supports": block["supports"],
+            "material": {name: value for name, value in block["material"].items() if name not in names}}
+
+
+def solved_blocks(hub: Hub, trials: Sequence[Mapping[str, Any]]) -> dict[str, list[tuple[int, dict]]]:
+    """The blocks earlier completed trials of this worker solved, by arm, read from their stored evidence."""
+    blocks: dict[str, list[tuple[int, dict]]] = {}
+    for trial in trials:
+        if trial["outcome"]["status"] != "completed":
+            continue
+        for digest in trial["evidence"]:
+            try:
+                report = json.loads(hub.artifact(digest))
+                blocks.setdefault(trial["arm"], []).append((trial["n"], physics(BlockSpec.parse(report["spec"]))))
+            except (ValueError, KeyError, TypeError, FieldCraftError):
+                continue  # Another kind of evidence.
+    return blocks
+
+
+def check_case(spec: BlockSpec, arm: str, arms: Mapping[str, Mapping[str, str]],
+               blocks: Mapping[str, list[tuple[int, dict]]]) -> None:
+    """Refuses a block already solved on the arm, and one that is not the case the other arms wait for."""
+    block, names = physics(spec), varied(arms)
+    for number, earlier in blocks.get(arm, []):
+        if earlier == block:
+            raise RunnerError(f"trial {number} on arm {arm} already solved this block. FieldCraft gives one block one "
+                              "answer, so solving it again is one result, not another trial. Solve another case, such "
+                              "as another force or height, on every arm; nothing was recorded")
+    case = case_of(block, names)
+    own = [case_of(earlier, names) for _, earlier in blocks.get(arm, [])]
+    for other in sorted(set(blocks) - {arm}):
+        cases = [(number, case_of(earlier, names)) for number, earlier in blocks[other]]
+        if any(held == case for _, held in cases):
+            continue
+        waiting = next(((number, held) for number, held in cases if held not in own), None)
+        if waiting is not None:
+            number, held = waiting
+            differs = ", ".join(name for name in case if case[name] != held[name])
+            raise RunnerError(f"trial {number} on arm {other} was solved for another case than this block: they differ "
+                              f"in {differs}, which the arms do not name. Arms are compared on the same cases, so "
+                              f"solve that one on arm {arm} first; nothing was recorded")
+
+
 def record_simulation(hub: Hub, binary: Path, experiment: str, arm: str, spec: BlockSpec, *,
                       sha256: str = FIELDCRAFT_SHA256, timeout_s: float = DEFAULT_TIMEOUT_S,
                       known_answers: Callable[[], dict] | None = None) -> dict:
     """Runs the known-answer checks, simulates the block and records one simulated trial on `arm`.
 
+    The block must be the one the arm names, one not yet solved on it, and the same case (loads, supports, material
+    and every size the arms do not vary) as the other arms are solved for.
     Only the measurements the experiment declares are recorded; the evidence file keeps them all.
     """
     found = hub.experiment(experiment)
@@ -719,6 +821,8 @@ def record_simulation(hub: Hub, binary: Path, experiment: str, arm: str, spec: B
     if missing:
         raise RunnerError(f"a FieldCraft trial does not report {', '.join(missing)}, which experiment "
                           f"{experiment} requires; nothing was recorded")
+    check_arm(spec, arm, found["spec"]["arms"])
+    check_case(spec, arm, found["spec"]["arms"], solved_blocks(hub, found["trials"]))
     scratch = hub.scratch()
     checked = (known_answers or (lambda: oracle(binary, sha256=sha256, timeout_s=timeout_s, scratch=scratch)))()
     if not checked["passed"]:
@@ -1377,8 +1481,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--fieldcraft", type=Path, required=True, help="official Linux x86_64 fieldcraft-cli")
     actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("oracle", help="run the known-answer checks")
-    trial = actions.add_parser("simulate", help="record a simulated trial of a declared block")
+    actions.add_parser("oracle", help="run the known-answer checks", allow_abbrev=False)
+    trial = actions.add_parser("simulate", help="record a simulated trial of a declared block", allow_abbrev=False)
     trial.add_argument("--root", required=True)
     trial.add_argument("--tenant", required=True)
     trial.add_argument("--actor", required=True)
@@ -1386,7 +1490,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     trial.add_argument("--arm", required=True)
     trial.add_argument("experiment")
     trial.add_argument("spec", type=Path)
-    check = actions.add_parser("dfm", help="advisory: how far each thin section of a STEP part moves under the cut")
+    check = actions.add_parser("dfm", help="advisory: how far each thin section of a STEP part moves under the cut",
+                               allow_abbrev=False)
     check.add_argument("--step", type=Path, required=True, help="the part as STEP")
     check.add_argument("--report", type=Path, required=True, help="its geometry report, with thin_sections")
     check.add_argument("--force-n", type=float, required=True, help="the tool's peak cutting force (N)")
@@ -1396,7 +1501,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     check.add_argument("--contact-mm", type=float, default=CONTACT_MM,
                        help="side of the square patch the force acts on, about the tool's diameter (mm)")
     structure = actions.add_parser(
-        "structure", help="store a simulated report on a part of a product revision for the hub's structural checks")
+        "structure", help="store a simulated report on a part of a product revision for the hub's structural checks",
+        allow_abbrev=False)
     structure.add_argument("--root", required=True)
     structure.add_argument("--tenant", required=True)
     structure.add_argument("--actor", required=True)

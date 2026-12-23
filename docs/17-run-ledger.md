@@ -1,6 +1,6 @@
 ---
 title: "Harness: run ledger (spec and plan)"
-status: Steps 1–7 and step 8 tooling built; measures experiment pending
+status: Current
 last_updated_utc: "2026-11-29T10:50:38Z"
 ---
 
@@ -185,7 +185,7 @@ It includes the pinned run environment and any approval decisions and is stored 
 | Environment entries | 32 caller entries across all maps, each key and value together at most 256 bytes |
 | Reason text | 2,000 bytes |
 | Payloads | Never in the log. Large or private content goes in the artifact store and the ledger keeps its digest |
-| Secrets | Never accepted. Environment values are checked against a short deny-list of credential patterns and refused on a match |
+| Secrets | Never accepted. Environment values, reasons, a trial's failure reason and note, and a practice's statement are checked against a short deny-list of credential patterns when they arrive, and refused on a match. The Python runner takes such text out before it asks. A key of another shape, or one inside an evidence file, is not seen |
 | Tenant | Every record is in its tenant's log. No query crosses tenants |
 | Retention | The log is append-only; tenant export and deletion follow [security, tenancy and observability](12-security-tenancy-observability.md#tenancy). See [decision 5](#decisions-for-mario) |
 
@@ -226,7 +226,7 @@ Taken from the research note's "measure whether it works". They are measured as 
 | Time to find runs affected by a bad version | Timed `lsh run find` for a named skill or input | Same question answered by hand from the log |
 | Approval wait | Time from the event cited by the decision's `seen` sequence to the decision event | First 20 approvals |
 
-Mario set Silver at **20% faster**, Gold at **30% faster**, with **three measured trials per arm**. The [plan template](../python/plans/ledger-value.json) uses reconstruction time as the primary metric and fixes the hub's pass criterion at Silver. The `measure` tool reports Gold only if the hub supported the ledger arm and its recorded improvement is at least 30%; a supported result below 30% is Silver. A concluded result the hub did not support earns neither tier; if the conclusion has no improvement figure at all, `measure` reports an error rather than deriving one. A human timing command must still be supplied. Stoke's business figures are not used as targets.
+Mario set Silver at **20% faster**, Gold at **30% faster**, with **three measured trials per arm**. The [plan template](../python/plans/ledger-value.json) uses reconstruction time as the primary metric and fixes the hub's pass criterion at Silver. The `measure` tool reports Gold only if the hub supported the ledger arm on measured trials of reconstruction time and its recorded improvement is at least 30%, and Silver from 20% up to that. An experiment opened with a weaker rule (simulated trials, another metric, a lower bar) earns no tier, even if the hub supported it. A concluded result the hub did not support earns neither tier; if the conclusion has no improvement figure at all, `measure` reports an error rather than deriving one. A human timing command must still be supplied. Stoke's business figures are not used as targets.
 
 The [ledger-value tools](../python/README.md#ledger-value-tools) seed a reproducible failed trial in a fresh root and report measures 2 and 4 from one committed, tenant-scoped event snapshot. The run sample is the first 20 finished runs in start order; open runs are excluded. Approval decisions are sampled in event order. The hub does not record a proposal timestamp, so the timestamp of the event cited by `seen` is a proxy, not a measured proposal-to-decision latency. If the clock moved backwards, the sample's wait is `null`. People time reconstruction and affected-run lookup; the tools do not supply those times.
 

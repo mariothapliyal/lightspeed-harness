@@ -4,7 +4,35 @@ The engineering-agent harness for Lightspeed OS, by Lightspeed Metal Limited (Au
 
 The harness lets agents submit, inspect, check and quote parts, with results tied to evidence. The roadmap adds design edits, machining plans and release, including a planned machining engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis work. The same contracts serve Lightspeed's own component R&D and customers' agents.
 
-**Status: phases 0–2 of the [roadmap](docs/13-roadmap.md) and steps 1–3 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built and tested.** Phase 2 adds design-for-manufacture (DFM) checks against declared shop capabilities, options with estimated cost effects, and revision-bound quotes over customer MCP and HTTP. No real machine, controller or live model was used in the phase 2 proof. Product development, steps 1 to 10, 3b and 11, is also built; steps 12 and 13 are not started ([docs/19](docs/19-product-development.md)). The multi-axis verifier uses declared profiles and geometry; it has not been checked against a real machine, external simulator or controller.
+## Status
+
+Each area's build status is kept in [docs/status.toml](docs/status.toml) and copied here by `scripts/status.py`. No real machine, controller or live model has been used.
+
+<!-- status:begin -->
+<!-- Written by scripts/status.py from docs/status.toml: edit that file, not this table. -->
+
+| Area | State | Built | Not built | Decisions |
+|---|---|---|---|---|
+| [Foundations (phase 0)](docs/13-roadmap.md) | built | Artifact store, hash-chained event log per tenant, revision graph, hub, units | - | not stated |
+| [Part understanding (phase 1)](docs/05-geometry-and-cad.md) | built | STEP and STL reading, measurement, features, SVG views, requirements and intake | Faces other than planes and cylinders; drawings and AP242 PMI intake | not stated |
+| [Advise and quote (phase 2)](docs/08-customer-agents.md) | built | DFM against declared shop capability (size, material, holes, thin sections, inside corners), options, revision-bound quotes over MCP and HTTP | DFM of slots and pockets narrower than a tool, holes and pockets at the bottom of a deeper pocket, walls taller than a tool reaches and fillets along a floor; prices for threads, finishes, tolerances and inspection | not stated |
+| [Multi-axis engine](docs/15-multi-axis-engine.md) | partly built | Steps 1-3 (stock model, kinematics, move verifier) and step 4 (3-axis CAM, ISO post, independent reader, release gate) | 4-axis, 3+2 and simultaneous 5-axis programs | not stated |
+| [Cutting maths](docs/15-multi-axis-engine.md) | built | Chip thickness, Kienzle forces, spindle power and torque, tool deflection | - | not stated |
+| [R&D harness](docs/16-rnd-harness.md) | built | Experiments, trials with evidence, hub-computed verdicts, promoted practices | - | not stated |
+| [Run ledger](docs/17-run-ledger.md) | partly built | Steps 1-7 and the step 8 tooling | The ledger-value (measures) experiment has not been run | not stated |
+| [FieldCraft analysis](docs/18-fieldcraft.md) | partly built | Steps 1-3: the worker, known-answer cases, simulated block trials, advisory thin-section DFM | Later steps; no real FieldCraft run has been used | approved |
+| [Product development](docs/19-product-development.md) | partly built | Steps 1-10, 3b and 11 (gateway tools for staff, Mac app Products screens) | Steps 12 and 13 | not stated |
+| [Tool management](docs/20-tool-management.md) | built | Steps 1-9: hub records, lsh tooling, the harness-cam bridge, Mac app Tools section | - | pending |
+| [Jobs and setup sheets](docs/21-jobs-and-setup-sheets.md) | built | Steps A1, A2, B, C and D: job records, the release gate, export, setup sheets, Mac app Jobs and Gate tab | - | pending |
+| [Job editor](docs/22-job-editor.md) | built | Steps M1, M2, S, C and O: new jobs and versions, machine setups, cutting and force data, launch options | - | pending |
+| [Toolpath tab](docs/21-jobs-and-setup-sheets.md) | built | The job.toolpath read and the Mac app's top, side and height views | - | pending |
+| [Design tab](docs/23-design-tab.md) | built | Steps D1-D4.6: SolidCraft editor, saves through the hub, proposals from staff and customer agents, inboxes, design requests, the Design agent prompt bar | - | not stated |
+| [Live ordering and agent conversion](docs/24-live-ordering-and-agent-conversion.md) | built | Orders, mandates with totals, lead times, the shop queue and inbox, and fulfillment over serve-mcp and serve-http; per-address connection limits and a header deadline | - | pending |
+| [Preflight, onboarding and physics quotes](docs/25-preflight-onboarding-and-physics-quotes.md) | built | Stateless preflight, atomic quote submission, trial onboarding with per-address sign-up and per-token call and storage limits, thin-wall physics DFM and pricing | - | pending |
+| [Signed acts](docs/decisions/0004-named-person-identity.md) | built | Person and recovery keys; every entry in an approver's name signed over its content and checked on replay; lsh --sign-key and --sign-with-caller; Mac Secure Enclave signing | SSH keys and hardware keys other than the Secure Enclave | approved |
+| [Agent-first codebase](docs/26-agent-first-codebase.md) | partly built | Steps 1-12, 14 and 18: status file, AGENTS.md map, one check command, docs checks, command catalogue, recipes, glossary, Swift checks on Linux, working in parallel | Steps 13 and 15-17: generated clients, smaller documents, the rest of the hand-kept lists, .mailmap | pending |
+
+<!-- status:end -->
 
 ## How it fits together
 
@@ -60,6 +88,13 @@ To run it on your laptop, start with [Getting started](docs/getting-started.md).
 | Run ledger | [docs/17-run-ledger.md](docs/17-run-ledger.md) |
 | FieldCraft analysis | [docs/18-fieldcraft.md](docs/18-fieldcraft.md) |
 | Product development | [docs/19-product-development.md](docs/19-product-development.md) |
+| Tool management | [docs/20-tool-management.md](docs/20-tool-management.md) |
+| Jobs and setup sheets | [docs/21-jobs-and-setup-sheets.md](docs/21-jobs-and-setup-sheets.md) |
+| Job editor | [docs/22-job-editor.md](docs/22-job-editor.md) |
+| Design tab | [docs/23-design-tab.md](docs/23-design-tab.md) |
+| Live ordering and agent conversion | [docs/24-live-ordering-and-agent-conversion.md](docs/24-live-ordering-and-agent-conversion.md) |
+| Preflight, onboarding and physics quotes | [docs/25-preflight-onboarding-and-physics-quotes.md](docs/25-preflight-onboarding-and-physics-quotes.md) |
+| Agent-first codebase | [docs/26-agent-first-codebase.md](docs/26-agent-first-codebase.md) |
 
 ## Research
 
@@ -93,7 +128,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Hub | The only way to change anything: checks a command, logs it, then applies it. A refused command changes nothing and says how to recover |
 | Units | Every length carries its unit (um, mm, cm, m, in, ft); a bare number is refused |
 | Requirements and questions | Each requirement quotes its source and stays a claim until a person confirms it; what cannot be read for certain becomes an open question |
-| Intake reader | Reads a plain-text request into requirements and questions, quoting each line exactly |
+| Intake reader | Reads a plain-text request into requirements and questions, quoting each line exactly, and lists the lines it did not read |
 | Geometry worker | `crates/harness-geometry`: reads STEP and STL, checks the solid is closed, measures volume, area and box, finds holes, bosses and thin sections with stable identifiers, draws SVG views |
 | R&D harness | Experiments with a pass rule fixed up front, trials with evidence, a verdict computed by the hub, and practices promoted from supported results. See [R&D harness](docs/16-rnd-harness.md) |
 | Run ledger | Versioned procedures, run attempts, deviations, stale-checked approvals, linked events, receipts and reverse lookups (`lsh run`). Steps 1–7 and step 8 tooling are built; the human ledger-value experiment is pending. See [Run ledger](docs/17-run-ledger.md) |

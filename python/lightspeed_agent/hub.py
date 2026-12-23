@@ -7,6 +7,7 @@ replay of its log.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -17,6 +18,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+from ._common import redact
 
 RESULT_KEYS = frozenset(
     ("ok", "summary", "artifacts", "findings", "next_actions", "recovery_hint", "metadata")
@@ -250,13 +253,13 @@ class Hub:
     ) -> ToolResult:
         args = ["run", "done", f"--outcome={outcome}"]
         if reason is not None:
-            args.append(f"--reason={reason}")
+            args.append(f"--reason={redact(reason)}")
         if result is not None:
             args.append(f"--result={result}")
         return self._command([*args, "--", run, step])
 
     def skip_step(self, run: str, step: str, reason: str) -> ToolResult:
-        return self._command(["run", "deviate", "--kind=skipped", f"--reason={reason}", "--", run, step])
+        return self._command(["run", "deviate", "--kind=skipped", f"--reason={redact(reason)}", "--", run, step])
 
     def finish_run(self, run: str) -> ToolResult:
         return self._command(["run", "finish", "--", run])
@@ -269,6 +272,10 @@ class Hub:
 
     def add_artifact(self, file: str | os.PathLike[str], media_type: str) -> ToolResult:
         return self._command(["add-artifact", f"--media-type={media_type}", "--", str(file)])
+
+    def artifact(self, digest: str) -> bytes:
+        """A stored artifact's bytes, checked by the hub against its digest."""
+        return base64.b64decode(self._query(["get-artifact", "--", digest])["bytes_base64"], validate=True)
 
     def open_experiment(self, experiment: str, spec: Mapping[str, Any]) -> ToolResult:
         with tempfile.TemporaryDirectory(prefix="lsh-spec-", dir=self.scratch()) as folder:
@@ -289,7 +296,9 @@ class Hub:
         note: str | None = None,
     ) -> ToolResult:
         """Records one trial. `attempt` is which try on the arm it is, starting at 1;
-        the hub refuses a number that is not the arm's next."""
+        the hub refuses a number that is not the arm's next. Anything in `failed` or `note` that
+        looks like a credential is taken out first, because the log cannot be edited. The
+        evidence files are stored as they are."""
         if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
             raise ValueError(f"attempt {attempt!r} is not a whole number from 1 up")
         args = ["research", "trial", f"--arm={arm}", f"--attempt={attempt}", f"--truth={truth}"]
@@ -299,9 +308,9 @@ class Hub:
             args.append(f"--measure={metric}={number_text(value)}")
         args += [f"--evidence={digest}" for digest in evidence]
         if failed is not None:
-            args.append(f"--failed={failed}")
+            args.append(f"--failed={redact(failed)}")
         if note is not None:
-            args.append(f"--note={note}")
+            args.append(f"--note={redact(note)}")
         return self._command([*args, "--", experiment])
 
     def conclude_experiment(self, experiment: str) -> ToolResult:
@@ -352,7 +361,14 @@ class Hub:
         return self._query(["verify"])
 
     def experiment(self, experiment: str) -> dict[str, Any] | None:
-        return self.state().get("research", {}).get("experiments", {}).get(experiment)
+        """One experiment, or None if the tenant has none by that name. Asks for that one only: a
+        runner reads it at every trial, and the whole state grows with everything else in the tenant."""
+        try:
+            return self._query(["research", "show", "--", experiment])
+        except Refused as refusal:
+            if f"experiment {experiment} was not found" in refusal.result.summary:
+                return None
+            raise
 
 
 def _temporary_candidates() -> list[str]:

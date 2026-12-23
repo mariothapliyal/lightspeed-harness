@@ -293,10 +293,12 @@ struct ProductPage: View {
 
     private func reasonSheet(_ request: ChangeRequest) -> some View {
         let product = request.product
-        let held = product.revisions.last.flatMap { store.state.products.heldLevel(of: $0) } ?? "a gate level"
+        let baseline = store.state.products.baseline(of: product)
+        let held = baseline.flatMap { store.state.products.heldLevel(of: $0) } ?? "a gate level"
+        let number = (baseline.flatMap { product.revisions.firstIndex(of: $0) } ?? product.revisions.count - 1) + 1
         return TextPromptSheet(
             title: "Why is this change made?",
-            message: "Rev \(product.revisions.count) of \(product.name) holds \(held), so the hub records a new revision only as a change with its reason. The reason is recorded with your name.",
+            message: "Rev \(number) of \(product.name) holds \(held), so the hub records a new revision only as a change with its reason. The reason is recorded with your name.",
             placeholder: "Supplier changed the bracket", action: "Record the change"
         ) { reason in
             switch request.kind {
@@ -322,7 +324,7 @@ struct ProductPage: View {
             case .bom:
                 BOMTab(product: product, revision: revision, isLatest: isLatest, update: { update(product) }).id(revision.id)
                 Panel("FieldCraft & product gate") {
-                    ProductResultReadout(level: model.heldLevel(of: revision.id),
+                    ProductResultReadout(revision: revision.id,
                                          structural: model.structuralResults.filter { $0.productRevision == revision.id })
                 }
             case .cost: CostTab(revision: revision, openSourcing: { tab = .sourcing })
@@ -374,13 +376,13 @@ struct ProductPage: View {
 }
 
 struct ProductResultReadout: View {
-    let level: String?
+    let revision: String
     let structural: [StructuralResult]
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            KeyValueRow(key: "Gate", value: level?.capitalized ?? "No level passed yet", mono: false)
+            gate
             if structural.isEmpty {
                 Text("No FieldCraft simulation recorded yet.")
                     .font(Typeface.caption).foregroundStyle(Palette.secondary)
@@ -402,6 +404,26 @@ struct ProductResultReadout: View {
                     measurement(result, "mesh_change_percent", "Mesh change", "%")
                 }
             }
+        }
+    }
+
+    /// The level that stands now, and why each that lapsed does not. A level once passed says nothing by itself.
+    @ViewBuilder private var gate: some View {
+        if store.state.products.heldLevel(of: revision) == nil {
+            KeyValueRow(key: "Gate", value: "No level passed yet", mono: false)
+        } else if let answer = store.gateAnswer(revision) {
+            if let standing = GateStanding(metadata: answer["metadata"] ?? .null, revision: revision) {
+                KeyValueRow(key: "Gate", value: standing.text, mono: false)
+                ForEach(standing.lapsed) { lapsed in
+                    AlertRow(text: "Passed \(lapsed.level), and would not pass it now.", tone: .warning,
+                             detail: lapsed.reasons.joined(separator: "\n"))
+                }
+            } else {
+                KeyValueRow(key: "Gate", value: "Not known", mono: false)
+                AlertRow(text: answer["summary"]?.string ?? "No answer", tone: .warning)
+            }
+        } else {
+            KeyValueRow(key: "Gate", value: "Asking the hub…", mono: false)
         }
     }
 
@@ -435,8 +457,7 @@ struct HubAnswer<Content: View>: View {
                 }
             } else {
                 Panel("The hub refused") {
-                    AlertRow(text: answer["summary"]?.string ?? "No answer", tone: .warning,
-                             detail: answer["hint"]?.string.flatMap { $0.isEmpty ? nil : $0 })
+                    JobRefusal(banner: Banner(refused: answer), tone: .warning)
                 }
             }
         } else {

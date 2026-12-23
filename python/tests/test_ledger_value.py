@@ -18,7 +18,8 @@ from pathlib import Path
 
 request = json.load(sys.stdin)
 times = json.loads(sys.argv[1])[request["arm"]]
-Path(os.environ["LSH_TRIAL_DIR"], "test-notes.txt").write_text("Synthetic test timing")
+note = f"Synthetic test timing {request['arm']} {request['attempt']}"
+Path(os.environ["LSH_TRIAL_DIR"], "test-notes.txt").write_text(note)
 print(json.dumps({
     "truth": request["truth"],
     "measurements": {
@@ -94,6 +95,25 @@ class LedgerValue(HubCase):
                     self.assertEqual(code, 0, measured)
                     self.assertEqual(measured["tier"], tier)
                 self.assertEqual(hub.verify(), before)
+
+    def test_a_weaker_rule_than_the_one_set_earns_no_tier(self):
+        plan = json.loads((REPO / "python" / "plans" / "ledger-value.json").read_text())
+        for name, change, ledger in (
+            ("simulated", {"evidence": "simulated"}, 70),
+            ("small", {"min_improvement_percent": 1}, 95),
+            ("other-metric", {"primary": "find_affected_runs_s", "min_improvement_percent": 1}, 70),
+        ):
+            with self.subTest(name=name):
+                hub = Hub(self.folder / name, "acme", "agent-1", lsh=self.hub.lsh)
+                spec_ = {**plan["spec"], "criterion": {**plan["spec"]["criterion"], **change}}
+                times = json.dumps({"baseline": [100] * 3, "ledger": [ledger] * 3})
+                source = TIMED_TRIAL.replace('"find_affected_runs_s": 50', '"find_affected_runs_s": times[0]')
+                path = self.folder / f"{name}.json"
+                path.write_text(json.dumps({**plan, "spec": spec_, "trial_command": [sys.executable, "-c", source, times]}))
+                code, report = self.invoke(run_plan, str(path), hub=hub)
+                self.assertEqual((code, report["conclusion"]["candidates"][0]["verdict"]), (0, "supported"), report)
+                code, measured = self.invoke(main, "measure", hub=hub)
+                self.assertEqual((code, measured["tier"]), (0, "none"))
 
     def test_seed_failure_has_an_incomplete_receipt_and_does_not_overwrite_a_root(self):
         code, out = self.invoke(main, "seed-failure")

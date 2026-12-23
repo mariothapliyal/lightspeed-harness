@@ -65,7 +65,7 @@ struct JobGateTab: View {
         } else {
             Panel("Not run yet") {
                 EmptyState(icon: "checkmark.shield", title: "No gate to read yet",
-                           message: "The release gate reads a result: run the job first. The program can leave the hub only when every condition passes, and only through Export.")
+                           message: "The release gate reads a result: run the job first. The program is released only when every condition passes, and only through Export. For a new machine, a named person can save it for a dry run or a test cut only.")
             }
         }
     }
@@ -111,7 +111,8 @@ struct JobGateTab: View {
 
     @ViewBuilder private func needed(_ gate: JobGate) -> some View {
         // An action the hub marks done has nothing left to do, so it is not offered.
-        let actions = gate.allowed.filter { $0.action != "export" && !$0.done }
+        // Taking an approval back is not something still needed: its button is beside the approvals.
+        let actions = gate.allowed.filter { !["export", "withdraw_approval"].contains($0.action) && !$0.done }
         // The reader is not a declared approver and a named person's act is still to do (from the gate read):
         // with no policy, offer the sourcing policy's form; with one, say who can add them.
         let route = gate.approverRoute
@@ -163,6 +164,7 @@ struct JobGateTab: View {
         case "accept_finding": "checkmark.circle"
         case "approve": "checkmark.seal"
         case "qualify": "list.number"
+        case "qualification_export": "square.and.arrow.up"
         case "declare_stock": "shippingbox"
         case "declare_fixture": "square.stack.3d.up"
         case "inspect_geometry": "viewfinder"
@@ -172,7 +174,7 @@ struct JobGateTab: View {
             Button { open(entry, gate) } label: { Label("\(title(entry))…", systemImage: icon).lineLimit(1) }
                 .buttonStyle(GhostButtonStyle())
                 .fixedSize()
-                .disabled(!entry.allowed)
+                .disabled(!entry.allowed || (entry.action == "qualification_export" && store.isExporting(gate.result)))
                 .help(entry.reason ?? help(entry))
         }
     }
@@ -182,6 +184,12 @@ struct JobGateTab: View {
         case "accept_finding": "Accept a finding"
         case "approve": "Approve"
         case "qualify": "Record qualification step\(entry.step.map { " \($0)" } ?? "")"
+        case "qualification_export":
+            switch entry.step {
+            case 2: "Save dry run program"
+            case 3: "Save test cut program"
+            default: "Save program for a qualification step"
+            }
         case "declare_stock": "Declare stock \(entry.recordID ?? "")"
         case "declare_fixture": "Declare fixture \(entry.recordID ?? "")"
         case "inspect_geometry": "Inspect on the part's page"
@@ -194,6 +202,9 @@ struct JobGateTab: View {
         case "accept_finding": "Opens the Run tab, where each blocking finding the hub leaves open has Accept"
         case "approve": "Approve this manifest and program as a named person"
         case "qualify": "Record the next qualification step for this shop machine, profile and post, with its evidence file"
+        case "qualification_export":
+            entry.step == 2 ? "Save the approved program for a dry run with no stock in the machine. The file and the setup sheet say so. It is not a release."
+                : "Save the approved program for a test cut in soft material. The file and the setup sheet say so. It is not a release."
         case "declare_stock": "Declare this blank in the shop, \(entry.tenant ?? store.shopTenant)"
         case "declare_fixture": "Declare this workholding in the shop, \(entry.tenant ?? store.shopTenant)"
         case "inspect_geometry": "Opens the part's page, where Inspect reads the revision's geometry"
@@ -204,9 +215,12 @@ struct JobGateTab: View {
     private func open(_ entry: JobAllowed, _ gate: JobGate) {
         switch entry.action {
         case "accept_finding": tab = .run
-        case "approve": sheet = .approve(result: gate.result, manifest: gate.manifest, program: gate.program)
+        case "approve": sheet = .approve(result: gate.result, manifest: gate.manifest, program: gate.program,
+                                                 notChecked: gate.requirementsNotChecked)
         case "qualify":
             if let step = entry.step { sheet = .qualify(result: gate.result, step: step, qualification: gate.qualification) }
+        case "qualification_export":
+            if let step = entry.step { Task { await store.saveStepProgram(job: gate.job, result: gate.result, step: step) } }
         case "declare_stock": if let id = entry.recordID { sheet = .declareStock(id: id) }
         case "declare_fixture": if let id = entry.recordID { sheet = .declareFixture(id: id) }
         case "inspect_geometry": if let part = entry.part { store.route = .part(part) }
@@ -286,7 +300,24 @@ struct JobGateTab: View {
                     Text("No approval yet.").font(Typeface.caption).foregroundStyle(Palette.secondary)
                 }
                 ForEach(Array(gate.approvals.enumerated()), id: \.offset) { _, approval in
-                    KeyValueRow(key: "Approved by \(approval["by"]?.string ?? "—")", value: ToolText.date(approval["at_ms"]))
+                    VStack(alignment: .leading, spacing: 2) {
+                        KeyValueRow(key: "Approved by \(approval["by"]?.string ?? "—")", value: ToolText.date(approval["at_ms"]))
+                        // Why it does not count now, in the hub's words.
+                        if let why = approval["why_not"]?.string {
+                            Text("Does not count now: \(JobText.localTimes(in: why)).").font(Typeface.caption).foregroundStyle(Palette.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                if let undo = gate.allows("withdraw_approval"), !undo.done {
+                    Button {
+                        let givers = gate.approvals.filter { $0["withdrawn"] == nil || $0["withdrawn"] == .null }.compactMap { $0["by"]?.string }
+                        sheet = .withdrawApproval(result: gate.result, givenBy: Array(Set(givers)).sorted(), released: gate.released)
+                    } label: { Label("Take back approval…", systemImage: "arrow.uturn.backward").lineLimit(1) }
+                        .buttonStyle(GhostButtonStyle())
+                        .fixedSize()
+                        .disabled(!undo.allowed)
+                        .help(undo.reason ?? "Take back the approval of this program, with a reason. It cannot be exported until someone approves it again.")
                 }
                 Divided()
                 if gate.acceptances.isEmpty {
@@ -312,6 +343,9 @@ struct JobGateTab: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("\(ToolText.date(release.atMs)), by \(release.by)").font(Typeface.ui(12.5)).foregroundStyle(Palette.text)
                             MonoLabel("Release \(Format.short(release.release, 16)) · program \(Format.short(release.program, 16))")
+                            if let taken = release.withdrawnText {
+                                AlertRow(text: JobText.localTimes(in: taken), tone: .critical)
+                            }
                             if !release.shop.isEmpty {
                                 Text("Shop records from \(release.shop)").font(Typeface.caption).foregroundStyle(Palette.secondary)
                             }

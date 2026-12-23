@@ -10,24 +10,29 @@
 
 use serde_json::{json, Map, Value};
 
+use super::approval;
 use super::engine::{
     CamEngine, GateEvidence, GateInput, GateOutcome, ManifestSummary, Program, Stage,
 };
+use super::qualification_export::EXPORT_FOR_QUALIFICATION;
+use super::qualified::{self, Qualified, QualifiedEnv};
 use super::reads::{self, ReadEnv};
-use super::records::{PipelineResult, QualificationKey, ResultRecord, ToolCheck};
+use super::records::{not_named_text, PipelineResult, ResultRecord, ToolCheck};
 use super::release::{
     AutonomyPolicy, FindingAcceptance, GateFailure, GeometryCheckEvidence, QualificationRecord,
     ReleaseApproval, RevisionClearanceEvidence, ShopInventoryRecords, CONDITIONS,
 };
+use super::requirements;
 use super::stock::{part_size_agreement, size_agreement, StockRecord};
 use super::toolpath::envelope_corners;
-use super::{library_change_text, tool_check, JobFile, NO_SHOP};
+use super::{library_change_text, tool_check, JobFile, LibraryToolRef, NO_SHOP};
 use crate::error::{Error, Result};
 use crate::evidence::EvidenceContent;
 use crate::hub::{inspected_size, InspectedSize, INSPECT_CHECK};
 use crate::ids::{Digest, TenantId};
 use crate::result::ToolResult;
 use crate::shop::MachineProfile;
+use crate::state::GEOMETRY_ROLE;
 use crate::study::rfc3339;
 
 /// What the gate may use beside a read's own environment.
@@ -129,6 +134,8 @@ pub struct Evaluation {
     /// The latest geometry inspection of the revision, by id, and whether
     /// it passed; none when the revision was never inspected.
     inspection: Option<(Digest, bool)>,
+    /// The part's requirements the hub could not check, in words.
+    not_checked: Vec<String>,
 }
 
 impl Evaluation {
@@ -138,6 +145,27 @@ impl Evaluation {
             .iter()
             .all(|check| check.state == CheckState::Passed)
             && matches!(self.outcome, Some(GateOutcome::Passed(_)))
+    }
+
+    /// Whether the only thing the gate wants is the machine's remaining
+    /// qualification steps, recorded in order so far.
+    pub fn passed_but_qualification(&self) -> bool {
+        let unfinished = self.evidence.as_ref().is_some_and(|evidence| {
+            evidence.qualification.check_order_and_completeness() == Ok(false)
+        });
+        let only = match &self.outcome {
+            Some(GateOutcome::Refused(failures)) => matches!(
+                failures.as_slice(),
+                [GateFailure::UnqualifiedMachineOrPost { .. }]
+            ),
+            _ => false,
+        };
+        unfinished
+            && only
+            && self
+                .checks
+                .iter()
+                .all(|check| check.state == CheckState::Passed)
     }
 }
 
@@ -234,7 +262,7 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
             "latest_version",
             "Latest version",
             format!(
-                "A newer version of job {} was imported ({}). Run the newest version.",
+                "A newer version of job {} was imported ({}). Run the newest version, or import this version's job file again to go back to it.",
                 content.job, latest.version
             ),
         ),
@@ -263,6 +291,14 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
                 content.revision, job.part
             ),
         )
+    });
+
+    let requirements = requirements::read(state, content, read.artifact);
+    checks.push(Check {
+        check: "requirements_met",
+        title: "Requirements met",
+        state: requirements.state,
+        text: requirements.text,
     });
 
     let mut profile = None;
@@ -299,9 +335,7 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         },
     });
 
-    let latest = read
-        .state
-        .latest_check_with_id(&content.revision, INSPECT_CHECK);
+    let latest = read.state.counted_inspection(&content.revision);
     let facts = Facts {
         content,
         record,
@@ -358,12 +392,27 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
     checks.push(travel_check(&facts));
     checks.push(machine_material_check(env, &facts));
     checks.push(cutting_material_check(env, &facts));
+    checks.push(part_material_check(env, &facts));
     checks.push(stock_size_check(env, &facts));
     checks.push(part_size_check(read, &facts, &manifest));
 
-    let evidence = cam
-        .profile(&manifest)
-        .map(|identity| build_evidence(env, &facts, &version.library_tools, identity));
+    let evidence = cam.profile(&manifest).and_then(|identity| {
+        let steps = QualifiedEnv {
+            state,
+            cam,
+            artifact: read.artifact,
+        };
+        let qualified = machine
+            .map(|_| qualified::qualified(&steps, content, &manifest))
+            .transpose()?;
+        build_evidence(
+            env,
+            &facts,
+            &version.library_tools,
+            identity,
+            qualified.as_ref(),
+        )
+    });
     let mut outcome = None;
     let not_run = match (&evidence, &posted) {
         (Err(error), _) => Some(format!(
@@ -392,9 +441,24 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         not_run,
         program: posted.map(|(made, _)| made),
         inspection: facts.inspection.clone(),
+        not_checked: requirements.not_checked,
         summary,
         machine: machine.map(str::to_owned),
     })
+}
+
+/// The acceptances of findings this result has. A rerun of one manifest
+/// under another engine may find or word things differently; what was
+/// accepted of the earlier run says nothing about this one, and must not
+/// keep it from being released.
+pub(crate) fn accepted_here<'a>(
+    state: &'a crate::state::TenantState,
+    content: &'a PipelineResult,
+) -> impl Iterator<Item = &'a super::Acceptance> {
+    state
+        .jobs
+        .acceptances_of(&content.manifest)
+        .filter(|found| content.findings.iter().any(|row| row.id == found.finding))
 }
 
 fn run_gate(
@@ -486,33 +550,43 @@ fn engine_check(cam: &dyn CamEngine, facts: &Facts) -> Check {
     const TITLE: &str = "Engine unchanged";
     let current = cam.revision();
     let made = facts.content.engine;
-    if made == current {
-        Check::passed(
-            CHECK,
-            TITLE,
-            format!("Made by engine revision {current}, the one in force."),
-        )
-    } else if facts
+    // The latest recheck under the engine in force decides, whichever
+    // engine made the result: one that did not agree says the result does
+    // not reproduce, and an earlier one that agreed does not undo it.
+    let recheck = facts
         .record
         .rechecks
         .iter()
-        .any(|recheck| recheck.engine == current && recheck.agreed)
-    {
-        Check::passed(
+        .rev()
+        .find(|recheck| recheck.engine == current);
+    match (made == current, recheck) {
+        (true, Some(recheck)) if !recheck.agreed => Check::failed(
+            CHECK,
+            TITLE,
+            format!(
+                "The latest recheck under engine revision {current}, the one in force, did not agree: {} differed. The result does not reproduce here. Recheck it again; if it still differs, ask a person to look at the engine before anything is released.",
+                recheck.differed.join(", ")
+            ),
+        ),
+        (true, _) => Check::passed(
+            CHECK,
+            TITLE,
+            format!("Made by engine revision {current}, the one in force."),
+        ),
+        (false, Some(recheck)) if recheck.agreed => Check::passed(
             CHECK,
             TITLE,
             format!(
                 "Made by engine revision {made}; a recheck under revision {current}, the one in force, agreed."
             ),
-        )
-    } else {
-        Check::failed(
+        ),
+        (false, _) => Check::failed(
             CHECK,
             TITLE,
             format!(
                 "This result was made by an older engine (revision {made}; revision {current} is in force). Run the job again, or recheck it under the engine in force."
             ),
-        )
+        ),
     }
 }
 
@@ -646,6 +720,53 @@ fn cutting_material_check(env: &GateEnv, facts: &Facts) -> Check {
     }
 }
 
+/// Whether the stock is what the part is to be made of. Compared as
+/// `requirements.check` compares a material requirement with the revision:
+/// as text, blind to case and outer spaces.
+fn part_material_check(env: &GateEnv, facts: &Facts) -> Check {
+    const CHECK: &str = "part_material";
+    const TITLE: &str = "Part material";
+    let id = &facts.summary.stock_record_id;
+    let revision = &facts.content.revision;
+    let wanted = env
+        .read
+        .state
+        .revisions
+        .get(revision)
+        .and_then(|found| found.material.as_deref());
+    let Some(wanted) = wanted else {
+        return Check::passed(
+            CHECK,
+            TITLE,
+            "The part's revision names no material, so there is nothing to compare the stock with.",
+        );
+    };
+    match facts.stock {
+        None => Check::not_checked(CHECK, TITLE, no_stock_text(env, id)),
+        Some(stock)
+            if stock
+                .spec
+                .material
+                .trim()
+                .eq_ignore_ascii_case(wanted.trim()) =>
+        {
+            Check::passed(
+                CHECK,
+                TITLE,
+                format!("The part is to be {wanted}, stock record {id}'s material."),
+            )
+        }
+        Some(stock) => Check::failed(
+            CHECK,
+            TITLE,
+            format!(
+                "The part's revision is to be made of {wanted}, and stock record {id} is {}. Make a job version with stock of the part's material, or record a revision with the right one.",
+                stock.spec.material
+            ),
+        ),
+    }
+}
+
 fn stock_size_check(env: &GateEnv, facts: &Facts) -> Check {
     const CHECK: &str = "stock_size";
     const TITLE: &str = "Stock size";
@@ -700,10 +821,8 @@ fn part_size_check(read: &ReadEnv, facts: &Facts, manifest: &[u8]) -> Check {
         ),
         InspectedSize::Size(size) => size,
     };
-    let envelope = serde_json::from_slice::<Value>(manifest)
-        .ok()
-        .and_then(|value| envelope_corners(&value));
-    let Some((inner, outer)) = envelope else {
+    let manifest = serde_json::from_slice::<Value>(manifest).unwrap_or_default();
+    let Some((inner, outer)) = envelope_corners(&manifest) else {
         return Check::failed(
             CHECK,
             TITLE,
@@ -711,7 +830,18 @@ fn part_size_check(read: &ReadEnv, facts: &Facts, manifest: &[u8]) -> Check {
         );
     };
     match part_size_agreement(part, inner, outer) {
-        Ok(text) => Check::passed(CHECK, TITLE, text),
+        Ok(text) => {
+            let leftover = if manifest["target"]["check_leftover"].as_bool() == Some(true) {
+                "that no stock is left outside the outer one"
+            } else {
+                "nothing about stock left on the part, because this job does not check leftover"
+            };
+            Check::passed(
+                CHECK,
+                TITLE,
+                format!("{text} Only sizes are compared: nothing compares the finished shape with the part's model. The run checked that no cut enters the protected inner box and {leftover}."),
+            )
+        }
         Err(text) => Check::failed(
             CHECK,
             TITLE,
@@ -726,7 +856,8 @@ fn build_evidence(
     facts: &Facts,
     tools: &[super::LibraryToolRef],
     identity: super::ProfileIdentity,
-) -> GateEvidence {
+    qualified: Option<&Qualified>,
+) -> Result<GateEvidence> {
     let read = env.read;
     let state = read.state;
     let content = facts.content;
@@ -757,19 +888,11 @@ fn build_evidence(
             passed: false,
         },
     };
-    let mut steps: [Option<Digest>; 4] = Default::default();
-    if let Some(machine) = facts.machine {
-        let key = QualificationKey::new(machine.to_owned(), identity.clone());
-        for step in state.jobs.qualification_steps(&key) {
-            if let Some(slot) = usize::from(step.step)
-                .checked_sub(1)
-                .and_then(|index| steps.get_mut(index))
-            {
-                *slot = Some(step.evidence.clone());
-            }
-        }
-    }
-    let [step1, step2, step3, step4] = steps;
+    let step = |number: usize| {
+        qualified
+            .and_then(|found| found.steps.get(number - 1))
+            .map(|step| step.evidence.clone())
+    };
     let qualification = QualificationRecord {
         tenant: tenant.clone(),
         machine_profile_id: identity.machine_profile_id,
@@ -777,10 +900,10 @@ fn build_evidence(
         machine_profile_digest: identity.machine_profile_digest,
         dialect_id: identity.dialect_id,
         post_version: identity.post_version,
-        decoder_suite_evidence: step1,
-        air_cut_dry_run_evidence: step2,
-        soft_material_test_cut_evidence: step3,
-        test_part_inspection_evidence: step4,
+        decoder_suite_evidence: step(1),
+        air_cut_dry_run_evidence: step(2),
+        soft_material_test_cut_evidence: step(3),
+        test_part_inspection_evidence: step(4),
     };
     let mut shop_records = ShopInventoryRecords {
         tenant: tenant.clone(),
@@ -812,9 +935,7 @@ fn build_evidence(
             }
         }
     }
-    let acceptances = state
-        .jobs
-        .acceptances_of(&content.manifest)
+    let acceptances = accepted_here(state, content)
         .map(|found| FindingAcceptance {
             tenant: tenant.clone(),
             manifest_digest: found.manifest.clone(),
@@ -824,21 +945,19 @@ fn build_evidence(
             accepted_at_utc: rfc3339(found.at_ms),
         })
         .collect();
-    let approvals = match &content.digests.program {
-        Some(program) => state
-            .jobs
-            .approvals_of(&content.manifest, program)
-            .map(|found| ReleaseApproval {
-                tenant: tenant.clone(),
-                manifest_digest: found.manifest.clone(),
-                program_digest: found.program.clone(),
-                approver: found.by.clone(),
-                approved_at_utc: rfc3339(found.at_ms),
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-    GateEvidence {
+    // Only those that count now: what each rests on is as it was, and its
+    // maker is still an approver.
+    let approvals = approval::counted(state, content)?
+        .into_iter()
+        .map(|found| ReleaseApproval {
+            tenant: tenant.clone(),
+            manifest_digest: found.manifest.clone(),
+            program_digest: found.program.clone(),
+            approver: found.by.clone(),
+            approved_at_utc: rfc3339(found.at_ms),
+        })
+        .collect();
+    Ok(GateEvidence {
         tenant: tenant.clone(),
         revision_clearance: RevisionClearanceEvidence {
             tenant,
@@ -854,30 +973,83 @@ fn build_evidence(
         acceptances,
         approvals,
         autonomy: AutonomyPolicy::default(),
-    }
+    })
 }
 
 /// A failure in the hub's words. Where the hub knows more than the gate's
 /// detail says, it says that; it never reads the detail text to decide.
+/// Why a library tool of the job does not pass the tool check now.
+fn tool_reasons(env: &GateEnv, facts: &Facts, assembly: &str) -> String {
+    let tools: Vec<LibraryToolRef> = facts
+        .content
+        .library
+        .iter()
+        .map(|entry| LibraryToolRef {
+            assembly: entry.assembly.clone(),
+            station: entry.station,
+        })
+        .collect();
+    let checked = env
+        .read
+        .shop
+        .map(|shop| tool_check(shop, facts.machine, &tools));
+    let reasons = match checked {
+        Some(ToolCheck::Checked { reasons, tools, .. }) => tools
+            .into_iter()
+            .find(|row| row.assembly.as_str() == assembly)
+            .map_or(reasons, |row| row.reasons),
+        _ => Vec::new(),
+    };
+    if reasons.is_empty() {
+        "the shop's records do not say why".to_owned()
+    } else {
+        reasons
+            .iter()
+            .map(|reason| reason.trim_end_matches('.'))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
 fn failure_text(
     failure: &GateFailure,
     env: &GateEnv,
     facts: &Facts,
     evidence: &GateEvidence,
+    qualification: &Value,
 ) -> String {
     let content = facts.content;
     match failure {
         GateFailure::RevisionNotClear { .. } => {
             let clearance = &evidence.revision_clearance;
             format!(
-                "The part has {} requirement(s) no named person has confirmed and {} unanswered question(s). Confirm or answer each, then read the gate again.",
+                "The part has {} requirement(s) nobody has confirmed and {} unanswered question(s). Confirm or answer each, then read the gate again.",
                 clearance.open_blocking_requirements, clearance.open_questions
             )
         }
         GateFailure::GeometryNotPassed { .. } => {
             match &facts.inspection {
+                None if geometry_file(env.read.state, &content.revision).is_none() => format!(
+                    "Revision {} has no file in the role {GEOMETRY_ROLE}, so nothing says what the part is. Record a revision that has one.",
+                    content.revision
+                ),
+                None if env
+                    .read
+                    .state
+                    .latest_check(&content.revision, INSPECT_CHECK)
+                    .is_some() =>
+                {
+                    format!(
+                        "The geometry inspections of revision {} are of its other files, not the one in the role {GEOMETRY_ROLE}. Inspect its geometry.",
+                        content.revision
+                    )
+                }
                 None => format!(
                     "No geometry inspection is recorded for revision {}. Inspect its geometry.",
+                    content.revision
+                ),
+                Some((id, _)) if cross_checked(env.read.state, id) => format!(
+                    "The latest cross-check of revision {}'s geometry ({id}) did not pass, and it stands until a cross-check passes. Inspect the geometry again with a cross-check file, or record a revision with the right files.",
                     content.revision
                 ),
                 Some((id, _)) => format!(
@@ -902,8 +1074,9 @@ fn failure_text(
                 format!("The {kind} record {record_id} is not checked: no shop is set.")
             }
             "tool" => format!(
-                "Tool {record_id} does not pass the tool check on {} now, so it does not count. The Tools tab says why.",
-                facts.machine.unwrap_or("the shop machine")
+                "Tool {record_id} does not pass the tool check on {} now, so it does not count: {}.",
+                facts.machine.unwrap_or("the shop machine"),
+                tool_reasons(env, facts, record_id)
             ),
             "stock" => format!("There is no stock record {record_id} in the shop. Declare it there."),
             "fixture" => {
@@ -912,7 +1085,19 @@ fn failure_text(
             _ => failure.text(),
         },
         GateFailure::MissingApproval { .. } if evidence.approvals.is_empty() => {
-            "No named person has approved this manifest and program. A person named in the sourcing policy approves it.".to_owned()
+            let lapsed: Vec<String> = approval::judged(env.read.state, content)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|found| found.why_not)
+                .collect();
+            if lapsed.is_empty() {
+                "No named person has approved this manifest and program. A person named in the sourcing policy approves it.".to_owned()
+            } else {
+                format!(
+                    "No approval of this manifest and program counts now: {}. A person named in the sourcing policy approves it again.",
+                    lapsed.join(". Also, ")
+                )
+            }
         }
         GateFailure::UnqualifiedMachineOrPost { .. }
             if evidence.qualification.check_order_and_completeness() == Ok(false) =>
@@ -928,18 +1113,55 @@ fn failure_text(
             .count();
             match facts.machine {
                 None => "The job names no shop machine, so no qualification counts for it.".to_owned(),
-                Some(machine) => format!(
-                    "{done} of 4 qualification steps are recorded for shop machine {machine} with profile {} version {} and post {} {}; step {} is next.",
-                    evidence.qualification.machine_profile_id,
-                    evidence.qualification.machine_profile_version,
-                    evidence.qualification.dialect_id,
-                    evidence.qualification.post_version,
-                    done + 1
-                ),
+                Some(machine) => {
+                    let mut text = format!(
+                        "{done} of 4 qualification steps are recorded for shop machine {machine} with profile {} version {} and post {} {}; step {} is next.",
+                        evidence.qualification.machine_profile_id,
+                        evidence.qualification.machine_profile_version,
+                        evidence.qualification.dialect_id,
+                        evidence.qualification.post_version,
+                        done + 1
+                    );
+                    if let Some(why) = qualification["not_counted_text"].as_str() {
+                        text.push(' ');
+                        text.push_str(why);
+                    }
+                    text
+                }
             }
         }
         _ => failure.text(),
     }
+}
+
+/// The revision's file that is the part.
+fn geometry_file<'a>(
+    state: &'a crate::state::TenantState,
+    revision: &Digest,
+) -> Option<&'a Digest> {
+    state.revisions.get(revision)?.artifacts.get(GEOMETRY_ROLE)
+}
+
+/// Each confirmed requirement of a revision's part, and who confirmed it.
+fn confirmed_by(state: &crate::state::TenantState, revision: &Digest) -> Vec<Value> {
+    let Some(revision) = state.revisions.get(revision) else {
+        return Vec::new();
+    };
+    state
+        .requirements_of(&revision.part)
+        .filter_map(|(id, record)| {
+            let by = record.confirmed_by.as_ref()?;
+            Some(json!({"requirement": id, "by": by}))
+        })
+        .collect()
+}
+
+/// Whether an inspection compared the file with a second one.
+fn cross_checked(state: &crate::state::TenantState, inspection: &Digest) -> bool {
+    state
+        .evidence
+        .get(inspection)
+        .is_some_and(|found| found.inputs.len() > 1)
 }
 
 /// What the hub used for one condition, for the answer.
@@ -963,13 +1185,38 @@ fn condition_inputs(
                 "open_blocking_requirements": clearance.open_blocking_requirements,
                 "open_questions": clearance.open_questions,
                 "conflicting_requirements": clearance.conflicting_requirements,
-                "text": "A requirement no named person has confirmed counts as open. The hub records no conflicts between requirements, so they count as 0.",
+                // Anyone on staff may confirm; the approver may want to know who did.
+                "confirmed_by": confirmed_by(env.read.state, &content.revision),
+                "text": "A requirement nobody has confirmed counts as open. The hub records no conflicts between requirements, so they count as 0.",
             })
         }
-        2 => json!({
-            "evidence": facts.inspection.as_ref().map(|(id, _)| id),
-            "passed": facts.inspection.as_ref().map(|(_, passed)| passed),
-        }),
+        2 => {
+            let file = geometry_file(env.read.state, &content.revision);
+            let name = file
+                .and_then(|file| env.read.state.artifacts.get(file))
+                .and_then(|info| info.name.as_deref());
+            let cross_check = facts
+                .inspection
+                .as_ref()
+                .map(|(id, _)| cross_checked(env.read.state, id));
+            json!({
+                "evidence": facts.inspection.as_ref().map(|(id, _)| id),
+                "passed": facts.inspection.as_ref().map(|(_, passed)| passed),
+                "role": GEOMETRY_ROLE,
+                "file": file,
+                "file_name": name,
+                "cross_check": cross_check,
+                "text": format!(
+                    "Only inspections of the revision's file in the role {GEOMETRY_ROLE} count{}{}. A cross-check that failed stands until one passes.",
+                    name.map_or_else(String::new, |name| format!(", {name}")),
+                    match cross_check {
+                        Some(true) => ", measured by two methods",
+                        Some(false) => ", measured by one method only",
+                        None => "",
+                    }
+                ),
+            })
+        }
         3 => json!({"manifest": content.manifest}),
         4 => json!({
             "blocking": content.finding_counts.blocking,
@@ -1038,7 +1285,7 @@ pub fn answer(
         inspection: evaluation.inspection.clone(),
         inspected: None,
     };
-    let qualification = reads::qualification_value(read, content)?;
+    let qualification = reads::qualification_value(read, id, content)?;
     let passed = evaluation.passed();
     let failures: &[GateFailure] = match &evaluation.outcome {
         Some(GateOutcome::Refused(failures)) => failures,
@@ -1054,7 +1301,7 @@ pub fn answer(
                 .map(|failure| {
                     json!({
                         "kind": failure.kind(),
-                        "text": failure_text(failure, env, &facts, evidence),
+                        "text": failure_text(failure, env, &facts, evidence, &qualification),
                         "gate": failure,
                     })
                 })
@@ -1127,21 +1374,26 @@ pub fn answer(
         &facts,
         &qualification,
         failures,
-        passed,
+        evaluation,
         refusal.as_deref(),
     );
     let releases = releases_value(read, id);
     let (state, state_text) = headline(read, id, evaluation);
-    let acceptances: Vec<Value> = read
-        .state
-        .jobs
-        .acceptances_of(&content.manifest)
+    let acceptances: Vec<Value> = accepted_here(read.state, content)
         .map(|found| {
             json!({"finding": found.finding, "by": found.by, "at_ms": found.at_ms,
                    "reason": found.reason, "result": found.result})
         })
         .collect();
-    let mut answer = ToolResult::success(summary)
+    let short = match read.read::<Value>(&content.summary) {
+        Ok(summary) => reads::short_life(read, content, &summary["operations"]),
+        // Another check says that the summary cannot be read.
+        Err(_) => Vec::new(),
+    };
+    let mut answer = ToolResult::success(summary);
+    // Said, not a condition: the operator may fit a fresh cutter.
+    answer.findings = short;
+    let mut answer = answer
         .meta("result", id.as_str())
         .meta("job", content.job.as_str())
         .meta("version", content.version.as_str())
@@ -1155,8 +1407,10 @@ pub fn answer(
         .meta("before_gate", checks)
         .meta("conditions", conditions)
         .meta("not_run", evaluation.not_run.clone())
-        .meta("approvals", reads::approvals_value(read, content))
+        .meta("approvals", reads::approvals_value(read, content)?)
         .meta("acceptances", acceptances)
+        // The part's requirements no check covers, so an approval does.
+        .meta("requirements_not_checked", evaluation.not_checked.clone())
         .meta("qualification", qualification)
         .meta("allowed", allowed)
         // A fact about the reader: whether the sourcing policy names them.
@@ -1221,6 +1475,16 @@ fn failed_words(failed_checks: &[&str], conditions: &[Value]) -> String {
     out.join(" ")
 }
 
+/// That the approval behind a release was taken back since, and what to do;
+/// none when it was not.
+pub(crate) fn withdrawn_text(release: &super::Release) -> Option<String> {
+    let taken = release.withdrawn.as_ref()?;
+    Some(format!(
+        "The approval behind this release no longer stands: {}. Do not run its program.",
+        taken.text()
+    ))
+}
+
 /// The gate's state now, one word, and its line in the hub's words. A
 /// release made earlier never makes a gate that fails now read as good:
 /// `released` stays a separate fact.
@@ -1247,9 +1511,17 @@ fn headline(read: &ReadEnv, id: &Digest, evaluation: &Evaluation) -> (&'static s
         ),
         (Some(_), false, Some(last)) => (
             "failed",
-            format!(
+            match read
+                .state
+                .jobs
+                .latest_release(id)
+                .and_then(withdrawn_text)
+            {
+                Some(taken) => format!("The gate does not pass now. {last} {taken}"),
+                None => format!(
                 "The gate does not pass now. {last} Something it rests on has changed since: do not export it again until each failure is put right."
-            ),
+                ),
+            },
         ),
         (Some(_), false, None) => (
             "failed",
@@ -1274,6 +1546,8 @@ pub(crate) fn releases_value(read: &ReadEnv, id: &Digest) -> Vec<Value> {
                 "at": rfc3339(found.at_ms),
                 "shop": found.shop,
                 "engine": found.engine,
+                // Said beside the release, which stays as it was.
+                "approval_withdrawn_text": withdrawn_text(found),
             })
         })
         .collect()
@@ -1316,6 +1590,62 @@ pub fn failure_lines(answer: &ToolResult) -> Vec<String> {
     lines
 }
 
+/// [`failure_lines`] without condition 6, the machine's qualification, and
+/// with each check that was not made: a program for a qualification step
+/// needs every one of them.
+pub fn failures_but_qualification(answer: &ToolResult) -> Vec<String> {
+    let not_made = answer
+        .metadata
+        .get("before_gate")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|check| check["state"] == "not_checked")
+        .map(|check| {
+            format!(
+                "{}: {}",
+                check["title"].as_str().unwrap_or_default(),
+                check["text"].as_str().unwrap_or_default()
+            )
+        });
+    failure_lines(answer)
+        .into_iter()
+        .filter(|line| !line.starts_with("Condition 6 "))
+        .chain(not_made)
+        .collect()
+}
+
+/// Whether the hub would give this reader the program for the next
+/// qualification step now, and why not.
+fn qualification_export_action(
+    env: &GateEnv,
+    qualification: &Value,
+    passed_but_qualification: bool,
+) -> Value {
+    let read = env.read;
+    let next = qualification["next_step"].as_u64();
+    let reason = if !read.state.products.sourcing.is_approver(read.actor) {
+        Some(not_named_text(read.actor, EXPORT_FOR_QUALIFICATION))
+    } else {
+        match next {
+            Some(2 | 3) if passed_but_qualification => None,
+            Some(2 | 3) => Some(
+                "The gate must pass first, leaving the machine's qualification aside".to_owned(),
+            ),
+            Some(1) => Some("Record step 1 first; it runs no program".to_owned()),
+            Some(_) => {
+                Some("Step 4 measures the part cut in step 3, so it needs no program".to_owned())
+            }
+            None => qualification["status_text"].as_str().map(str::to_owned),
+        }
+    };
+    let mut entry = reads::action("qualification_export", reason);
+    entry["step"] = json!(next.filter(|step| matches!(step, 2 | 3)));
+    // Nothing to save for: step 4 is next, or the machine is qualified.
+    entry["done"] = json!(next == Some(4) || qualification["status"] == "qualified");
+    entry
+}
+
 /// The actions the hub would accept now from this reader, each with the
 /// reason when not: the named person's acts, the shop records the gate wants,
 /// inspecting the part's geometry when no inspection is recorded, and export.
@@ -1326,7 +1656,7 @@ fn allowed(
     facts: &Facts,
     qualification: &Value,
     failures: &[GateFailure],
-    passed: bool,
+    evaluation: &Evaluation,
     refusal: Option<&str>,
 ) -> Value {
     let read = env.read;
@@ -1337,7 +1667,7 @@ fn allowed(
             .filter(|entry| {
                 matches!(
                     entry["action"].as_str(),
-                    Some("accept_finding" | "approve" | "qualify")
+                    Some("accept_finding" | "approve" | "withdraw_approval" | "qualify")
                 )
             })
             .collect(),
@@ -1393,9 +1723,14 @@ fn allowed(
         entry["part"] = json!(part);
         actions.push(entry);
     }
+    actions.push(qualification_export_action(
+        env,
+        qualification,
+        evaluation.passed_but_qualification(),
+    ));
     actions.push(reads::action(
         "export",
-        match (passed, refusal) {
+        match (evaluation.passed(), refusal) {
             (true, _) => None,
             (false, Some(why)) => Some(format!("The gate did not pass: {why}.")),
             (false, None) => Some("The gate did not pass.".to_owned()),

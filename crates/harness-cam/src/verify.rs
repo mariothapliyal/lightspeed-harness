@@ -10,12 +10,15 @@ use harness_kinematics::{
         Body, Contact, CuttingLimits, Evidence, JointMove, LimitFinding, MotionMode, MoveKind,
         Obstacle, ToolMember, VerificationError, VerificationScope, VerificationSetup,
     },
-    JointPose,
+    JointPose, ToolAssembly,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::manifest::{CompileError, CompiledManifest, StockBlankShape};
+use crate::manifest::{
+    effective_travel, CompileError, CompiledManifest, RapidMotion, StockBlankShape,
+};
+use crate::motion::compute_move_duration_s;
 use crate::plan::{PlannedJob, PlannedOperation};
 
 #[derive(Debug, Error)]
@@ -34,6 +37,8 @@ pub enum VerifyError {
     },
     #[error("canonical digest error: {0}")]
     Canonical(String),
+    #[error("operation {op_id:?}: the approach after the tool change cannot be timed: {reason}")]
+    Approach { op_id: String, reason: String },
 }
 
 /// Which verification pass produced a finding.
@@ -187,6 +192,9 @@ pub(crate) struct StreamOperation<'a> {
     pub label: &'a str,
     pub tool_number: u32,
     pub home_joints: &'a JointPose,
+    /// Whether a tool change comes just before this operation, so the tool
+    /// comes down to its home position from wherever the change left it.
+    pub after_tool_change: bool,
     pub cutting_limits: Option<CuttingLimits>,
     pub moves: Vec<StreamMove<'a>>,
 }
@@ -360,6 +368,66 @@ pub fn compute_tolerance_floor(compiled: &CompiledManifest) -> ToleranceFloor {
     }
 }
 
+/// The moves a program makes after a tool change, before the operation's
+/// home position: from wherever the change left the spindle, at or above the
+/// safe machine Z, to the safe machine Z over home with `G53 G00 Z` and
+/// `G00 X Y`, then down with `G00 Z`. Where the change leaves the spindle is
+/// not known, so the first is the whole box of the travel at and above the
+/// safe machine Z, with the rotaries at their home angles.
+struct Approach {
+    box_start: JointPose,
+    box_end: JointPose,
+    box_s: f64,
+    over_home: JointPose,
+    descent_s: f64,
+}
+
+fn approach_moves(
+    compiled: &CompiledManifest,
+    tool: &ToolAssembly,
+    home: &JointPose,
+) -> Result<Approach, String> {
+    let machine = compiled.machine();
+    let z = compiled.safe_retract_z_index();
+    let safe = compiled.safe_retract_machine_z_mm();
+    let mut box_start = home.clone();
+    let mut box_end = home.clone();
+    for (i, axis) in machine.profile().linear.iter().enumerate() {
+        let (low, high) = effective_travel(axis.travel_mm);
+        if let (Some(start), Some(end)) =
+            (box_start.linear_mm.get_mut(i), box_end.linear_mm.get_mut(i))
+        {
+            *start = if i == z { safe } else { low };
+            *end = high;
+        }
+    }
+    let mut over_home = home.clone();
+    let Some(over_z) = over_home.linear_mm.get_mut(z) else {
+        return Err("the machine profile has no Z axis at the safe retract's place".into());
+    };
+    *over_z = safe;
+    let time = |start: &JointPose, end: &JointPose| {
+        compute_move_duration_s(
+            machine,
+            tool,
+            &compiled.manifest().work_offset,
+            start,
+            end,
+            MotionMode::Rapid,
+            None,
+        )
+        .map(|s| s.max(1e-3))
+        .map_err(|e| e.to_string())
+    };
+    Ok(Approach {
+        box_s: time(&box_start, &box_end)?,
+        descent_s: time(&over_home, home)?,
+        box_start,
+        box_end,
+        over_home,
+    })
+}
+
 pub(crate) fn verify_operation_stream(
     compiled: &CompiledManifest,
     stage: VerificationStage,
@@ -396,6 +464,7 @@ pub(crate) fn verify_operation_stream(
         .map(|[a, b]| (a.as_str(), b.as_str()))
         .collect();
 
+    let whole_box_rapids = manifest.dialect.rapid_motion == RapidMotion::Independent;
     let mut findings = Vec::new();
     let mut simulation_completed = true;
     let mut recorded_scope = if manifest.stock.refinement.is_some() {
@@ -429,6 +498,83 @@ pub(crate) fn verify_operation_stream(
             move_index: 0,
             source,
         })?;
+
+        // From the tool change to home: the whole box at and above the safe
+        // machine Z, then straight down over home.
+        if op.after_tool_change {
+            let approach =
+                approach_moves(compiled, &tool.assembly, op.home_joints).map_err(|reason| {
+                    VerifyError::Approach {
+                        op_id: op.label.to_owned(),
+                        reason,
+                    }
+                })?;
+            let legs = [
+                (
+                    "approach from the tool change, anywhere at or above the safe machine Z",
+                    &approach.box_start,
+                    &approach.box_end,
+                    approach.box_s,
+                    true,
+                ),
+                (
+                    "descent from the safe machine Z to the home position",
+                    &approach.over_home,
+                    op.home_joints,
+                    approach.descent_s,
+                    whole_box_rapids,
+                ),
+            ];
+            for (what, start, end, duration_s, whole_box) in legs {
+                let movement = JointMove {
+                    start,
+                    end,
+                    duration_s,
+                    kind: MoveKind::Traverse,
+                    mode: MotionMode::Rapid,
+                };
+                let report = if whole_box {
+                    session.verify_box_move_in_place(movement, &mut current_stock)
+                } else {
+                    session.verify_move_in_place(movement, &mut current_stock)
+                }
+                .map_err(|source| VerifyError::Verifier {
+                    op_id: op.label.to_owned(),
+                    move_index: 0,
+                    source,
+                })?;
+                recorded_scope = RecordedScope::from(report.scope);
+                if report.applied {
+                    continue;
+                }
+                for limit in &report.limits {
+                    let (sev, detail) = classify_limit(limit);
+                    findings.push(make_finding(
+                        compiled.digest(),
+                        stage,
+                        sev,
+                        FindingCode::MachineLimit,
+                        Some(op.label),
+                        None,
+                        format!("{what} failed: {detail}"),
+                    )?);
+                }
+                for contact in &report.contacts {
+                    let (sev, code, detail) = classify_contact(contact);
+                    findings.push(make_finding(
+                        compiled.digest(),
+                        stage,
+                        sev,
+                        code,
+                        Some(op.label),
+                        None,
+                        format!("{what} failed: {detail}"),
+                    )?);
+                }
+                simulation_completed = false;
+                break 'ops;
+            }
+        }
 
         // Check initial tool-change / home posture before sweeping moves.
         let home_report = session
@@ -478,22 +624,28 @@ pub(crate) fn verify_operation_stream(
         }
 
         for mv in &op.moves {
-            let report = session
-                .verify_move_in_place(
-                    JointMove {
-                        start: mv.start,
-                        end: mv.end,
-                        duration_s: mv.duration_s,
-                        kind: mv.kind,
-                        mode: mv.mode,
-                    },
-                    &mut current_stock,
-                )
-                .map_err(|source| VerifyError::Verifier {
-                    op_id: op.label.to_owned(),
-                    move_index: mv.index,
-                    source,
-                })?;
+            let movement = JointMove {
+                start: mv.start,
+                end: mv.end,
+                duration_s: mv.duration_s,
+                kind: mv.kind,
+                mode: mv.mode,
+            };
+            // A rapid on a controller that moves each axis at its own rate
+            // may pass anywhere in the box between its ends.
+            let report = if whole_box_rapids
+                && mv.mode == MotionMode::Rapid
+                && mv.kind == MoveKind::Traverse
+            {
+                session.verify_box_move_in_place(movement, &mut current_stock)
+            } else {
+                session.verify_move_in_place(movement, &mut current_stock)
+            }
+            .map_err(|source| VerifyError::Verifier {
+                op_id: op.label.to_owned(),
+                move_index: mv.index,
+                source,
+            })?;
             recorded_scope = RecordedScope::from(report.scope);
 
             for limit in &report.limits {
@@ -630,6 +782,14 @@ fn check_operation_physics(
         }
     }
 
+    // Which cut the figure is for, and how its size was found.
+    let of = |cut: Option<crate::plan::WorstCut>| {
+        cut.map_or_else(
+            || "worked out from the declared stepover".to_owned(),
+            |cut| cut.to_string(),
+        )
+    };
+
     if let Some(power_kw) = op_plan.cutting_summary.cutting_power_kw {
         if power_kw > manifest.spindle_limits.max_power_kw {
             findings.push(make_finding(
@@ -640,8 +800,9 @@ fn check_operation_physics(
                 Some(&op_plan.operation_id),
                 None,
                 format!(
-                    "cutting power ({power_kw:.4} kW) exceeds declared spindle max_power_kw ({:.4} kW)",
-                    manifest.spindle_limits.max_power_kw
+                    "cutting power ({power_kw:.4} kW) exceeds declared spindle max_power_kw ({:.4} kW): {}",
+                    manifest.spindle_limits.max_power_kw,
+                    of(op_plan.cutting_summary.power_cut)
                 ),
             )?);
         }
@@ -657,8 +818,9 @@ fn check_operation_physics(
                 Some(&op_plan.operation_id),
                 None,
                 format!(
-                    "spindle torque ({torque_nm:.4} N*m) exceeds declared spindle max_torque_nm ({:.4} N*m)",
-                    manifest.spindle_limits.max_torque_nm
+                    "spindle torque ({torque_nm:.4} N*m) exceeds declared spindle max_torque_nm ({:.4} N*m): {}",
+                    manifest.spindle_limits.max_torque_nm,
+                    of(op_plan.cutting_summary.power_cut)
                 ),
             )?);
         }
@@ -677,8 +839,14 @@ fn check_operation_physics(
                 Some(&op_plan.operation_id),
                 None,
                 format!(
-                    "predicted tool tip deflection ({defl_mm:.5} mm) exceeds declared max_deflection_mm ({max_defl_mm:.5} mm)"
-                ),
+                    "predicted tool tip deflection ({defl_mm:.5} mm) exceeds declared max_deflection_mm ({max_defl_mm:.5} mm): {}",
+                    of(op_plan.cutting_summary.force_cut)
+                ) + if op_plan.cutting_summary.worse_section_order {
+                    ". The tool's structural sections do not say which end they start from, so \
+                     this is for the worse order; list them again from the tip up to the holder face"
+                } else {
+                    ""
+                },
             )?);
         }
     }
@@ -709,10 +877,15 @@ pub(crate) fn verify_plan_with_grids(
     let stream: Vec<StreamOperation<'_>> = plan
         .operations
         .iter()
-        .map(|op| StreamOperation {
+        .enumerate()
+        .map(|(at, op)| StreamOperation {
             label: op.operation_id.as_str(),
             tool_number: op.tool_number,
             home_joints: &op.home_joints,
+            after_tool_change: at
+                .checked_sub(1)
+                .and_then(|before| plan.operations.get(before))
+                .is_none_or(|before| before.tool_number != op.tool_number),
             cutting_limits: Some(CuttingLimits {
                 max_feed_mm_min: op.max_feed_mm_min,
                 max_plunge_mm_min: op.max_plunge_feed_mm_min,

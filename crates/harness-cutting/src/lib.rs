@@ -18,11 +18,18 @@
 //! Two inputs are easy to get wrong, so the API keeps them apart. Force comes
 //! as a revolution average ([`mean_tangential_force_n`], for power and
 //! torque) and as a per-tooth peak ([`peak_tangential_force_n`], for
-//! deflection and holding loads). Specific cutting force must be a
-//! [`SpecificCuttingForce`], which is built at the cut's mean chip thickness
-//! and not from a bare handbook number.
+//! deflection and holding loads; [`peak_cutting_forces_n`] for several teeth
+//! at once). Specific cutting force for power must be a
+//! [`SpecificCuttingForce`], which is built at the cut's chip thickness and
+//! not from a bare handbook number; the peak takes kc1.1 and its exponent,
+//! because every tooth has its own chip.
+//!
+//! A square end mill's edge runs straight up its side. A corner radius or a
+//! taper is given as several [`EdgeLength`]s, and [`side_power_kw`] and
+//! [`peak_edge_forces_n`] price each at its own radius and chip.
 
 mod deflection;
+mod edge;
 mod error;
 mod milling;
 
@@ -30,11 +37,12 @@ pub use deflection::{
     second_moment_of_area_mm4, tip_deflection_mm, tip_deflection_with_shear_mm,
     MaterialToolSection, ToolSection,
 };
+pub use edge::{peak_edge_forces_n, side_power_kw, EdgeLength};
 pub use error::{CuttingError, MAX_INPUT, MIN_INPUT};
 pub use milling::{
-    chip_load_mm, cutting_power_kw, feed_per_tooth_for_chip_thickness_mm, feed_rate_mm_min,
-    material_removal_rate_cm3_min, max_chip_thickness_mm, mean_chip_thickness_mm,
+    chip_load_mm, cutting_power_kw, edge_power_kw, feed_per_tooth_for_chip_thickness_mm,
+    feed_rate_mm_min, material_removal_rate_cm3_min, max_chip_thickness_mm, mean_chip_thickness_mm,
     mean_tangential_force_n, peak_cutting_forces_n, peak_tangential_force_n, spindle_speed_rpm,
-    spindle_torque_n_m, surface_speed_m_min, tooth_passing_frequency_hz, CutMetrics, MillingCut,
-    PeakCuttingForces, SpecificCuttingForce,
+    spindle_torque_n_m, surface_speed_m_min, tooth_passing_frequency_hz, torque_at_power_n_m,
+    AxialCut, CutMetrics, MillingCut, PeakCuttingForces, SpecificCuttingForce,
 };

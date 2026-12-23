@@ -7,8 +7,11 @@ skipped where that is not installed. Run it with an interpreter that has it:
 import json
 import math
 import pathlib
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 try:
     import build123d
@@ -156,6 +159,34 @@ class AssemblyWorkerTest(unittest.TestCase):
         # Reading the same file again gives the same bytes for each part.
         again = worker.read(self.work, {"mode": "read", "file": "assembly.step"})
         self.assertEqual((self.work / "out" / again["parts"][1]["file"]).read_bytes(), first)
+
+
+class SharedVolumeTest(unittest.TestCase):
+    """What the worker does with the kernel's answer, with the kernel stood in."""
+
+    def overlaps(self, volume):
+        corner = types.SimpleNamespace(X=0.0, Y=0.0, Z=0.0)
+
+        class Shape:
+            is_valid = True
+            moved = __and__ = lambda self, _: self
+            bounding_box = lambda self: types.SimpleNamespace(min=corner, max=corner)  # noqa: E731
+            solids = lambda self: [types.SimpleNamespace(volume=volume)]  # noqa: E731
+
+        Shape.volume = 1000.0
+        kernel = types.SimpleNamespace(Location=lambda _: None, import_step=lambda _: Shape())
+        parts = [{"file": name, "placements": [IDENTITY]} for name in "ab"]
+        with mock.patch.dict(sys.modules, {"build123d": kernel}), mock.patch.object(
+            worker, "_holes", return_value=[]
+        ), mock.patch.object(worker, "_trsf"):
+            return worker.facts(pathlib.Path("."), {"mode": "facts", "parts": parts})["overlaps"]
+
+    def test_a_volume_the_kernel_cannot_give_is_an_error_not_no_overlap(self):
+        self.assertEqual(self.overlaps(2.5), [{"a": 0, "b": 1, "volume_mm3": 2.5}])
+        self.assertEqual(self.overlaps(0.0), [])
+        for bad in (math.nan, math.inf):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "cannot be ruled out"):
+                self.overlaps(bad)
 
 
 class UsageTest(unittest.TestCase):

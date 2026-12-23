@@ -170,7 +170,10 @@ def facts(work, request):
             # build123d gives an empty shape (older releases: None) when nothing is shared. Every solid of the shared
             # volume counts; any other result is an error, not "no overlap".
             volume = 0.0 if common is None else float(sum(solid.volume for solid in common.solids()))
-            if volume > OVERLAP_FLOOR_MM3 and math.isfinite(volume):
+            if not math.isfinite(volume):
+                raise ValueError(f"the kernel gave no volume for what instances {a} and {b} share, so a clash "
+                                 "cannot be ruled out")
+            if volume > OVERLAP_FLOOR_MM3:
                 overlaps.append({"a": a, "b": b, "volume_mm3": volume})
     return {"parts": parts, "instances": instances, "overlaps": overlaps}
 

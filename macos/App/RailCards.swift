@@ -7,7 +7,7 @@ struct QuoteSummaryCard: View {
 
     var body: some View {
         if let quote = store.state.quotes.first(where: { $0.revision == revision.id }), let price = quote.price, let total = price.total {
-            Panel("Quote", accessory: { QuoteStatusPill(status: store.quoteStatus[quote.id]) }) {
+            Panel("Quote", accessory: { QuoteStatusPill(answer: store.quoteAnswers[quote.id]) }) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(Amount.dollars(total.exGST)).font(Typeface.ui(28, .semibold)).tracking(-0.5).foregroundStyle(Palette.text)
@@ -24,6 +24,11 @@ struct QuoteSummaryCard: View {
                     row("Per part · \(price.quantity) off", price.perPart)
                 }
                 .padding(.top, 2)
+                if let lead = quote.leadTime {
+                    Text("\(lead.text)\(store.quoteAnswers[quote.id]?.shipText.map { " · ships about \($0)" } ?? "")")
+                        .font(Typeface.mono(10.5)).foregroundStyle(Palette.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text("\(quote.profileName)\(quote.expiresAt.map { " · to \($0.formatted(date: .abbreviated, time: .omitted))" } ?? "") · void on a new revision")
                     .font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
             }
@@ -59,7 +64,7 @@ struct MachineFitCard: View {
             let result = report.profiles.first(where: \.capable) ?? report.profiles.first
             let profile = store.profiles.first { $0.name == result?.id }
             Panel("Machine fit\(result.map { " · \($0.id)" } ?? "")", accessory: {
-                StatusPill(text: evidence.passed ? "CAPABLE" : "BLOCKED", tone: evidence.passed ? .positive : .warning)
+                CheckPill(passed: evidence.passed, stale: store.staleManufacturability(revision), pass: "CAPABLE", fail: "BLOCKED")
             }) {
                 if let profile, let size = inspection?.size, size.count == 3, profile.travel_mm.count == 3 {
                     let allowance = store.priceBook?.stock_allowance_mm_per_side ?? 0

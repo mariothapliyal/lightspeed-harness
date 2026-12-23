@@ -8,6 +8,7 @@ use harness_core::{Digest, Hub, PartId, Role};
 use serde_json::{json, Map, Value};
 
 use crate::discovery::{workflow_steps, AGENT_INSTRUCTIONS};
+use crate::registry::tool_list;
 use crate::{call, tools_for, CallError, Identity, MAX_REQUEST_BYTES};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -388,7 +389,7 @@ fn get_prompt(name: &str, args: &Map<String, Value>, role: Role) -> Result<Value
                  1. Run dfm.check on revision {revision} and inspect every finding's remediation (axis_origin_mm, measured_mm, limit_mm, fixes).\n\
                  2. Run option.propose on revision {revision} to compare cost/lead-time trade-offs.\n\
                  3. Call design.context on the part in your tenant to check for SolidCraft design JSON:\n\
-                    - If SolidCraft design JSON is present: edit the SolidCraft design JSON directly so you preserve SolidCraft CAD feature history (sketches, extrudes, holes, fillets) instead of uploading a bare STEP file. Test each edit in memory with design.preflight (source + base={revision}) until passed=true, then {next}.\n\
+                    - If SolidCraft design JSON is present: edit the SolidCraft design JSON directly so you preserve SolidCraft CAD feature history (sketches, extrudes, holes, fillets) instead of uploading a bare STEP file. Test each edit in memory with design.preflight (source + base={revision}) until passed=true, then {next}. Parameters, material and quantity you leave out are kept from the base, and the reply names them.\n\
                     - Only if the part has no SolidCraft design source (bare STEP upload): update the STEP geometry or material, upload the new STEP file with file.attach, call revision.create with parent={revision}, and re-run geometry.inspect, requirements.check, and dfm.check until passed=true."
             );
             Ok(json!({
@@ -398,6 +399,23 @@ fn get_prompt(name: &str, args: &Map<String, Value>, role: Role) -> Result<Value
         }
         _ => Err((-32602, format!("Unknown prompt: {name}"))),
     }
+}
+
+/// The whole reply to a well-formed `tools/list`, from the list written out
+/// once; `None` for any other message, which [`handle_request`] answers.
+pub(crate) fn tool_list_reply(identity: &Identity, request: &Value) -> Option<Vec<u8>> {
+    let id = request
+        .get("id")
+        .filter(|id| id.is_string() || id.is_i64() || id.is_u64())?;
+    let plain = request["method"] == "tools/list"
+        && request["jsonrpc"] == "2.0"
+        && request.get("params").is_none_or(Value::is_object);
+    plain.then(|| {
+        let mut reply = format!("{{\"id\":{id},\"jsonrpc\":\"2.0\",\"result\":").into_bytes();
+        reply.extend_from_slice(tool_list(identity.role()));
+        reply.push(b'}');
+        reply
+    })
 }
 
 /// Handles one MCP JSON-RPC 2.0 message. Shared between stdio (`lsh serve-mcp`)
@@ -642,6 +660,39 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    /// The list sent from the bytes written once is the reply
+    /// [`handle_request`] gives, and any other message is left to it.
+    #[test]
+    fn the_tool_list_written_once_is_the_same_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let name = || {
+            (
+                TenantId::parse("buyer").unwrap(),
+                ActorId::parse("agent").unwrap(),
+            )
+        };
+        let identity = Identity::new(name().0, name().1);
+        for identity in [identity.clone(), Identity::staff(name().0, name().1)] {
+            for id in [json!(7), json!("a \"quoted\" id")] {
+                let request = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list" });
+                let sent = tool_list_reply(&identity, &request).unwrap();
+                let sent: Value = serde_json::from_slice(&sent).unwrap();
+                let built = handle_request(&hub, &identity, &request).unwrap().unwrap();
+                assert_eq!(sent, built);
+            }
+        }
+        for other in [
+            json!({ "jsonrpc": "2.0", "method": "tools/list" }),
+            json!({ "jsonrpc": "2.0", "id": null, "method": "tools/list" }),
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": [] }),
+            json!({ "jsonrpc": "1.0", "id": 1, "method": "tools/list" }),
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+        ] {
+            assert!(tool_list_reply(&identity, &other).is_none(), "{other}");
+        }
     }
 
     #[test]

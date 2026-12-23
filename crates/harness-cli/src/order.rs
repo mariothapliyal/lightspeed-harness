@@ -37,6 +37,9 @@ pub(super) enum Action {
         /// finished_part_only, inspection_report or full_traceability.
         #[arg(long, default_value = "finished_part_only")]
         evidence_level: String,
+        /// Order the same quote again on purpose.
+        #[arg(long)]
+        repeat: bool,
     },
     /// Confirm a recorded order intent (named-person confirmation on the hub).
     Confirm { order: String },
@@ -60,26 +63,33 @@ pub(super) enum Action {
     /// Advance a confirmed order through shop production milestones (staff only).
     Advance {
         order: String,
-        /// scheduled, in_production, quality_check, on_hold, dispatched, delivered or cancelled.
+        /// scheduled, in_production, quality_check, on_hold, dispatched or delivered.
         #[arg(long)]
         status: String,
         #[arg(long)]
         note: Option<String>,
         #[arg(long)]
         job: Option<String>,
+        /// The released result of the job that made the parts, for an order with full traceability.
         #[arg(long)]
         release_result: Option<String>,
         #[arg(long)]
         carrier: Option<String>,
         #[arg(long)]
         tracking: Option<String>,
+        /// A recorded file about the finished parts. It counts as the customer's evidence at quality_check and dispatched.
         #[arg(long = "evidence")]
         evidence_artifacts: Vec<String>,
         #[arg(long)]
         action_required: Option<String>,
+        /// Why an order is dispatched without the evidence it asked for. The customer sees it.
+        #[arg(long)]
+        without_evidence: Option<String>,
     },
     /// Inspect the shop's live production queue and committed backlog by profile (staff only).
     Queue,
+    /// List what waits for a person across every customer: open handoff requests and orders to confirm (staff only).
+    Inbox,
     /// Read the auto-drafted CAM job brief and `lightspeed-job-draft-1` JSON for a confirmed order (staff only).
     JobDraft {
         order: String,
@@ -132,6 +142,7 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
             reference,
             notes,
             evidence_level,
+            repeat,
         } => OrderCommand::RecordIntent {
             quote: Digest::parse(&quote)?,
             idempotency_key,
@@ -143,6 +154,7 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
                 notes,
             },
             evidence_level: EvidenceLevel::parse(&evidence_level)?,
+            repeat,
         },
         Action::Confirm { order } => OrderCommand::Confirm {
             order: Digest::parse(&order)?,
@@ -173,6 +185,7 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
             tracking,
             evidence_artifacts,
             action_required,
+            without_evidence,
         } => OrderCommand::Advance {
             order: Digest::parse(&order)?,
             status: OrderStatus::parse(&status)?,
@@ -186,8 +199,10 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
                 .map(|d| Digest::parse(d))
                 .collect::<harness_core::Result<Vec<_>>>()?,
             action_required,
+            without_evidence,
         },
         Action::Queue => OrderCommand::ShopQueue,
+        Action::Inbox => OrderCommand::ShopInbox,
         Action::JobDraft { order, customer } => OrderCommand::JobDraft {
             order: Digest::parse(&order)?,
             customer: customer.as_deref().map(TenantId::parse).transpose()?,
@@ -207,6 +222,7 @@ pub(super) fn request(action: Action) -> harness_core::Result<Request> {
                 revision: revision.as_deref().map(Digest::parse).transpose()?,
                 quote: quote.as_deref().map(Digest::parse).transpose()?,
                 order: order.as_deref().map(Digest::parse).transpose()?,
+                again: None,
             },
         },
         Action::Handoffs { open_only } => OrderCommand::ListHandoffs { open_only },

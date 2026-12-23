@@ -238,6 +238,21 @@ fn new_version_fills_the_editor_from_a_stored_version_and_records_the_next_versi
         ],
     );
     assert_eq!(from_first["metadata"]["draft"], typed);
+    // It is the older version unchanged, which is how a person goes back.
+    assert_eq!(from_first["metadata"]["ready"], true, "{from_first:#}");
+    let (code, back) = lsh.record(&typed);
+    assert_eq!(code, 0, "{back:#}");
+    assert_eq!(back["metadata"]["versions"], 3);
+    // Now it is the latest, so it has nothing to record, and version 2 has.
+    let answer = lsh.draft(&typed);
+    has_finding(
+        &answer,
+        "job",
+        None,
+        None,
+        "same job file as version 3 of job job-face-plate-01",
+    );
+    assert_eq!(lsh.draft(&next)["metadata"]["ready"], true);
     let (code, _) = lsh.run("acme", &["job", "draft", "--from", "no-such-job"]);
     assert_eq!(code, 1);
     // A draft that names a version the hub does not hold is refused.
@@ -469,6 +484,18 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
             None,
             Some("home_z"),
             "Compile:",
+        ),
+        (
+            // A valid frame turned 90 degrees about Z: the post can only
+            // shift the work zero, so the engine refuses it here.
+            |d| {
+                d["values"]["x_axis_x"] = json!("0");
+                d["values"]["x_axis_y"] = json!("1");
+            },
+            "work_offset",
+            None,
+            None,
+            "turns the part's axes",
         ),
         (
             |d| d["values"]["stock"] = json!("bar-1"),
@@ -712,6 +739,29 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
             "Enter the retract feed.",
         ),
         (
+            // More decimals than the program has: the run would verify one
+            // feed and the machine use another.
+            |d| d["operations"][0]["values"]["feed"] = json!("1234.44"),
+            "operations",
+            Some(0),
+            Some("feed"),
+            "so the program would say 1234.4. Give 1234.4 instead",
+        ),
+        (
+            |d| {
+                let op = &mut d["operations"][0];
+                op["values"]["kind"] = json!("drill");
+                op["values"]["bottom_z"] = json!("11");
+                op["values"]["retract"] = json!("feed");
+                op["values"]["retract_feed"] = json!("250.25");
+                op["rows"] = json!([["20", "15"]]);
+            },
+            "operations",
+            Some(0),
+            Some("retract_feed"),
+            "so the program would say 250.2. Give 250.2 instead",
+        ),
+        (
             |d| d["operations"][0]["values"]["kind"] = json!("drill"),
             "operations",
             Some(0),
@@ -826,6 +876,17 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
         if strategy["kind"] == "drill" {
             op["rows"] = json!([["10", "10"], ["30", "20"]]);
         }
+        // Each goes straight down into metal somewhere, and the library does
+        // not say that em10-a cuts at its centre: a problem on the
+        // operation's tool until the person says it does.
+        has_finding(
+            &lsh.draft(&draft),
+            "operations",
+            Some(0),
+            Some("tool"),
+            "not declared to cut at its centre",
+        );
+        draft["tools"][0]["values"]["centre_cutting"] = json!("true");
         let answer = lsh.draft(&draft);
         assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
         assert_eq!(answer["metadata"]["compiled"], true, "{answer:#}");
@@ -835,6 +896,7 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
             file["manifest"]["operations"][0]["strategy"], strategy,
             "{strategy:#}"
         );
+        assert_eq!(file["library_tools"][0]["centre_cutting"], true);
     }
 
     // A job file over the size limit is a problem on the draft, not a
@@ -1118,4 +1180,706 @@ fn a_draft_whose_envelope_the_inspected_part_does_not_fit_says_so_on_the_envelop
     let plate = step_revision(&fixture("job-plate.step"), &block);
     let answer = lsh.draft(&draft(&plate));
     assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+}
+
+#[test]
+fn a_mistyped_key_is_a_problem_and_a_value_of_another_strategy_is_noted() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let (setup_id, material) = offered(&lsh, &revision);
+    let base = draft_from_nothing("job-new", &revision, &setup_id, &material);
+
+    // Each of these was dropped without a word: a hole drilled in one
+    // plunge, no deflection limit and no leftover check.
+    let mut typos = base.clone();
+    typos["values"]["check_left_over"] = json!("true");
+    typos["operations"][0]["values"]["peck_dept"] = json!("1");
+    typos["tools"][0]["values"]["statoin"] = json!("4");
+    typos["fixtures"][1]["values"]["allow_contact"] = json!("true");
+    let answer = lsh.draft(&typos);
+    assert_eq!(answer["metadata"]["ready"], false);
+    for (section, item, text) in [
+        (
+            "job",
+            None,
+            "No field here is named \"check_left_over\", so its value \"true\" would be left out.",
+        ),
+        ("operations", Some(0), "\"peck_dept\", so its value \"1\""),
+        ("tools", Some(0), "\"statoin\""),
+        ("fixtures", Some(1), "\"allow_contact\""),
+    ] {
+        has_finding(&answer, section, item, None, text);
+    }
+
+    // The app keeps what was typed for another strategy, and a blank or a
+    // stamp is nothing to say: only a value that is not used is noted.
+    let mut kept = base.clone();
+    let values = &mut kept["operations"][0]["values"];
+    values["peck_depth"] = json!("1");
+    values["direction"] = json!("climb");
+    values["passes"] = json!("");
+    values["feed_typed_for"] = json!("em10-a");
+    kept["values"]["band"] = json!("0.5");
+    kept["values"]["refine"] = json!("false");
+    let answer = lsh.draft(&kept);
+    let notes = answer["metadata"]["notes"].as_array().unwrap();
+    assert_eq!(
+        notes[notes.len() - 1],
+        "Operation 1: op1-face-top, face: direction and peck_depth are not used. Another kind of operation has it."
+    );
+    assert!(
+        notes[0]
+            .as_str()
+            .unwrap()
+            .starts_with("Stock and grid: band"),
+        "{notes:#?}"
+    );
+}
+
+#[test]
+fn a_job_for_an_older_revision_of_the_part_is_told_so_before_it_runs() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let (setup_id, material) = offered(&lsh, &revision);
+    let draft = draft_from_nothing("job-old", &revision, &setup_id, &material);
+    let latest = lsh.draft(&draft);
+    assert_eq!(latest["metadata"]["notes"], json!([]));
+    assert_eq!(
+        field(&section(&latest, "job")["fields"], "revision")["help"],
+        Value::Null
+    );
+
+    let file = fixture("job-plate-geometry.txt");
+    let file = [
+        "add-artifact",
+        file.to_str().unwrap(),
+        "--media-type",
+        "text/plain",
+    ];
+    let geometry = lsh.ok("acme", &file)["artifacts"][0].clone();
+    lsh.ok(
+        "acme",
+        &[
+            "create-revision",
+            "plate",
+            "--artifact",
+            &format!("geometry={}", geometry.as_str().unwrap()),
+            "--parent",
+            &revision,
+            "--material",
+            "6061-T6",
+            "--quantity",
+            "2",
+        ],
+    );
+    let says = "Revision 1 of 2 of part plate is not the latest, so a job for it can run but cannot be released. Make the job for the latest revision.";
+    // On the revision field and in the notes; the draft may still be made.
+    let answer = lsh.draft(&draft);
+    assert_eq!(answer["metadata"]["notes"], json!([says]));
+    assert_eq!(
+        field(&section(&answer, "job")["fields"], "revision")["help"],
+        says
+    );
+    assert_eq!(answer["metadata"]["ready"], true);
+    // And on the import and the run, which may take minutes.
+    let (code, recorded) = lsh.record(&draft);
+    assert_eq!(code, 0, "{recorded:#}");
+    assert_eq!(recorded["findings"], json!([says]));
+    let run = lsh.ok("acme", &["job", "run", "job-old"]);
+    assert_eq!(run["findings"], json!([says]));
+}
+
+/// Imports the sample job file as `job` at `rpm`, on `machine`. Returns its
+/// digest.
+fn import_at(lsh: &Lsh, job: &str, rpm: u32, machine: &str) -> String {
+    let mut file = read_fixture("job-face-plate.json");
+    file["manifest"]["job_id"] = json!(job);
+    file["machine"] = json!(machine);
+    file["manifest"]["operations"][0]["cutting"]["spindle_rpm"] = json!(rpm);
+    let path = lsh.write("version.json", &file);
+    lsh.ok("acme", &["job", "import", &path])["metadata"]["version"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Changes one byte of the stored file of `digest`.
+fn damage(lsh: &Lsh, digest: &str) {
+    let mut folders = vec![lsh.root.path().to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.to_str().unwrap().replace('/', "").ends_with(digest) {
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[10] ^= 1;
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&path, bytes).unwrap();
+                return;
+            }
+        }
+    }
+    panic!("no stored file {digest}");
+}
+
+/// The setups and force data a draft's answer offers.
+fn offers(answer: &Value) -> [Vec<String>; 2] {
+    [("machine", "setup"), ("stock", "material")]
+        .map(|(key, name)| choice_values(field(&section(answer, key)["fields"], name)))
+}
+
+#[test]
+fn a_draft_opens_no_old_job_file_it_does_not_need_and_a_damaged_one_stops_nothing() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    let first = import_at(&lsh, "job-a", 9000, "mill-1");
+    let (setup_id, material) = offered(&lsh, &revision);
+    let draft = draft_from_nothing("job-new", &revision, &setup_id, &material);
+    let before = lsh.draft(&draft);
+    assert_eq!(before["metadata"]["ready"], true, "{before:#}");
+    // Twelve more versions with the same setup and force data. With each of
+    // their files damaged the answer is the same, so none of them is opened,
+    // and an answer takes as long with many versions as with one.
+    let later: Vec<String> = (1..=12)
+        .map(|n| import_at(&lsh, "job-a", 9000 + n * 10, "mill-1"))
+        .collect();
+    for version in &later {
+        damage(&lsh, version);
+    }
+    assert_eq!(lsh.draft(&draft), before);
+
+    // The first file is where the setup is read from. Damaged, it is named
+    // in a note, and the setup is read from the next version that has it.
+    let good = import_at(&lsh, "job-b", 9500, "mill-1");
+    damage(&lsh, &first);
+    let answer = lsh.draft(&draft);
+    assert_eq!(offers(&answer), offers(&before));
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+    let notes = answer["metadata"]["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 13, "{notes:#?}");
+    assert!(
+        notes[0].as_str().unwrap().starts_with(
+            "Version 1 of job job-a cannot be read, so a machine setup or force data that only it carries is not offered: "
+        ),
+        "{notes:#?}"
+    );
+    // Filling a new version from a damaged one is refused by name.
+    let args = ["job", "draft", "--from", "job-a", "--version", &first];
+    let (code, refused) = lsh.run("acme", &args);
+    assert_eq!(code, 1);
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("version 1 of job job-a cannot be read"),
+        "{refused:#}"
+    );
+    assert!(lsh
+        .run(
+            "acme",
+            &["job", "draft", "--from", "job-b", "--version", &good]
+        )
+        .1["ok"]
+        .as_bool()
+        .unwrap());
+}
+
+#[test]
+fn the_same_setup_on_a_second_machine_is_offered_for_it_too() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    let second = lsh.write(
+        "mill-2.json",
+        &json!({"name": "mill-2", "travel_mm": [300, 200, 150], "materials": ["6061-T6"],
+                "tools": [{"diameter_mm": 10, "reach_mm": 30}]}),
+    );
+    lsh.ok("shop", &["declare-machine-profile", &second]);
+    import_at(&lsh, "job-a", 9000, "mill-1");
+    import_at(&lsh, "job-b", 9000, "mill-2");
+    for machine in ["mill-1", "mill-2"] {
+        let mut draft = draft_from_nothing("job-new", &revision, "", "");
+        draft["values"]["machine"] = json!(machine);
+        let [setups, _] = offers(&lsh.draft(&draft));
+        assert_eq!(setups.len(), 1, "{machine}");
+    }
+}
+
+#[test]
+fn a_version_recorded_without_its_index_is_read_and_a_wrong_index_fails_verify() {
+    use harness_core::event::{EventKind, FsEventLog};
+    use harness_core::ids::{ActorId, Digest, JobId, TenantId};
+    use harness_core::job::{JobEvent, VersionIndex};
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    import_at(&lsh, "job-a", 9000, "mill-1");
+    let acme = TenantId::parse("acme").unwrap();
+    // The hub's own log, wherever it keeps it under the root.
+    let log = FsEventLog::new(lsh.root.path());
+    let events = log.read(&acme).unwrap();
+    let (template, at_ms) = events
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.body.kind {
+            EventKind::Job {
+                record: record @ JobEvent::JobImported { index: Some(_), .. },
+            } => Some((record.clone(), entry.body.at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    // The record an older hub made: the same file, as another version's
+    // record without the index.
+    let append = |change: &dyn Fn(&mut JobId, &mut Digest, &mut Option<VersionIndex>)| {
+        let mut record = template.clone();
+        if let JobEvent::JobImported {
+            job,
+            version,
+            index,
+            ..
+        } = &mut record
+        {
+            change(job, version, index);
+        }
+        log.append(
+            &acme,
+            &ActorId::parse("mario").unwrap(),
+            at_ms + 1,
+            EventKind::Job { record },
+        )
+        .unwrap();
+    };
+    // Two job files stored but not imported, each with a setup of its own.
+    let stored = |max_rpm: u32| {
+        let mut other = read_fixture("job-face-plate.json");
+        other["manifest"]["job_id"] = json!("job-old");
+        other["manifest"]["spindle_limits"]["max_rpm"] = json!(max_rpm);
+        let path = lsh.write("old.json", &other);
+        let args = ["add-artifact", &path, "--media-type", "application/json"];
+        let stored = lsh.ok("acme", &args)["artifacts"][0].clone();
+        Digest::parse(stored.as_str().unwrap()).unwrap()
+    };
+    let (old, wrong) = (stored(17000), stored(16000));
+    append(&|job, version, index| {
+        *job = JobId::parse("job-old").unwrap();
+        *version = old.clone();
+        *index = None;
+    });
+    // Its file is opened, so its own setup is offered beside the first.
+    let draft = draft_from_nothing("job-new", &revision, "", "");
+    assert_eq!(offers(&lsh.draft(&draft))[0].len(), 2);
+    lsh.ok("acme", &["verify"]);
+    append(&|job, version, _| {
+        *job = JobId::parse("job-old").unwrap();
+        *version = wrong.clone();
+    });
+    let (code, refused) = lsh.run("acme", &["verify"]);
+    assert_ne!(code, 0);
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("the index of version 2 of job job-old is not that of its stored job file"),
+        "{refused:#}"
+    );
+}
+
+/// Structural sections run one way everywhere: from the tip up to the holder
+/// face. The form says so, the recorded file says so, import refuses a list
+/// that does not, and lengths that do not reach the holder are a problem on
+/// the tool.
+#[test]
+fn tool_sections_run_from_the_tip_in_the_form_the_file_and_the_import() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let (setup_id, material) = offered(&lsh, &revision);
+    let mut draft = draft_from_nothing("job-two-sections", &revision, &setup_id, &material);
+    draft["tools"][0]["rows"] = json!([["16", "8", "600", "0.22"], ["19", "10", "600", "0.22"]]);
+    let answer = lsh.draft(&draft);
+    let help = section(&answer, "tools")["list"]["items"][0]["rows"]["help"]
+        .as_str()
+        .unwrap();
+    assert!(
+        help.starts_with("From the tip up to the holder face"),
+        "{help}"
+    );
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+
+    // Short of the holder: em10-a stands 35.01 mm out of it as measured.
+    let mut short = draft.clone();
+    short["tools"][0]["rows"] = json!([["16", "8", "600", "0.22"]]);
+    has_finding(
+        &lsh.draft(&short),
+        "tools",
+        Some(0),
+        None,
+        "16 mm long together, and it stands 35.01 mm out of its holder",
+    );
+
+    // Recorded, the file says which end the sections start from, and a new
+    // version takes them as they are.
+    let (code, recorded) = lsh.record(&draft);
+    assert_eq!(code, 0, "{recorded:#}");
+    let from = lsh.ok("acme", &["job", "draft", "--from", "job-two-sections"]);
+    assert_eq!(from["metadata"]["draft"]["tools"], draft["tools"]);
+
+    // A file that does not say is refused at import, and nothing is stored.
+    let mut file = read_fixture("job-face-plate.json");
+    file["manifest"]["job_id"] = json!("job-unsaid");
+    let steel = json!({"youngs_modulus_gpa": 600.0, "poissons_ratio": 0.22});
+    let mut sections = [steel.clone(), steel];
+    for (section, (length, diameter)) in sections.iter_mut().zip([(16.0, 8.0), (19.0, 10.0)]) {
+        section["length_mm"] = json!(length);
+        section["diameter_mm"] = json!(diameter);
+    }
+    file["library_tools"][0]["structural_sections"] = json!(sections);
+    let path = lsh.write("unsaid.json", &file);
+    let (code, refused) = lsh.run("acme", &["job", "import", &path]);
+    assert_eq!(code, 1, "{refused:#}");
+    let text = refused.to_string();
+    assert!(
+        text.contains("does not say which end they start from"),
+        "{text}"
+    );
+    assert!(text.contains("structural_sections_from"), "{text}");
+    file["library_tools"][0]["structural_sections_from"] = json!("tip");
+    let path = lsh.write("said.json", &file);
+    lsh.ok("acme", &["job", "import", &path]);
+    // There is no other end to list them from.
+    file["library_tools"][0]["structural_sections_from"] = json!("gauge_line");
+    let path = lsh.write("other-end.json", &file);
+    assert_eq!(lsh.run("acme", &["job", "import", &path]).0, 1);
+}
+
+/// Whether a cutter cuts at its centre belongs in the tool library. The form
+/// asks only when the library does not say, and a job may not say otherwise.
+#[test]
+fn the_form_asks_whether_a_cutter_cuts_at_its_centre_only_when_the_library_does_not_say() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    let mut records = read_fixture("job-shop-records.json");
+    records["cutter"]["centre_cutting"] = json!(true);
+    records["assembly"]["cutter"] = json!("em10c");
+    records["assembly"]["serial"] = json!("em10c-001");
+    let cutter = lsh.write("em10c.json", &records["cutter"]);
+    let assembly = lsh.write("em10c-a.json", &records["assembly"]);
+    lsh.ok("shop", &["tooling", "define-cutter", "em10c", &cutter]);
+    lsh.ok("shop", &["tooling", "assemble", "em10c-a", &assembly]);
+    let mut file = read_fixture("job-face-plate.json");
+    let path = lsh.write("job.json", &file);
+    lsh.ok("acme", &["job", "import", &path]);
+    let (setup_id, material) = offered(&lsh, &revision);
+
+    let keys = |answer: &Value| -> Vec<String> {
+        section(answer, "tools")["list"]["items"][0]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field["key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut draft = draft_from_nothing("job-centre", &revision, &setup_id, &material);
+    assert_eq!(
+        keys(&lsh.draft(&draft)),
+        ["assembly", "station", "centre_cutting"]
+    );
+    draft["tools"][0]["values"]["centre_cutting"] = json!("true");
+    let (code, recorded) = lsh.record(&draft);
+    assert_eq!(code, 0, "{recorded:#}");
+    // A new version keeps what was said, and the job shows it.
+    let from = lsh.ok("acme", &["job", "draft", "--from", "job-centre"]);
+    assert_eq!(from["metadata"]["draft"]["tools"], draft["tools"]);
+    let shown = lsh.ok("acme", &["job", "show", "job-centre"]);
+    assert!(
+        shown.to_string().contains("\"centre_cutting\":true"),
+        "{shown:#}"
+    );
+
+    // The library says so for em10c, so there is nothing to ask.
+    draft["tools"][0]["values"] = values(&[("assembly", "em10c-a"), ("station", "1")]);
+    draft["operations"][0]["values"]["tool"] = json!("em10c-a");
+    let answer = lsh.draft(&draft);
+    assert_eq!(keys(&answer), ["assembly", "station"]);
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+
+    // A job that contradicts the library is refused.
+    file["manifest"]["job_id"] = json!("job-contradicts");
+    file["manifest"]["operations"][0]["tool_record_id"] = json!("em10c-a");
+    file["library_tools"][0]["assembly"] = json!("em10c-a");
+    file["library_tools"][0]["centre_cutting"] = json!(false);
+    let path = lsh.write("contradicts.json", &file);
+    let (code, refused) = lsh.run("acme", &["job", "import", &path]);
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused
+            .to_string()
+            .contains("leave centre_cutting out of the job"),
+        "{refused:#}"
+    );
+}
+
+/// Tool `<cutter>-a` in the shop, on a cutter of this kind whose record says
+/// what `centre` gives about cutting at its centre.
+fn tool_of(lsh: &Lsh, cutter: &str, kind: &str, centre: Option<bool>) {
+    let mut records = read_fixture("job-shop-records.json");
+    records["cutter"]["kind"] = json!(kind);
+    if kind == "drill" {
+        records["cutter"]["point_angle_deg"] = json!(118);
+    }
+    if let Some(centre) = centre {
+        records["cutter"]["centre_cutting"] = json!(centre);
+    }
+    records["assembly"]["cutter"] = json!(cutter);
+    records["assembly"]["serial"] = json!(format!("{cutter}-001"));
+    let spec = lsh.write("cutter.json", &records["cutter"]);
+    lsh.ok("shop", &["tooling", "define-cutter", cutter, &spec]);
+    let spec = lsh.write("assembly.json", &records["assembly"]);
+    let assembly = format!("{cutter}-a");
+    lsh.ok("shop", &["tooling", "assemble", &assembly, &spec]);
+}
+
+/// The sample job with one more operation before its face: tool `assembly`
+/// goes straight down through the 2 mm of stock the face then takes off. The
+/// job says `centre` about that tool cutting at its centre.
+fn plunging_job(job: &str, assembly: &str, centre: Option<bool>) -> Value {
+    let mut file = read_fixture("job-face-plate.json");
+    file["manifest"]["job_id"] = json!(job);
+    let mut tool = file["library_tools"][0].clone();
+    tool["assembly"] = json!(assembly);
+    tool["station"] = json!(2);
+    if let Some(centre) = centre {
+        tool["centre_cutting"] = json!(centre);
+    }
+    file["library_tools"].as_array_mut().unwrap().push(tool);
+    let mut plunge = file["manifest"]["operations"][0].clone();
+    plunge["id"] = json!("plunge");
+    plunge["tool_record_id"] = json!(assembly);
+    plunge["strategy"] = json!({
+        "kind": "drill", "holes_xy_mm": [[20.0, 15.0]], "bottom_z_mm": 10.0,
+        "peck_depth_mm": 1.0, "retract": {"mode": "feed", "feed_mm_min": 300.0},
+    });
+    file["manifest"]["operations"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, plunge);
+    file
+}
+
+/// Runs the latest version of a job, and gives the summary and findings.
+fn run_text(lsh: &Lsh, job: &str) -> String {
+    let (_, run) = lsh.run("acme", &["job", "run", job]);
+    assert_eq!(run["ok"], true, "{run:#}");
+    format!("{} {}", run["summary"], run["findings"])
+}
+
+/// A job that says a ball cutter does not cut at its centre was refused the
+/// plunge, and its next version, which said nothing, made it.
+#[test]
+fn a_new_version_keeps_that_a_cutter_does_not_cut_at_its_centre() {
+    let lsh = Lsh::new();
+    setup(&lsh);
+    tool_of(&lsh, "ball10", "ball", None);
+    let path = lsh.write(
+        "job.json",
+        &plunging_job("job-ball", "ball10-a", Some(false)),
+    );
+    lsh.ok("acme", &["job", "import", &path]);
+    let refused = "is not declared to cut at its centre";
+    assert!(run_text(&lsh, "job-ball").contains(refused));
+
+    let from = lsh.ok("acme", &["job", "draft", "--from", "job-ball"]);
+    let mut draft = from["metadata"]["draft"].clone();
+    assert_eq!(draft["tools"][0]["values"]["centre_cutting"], Value::Null);
+    assert_eq!(draft["tools"][1]["values"]["centre_cutting"], "false");
+    // Nothing is lost on the way: unchanged, it is the same job file.
+    has_finding(&from, "job", None, None, "nothing has changed");
+    // The form plans what it composes, so it says so before anything runs.
+    draft["values"]["home_z"] = json!("34");
+    has_finding(
+        &lsh.draft(&draft),
+        "operations",
+        Some(0),
+        Some("tool"),
+        refused,
+    );
+
+    // Said the other way it is in the file; not said, the file says nothing.
+    for (said, kept) in [("true", json!(true)), ("", Value::Null)] {
+        draft["tools"][1]["values"]["centre_cutting"] = json!(said);
+        let answer = lsh.draft(&draft);
+        let file = answer["metadata"]["job_file"].as_str().unwrap();
+        let file: Value = serde_json::from_str(file).unwrap();
+        assert_eq!(file["library_tools"][1]["centre_cutting"], kept);
+        assert_eq!(file["library_tools"][0]["centre_cutting"], Value::Null);
+    }
+}
+
+/// While nobody says whether a cutter cuts at its centre, the shape of its end
+/// decides. The form says which way, and the plan must do the same.
+#[test]
+fn the_form_shows_whether_a_cutter_is_plunged_while_nobody_says() {
+    let lsh = Lsh::new();
+    setup(&lsh);
+    for (kind, held, words, plunged) in [
+        (
+            "ball",
+            "true",
+            "Not said: it may go straight down into metal",
+            true,
+        ),
+        (
+            "flat",
+            "false",
+            "Not said: it is not sent straight down into metal",
+            false,
+        ),
+    ] {
+        let cutter = format!("{kind}10");
+        tool_of(&lsh, &cutter, kind, None);
+        let job = format!("job-{kind}");
+        let path = lsh.write(
+            "job.json",
+            &plunging_job(&job, &format!("{cutter}-a"), None),
+        );
+        lsh.ok("acme", &["job", "import", &path]);
+        let from = lsh.ok("acme", &["job", "draft", "--from", &job]);
+        let asked = field(
+            &section(&from, "tools")["list"]["items"][1]["fields"],
+            "centre_cutting",
+        );
+        assert_eq!(asked["required"], false);
+        assert_eq!(asked["fill"]["value"], held, "{asked:#}");
+        assert_eq!(asked["fill"]["title"], words, "{asked:#}");
+        assert_eq!(choice_values(asked), ["true", "false"]);
+        let ran = run_text(&lsh, &job);
+        assert_eq!(
+            !ran.contains("is not declared to cut at its centre"),
+            plunged,
+            "{ran}"
+        );
+    }
+}
+
+/// What a job says about cutting at the centre is not used where the tool
+/// library decides: a note, never a problem on a field the form does not show.
+#[test]
+fn what_the_library_decides_about_cutting_at_the_centre_is_a_note() {
+    let lsh = Lsh::new();
+    setup(&lsh);
+    tool_of(&lsh, "em10y", "flat", Some(true));
+    tool_of(&lsh, "em10n", "flat", Some(false));
+    // The job says what the record says too, which import accepts.
+    let path = lsh.write("job.json", &plunging_job("job-both", "em10y-a", Some(true)));
+    lsh.ok("acme", &["job", "import", &path]);
+    let mut draft =
+        lsh.ok("acme", &["job", "draft", "--from", "job-both"])["metadata"]["draft"].clone();
+    draft["values"]["home_z"] = json!("34");
+    let answer = lsh.draft(&draft);
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+    let says = |answer: &Value, line: &str| {
+        let notes = answer["metadata"]["notes"].as_array().unwrap();
+        assert!(notes.iter().any(|note| note == line), "{notes:#?}");
+    };
+    says(
+        &answer,
+        "Tool 2: T2 em10y-a: what is said here about cutting at its centre is not used. The record of its cutter in the tool library decides, and says that it does.",
+    );
+    let file = answer["metadata"]["job_file"].as_str().unwrap();
+    assert!(!file.contains("centre_cutting"), "{file}");
+
+    // Kept from the tool that was there before, it does not undo a record
+    // that says no: the plan still refuses to plunge the tool.
+    draft["tools"][1]["values"]["assembly"] = json!("em10n-a");
+    let plunge = &mut draft["operations"][0]["values"];
+    plunge["tool"] = json!("em10n-a");
+    for key in ["spindle_rpm", "feed", "plunge_feed"] {
+        plunge[format!("{key}_typed_for")] = json!("em10n-a");
+    }
+    let answer = lsh.draft(&draft);
+    says(
+        &answer,
+        "Tool 2: T2 em10n-a: what is said here about cutting at its centre is not used. The record of its cutter in the tool library decides, and says that it does not.",
+    );
+    let found = answer["metadata"]["findings"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    has_finding(
+        &answer,
+        "operations",
+        Some(0),
+        Some("tool"),
+        "is not declared to cut at its centre",
+    );
+
+    // A drill is asked nothing: it cuts at its centre by what it is.
+    tool_of(&lsh, "dr10", "drill", None);
+    draft["tools"][1]["values"]["assembly"] = json!("dr10-a");
+    says(
+        &lsh.draft(&draft),
+        "Tool 2: T2 dr10-a: what is said here about cutting at its centre is not used. A drill always does.",
+    );
+}
+
+/// A form opened from one version, while somebody records the next, says so:
+/// recording it would undo their change without a word.
+#[test]
+fn a_draft_filled_from_a_version_that_is_not_the_latest_says_what_came_since() {
+    let lsh = Lsh::new();
+    let revision = setup(&lsh);
+    let mut file = read_fixture("job-face-plate.json");
+    let path = lsh.write("job.json", &file);
+    lsh.ok("acme", &["job", "import", &path]);
+    assert_eq!(file["manifest"]["revision"], json!(revision));
+    let job = file["manifest"]["job_id"].as_str().unwrap().to_owned();
+    let opened = lsh.ok("acme", &["job", "draft", "--from", &job]);
+    let first_note = |answer: &Value| answer["metadata"]["notes"][0].as_str().unwrap().to_owned();
+    assert_eq!(
+        first_note(&opened),
+        format!("Filled from version 1 of job {job}. Change what the next version changes, then record it.")
+    );
+
+    let mut record = |rpm: u32, by: &str| {
+        file["manifest"]["operations"][0]["cutting"]["spindle_rpm"] = json!(rpm);
+        let path = lsh.write("job.json", &file);
+        let (code, said) = lsh.run_as("acme", by, &["job", "import", &path]);
+        assert_eq!(code, 0, "{said:#}");
+    };
+    let mut draft = opened["metadata"]["draft"].clone();
+    draft["values"]["home_z"] = json!("34");
+    record(9000, "ana");
+    let answer = lsh.draft(&draft);
+    assert_eq!(
+        first_note(&answer),
+        format!("Filled from version 1 of job {job}. Version 2 was recorded since, by ana; what it changed is not filled in here. Change what the next version changes, then record it.")
+    );
+    record(8000, "ben");
+    assert!(first_note(&lsh.draft(&draft))
+        .contains(" Versions 2 to 3 were recorded since, the last by ben; what they changed is not filled in here. "));
+    // Going back is allowed, and then this draft's version is the latest.
+    let (code, recorded) = lsh.record(&draft);
+    assert_eq!(code, 0, "{recorded:#}");
+    let from = lsh.ok("acme", &["job", "draft", "--from", &job]);
+    assert!(!first_note(&from).contains("since"));
 }

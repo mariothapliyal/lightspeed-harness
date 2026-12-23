@@ -14,7 +14,9 @@ use std::process::Stdio;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use common::{fixture, read_fixture, shop, shop_with_machine, shop_with_travel, Lsh};
+use common::{
+    fixture, old_steps, qualify_all, read_fixture, shop, shop_with_machine, shop_with_travel, Lsh,
+};
 use serde_json::{json, Value};
 
 const NOT_PASSED: i32 = 3;
@@ -513,6 +515,16 @@ fn the_records_the_gate_reads_are_made_and_read_through_lsh_and_lsh_verify_passe
         .contains("blocking spindle_power_exceeded"));
     let (_, read) = lsh.run("acme", &["job", "result", &weak]);
     assert_eq!(read["metadata"]["findings"][0]["acceptance"]["by"], "mario");
+    // The setup sheet says it in the engine's words, with who and why.
+    let page = lsh.ok("acme", &["job", "setup-sheet", &weak]);
+    let sheet = &page["metadata"]["sheet"];
+    assert_eq!(
+        sheet["accepted_findings"][0]["text"],
+        format!(
+            "Operation op1-face-top: {}. Accepted by mario: \"A finishing pass at low load; checked by hand.\"",
+            read["metadata"]["findings"][0]["detail"].as_str().unwrap()
+        )
+    );
     refused(
         &lsh,
         "acme",
@@ -587,30 +599,35 @@ fn the_records_the_gate_reads_are_made_and_read_through_lsh_and_lsh_verify_passe
         ],
         "ana is not a declared approver",
     );
-    for step in 1..=4usize {
-        let qualified = lsh.ok(
-            "acme",
-            &[
-                "job",
-                "qualify",
-                &clean,
-                "--step",
-                &step.to_string(),
-                "--evidence",
-                &evidence[step - 1],
-                "--note",
-                "witnessed",
-            ],
-        );
-        assert_eq!(qualified["metadata"]["key"]["machine"], "mill-1");
-        assert_eq!(
-            qualified["metadata"]["key"]["machine_profile_id"],
-            "mill-3x-v1"
-        );
-        assert_eq!(qualified["metadata"]["key"]["dialect_id"], "iso-rs274-g54");
-    }
+    let record = |step: &str, evidence: &str| {
+        let args = [
+            "job",
+            "qualify",
+            &clean,
+            "--step",
+            step,
+            "--evidence",
+            evidence,
+            "--note",
+            "witnessed",
+        ];
+        lsh.run("acme", &args)
+    };
+    let (_, qualified) = record("1", &evidence[0]);
+    let key = &qualified["metadata"]["key"];
+    assert_eq!(key["machine"], "mill-1", "{qualified:#}");
+    assert_eq!(key["machine_profile_id"], "mill-3x-v1");
+    assert_eq!(key["dialect_id"], "iso-rs274-g54");
+    // Nobody had the program, so nobody ran the dry run.
+    let (code, refusal) = record("2", &evidence[1]);
+    assert_eq!(code, 1);
+    let summary = refusal["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("no program was saved for step 2"),
+        "{summary}"
+    );
     let read = lsh.ok("acme", &["job", "result", &clean]);
-    assert_eq!(read["metadata"]["qualification"]["status"], "qualified");
+    assert_eq!(read["metadata"]["qualification"]["next_step"], 2);
     // The weak job's manifest has other spindle limits, so another profile digest.
     let (_, weak_read) = lsh.run("acme", &["job", "result", &weak]);
     assert_eq!(weak_read["metadata"]["qualification"]["next_step"], 1);
@@ -625,7 +642,7 @@ fn the_records_the_gate_reads_are_made_and_read_through_lsh_and_lsh_verify_passe
     assert_eq!(verified["jobs"]["approvals"].as_array().unwrap().len(), 1);
     assert_eq!(
         verified["jobs"]["qualifications"].as_array().unwrap().len(),
-        4
+        1
     );
     let verified = lsh.ok("shop", &["verify"]);
     assert_eq!(verified["jobs"]["stock"].as_object().unwrap().len(), 1);
@@ -749,28 +766,7 @@ fn lsh_job_gate_answers_condition_by_condition_and_passes_once_every_record_is_i
     let (code, gate) = lsh.run("acme", &["job", "gate", &result]);
     assert_eq!(code, NOT_PASSED);
     assert_eq!(failed_conditions(&gate), [6, 8]);
-    for step in 1..=4 {
-        let path = lsh.write(
-            &format!("step-{step}.json"),
-            &json!({"step": step, "passed": true}),
-        );
-        let added = lsh.ok(
-            "acme",
-            &["add-artifact", &path, "--media-type", "application/json"],
-        );
-        lsh.ok(
-            "acme",
-            &[
-                "job",
-                "qualify",
-                &result,
-                "--step",
-                &step.to_string(),
-                "--evidence",
-                added["artifacts"][0].as_str().unwrap(),
-            ],
-        );
-    }
+    old_steps(&lsh, &result);
     lsh.ok("acme", &["job", "approve", &result]);
 
     // A blocking finding of another job in the workspace is accepted. That
@@ -812,7 +808,7 @@ fn lsh_job_gate_answers_condition_by_condition_and_passes_once_every_record_is_i
     // at 0, 0, 0: only the sizes are compared.
     assert_eq!(
         part_size(&gate)["text"],
-        "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm, within 0.01 mm."
+        "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm, within 0.01 mm. Only sizes are compared: nothing compares the finished shape with the part's model. The run checked that no cut enters the protected inner box and that no stock is left outside the outer one."
     );
     for check in gate["metadata"]["before_gate"].as_array().unwrap() {
         assert_eq!(check["state"], "passed", "{check:#}");
@@ -873,32 +869,6 @@ fn release_records(lsh: &Lsh) {
     }
     let policy = lsh.write("policy.json", &records["policy"]);
     lsh.ok("acme", &["offer", "policy", &policy]);
-}
-
-/// The four qualification steps, each with a stored evidence file.
-fn qualify(lsh: &Lsh, result: &str) {
-    for step in 1..=4 {
-        let path = lsh.write(
-            &format!("step-{step}.json"),
-            &json!({"step": step, "passed": true}),
-        );
-        let added = lsh.ok(
-            "acme",
-            &["add-artifact", &path, "--media-type", "application/json"],
-        );
-        lsh.ok(
-            "acme",
-            &[
-                "job",
-                "qualify",
-                result,
-                "--step",
-                &step.to_string(),
-                "--evidence",
-                added["artifacts"][0].as_str().unwrap(),
-            ],
-        );
-    }
 }
 
 /// Imports a job fixture and runs it; gives the result.
@@ -990,7 +960,6 @@ fn a_job_goes_from_import_to_release_and_lsh_job_export_writes_the_program() {
     lsh.ok("acme", &["inspect-geometry", &revision]);
     release_records(&lsh);
     export_refused(&lsh, &result, &out, "conditions failed: 6, 8");
-    qualify(&lsh, &result);
     export_refused(
         &lsh,
         &result,
@@ -998,6 +967,8 @@ fn a_job_goes_from_import_to_release_and_lsh_job_export_writes_the_program() {
         "No named person has approved this manifest and program.",
     );
     lsh.ok("acme", &["job", "approve", &result]);
+    export_refused(&lsh, &result, &out, "conditions failed: 6");
+    qualify_all(&lsh, &result);
 
     // Every reader refuses the program before release.
     let gate = lsh.ok("acme", &["job", "gate", &result]);

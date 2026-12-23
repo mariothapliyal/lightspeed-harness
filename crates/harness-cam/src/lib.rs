@@ -21,7 +21,9 @@
 //! 9. **Export** ([`export_release`] -> [`ExportBundle`]): hard eight-condition release gate with no
 //!    force or bypass option.
 
+mod cutter_edge;
 pub mod decode;
+mod engagement;
 pub mod engine;
 pub mod engine_revision;
 pub mod gate;
@@ -49,15 +51,15 @@ pub use manifest::{
     ClearanceHeights, CompileError, CompiledManifest, CompiledTool, ControllerDialect,
     DataSourceKind, DeclaredBodyFrame, DialectFamily, DrillRetract, FixtureDeclaration,
     JobManifest, MaterialCuttingDeclaration, MillingDirection, OperationCuttingParams,
-    OperationDeclaration, SpindleLimits, StockBlankShape, StockDeclaration, Strategy3Axis,
-    TargetDeclaration, TargetRefinementSpec, ToolDeclaration, VerificationGrids,
-    WorkpieceDeclaration,
+    OperationDeclaration, RapidMotion, SectionsFrom, SpindleLimits, StockBlankShape,
+    StockDeclaration, Strategy3Axis, TargetDeclaration, TargetRefinementSpec, ToolDeclaration,
+    VerificationGrids, WorkpieceDeclaration,
 };
 pub use plan::{
-    move_bound, plan_job, OperationCuttingSummary, PlanError, PlannedJob, PlannedMove,
-    PlannedMoveKind, PlannedOperation,
+    move_bound, plan_job, plan_toolpaths, OperationCuttingSummary, PlanError, PlannedJob,
+    PlannedMove, PlannedMoveKind, PlannedOperation, Toolpaths, WorstCut,
 };
-pub use post::{post_program, PostError, PostedProgram};
+pub use post::{post_program, PostError, PostedProgram, POST_VERSION};
 pub use verify::{
     compute_tolerance_floor, verify_plan, CamFinding, FindingCode, FindingSeverity, RecordedScope,
     RecordedVolumeBounds, ToleranceFloor, VerificationBundle, VerificationStage, VerifyError,

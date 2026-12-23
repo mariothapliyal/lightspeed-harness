@@ -4,12 +4,17 @@ import contextlib
 import io
 import json
 import os
+import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from lightspeed_agent.cli import main
 
@@ -31,6 +36,8 @@ print(json.dumps({
 
 
 class Cli(HubCase):
+    trial_timeout = None
+
     def run_plan(self, times, **extra):
         script = self.folder / "trial.py"
         script.write_text(TRIAL)
@@ -52,6 +59,7 @@ class Cli(HubCase):
                     "--tenant=acme",
                     "--actor=agent-1",
                     f"--lsh={self.hub.lsh}",
+                    *([f"--trial-timeout-s={self.trial_timeout}"] if self.trial_timeout else []),
                 ]
             )
         return code, json.loads(printed.getvalue())
@@ -129,10 +137,10 @@ class Cli(HubCase):
 
     def test_a_raising_trial_source_still_closes_the_attempt_and_run(self):
         code, out = self.run_plan(
-            {}, run={"id": "broken"}, trial_command=[sys.executable, "-c", "raise SystemExit(2)"],
+            {}, run={"id": "broken"}, trial_command=[sys.executable, "-c", "print('no JSON here')"],
         )
         self.assertEqual(code, 1)
-        self.assertIn("trial command exited 2", out["error"])
+        self.assertIn("did not print JSON", out["error"])
         self.assertEqual(out["run"]["outcome"], "incomplete")
         attempt, = self.hub.show_run("broken")["attempts"]["trial"]
         self.assertEqual(attempt["finish"]["outcome"], "failed")
@@ -166,12 +174,56 @@ class Cli(HubCase):
         self.assertEqual(out["conclusion"]["candidates"][0]["verdict"], "not_supported")
         self.assertEqual(self.hub.practices(), {})
 
-    def test_a_trial_command_that_fails_records_nothing_and_exits_1(self):
-        code, out = self.run_plan({"offset": [100], "adaptive": [80]})
-        self.assertEqual(code, 1)
-        self.assertIn("the trial command exited 1", out["error"])
-        self.assertEqual(len(self.hub.experiment("e1")["trials"]), 2)
-        self.assertIsNone(self.hub.experiment("e1")["conclusion"])
+    def test_a_tool_that_breaks_every_other_try_is_not_supported_however_often_the_plan_is_run(self):
+        tries = self.folder / "tries"
+        body = """
+import json, os, pathlib, sys
+request, tries = json.load(sys.stdin), pathlib.Path(sys.argv[1])
+if request["arm"] == "adaptive":
+    count = int(tries.read_text()) + 1 if tries.exists() else 1
+    tries.write_text(str(count))
+    if count % 2:
+        sys.exit("tool broke")
+pathlib.Path(os.environ["LSH_TRIAL_DIR"], "log").write_text(f"{request['arm']} {request['attempt']}")
+print(json.dumps({"truth": "simulated", "evidence": [{"path": "log", "media_type": "text/plain"}],
+                  "measurements": {"cycle_time_s": 100 if request["arm"] == "offset" else 80, "roughness_ra_um": 0.8}}))
+"""
+        command = [sys.executable, "-c", body, str(tries)]
+        for _ in range(4):
+            code, out = self.run_plan({}, trial_command=command)
+            if out.get("conclusion"):
+                break
+        self.assertEqual(code, 1, out)
+        candidate, = out["conclusion"]["candidates"]
+        self.assertEqual((candidate["verdict"], candidate["failed"]), ("not_supported", 1))
+        self.assertIsNone(out["promoted"])
+        failed = [t["outcome"]["reason"] for t in self.hub.experiment("e1")["trials"] if t["outcome"]["status"] == "failed"]
+        self.assertEqual(failed, ["the trial command exited 1: tool broke"])
+
+    def test_each_way_a_started_command_can_break_is_a_failed_trial(self):
+        self.trial_timeout = "2"
+        python = sys.executable
+        for name, command, reason in (
+            ("code", [python, "-c", "raise SystemExit(3)"], "the trial command exited 3"),
+            ("signal", [python, "-c", "import os; os.kill(os.getpid(), 9)"], "was ended by signal 9"),
+            ("slow", [python, "-c", "import time; time.sleep(30)"], "ran past 2 s"),
+            ("long", [python, "-c", "print('{\"truth\": \"simulated\", \"failed\": \"' + 'é' * 4000 + '\"}')"], "ééé"),
+        ):
+            with self.subTest(name=name):
+                code, out = self.run_plan({}, experiment=name, trial_command=command, max_attempts_per_arm=1)
+                self.assertEqual(code, 1, out)
+                self.assertNotIn("error", out)
+                trials = self.hub.experiment(name)["trials"]
+                self.assertEqual([t["outcome"]["status"] for t in trials], ["failed", "failed"])
+                self.assertIn(reason, trials[0]["outcome"]["reason"])
+
+    def test_a_command_that_never_started_records_nothing(self):
+        for name, command in (("missing", ["/no/such/program"]), ("shell", ["sh", "-c", "/no/such/program"])):
+            with self.subTest(name=name):
+                code, out = self.run_plan({}, experiment=name, trial_command=command)
+                self.assertEqual(code, 1)
+                self.assertIn("could not be started", out["error"])
+                self.assertEqual(self.hub.experiment(name)["trials"], [])
 
     def test_evidence_outside_the_trials_folder_is_not_stored(self):
         outside = self.evidence("not from this trial\n")
@@ -369,7 +421,7 @@ class Cli(HubCase):
         os.environ["LSH_SECRET_TOKEN"] = "super-secret"
         try:
             code, out = self.run_plan(
-                {}, run={"id": "scrubbed"}, trial_command=[sys.executable, "-c", env_check]
+                {}, run={"id": "scrubbed"}, trial_command=[sys.executable, "-c", env_check], max_attempts_per_arm=1
             )
         finally:
             for k, v in old_env.items():
@@ -378,9 +430,116 @@ class Cli(HubCase):
                 else:
                     os.environ[k] = v
         self.assertEqual(code, 1, out)
-        self.assertIn("trial command exited 3", out["error"])
-        attempt, = self.hub.show_run("scrubbed")["attempts"]["trial"]
+        attempt = self.hub.show_run("scrubbed")["attempts"]["trial"][0]
         self.assertIn("trial command exited 3", attempt["finish"]["reason"])
+
+    def stop_during_a_trial(self, number):
+        """Runs a ledger plan in its own process, signals it in the middle of a trial and waits."""
+        started = self.folder / "started"
+        plan = {
+            "experiment": "e1", "spec": spec(), "run": {"id": "r1"},
+            "trial_command": [sys.executable, "-c", f"import time; open({str(started)!r}, 'w'); time.sleep(60)"],
+        }
+        path = self.folder / "plan.json"
+        path.write_text(json.dumps(plan))
+        runner = subprocess.Popen(
+            [sys.executable, "-m", "lightspeed_agent", str(path), f"--root={self.root}", "--tenant=acme",
+             "--actor=agent-1", f"--lsh={self.hub.lsh}"],
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 60
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(started.exists())
+        runner.send_signal(number)
+        stdout, stderr = runner.communicate(timeout=60)
+        return runner.returncode, stdout, stderr
+
+    @unittest.skipUnless(os.name == "posix", "SIGTERM is caught on POSIX")
+    def test_a_runner_asked_to_end_closes_its_run_and_says_how_to_go_on(self):
+        code, stdout, stderr = self.stop_during_a_trial(signal.SIGTERM)
+        self.assertEqual((code, stderr), (143, ""))
+        out = json.loads(stdout)
+        self.assertIn("stopped by SIGTERM", out["error"])
+        self.assertIn("resumes=r1", out["error"])
+        self.assertEqual(out["run"]["outcome"], "incomplete")
+        self.assertEqual(self.hub.experiment("e1")["trials"], [])
+        times = {"offset": [100, 101, 99], "adaptive": [80, 81, 79]}
+        code, out = self.run_plan(times, run={"id": "r2", "resumes": "r1"})
+        self.assertEqual(code, 0, out)
+
+    @unittest.skipUnless(os.name == "posix", "a signal can be sent to one process on POSIX")
+    def test_ctrl_c_is_reported_as_json_with_the_receipt(self):
+        code, stdout, stderr = self.stop_during_a_trial(signal.SIGINT)
+        self.assertEqual((code, stderr), (130, ""))
+        self.assertEqual(json.loads(stdout)["run"]["outcome"], "incomplete")
+
+    def test_a_run_whose_runner_was_killed_can_be_closed_from_what_is_said(self):
+        self.stop_during_a_trial(signal.SIGKILL)
+        self.assertFalse(self.hub.state()["ledger"]["runs"]["r1"]["finished"])
+        code, out = self.run_plan({}, run={"id": "r1"})
+        self.assertEqual(code, 1)
+        commands = re.findall(r"`lsh ([^`]*)`", out["error"])
+        self.assertEqual(len(commands), 2, out)
+        # The hub's own refusal names the same first command.
+        refused = self.hub.finish_run("r1")
+        self.assertIn("lsh run done --outcome failed --reason <why> r1 trial", refused.summary)
+        for command in commands:
+            self.hub.command(shlex.split(command)).require()
+        self.assertTrue(self.hub.state()["ledger"]["runs"]["r1"]["finished"])
+        self.assertIn("resumes=r1", out["error"])
+
+    @unittest.skipUnless(os.name == "posix", "process groups are a POSIX idea")
+    def test_a_trial_past_its_time_leaves_nothing_running(self):
+        # The trial is a script that starts a solver, or a program that drives a machine.
+        beats = self.folder / "beats"
+        solver = self.folder / "solver.py"
+        solver.write_text(
+            f"import time\nfor _ in range(600):\n    open({str(beats)!r}, 'a').write('.')\n    time.sleep(0.05)\n"
+        )
+        script = self.folder / "trial.sh"
+        script.write_text(f'"{sys.executable}" "{solver}"\necho "{{}}"\n')
+        self.trial_timeout = "2"
+        _, out = self.run_plan({}, trial_command=["sh", str(script)], max_attempts_per_arm=1)
+        self.assertIn("ran past 2 s and was stopped", json.dumps(out) + json.dumps(self.hub.experiment("e1")))
+        size = beats.stat().st_size
+        time.sleep(0.5)
+        self.assertEqual(beats.stat().st_size, size, "the solver is still running")
+
+    def test_a_key_in_the_command_or_its_error_reaches_no_file_of_the_hub(self):
+        # A made-up key. The log cannot be edited, so it must never get there.
+        key = "sk-made-up-0123456789"
+        slow = [sys.executable, "-c", "import time; time.sleep(30)", "--api-key", key]
+        loud = [sys.executable, "-c", f"import sys; sys.exit('401 for Authorization: Bearer {key}')"]
+        told = [sys.executable, "-c",
+                f"print('{{\"truth\": \"simulated\", \"failed\": \"refused {key}\", \"note\": \"used {key}\"}}')"]
+        self.trial_timeout = "2"
+        for name, command in (("slow", slow), ("loud", loud), ("told", told)):
+            with self.subTest(name=name):
+                _, out = self.run_plan(
+                    {}, experiment=name, run={"id": name}, trial_command=command, max_attempts_per_arm=1
+                )
+                self.assertNotIn(key, json.dumps(out))
+                reason = self.hub.show_run(name)["attempts"]["trial"][0]["finish"]["reason"]
+                self.assertTrue(reason)
+        held = [path for path in self.root.rglob("*") if path.is_file() and key.encode() in path.read_bytes()]
+        self.assertEqual(held, [])
+
+    def test_a_named_variable_reaches_the_trial_command_and_no_message(self):
+        source = "import os, sys; sys.exit('refused ' + os.environ['SOLVER_LOGIN'] + str('LSH_ROOT' in os.environ))"
+        with mock.patch.dict(os.environ, {"SOLVER_LOGIN": "open-sesame", "LSH_ROOT": "x"}):
+            code, out = self.run_plan(
+                {}, trial_command=[sys.executable, "-c", source], trial_env=["SOLVER_LOGIN"], max_attempts_per_arm=1
+            )
+            said = json.dumps(out) + json.dumps(self.hub.experiment("e1"))
+            self.assertIn("refused [credential removed]False", said)
+            self.assertNotIn("open-sesame", said)
+            for names, reason in ((["LSH_ROOT"], "hub's own"), (["NOT_SET_HERE"], "not set"), ("SOLVER_LOGIN", "lists")):
+                code, out = self.run_plan({}, experiment="e2", trial_env=names)
+                self.assertEqual(code, 1)
+                self.assertIn(reason, out["error"])
+        self.assertIsNone(self.hub.experiment("e2"))
 
     def test_malformed_spec_in_plan_returns_json_error(self):
         code, out = self.run_plan({}, spec=[])

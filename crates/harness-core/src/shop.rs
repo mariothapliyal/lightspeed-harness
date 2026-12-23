@@ -7,11 +7,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::geometry::{Feature, FeatureKind, GeometryReport, SectionKind, ThinSection};
+use crate::geometry::{
+    Feature, FeatureKind, GeometryReport, InsideCorner, SectionKind, ThinSection,
+};
 use crate::ids::{Digest, SetupId, TenantId};
 
 pub const DFM_CHECK: &str = "dfm.check";
 pub(crate) const DAY_MS: u64 = 86_400_000;
+/// The most parts one quote covers. A larger run is a conversation, not a quote.
+pub const MAX_QUOTE_QUANTITY: u32 = 1_000_000;
+/// The most working days a quote promises (about ten years).
+pub const MAX_LEAD_BUSINESS_DAYS: u32 = 2_600;
 pub(crate) const MICRO: u128 = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,11 +108,13 @@ pub struct MaterialPrice {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpediteOption {
-    /// Multiplier applied to setup + machining ex GST, in basis points (e.g. 13500 = 1.35x).
+    /// Multiplier applied to the whole job total ex GST (setup, material and machining),
+    /// in basis points (e.g. 13500 = 1.35x).
     pub price_multiplier_basis_points: u32,
     /// Baseline handling business days for expedite orders.
     pub handling_business_days: u32,
-    /// Fraction of existing machine queue bypassed by expedite orders, in basis points (0..=10000).
+    /// Fraction of the queued standard work that expedite orders go ahead of, in basis
+    /// points (0..=10000). Expedite work already queued is never bypassed.
     #[serde(default)]
     pub queue_bypass_basis_points: u32,
 }
@@ -125,9 +133,15 @@ pub struct LeadTimeSchedule {
     /// Material-specific stock lead days (0 means stocked on shelf).
     #[serde(default)]
     pub material_lead_days: BTreeMap<String, u32>,
-    /// Scheduling buffer in business days.
+    /// Scheduling buffer in business days, added to every standard order. It does not wait
+    /// for work to be queued: the first small order would then push every quote given in a
+    /// quiet shop past its days.
     #[serde(default)]
     pub queue_buffer_business_days: u32,
+    /// The shop's clock, in minutes ahead of UTC (720 or 780 in New Zealand). Working days
+    /// are counted on its calendar; without it, on UTC's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utc_offset_minutes: Option<i32>,
     /// Optional expedite service tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expedite: Option<ExpediteOption>,
@@ -163,6 +177,15 @@ impl LeadTimeSchedule {
                 "material_lead_days keys must be non-empty and values at most 365",
             ));
         }
+        if self
+            .utc_offset_minutes
+            .is_some_and(|minutes| !(-720..=840).contains(&minutes))
+        {
+            return Err(Error::invalid(
+                "lead time schedule",
+                "utc_offset_minutes must be between -720 and 840",
+            ));
+        }
         if let Some(exp) = &self.expedite {
             if exp.price_multiplier_basis_points < 10_000
                 || exp.price_multiplier_basis_points > 100_000
@@ -194,6 +217,59 @@ impl LeadTimeSchedule {
             .copied()
             .unwrap_or(self.default_material_lead_days)
     }
+
+    /// `days` working days after `start_ms`, on the shop's calendar.
+    pub fn ship_at_ms(&self, start_ms: u64, days: u32) -> Option<u64> {
+        let offset_ms = i64::from(self.utc_offset_minutes.unwrap_or(0)) * 60_000;
+        add_business_days_utc_ms(start_ms.checked_add_signed(offset_ms)?, days)?
+            .checked_add_signed(-offset_ms)
+    }
+
+    /// The production days that `work` micro-minutes take on one machine.
+    pub(crate) fn production_days(&self, work: u128) -> Result<u32> {
+        let daily = micro(self.available_hours_per_business_day)
+            .and_then(|hours| hours.checked_mul(60))
+            .filter(|&daily| daily > 0)
+            .ok_or_else(|| Error::invalid("lead time schedule", "invalid daily machine hours"))?;
+        u32::try_from(work.div_ceil(daily))
+            .map_err(|_| Error::invalid("lead time", "production days are out of range"))
+    }
+
+    /// The share of queued standard work that an expedite order goes ahead
+    /// of, in basis points. All of it when the price book no longer offers
+    /// expedite and orders of it are still queued.
+    pub(crate) fn queue_bypass(&self) -> u32 {
+        self.expedite
+            .as_ref()
+            .map_or(10_000, |expedite| expedite.queue_bypass_basis_points)
+    }
+
+    /// The day of `at_ms` on the shop's calendar, "2026-12-28".
+    pub(crate) fn day(&self, at_ms: u64) -> String {
+        let offset_ms = i64::from(self.utc_offset_minutes.unwrap_or(0)) * 60_000;
+        let text = crate::study::rfc3339(at_ms.saturating_add_signed(offset_ms));
+        text.get(..10).unwrap_or_default().to_owned()
+    }
+
+    /// Whose weekdays the lead time counts, for a quote's assumptions.
+    pub(crate) fn calendar(&self) -> String {
+        match self.utc_offset_minutes {
+            None | Some(0) => "UTC weekdays".to_owned(),
+            Some(minutes) => format!(
+                "weekdays on the shop's clock, UTC{}{:02}:{:02}",
+                if minutes < 0 { '-' } else { '+' },
+                minutes.abs() / 60,
+                minutes.abs() % 60
+            ),
+        }
+    }
+}
+
+/// Committed work ahead of a new order on one machine, in micro-minutes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueAhead {
+    pub expedite: u64,
+    pub standard: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,7 +344,7 @@ pub fn add_business_days_utc_ms(start_ms: u64, business_days: u32) -> Option<u64
 pub fn estimate_lead_time(
     schedule: &LeadTimeSchedule,
     material: &str,
-    queue_micro_minutes: u64,
+    queue: QueueAhead,
     machining_micro_minutes_per_part: u64,
     quantity: u32,
     tier: ServiceTier,
@@ -286,34 +362,23 @@ pub fn estimate_lead_time(
             (exp.handling_business_days, exp.queue_bypass_basis_points)
         }
     };
-    let daily_micro = micro(schedule.available_hours_per_business_day)
-        .and_then(|h| h.checked_mul(60))
-        .filter(|&m| m > 0)
-        .ok_or_else(|| Error::invalid("lead time schedule", "invalid daily machine hours"))?;
     let job_micro_u128 = u128::from(machining_micro_minutes_per_part)
         .checked_mul(u128::from(quantity))
         .ok_or_else(|| Error::invalid("lead time", "machining time is out of range"))?;
     let job_machining_micro_minutes = u64::try_from(job_micro_u128)
         .map_err(|_| Error::invalid("lead time", "machining time is out of range"))?;
-    let effective_queue_u128 = u128::from(queue_micro_minutes)
+    // Expedite orders go ahead of standard work only: they wait for each other.
+    let effective_queue_u128 = u128::from(queue.standard)
         .checked_mul(u128::from(10_000 - bypass_bps))
         .and_then(|v| v.checked_div(10_000))
+        .and_then(|v| v.checked_add(u128::from(queue.expedite)))
         .ok_or_else(|| Error::invalid("lead time", "queue time is out of range"))?;
     let effective_queue_micro = u64::try_from(effective_queue_u128)
         .map_err(|_| Error::invalid("lead time", "queue time is out of range"))?;
     let total_floor_micro = effective_queue_u128
         .checked_add(job_micro_u128)
         .ok_or_else(|| Error::invalid("lead time", "total machine load is out of range"))?;
-    let production_days_u128 = if total_floor_micro == 0 {
-        0
-    } else {
-        total_floor_micro
-            .checked_add(daily_micro - 1)
-            .and_then(|n| n.checked_div(daily_micro))
-            .ok_or_else(|| Error::invalid("lead time", "production days overflowed"))?
-    };
-    let production_business_days = u32::try_from(production_days_u128)
-        .map_err(|_| Error::invalid("lead time", "production days are out of range"))?;
+    let production_business_days = schedule.production_days(total_floor_micro)?;
     let material_lead_days = schedule.material_days(material);
     let queue_buffer_business_days = match tier {
         ServiceTier::Standard => schedule.queue_buffer_business_days,
@@ -325,7 +390,14 @@ pub fn estimate_lead_time(
         .and_then(|d| d.checked_add(queue_buffer_business_days))
         .ok_or_else(|| Error::invalid("lead time", "total business days overflowed"))?
         .max(1);
-    let estimated_ship_at_ms = add_business_days_utc_ms(created_at_ms, total_business_days)
+    if total_business_days > MAX_LEAD_BUSINESS_DAYS {
+        return Err(Error::invalid(
+            "lead time",
+            format!("this job needs {total_business_days} working days, more than the {MAX_LEAD_BUSINESS_DAYS} a quote can promise; ask for fewer parts"),
+        ));
+    }
+    let estimated_ship_at_ms = schedule
+        .ship_at_ms(created_at_ms, total_business_days)
         .ok_or_else(|| Error::invalid("lead time", "estimated ship timestamp overflowed"))?;
     Ok(LeadTimeEstimate {
         service_tier: tier,
@@ -341,10 +413,11 @@ pub fn estimate_lead_time(
 }
 
 /// Optional physics-backed cycle-time parameters declared on [`PriceBook`].
-/// When present, machining time includes surface finishing passes over the
-/// inspected B-rep area, depth-integrated axial drilling feed, tool-change
-/// overhead by distinct bore diameters, and chatter-safe finishing slowdown
-/// when thin walls or floors are present.
+/// When present, machining time is volumetric roughing, surface finishing over
+/// the inspected B-rep area (slowed when thin walls or floors are present),
+/// drilling at the declared feed over each hole's depth, and one tool change
+/// for each distinct hole diameter. The drilling terms replace the price
+/// book's `per_hole_minutes`; a hole is never charged both ways.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicsPricingConfig {
@@ -352,7 +425,8 @@ pub struct PhysicsPricingConfig {
     pub finishing_area_mm2_per_min: f64,
     /// Axial drilling feed rate in mm per minute integrated over actual hole lengths.
     pub drilling_feed_mm_per_min: f64,
-    /// Spindle tool-change overhead in minutes per tool (rough/finish + distinct hole diameters).
+    /// Spindle tool-change overhead in minutes for each distinct hole diameter, beyond
+    /// the roughing and finishing tool the setup already holds.
     #[serde(default)]
     pub tool_change_minutes: f64,
     /// Multiplier applied to surface finishing time in basis points when thin walls/floors exist
@@ -454,6 +528,7 @@ pub enum DfmIssue {
     HoleReach,
     ThinWall,
     ThinFloor,
+    InsideCorner,
 }
 
 /// A concrete, machine-readable CAD or material change that resolves a DFM blocker.
@@ -471,6 +546,32 @@ pub enum DfmFix {
     ConvertToThroughHole {
         required_reach_mm: f64,
         max_tool_reach_mm: f64,
+        note: String,
+    },
+    /// Rounds an inside corner so that a tool that reaches along it can cut it.
+    RoundCorner {
+        min_radius_mm: f64,
+        note: String,
+    },
+    /// Makes a pocket shallower, so that a tool narrow enough for its corner reaches.
+    ShortenCorner {
+        max_depth_mm: f64,
+        note: String,
+    },
+    /// Opens an undercut so that a tool can come in along its corner.
+    OpenCorner {
+        note: String,
+    },
+    /// Makes the part thinner where a hole runs through it, so that tools
+    /// from both faces, or from the open one, reach along all of it.
+    ThinPart {
+        max_thickness_mm: f64,
+        note: String,
+    },
+    /// Turns the whole model by 90 degrees about each axis named, in order.
+    /// The part does not change.
+    TurnModel {
+        about: Vec<String>,
         note: String,
     },
     ShrinkAxis {
@@ -542,6 +643,7 @@ pub(crate) struct PartShape {
     pub area_mm2: f64,
     pub holes: Vec<Feature>,
     pub thin_sections: Vec<ThinSection>,
+    pub corners: Vec<InsideCorner>,
 }
 
 impl PartShape {
@@ -581,12 +683,83 @@ impl PartShape {
             area_mm2: m.area_mm2,
             holes,
             thin_sections: report.thin_sections.clone(),
+            corners: report.corners.clone(),
         }
         .normalize_bores())
     }
 
     pub fn stock_mm(&self, allowance: f64) -> [f64; 3] {
         self.bbox_mm.map(|size| size + 2.0 * allowance)
+    }
+
+    /// The first way to turn the model by right angles so that it fits
+    /// `travel` with its stock, as the axes to turn about in order.
+    pub fn turn_to_fit(&self, travel: [f64; 3], allowance: f64) -> Option<&'static Turn> {
+        let stock = self.stock_mm(allowance);
+        TURNS.iter().find(|turn| {
+            turn.axes
+                .iter()
+                .zip(travel)
+                .all(|(&axis, available)| fits(stock[axis], available))
+        })
+    }
+
+    /// The shape turned: sizes, places and directions in the new axes, and
+    /// each thin section a wall or a floor as it now stands.
+    pub fn turned(&self, turn: &Turn) -> Self {
+        let put = |v: [f64; 3]| turn.axes.map(|axis| v[axis]);
+        Self {
+            bbox_mm: put(self.bbox_mm),
+            volume_mm3: self.volume_mm3,
+            area_mm2: self.area_mm2,
+            holes: self
+                .holes
+                .iter()
+                .map(|hole| Feature {
+                    axis_origin_mm: put(hole.axis_origin_mm),
+                    axis_direction: put(hole.axis_direction),
+                    ..hole.clone()
+                })
+                .collect(),
+            thin_sections: self
+                .thin_sections
+                .iter()
+                .map(|section| {
+                    let normal = put(section.normal);
+                    ThinSection {
+                        kind: if normal[2].abs() > 0.5 {
+                            SectionKind::Floor
+                        } else {
+                            SectionKind::Wall
+                        },
+                        normal,
+                        centre_mm: put(section.centre_mm),
+                        span_directions: section.span_directions.map(put),
+                        middle_mm: section.middle_mm.map(put),
+                        ..section.clone()
+                    }
+                })
+                .collect(),
+            corners: self
+                .corners
+                .iter()
+                .map(|corner| InsideCorner {
+                    origin_mm: put(corner.origin_mm),
+                    direction: put(corner.direction),
+                    ..corner.clone()
+                })
+                .collect(),
+        }
+    }
+
+    /// How long a hole along `direction` would be if it ran right through:
+    /// the size of the part that way. A pocket or step on the way makes it shorter.
+    fn thickness_along(&self, direction: [f64; 3]) -> f64 {
+        self.bbox_mm
+            .iter()
+            .zip(direction)
+            .map(|(size, along)| size * along.abs())
+            .sum()
     }
 
     pub fn with_hole(&self, id: &str, diameter_mm: f64, length_mm: f64) -> Self {
@@ -596,6 +769,7 @@ impl PartShape {
             area_mm2: self.area_mm2,
             holes: self.holes.clone(),
             thin_sections: self.thin_sections.clone(),
+            corners: self.corners.clone(),
         };
         if let Some(hole) = adjusted.holes.iter_mut().find(|h| h.id == id) {
             let volume = |d: f64, l: f64| PI * (d / 2.0).powi(2) * l;
@@ -619,7 +793,50 @@ impl PartShape {
     }
 }
 
-fn fits(required: f64, available: f64) -> bool {
+/// A turn of the model by right angles.
+pub(crate) struct Turn {
+    /// The axes turned about, in order.
+    pub about: &'static [&'static str],
+    /// Which old axis lies along each new one.
+    axes: [usize; 3],
+}
+
+impl Turn {
+    /// "90 degrees about Z, then 90 degrees about X".
+    pub fn words(&self) -> String {
+        self.about
+            .iter()
+            .map(|axis| format!("90 degrees about {axis}"))
+            .collect::<Vec<_>>()
+            .join(", then ")
+    }
+}
+
+/// Every other way round for a box, the fewest turns first.
+const TURNS: [Turn; 5] = [
+    Turn {
+        about: &["Z"],
+        axes: [1, 0, 2],
+    },
+    Turn {
+        about: &["X"],
+        axes: [0, 2, 1],
+    },
+    Turn {
+        about: &["Y"],
+        axes: [2, 1, 0],
+    },
+    Turn {
+        about: &["Z", "X"],
+        axes: [1, 2, 0],
+    },
+    Turn {
+        about: &["X", "Z"],
+        axes: [2, 0, 1],
+    },
+];
+
+pub(crate) fn fits(required: f64, available: f64) -> bool {
     required.is_finite() && required <= available + 1e-9 * available
 }
 
@@ -666,6 +883,22 @@ fn joined_extent(hole: &Feature, other: &Feature) -> Option<(f64, f64)> {
         .then_some((low, high))
 }
 
+/// Whether a hole's ends are open, in order along `axis`, which its own runs with or against.
+pub(crate) fn ends_along(hole: &Feature, axis: [f64; 3]) -> Option<[bool; 2]> {
+    let along: f64 = hole
+        .axis_direction
+        .into_iter()
+        .zip(axis)
+        .map(|(a, b)| a * b)
+        .sum();
+    let [near, far] = hole.open_ends?;
+    Some(if along < 0.0 {
+        [far, near]
+    } else {
+        [near, far]
+    })
+}
+
 fn merge_bores(holes: Vec<Feature>) -> Vec<Feature> {
     // In input order, each bore absorbs the earliest pending section it joins,
     // then looks again from the front, since the longer bore may now reach a
@@ -693,6 +926,19 @@ fn merge_bores(holes: Vec<Feature>) -> Vec<Feature> {
             let Some(section) = pending[index].take() else {
                 break;
             };
+            // Each end of the joined bore is the end of the section that reaches it.
+            bore.open_ends = ends_along(&bore, bore.axis_direction)
+                .zip(ends_along(&section, bore.axis_direction))
+                .map(|(own, other)| {
+                    [
+                        if low < 0.0 { other[0] } else { own[0] },
+                        if high > bore.length_mm {
+                            other[1]
+                        } else {
+                            own[1]
+                        },
+                    ]
+                });
             let start = low.min(0.0);
             bore.length_mm = high.max(bore.length_mm) - start;
             for (origin, direction) in bore.axis_origin_mm.iter_mut().zip(bore.axis_direction) {
@@ -725,6 +971,7 @@ pub(crate) fn profile_check(
             remediation: Some(remediation),
         })
     };
+    let turn = shape.turn_to_fit(profile.travel_mm, allowance);
     for (axis, ((required, available), axis_name)) in shape
         .stock_mm(allowance)
         .into_iter()
@@ -734,9 +981,30 @@ pub(crate) fn profile_check(
     {
         if !fits(required, available) {
             let max_part = (available - 2.0 * allowance).max(0.0);
-            let fix_note = format!(
+            let mut fix_note = format!(
                 "Reduce part {axis_name} dimension to at most {max_part:.3} mm (allowing {allowance:.3} mm stock per side)."
             );
+            let mut fixes = vec![DfmFix::ShrinkAxis {
+                axis: axis_name.to_owned(),
+                max_part_mm: max_part,
+                stock_allowance_per_side_mm: allowance,
+                note: fix_note.clone(),
+            }];
+            // Turning the model leaves the part as it is, so it comes first.
+            if let Some(turn) = turn {
+                let note = format!(
+                    "Turn the model {}: the part then fits as it is.",
+                    turn.words()
+                );
+                fix_note = format!("{note} Or: {fix_note}");
+                fixes.insert(
+                    0,
+                    DfmFix::TurnModel {
+                        about: turn.about.iter().map(|axis| (*axis).to_owned()).collect(),
+                        note,
+                    },
+                );
+            }
             block(
                 "part",
                 DfmIssue::Travel { axis },
@@ -750,12 +1018,7 @@ pub(crate) fn profile_check(
                     axis_origin_mm: None,
                     axis_direction: None,
                     through: None,
-                    fixes: vec![DfmFix::ShrinkAxis {
-                        axis: axis_name.to_owned(),
-                        max_part_mm: max_part,
-                        stock_allowance_per_side_mm: allowance,
-                        note: fix_note,
-                    }],
+                    fixes,
                 },
             );
         }
@@ -882,6 +1145,10 @@ pub(crate) fn profile_check(
             Some(best) if !fits(reach, best) => {
                 let mut fixes = Vec::new();
                 let mut option_notes = Vec::new();
+                let stepped = shape
+                    .holes
+                    .iter()
+                    .any(|other| hole.id != other.id && shares_bore(hole, other));
                 if let Some(wider) = profile
                     .tools
                     .iter()
@@ -905,15 +1172,11 @@ pub(crate) fn profile_check(
                         max_depth_mm: best,
                         note,
                     });
-                    let half_reach = length / 2.0;
-                    if fits(half_reach, best)
-                        && !shape
-                            .holes
-                            .iter()
-                            .any(|other| hole.id != other.id && shares_bore(hole, other))
-                    {
+                    let thickness = shape.thickness_along(direction).max(length);
+                    let half_reach = thickness / 2.0;
+                    if fits(half_reach, best) && !stepped {
                         let note = format!(
-                            "convert {} to a through-hole (two-sided access halves reach to {half_reach:.3} mm <= {best:.3} mm)",
+                            "convert {} to a through-hole (the part is {thickness:.3} mm thick there, and from both faces that needs {half_reach:.3} mm of reach <= {best:.3} mm)",
                             hole.id
                         );
                         option_notes.push(note.clone());
@@ -924,17 +1187,25 @@ pub(crate) fn profile_check(
                         });
                     }
                 }
-                let suffix = if option_notes.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " Fix at ({:.2}, {:.2}, {:.2}) mm: {}.",
-                        origin[0],
-                        origin[1],
-                        origin[2],
-                        option_notes.join("; OR ")
-                    )
-                };
+                if hole.through == Some(true) {
+                    let max_thickness_mm = if stepped { best } else { 2.0 * best };
+                    let note = format!(
+                        "make the part no more than {max_thickness_mm:.3} mm thick where {} runs through it",
+                        hole.id
+                    );
+                    option_notes.push(note.clone());
+                    fixes.push(DfmFix::ThinPart {
+                        max_thickness_mm,
+                        note,
+                    });
+                }
+                let suffix = format!(
+                    " Fix at ({:.2}, {:.2}, {:.2}) mm: {}.",
+                    origin[0],
+                    origin[1],
+                    origin[2],
+                    option_notes.join("; OR ")
+                );
                 block(
                     &hole.id,
                     DfmIssue::HoleReach,
@@ -954,6 +1225,123 @@ pub(crate) fn profile_check(
             }
             Some(_) => {}
         }
+    }
+    for corner in &shape.corners {
+        let reach = match corner.open_ends {
+            [true, true] => corner.depth_mm / 2.0,
+            _ => corner.depth_mm,
+        };
+        let radius = |tool: &CuttingTool| tool.diameter_mm / 2.0;
+        let undercut = corner.open_ends == [false, false];
+        let cuts =
+            |tool: &CuttingTool| fits(radius(tool), corner.radius_mm) && fits(reach, tool.reach_mm);
+        if !undercut && profile.tools.iter().any(cuts) {
+            continue;
+        }
+        let id = &corner.id;
+        let mut fixes = Vec::new();
+        let mut notes = Vec::new();
+        if undercut {
+            let note = format!("open {id} at one end, so that a tool can come in along it");
+            notes.push(note.clone());
+            fixes.push(DfmFix::OpenCorner { note });
+        } else {
+            // The narrowest tool that reaches, or the one that reaches furthest.
+            let narrowest = profile
+                .tools
+                .iter()
+                .filter(|tool| fits(reach, tool.reach_mm))
+                .min_by(|a, b| a.diameter_mm.total_cmp(&b.diameter_mm));
+            let longest = |a: &&CuttingTool, b: &&CuttingTool| {
+                a.reach_mm
+                    .total_cmp(&b.reach_mm)
+                    .then_with(|| b.diameter_mm.total_cmp(&a.diameter_mm))
+            };
+            let both_ends = if corner.open_ends == [true, true] {
+                2.0
+            } else {
+                1.0
+            };
+            if let Some(tool) = narrowest {
+                let note = format!(
+                    "round {id} to a radius of at least {:.3} mm (a {:.3} mm tool reaches {:.3} mm)",
+                    radius(tool),
+                    tool.diameter_mm,
+                    tool.reach_mm
+                );
+                notes.push(note.clone());
+                fixes.push(DfmFix::RoundCorner {
+                    min_radius_mm: radius(tool),
+                    note,
+                });
+            }
+            let shallower = profile
+                .tools
+                .iter()
+                .filter(|tool| fits(radius(tool), corner.radius_mm))
+                .max_by(longest)
+                .map(|tool| (tool, String::new()))
+                .or_else(|| {
+                    // No tool reaches and none is narrow enough: both must change.
+                    let tool = profile
+                        .tools
+                        .iter()
+                        .max_by(longest)
+                        .filter(|_| narrowest.is_none())?;
+                    fixes.push(DfmFix::RoundCorner {
+                        min_radius_mm: radius(tool),
+                        note: format!(
+                            "round {id} to a radius of at least {:.3} mm, with the depth below",
+                            radius(tool)
+                        ),
+                    });
+                    Some((
+                        tool,
+                        format!(" and round it to at least {:.3} mm", radius(tool)),
+                    ))
+                });
+            if let Some((tool, also)) = shallower {
+                let max_depth_mm = both_ends * tool.reach_mm;
+                let note = format!("make {id} no more than {max_depth_mm:.3} mm deep{also}");
+                notes.push(note.clone());
+                fixes.push(DfmFix::ShortenCorner { max_depth_mm, note });
+            }
+        }
+        let shape_words = if corner.radius_mm > 0.0 {
+            format!("has a radius of {:.3} mm", corner.radius_mm)
+        } else {
+            "is sharp".to_owned()
+        };
+        let c = corner.origin_mm;
+        block(
+            id,
+            DfmIssue::InsideCorner,
+            format!(
+                "Inside corner {id} at ({:.2}, {:.2}, {:.2}) mm {shape_words} and is {:.3} mm deep; {} on {} can cut it. Fix: {}.",
+                c[0],
+                c[1],
+                c[2],
+                corner.depth_mm,
+                if undercut {
+                    "it is closed at both ends, so no straight tool"
+                } else {
+                    "no tool narrow enough that reaches along it"
+                },
+                profile.name,
+                notes.join("; OR ")
+            ),
+            DfmRemediation {
+                measured_mm: Some(corner.radius_mm),
+                limit_mm: fixes.iter().find_map(|fix| match fix {
+                    DfmFix::RoundCorner { min_radius_mm, .. } => Some(*min_radius_mm),
+                    _ => None,
+                }),
+                axis_origin_mm: Some(c),
+                axis_direction: Some(corner.direction),
+                through: Some(corner.open_ends == [true, true]),
+                fixes,
+            },
+        );
     }
     for section in &shape.thin_sections {
         let (kind_label, issue, min_limit) = match section.kind {
@@ -1106,6 +1494,7 @@ mod reach_tests {
                         through: [Some(true), Some(false), None][below(3) as usize],
                         axis_origin_mm: [x, 0.0, below(10) as f64],
                         axis_direction: direction,
+                        open_ends: None,
                     }
                 })
                 .collect();
@@ -1127,6 +1516,7 @@ mod reach_tests {
             through: Some(true),
             axis_origin_mm: [0.0, 0.0, 2.0],
             axis_direction: [0.0, 0.0, 1.0],
+            open_ends: None,
         };
         let low = Feature {
             id: "low".to_owned(),
@@ -1153,6 +1543,7 @@ mod reach_tests {
             }),
             features: vec![low, high, middle],
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         };
         let shape = PartShape::from_report(&report).unwrap();
         let mut profile = MachineProfile {
@@ -1186,6 +1577,7 @@ mod reach_tests {
             through: Some(true),
             axis_origin_mm: [0.0, 0.0, 0.0],
             axis_direction: [0.0, 0.0, 1.0],
+            open_ends: None,
         };
         let pilot = Feature {
             id: "pilot".to_owned(),
@@ -1201,6 +1593,7 @@ mod reach_tests {
             area_mm2: 1440.0,
             holes: vec![wide, pilot],
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         };
         let profile = MachineProfile {
             name: "mill".to_owned(),
@@ -1309,6 +1702,11 @@ pub struct QuoteContent {
     pub price: PriceBreakdown,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_time: Option<LeadTimeEstimate>,
+    /// What the part's requirements and questions were when it was priced
+    /// (`TenantState::requirements_digest`). Quotes from before this was
+    /// recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<Digest>,
 }
 
 impl QuoteContent {
@@ -1358,16 +1756,19 @@ fn price_from_inputs(
     let mut time_micro = round_ratio(
         removed_micro.checked_mul(MICRO)?,
         micro(material.removal_rate_mm3_min)?,
-    )?
-    .checked_add(micro(book.per_hole_minutes)?.checked_mul(shape.holes.len() as u128)?)?;
-    if let Some(physics) = &book.physics_pricing {
-        let area_micro = micro(shape.area_mm2)?;
-        let base_finish = round_ratio(
-            area_micro.checked_mul(MICRO)?,
-            micro(physics.finishing_area_mm2_per_min)?,
-        )?;
-        let finish_micro =
-            if shape.thin_sections.is_empty() || physics.thin_section_finish_factor_bps == 10_000 {
+    )?;
+    match &book.physics_pricing {
+        None => {
+            time_micro = time_micro.checked_add(
+                micro(book.per_hole_minutes)?.checked_mul(shape.holes.len() as u128)?,
+            )?
+        }
+        Some(physics) => {
+            let base_finish = round_ratio(
+                micro(shape.area_mm2)?.checked_mul(MICRO)?,
+                micro(physics.finishing_area_mm2_per_min)?,
+            )?;
+            let finish_micro = if shape.thin_sections.is_empty() {
                 base_finish
             } else {
                 round_ratio(
@@ -1375,60 +1776,59 @@ fn price_from_inputs(
                     10_000,
                 )?
             };
-        let mut total_drill_len = 0.0_f64;
-        let mut distinct_diameters: BTreeSet<u64> = BTreeSet::new();
-        for hole in &shape.holes {
-            total_drill_len += hole.length_mm;
-            // Quantize to 0.01 mm so identical-nominal bores share one drill tool change.
-            distinct_diameters.insert((hole.diameter_mm * 100.0).round() as u64);
-        }
-        let drill_micro = if total_drill_len > 0.0 {
-            round_ratio(
-                micro(total_drill_len)?.checked_mul(MICRO)?,
+            let drill_length: f64 = shape.holes.iter().map(|hole| hole.length_mm).sum();
+            let drill_micro = round_ratio(
+                micro(drill_length)?.checked_mul(MICRO)?,
                 micro(physics.drilling_feed_mm_per_min)?,
-            )?
-        } else {
-            0
-        };
-        let tool_changes = 1_u128.saturating_add(distinct_diameters.len() as u128);
-        let change_micro = micro(physics.tool_change_minutes)?.checked_mul(tool_changes)?;
-        time_micro = time_micro
-            .checked_add(finish_micro)?
-            .checked_add(drill_micro)?
-            .checked_add(change_micro)?;
-    }
-    let base_machining_per_part = cents(time_micro.checked_mul(u128::from(rate))?, 60 * MICRO)?;
-    let scale = |amount: i64| -> Option<i64> {
-        if multiplier_bps == 10_000 {
-            Some(amount)
-        } else {
-            cents(
-                (amount as u128).checked_mul(u128::from(multiplier_bps))?,
-                10_000,
-            )
+            )?;
+            // Quantized to 0.01 mm, so bores of one nominal size share one drill.
+            let diameters: BTreeSet<u64> = shape
+                .holes
+                .iter()
+                .map(|hole| (hole.diameter_mm * 100.0).round() as u64)
+                .collect();
+            let change_micro =
+                micro(physics.tool_change_minutes)?.checked_mul(diameters.len() as u128)?;
+            time_micro = time_micro
+                .checked_add(finish_micro)?
+                .checked_add(drill_micro)?
+                .checked_add(change_micro)?;
         }
-    };
-    let machining_per_part = scale(base_machining_per_part)?;
-    let gst = |cost: i64| {
+    }
+    let machining_per_part = cents(time_micro.checked_mul(u128::from(rate))?, 60 * MICRO)?;
+    let of = |cost: i64, basis_points: u32| {
         cents(
-            (cost as u128).checked_mul(u128::from(book.gst_basis_points))?,
+            (cost as u128).checked_mul(u128::from(basis_points))?,
             10_000,
         )
     };
-    let setup = scale(i64::try_from(book.setup_cents).ok()?)?;
-    let material = material_per_part.checked_mul(i64::from(qty))?;
-    let machining = machining_per_part.checked_mul(i64::from(qty))?;
-    let setup_plus_material = setup.checked_add(material)?;
-    let total = setup_plus_material.checked_add(machining)?;
-    let per_part = material_per_part.checked_add(machining_per_part)?;
-    // Round GST on the invoice; allocate its cents in line order so the lines sum.
+    let gst = |cost: i64| of(cost, book.gst_basis_points);
+    // The multiplier is on the job total, so each running total is multiplied and
+    // rounded and a line is the step between two of them: the lines sum exactly.
+    let setup = i64::try_from(book.setup_cents).ok()?;
+    let setup_plus_material = setup.checked_add(material_per_part.checked_mul(i64::from(qty))?)?;
+    let total = setup_plus_material.checked_add(machining_per_part.checked_mul(i64::from(qty))?)?;
+    let setup = of(setup, multiplier_bps)?;
+    let setup_plus_material = of(setup_plus_material, multiplier_bps)?;
+    let total = of(total, multiplier_bps)?;
+    let per_part = of(
+        material_per_part.checked_add(machining_per_part)?,
+        multiplier_bps,
+    )?;
+    // GST is rounded on the job total and shared out over the lines the same way.
     Some(PriceBreakdown {
         currency: "NZD".to_owned(),
         gst_basis_points: book.gst_basis_points,
         quantity: qty,
         setup: Amount::new(setup, gst(setup)?)?,
-        material: Amount::new(material, gst(setup_plus_material)? - gst(setup)?)?,
-        machining: Amount::new(machining, gst(total)? - gst(setup_plus_material)?)?,
+        material: Amount::new(
+            setup_plus_material - setup,
+            gst(setup_plus_material)? - gst(setup)?,
+        )?,
+        machining: Amount::new(
+            total - setup_plus_material,
+            gst(total)? - gst(setup_plus_material)?,
+        )?,
         per_part: Amount::new(per_part, gst(per_part)?)?,
         total: Amount::new(total, gst(total)?)?,
         machining_micro_minutes_per_part: u64::try_from(time_micro).ok()?,
@@ -1492,6 +1892,143 @@ pub(crate) fn price_with_tier(
 }
 
 #[cfg(test)]
+mod pricing_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// 100 x 60 x 20 mm with four 20 mm through holes: volume and area as the
+    /// geometry reader measures them.
+    fn plate() -> PartShape {
+        let hole = |id: &str, x: f64, y: f64| Feature {
+            id: id.to_owned(),
+            kind: FeatureKind::Hole,
+            diameter_mm: 20.0,
+            length_mm: 20.0,
+            through: Some(true),
+            axis_origin_mm: [x, y, -10.0],
+            axis_direction: [0.0, 0.0, 1.0],
+            open_ends: None,
+        };
+        PartShape {
+            bbox_mm: [100.0, 60.0, 20.0],
+            volume_mm3: 100.0 * 60.0 * 20.0 - 4.0 * PI * 100.0 * 20.0,
+            area_mm2: 2.0 * (6000.0 + 2000.0 + 1200.0) - 8.0 * PI * 100.0 + 4.0 * PI * 20.0 * 20.0,
+            holes: vec![
+                hole("a", -30.0, -15.0),
+                hole("b", -30.0, 15.0),
+                hole("c", 30.0, -15.0),
+                hole("d", 30.0, 15.0),
+            ],
+            thin_sections: Vec::new(),
+            corners: Vec::new(),
+        }
+    }
+
+    /// $60 an hour, $25 setup, $10 a kilogram, 1 minute a hole, 15% GST.
+    fn book() -> PriceBook {
+        PriceBook {
+            materials: BTreeMap::from([(
+                "6061-T6".to_owned(),
+                MaterialPrice {
+                    density_kg_m3: 2700.0,
+                    price_per_kg_cents: 1000,
+                    removal_rate_mm3_min: 1000.0,
+                },
+            )]),
+            machine_rate_cents_per_hour: BTreeMap::from([("mill".to_owned(), 6000)]),
+            setup_cents: 2500,
+            per_hole_minutes: 1.0,
+            stock_allowance_mm_per_side: 1.0,
+            gst_basis_points: 1500,
+            validity_days: 14,
+            lead_time: Some(LeadTimeSchedule {
+                handling_business_days: 2,
+                available_hours_per_business_day: 8.0,
+                default_material_lead_days: 0,
+                material_lead_days: BTreeMap::new(),
+                queue_buffer_business_days: 0,
+                utc_offset_minutes: None,
+                expedite: Some(ExpediteOption {
+                    price_multiplier_basis_points: 13_500,
+                    handling_business_days: 1,
+                    queue_bypass_basis_points: 10_000,
+                }),
+            }),
+            physics_pricing: None,
+        }
+    }
+
+    fn cost(book: &PriceBook, qty: u32, tier: ServiceTier) -> PriceBreakdown {
+        let price = price_with_tier(&plate(), "6061-T6", "mill", book, qty, tier).unwrap();
+        let sum = |part: fn(&Amount) -> i64| {
+            part(&price.setup) + part(&price.material) + part(&price.machining)
+        };
+        assert_eq!(sum(|a| a.ex_gst_cents), price.total.ex_gst_cents);
+        assert_eq!(sum(|a| a.gst_cents), price.total.gst_cents);
+        assert_eq!(sum(|a| a.incl_gst_cents), price.total.incl_gst_cents);
+        price
+    }
+
+    fn money(ex_gst_cents: i64, gst_cents: i64) -> Amount {
+        Amount::new(ex_gst_cents, gst_cents).unwrap()
+    }
+
+    #[test]
+    fn a_standard_price_matches_the_sum_worked_by_hand() {
+        // Stock 102 x 62 x 22 = 139,128 mm3 is 0.3756 kg: $3.76. Removing
+        // 44,260.7 mm3 takes 44.261 min, four holes 4 min: 48.261 min, $48.26.
+        let one = cost(&book(), 1, ServiceTier::Standard);
+        assert_eq!(one.setup, money(2500, 375));
+        assert_eq!(one.material.ex_gst_cents, 376);
+        assert_eq!(one.machining.ex_gst_cents, 4826);
+        assert_eq!(one.total, money(7702, 1155));
+        let ten = cost(&book(), 10, ServiceTier::Standard);
+        assert_eq!(ten.total, money(2500 + 10 * (376 + 4826), 8178));
+        assert_eq!(ten.per_part, one.per_part);
+    }
+
+    #[test]
+    fn expedite_multiplies_the_whole_total_material_included() {
+        // $77.02 x 1.35 = $103.977.
+        let one = cost(&book(), 1, ServiceTier::Expedite);
+        assert_eq!(one.total, money(10_398, 1560));
+        assert_eq!(one.setup.ex_gst_cents, 3375);
+        // With $1,000 a kilogram the material is $375.65, and it is multiplied
+        // too: ($25.00 + $375.65 + $48.26) x 1.35 = $606.0285.
+        let mut costly = book();
+        costly
+            .materials
+            .get_mut("6061-T6")
+            .unwrap()
+            .price_per_kg_cents = 100_000;
+        let one = cost(&costly, 1, ServiceTier::Expedite);
+        assert_eq!(one.total, money(60_603, 9090));
+    }
+
+    #[test]
+    fn physics_pricing_charges_each_hole_once() {
+        let mut physics = book();
+        physics.physics_pricing = Some(PhysicsPricingConfig {
+            finishing_area_mm2_per_min: 5000.0,
+            drilling_feed_mm_per_min: 100.0,
+            tool_change_minutes: 0.5,
+            thin_section_finish_factor_bps: 15_000,
+        });
+        // Roughing 44.261, finishing 20,913.3 / 5000 = 4.183, drilling
+        // 80 / 100 = 0.8 and one change for the one drill, 0.5: 49.743 min.
+        // The price book's minute a hole is not added on top.
+        let one = cost(&physics, 1, ServiceTier::Standard);
+        assert_eq!(one.machining_micro_minutes_per_part, 49_743_396);
+        assert_eq!(one.machining.ex_gst_cents, 4974);
+        assert_eq!(one.total, money(7850, 1178));
+        // `per_hole_minutes` has no say in it.
+        physics.per_hole_minutes = 60.0;
+        assert_eq!(cost(&physics, 1, ServiceTier::Standard).total, one.total);
+    }
+}
+
+#[cfg(test)]
 mod lead_time_and_remediation_tests {
     #![allow(clippy::unwrap_used)]
 
@@ -1529,6 +2066,7 @@ mod lead_time_and_remediation_tests {
             default_material_lead_days: 2,
             material_lead_days: BTreeMap::from([("6061-T6".to_owned(), 0)]),
             queue_buffer_business_days: 1,
+            utc_offset_minutes: None,
             expedite: Some(ExpediteOption {
                 price_multiplier_basis_points: 13_500,
                 handling_business_days: 1,
@@ -1542,7 +2080,7 @@ mod lead_time_and_remediation_tests {
         let standard_empty = estimate_lead_time(
             &schedule,
             "6061-T6",
-            0,
+            QueueAhead::default(),
             60 * MICRO as u64,
             1,
             ServiceTier::Standard,
@@ -1553,10 +2091,14 @@ mod lead_time_and_remediation_tests {
         assert_eq!(standard_empty.total_business_days, 4);
 
         // Add 16 hours (960 min) of existing shop backlog => 960 + 60 = 1020 min => ceil(1020/480) = 3 prod days!
+        let busy = QueueAhead {
+            expedite: 0,
+            standard: 960 * MICRO as u64,
+        };
         let standard_busy = estimate_lead_time(
             &schedule,
             "6061-T6",
-            960 * MICRO as u64,
+            busy,
             60 * MICRO as u64,
             1,
             ServiceTier::Standard,
@@ -1570,7 +2112,7 @@ mod lead_time_and_remediation_tests {
         let expedite = estimate_lead_time(
             &schedule,
             "6061-T6",
-            960 * MICRO as u64,
+            busy,
             60 * MICRO as u64,
             1,
             ServiceTier::Expedite,
@@ -1581,6 +2123,85 @@ mod lead_time_and_remediation_tests {
         assert_eq!(expedite.production_business_days, 1);
         assert_eq!(expedite.total_business_days, 2);
         assert!(expedite.estimated_ship_at_ms < standard_busy.estimated_ship_at_ms);
+
+        // Expedite work already queued is waited for, whatever the bypass.
+        let behind = estimate_lead_time(
+            &schedule,
+            "6061-T6",
+            QueueAhead {
+                expedite: 960 * MICRO as u64,
+                standard: 960 * MICRO as u64,
+            },
+            60 * MICRO as u64,
+            1,
+            ServiceTier::Expedite,
+            now,
+        )
+        .unwrap();
+        assert_eq!(behind.production_business_days, 3);
+    }
+
+    #[test]
+    fn working_days_are_counted_on_the_shops_calendar() {
+        let schedule = |utc_offset_minutes| LeadTimeSchedule {
+            handling_business_days: 4,
+            available_hours_per_business_day: 8.0,
+            default_material_lead_days: 0,
+            material_lead_days: BTreeMap::new(),
+            queue_buffer_business_days: 0,
+            utc_offset_minutes,
+            expedite: None,
+        };
+        let hour = 3_600_000;
+        // Monday 5 January 1970, 23:30 UTC is Tuesday 12:30 in Auckland (UTC+13).
+        let start = 4 * DAY_MS + 23 * hour + hour / 2;
+        // Four working days on UTC's calendar is Friday 23:30 UTC: Saturday there.
+        assert_eq!(
+            schedule(None).ship_at_ms(start, 4),
+            Some(start + 4 * DAY_MS)
+        );
+        // On the shop's, Tuesday and four working days is the next Monday.
+        assert_eq!(
+            schedule(Some(780)).ship_at_ms(start, 4),
+            Some(start + 6 * DAY_MS)
+        );
+        assert_eq!(
+            schedule(Some(780)).calendar(),
+            "weekdays on the shop's clock, UTC+13:00"
+        );
+        assert!(schedule(Some(780)).validate().is_ok());
+        assert!(schedule(Some(900)).validate().is_err());
+    }
+
+    #[test]
+    fn a_lead_time_past_ten_years_is_refused_and_not_promised() {
+        let schedule = LeadTimeSchedule {
+            handling_business_days: 0,
+            available_hours_per_business_day: 8.0,
+            default_material_lead_days: 0,
+            material_lead_days: BTreeMap::new(),
+            queue_buffer_business_days: 0,
+            utc_offset_minutes: None,
+            expedite: None,
+        };
+        let days = |quantity| {
+            estimate_lead_time(
+                &schedule,
+                "steel",
+                QueueAhead::default(),
+                480 * MICRO as u64,
+                quantity,
+                ServiceTier::Standard,
+                0,
+            )
+            .map(|estimate| estimate.total_business_days)
+        };
+        assert_eq!(
+            days(MAX_LEAD_BUSINESS_DAYS).unwrap(),
+            MAX_LEAD_BUSINESS_DAYS
+        );
+        let refused = days(MAX_LEAD_BUSINESS_DAYS + 1).unwrap_err().to_string();
+        assert!(refused.contains("2601 working days"), "{refused}");
     }
 
     #[test]
@@ -1597,8 +2218,10 @@ mod lead_time_and_remediation_tests {
                 through: Some(false),
                 axis_origin_mm: [10.0, -5.0, 4.0],
                 axis_direction: [0.0, 0.0, 1.0],
+                open_ends: None,
             }],
             thin_sections: Vec::new(),
+            corners: Vec::new(),
         };
         let profile = MachineProfile {
             name: "mill".to_owned(),
@@ -1633,10 +2256,168 @@ mod lead_time_and_remediation_tests {
             .fixes
             .iter()
             .any(|f| matches!(f, DfmFix::ShortenHole { max_depth_mm, .. } if (*max_depth_mm - 15.0).abs() < 1e-9)));
+        // Through a 28 mm part the hole is 28 mm long: 14 mm from each face.
         assert!(rem
             .fixes
             .iter()
-            .any(|f| matches!(f, DfmFix::ConvertToThroughHole { required_reach_mm, .. } if (*required_reach_mm - 12.0).abs() < 1e-9)));
+            .any(|f| matches!(f, DfmFix::ConvertToThroughHole { required_reach_mm, .. } if (*required_reach_mm - 14.0).abs() < 1e-9)));
+
+        // Through a 40 mm part it would need 20 mm, which nothing reaches, so
+        // that is not offered.
+        let thick = PartShape {
+            bbox_mm: [70.0, 50.0, 40.0],
+            ..shape
+        };
+        let findings = profile_check(&thick, Some("6061-T6"), &profile, 1.0);
+        let fixes = &findings[0].remediation.as_ref().unwrap().fixes;
+        assert!(!fixes
+            .iter()
+            .any(|f| matches!(f, DfmFix::ConvertToThroughHole { .. })));
+    }
+
+    /// docs/24 names every fix and every number it carries, and no others.
+    #[test]
+    fn the_document_names_the_fixes_as_they_are_sent() {
+        let note = || "n".to_owned();
+        let fixes = [
+            DfmFix::WidenHole {
+                min_diameter_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::ShortenHole {
+                max_depth_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::ConvertToThroughHole {
+                required_reach_mm: 1.0,
+                max_tool_reach_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::ThinPart {
+                max_thickness_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::RoundCorner {
+                min_radius_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::ShortenCorner {
+                max_depth_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::OpenCorner { note: note() },
+            DfmFix::TurnModel {
+                about: Vec::new(),
+                note: note(),
+            },
+            DfmFix::ShrinkAxis {
+                axis: "X".to_owned(),
+                max_part_mm: 1.0,
+                stock_allowance_per_side_mm: 1.0,
+                note: note(),
+            },
+            DfmFix::ChangeMaterial {
+                allowed_materials: Vec::new(),
+                note: note(),
+            },
+            DfmFix::ThickenSection {
+                section_kind: "wall".to_owned(),
+                min_thickness_mm: 1.0,
+                centre_mm: [0.0; 3],
+                note: note(),
+            },
+        ];
+        // A new kind of fix stops this compiling until it is listed above.
+        for fix in &fixes {
+            match fix {
+                DfmFix::WidenHole { .. }
+                | DfmFix::ShortenHole { .. }
+                | DfmFix::ConvertToThroughHole { .. }
+                | DfmFix::ThinPart { .. }
+                | DfmFix::RoundCorner { .. }
+                | DfmFix::ShortenCorner { .. }
+                | DfmFix::OpenCorner { .. }
+                | DfmFix::TurnModel { .. }
+                | DfmFix::ShrinkAxis { .. }
+                | DfmFix::ChangeMaterial { .. }
+                | DfmFix::ThickenSection { .. } => {}
+            }
+        }
+        let sent: BTreeMap<String, BTreeSet<String>> = fixes
+            .iter()
+            .map(|fix| {
+                let value = serde_json::to_value(fix).unwrap();
+                let mut fields: BTreeSet<String> =
+                    value.as_object().unwrap().keys().cloned().collect();
+                assert!(fields.remove("kind") && fields.remove("note"));
+                (value["kind"].as_str().unwrap().to_owned(), fields)
+            })
+            .collect();
+        let doc = include_str!("../../../docs/24-live-ordering-and-agent-conversion.md");
+        let listed: BTreeMap<String, BTreeSet<String>> = doc
+            .lines()
+            .skip_while(|line| !line.starts_with("- `fixes`"))
+            .skip(1)
+            .map_while(|line| line.strip_prefix("  - `"))
+            .map(|line| {
+                let (kind, rest) = line.split_once('`').unwrap();
+                let fields = rest
+                    .strip_prefix(" (")
+                    .and_then(|rest| rest.split_once(')'))
+                    .map_or("", |(fields, _)| fields);
+                let fields = fields.split(", ").filter(|field| !field.is_empty());
+                (
+                    kind.to_owned(),
+                    fields
+                        .map(|field| field.trim_matches('`').to_owned())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(sent, listed);
+    }
+
+    #[test]
+    fn each_turn_puts_its_axes_where_it_says() {
+        let shape = PartShape {
+            bbox_mm: [1.0, 2.0, 3.0],
+            volume_mm3: 6.0,
+            area_mm2: 22.0,
+            holes: Vec::new(),
+            thin_sections: vec![ThinSection {
+                id: "web".to_owned(),
+                kind: SectionKind::Floor,
+                thickness_mm: 1.0,
+                span_mm: [3.0, 2.0],
+                centre_mm: [0.0; 3],
+                normal: [0.0, 0.0, 1.0],
+                span_directions: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                attached: [[true; 2]; 2],
+                middle_mm: None,
+            }],
+            corners: Vec::new(),
+        };
+        // One turn swaps the two other axes; two turns are one after the other.
+        for turn in &TURNS {
+            let mut size = shape.bbox_mm;
+            for axis in turn.about {
+                match *axis {
+                    "X" => size.swap(1, 2),
+                    "Y" => size.swap(0, 2),
+                    _ => size.swap(0, 1),
+                }
+            }
+            let turned = shape.turned(turn);
+            assert_eq!(turned.bbox_mm, size, "{}", turn.words());
+            assert_eq!(
+                turned.thin_sections[0].kind == SectionKind::Floor,
+                turned.thin_sections[0].normal[2] == 1.0
+            );
+        }
+        assert_eq!(
+            TURNS[3].words(),
+            "90 degrees about Z, then 90 degrees about X"
+        );
     }
 
     #[test]
@@ -1664,8 +2445,10 @@ mod lead_time_and_remediation_tests {
                 through: Some(true),
                 axis_origin_mm: [0.0, 0.0, 0.0],
                 axis_direction: [0.0, 0.0, 1.0],
+                open_ends: None,
             }],
             thin_sections: vec![thin_wall],
+            corners: Vec::new(),
         };
         let profile = MachineProfile {
             name: "mill".to_owned(),

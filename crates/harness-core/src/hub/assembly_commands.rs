@@ -7,16 +7,17 @@ use serde_json::json;
 
 use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
 use crate::assembly::{
-    fastener_problem, hole_pairs, length_mm, mass_mg, thread_mm, unknown_unit,
+    length_mm, mass_mg, pitch_mm, rules_now, screw_head, thread_mm, unknown_unit,
     AssemblyCheckContent, AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker,
-    CheckResult, Fastener, Hole, InterfaceContent, PlacedPart, Placement, Uncertain,
-    AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
+    CheckResult, Hole, InterfaceContent, PlacedPart, Placement, Uncertain, AXIS_TOLERANCE,
+    OVERLAP_TOLERANCE_MM3,
 };
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::gate::ChangeRequest;
 use crate::ids::{Digest, PartId, ProductId, TenantId};
+use crate::joint::{bores, joints, Bore, Joint, Screw, Verdict};
 use crate::product::{
     Decimal, Designator, Item, Line, ProductEvent, ProductRevisionContent, Quantity, Route, Unit,
     MAX_LINES,
@@ -43,6 +44,60 @@ fn uncertain(check: &str, finding: String, because: Uncertain) -> CheckResult {
     }
 }
 
+/// One interface whose two sides are placed parts, with the joints it stands for.
+struct Met<'a> {
+    interface: &'a InterfaceContent,
+    /// The screws of its fastener: how many the line holds and what they
+    /// are, or why they are not known.
+    screws: Option<std::result::Result<(u64, Screw), String>>,
+    /// Every pair of holes in line between the two parts.
+    all: Vec<Joint<'a>>,
+    /// Which of them are this interface's, when as many are as it declares.
+    own: Option<Vec<usize>>,
+}
+
+impl Met<'_> {
+    fn joints(&self) -> impl Iterator<Item = &Joint<'_>> {
+        self.own
+            .iter()
+            .flatten()
+            .filter_map(|index| self.all.get(*index))
+    }
+
+    fn thread(&self) -> Option<f64> {
+        match &self.screws {
+            Some(Ok((_, screw))) => Some(screw.thread_mm),
+            _ => None,
+        }
+    }
+
+    fn pattern(&self) -> CheckResult {
+        let InterfaceContent { a, b, holes, .. } = self.interface;
+        let all = self.all.len();
+        let finding = match (&self.own, self.thread()) {
+            (Some(own), Some(thread)) if own.len() < all => format!(
+                "{} pair(s) of holes that take an M{thread} screw are in line between {a} and {b}; the interface declares {holes}. {} other pair(s) in line are not part of it.",
+                own.len(),
+                all - own.len()
+            ),
+            (Some(own), None) if own.len() < all => format!(
+                "{} pair(s) of holes are in line between {a} and {b} beside those of their screwed interfaces; the interface declares {holes}.",
+                own.len()
+            ),
+            (None, Some(thread)) if all > *holes as usize => format!(
+                "{all} pair(s) of holes are in line between {a} and {b}, {} of which take an M{thread} screw; the interface declares {holes}.",
+                self.all.iter().filter(|joint| joint.takes(thread)).count()
+            ),
+            _ => format!("{all} pair(s) of holes are in line between {a} and {b}; the interface declares {holes}."),
+        };
+        result(
+            format!("interface:{}", self.interface.name),
+            Outcome::of(self.own.is_some()),
+            finding,
+        )
+    }
+}
+
 /// A part id made from any name: lowercase letters, digits and dashes.
 fn part_id(name: &str, taken: &BTreeSet<PartId>) -> Result<PartId> {
     let mut base = crate::ids::slug(name, 56);
@@ -60,6 +115,7 @@ fn part_id(name: &str, taken: &BTreeSet<PartId>) -> Result<PartId> {
 
 impl Hub {
     fn assembly_worker(&self) -> Result<&dyn AssemblyWorker> {
+        super::note_worker_call();
         self.assembly.as_deref().ok_or_else(|| {
             Error::invalid(
                 "hub",
@@ -99,16 +155,16 @@ impl Hub {
                     )
                 })?;
                 // As the prototype gate judges it.
-                let current = state.products.assembly.is_current(&revision, &product);
+                let outdated = state.products.assembly.out_of_date(&revision, &product);
                 let mut result = ToolResult::success(format!(
                     "The latest assembly check of product revision {revision} ran {} check(s).",
                     record.content.checks.len()
                 ))
                 .meta("record", serde_json::to_value(record)?)
-                .meta("current", current);
-                if !current {
+                .meta("current", outdated.is_none());
+                if let Some(why) = outdated {
                     result.findings.push(format!(
-                        "This check is out of date: the interfaces of product {product} changed after it was run. Run assembly.check again."
+                        "This check is out of date: {why}. Run assembly.check again."
                     ));
                 }
                 Ok(Plan::new(result))
@@ -258,17 +314,9 @@ impl Hub {
             .collect();
         let mut facts = worker.facts(&parts)?;
         Self::check_facts_shape(&facts, &parts)?;
-        // The facts are stored as the worker reported them; the hub pairs
-        // holes on unit axes.
+        // The facts are stored as the worker reported them.
         let bytes = canonical::to_bytes(&facts)?;
-        for hole in facts
-            .instances
-            .iter_mut()
-            .flat_map(|instance| instance.holes.iter_mut())
-        {
-            let length = hole.axis.iter().map(|v| v * v).sum::<f64>().sqrt();
-            hole.axis = hole.axis.map(|v| v / length);
-        }
+        Self::unit_axes(&mut facts);
 
         let line_of_part: BTreeMap<usize, usize> = part_of_line
             .iter()
@@ -281,17 +329,6 @@ impl Hub {
                 .map_or("?".to_owned(), |line| lines[*line].designator.to_string());
             format!("{line}#{}", found.placement + 1)
         };
-        let holes_of = |line: usize| -> Vec<&Hole> {
-            let part = part_of_line.get(&line);
-            facts
-                .instances
-                .iter()
-                .filter(|instance| Some(&instance.part) == part)
-                .flat_map(|instance| &instance.holes)
-                .collect()
-        };
-        let line_by =
-            |designator: &Designator| lines.iter().position(|line| &line.designator == designator);
         // Lines the checks could not see, each group led by its reason.
         let mut unchecked = Vec::new();
         let names =
@@ -390,63 +427,8 @@ impl Hub {
             )
         });
 
-        // The hole pairs each screw line must fill, across every interface
-        // that names it and whose two lines are in this revision.
-        let mut screws_needed: BTreeMap<&Designator, (u64, Vec<&str>)> = BTreeMap::new();
-        for interface in state.products.assembly.interfaces_of(&content.product) {
-            if let Some(fastener) = &interface.fastener {
-                if line_by(&interface.a).is_some() && line_by(&interface.b).is_some() {
-                    let entry = screws_needed.entry(&fastener.screw).or_default();
-                    entry.0 = entry.0.saturating_add(u64::from(interface.holes));
-                    entry.1.push(&interface.name);
-                }
-            }
-        }
-
-        // Interfaces, and the screwed joint on each. One whose two lines are
-        // not both in this revision does not apply to it and gives no result
-        // (`interfaces_left_out` names it).
-        for interface in state.products.assembly.interfaces_of(&content.product) {
-            let name = format!("interface:{}", interface.name);
-            let sides = (line_by(&interface.a), line_by(&interface.b));
-            let (Some(a), Some(b)) = sides else {
-                continue;
-            };
-            let placed = |line: usize| {
-                part_of_line.contains_key(&line) && !lines[line].placements.is_empty()
-            };
-            if !placed(a) || !placed(b) {
-                checks.push(result(
-                    name,
-                    Outcome::Uncertain,
-                    format!(
-                        "Line {} or {} is not a placed part with exact geometry.",
-                        interface.a, interface.b
-                    ),
-                ));
-                continue;
-            }
-            let (holes_a, holes_b) = (holes_of(a), holes_of(b));
-            let pairs = hole_pairs(&holes_a, &holes_b);
-            let matched = pairs.len() == interface.holes as usize;
-            checks.push(result(
-                name,
-                Outcome::of(matched),
-                format!(
-                    "{} pair(s) of holes are in line between {} and {}; the interface declares {}.",
-                    pairs.len(),
-                    interface.a,
-                    interface.b,
-                    interface.holes
-                ),
-            ));
-            if let Some(fastener) = &interface.fastener {
-                let needed = screws_needed.get(&fastener.screw);
-                checks.push(Self::check_fastener(
-                    state, interface, fastener, lines, matched, &pairs, needed,
-                ));
-            }
-        }
+        // Interfaces, and the screwed joint on each.
+        checks.extend(Self::check_joints(state, content, &facts, &line_of_part));
 
         // Mass: part volume times declared density, and catalogue masses.
         let book = match shop {
@@ -541,9 +523,112 @@ impl Hub {
                 checks,
                 mass_mg: mass,
                 interfaces: state.products.assembly.interface_digest(&content.product)?,
+                rules: rules_now(),
             },
             bytes,
         ))
+    }
+
+    /// Makes hole axes unit vectors, which the hub pairs holes on.
+    fn unit_axes(facts: &mut AssemblyFacts) {
+        let holes = facts.instances.iter_mut().flat_map(|i| &mut i.holes);
+        for hole in holes {
+            let length = hole.axis.iter().map(|v| v * v).sum::<f64>().sqrt();
+            hole.axis = hole.axis.map(|v| v / length);
+        }
+    }
+
+    /// Judges a recorded assembly check again from its stored facts, for
+    /// `verify`. A clash the facts show was recorded as one, under any
+    /// rules. Under today's rules nothing passed that was not placed and
+    /// read, and while the product's interfaces are those it was judged
+    /// against, every joint comes out as recorded. The mass is not worked
+    /// out again: its densities are the shop's.
+    pub(super) fn rederive_assembly_check(
+        &self,
+        tenant: &TenantId,
+        state: &TenantState,
+        record: &AssemblyCheckContent,
+    ) -> Result<()> {
+        let refuse = |check: &str, why: &str| {
+            Err(Error::invalid(
+                "assembly check",
+                format!(
+                    "the stored facts {} of product revision {} do not give its {check} result: {why}",
+                    record.facts, record.product_revision
+                ),
+            ))
+        };
+        let stored = self.artifacts.get(tenant, &record.facts)?;
+        let mut facts: AssemblyFacts = serde_json::from_slice(&stored)?;
+        let outcome = |name: &str| {
+            let found = record.checks.iter().find(|check| check.check == name);
+            found.map(|check| check.outcome)
+        };
+        let clashes = facts.parts.iter().any(|part| !part.valid)
+            || facts
+                .overlaps
+                .iter()
+                .any(|overlap| overlap.volume_mm3 > OVERLAP_TOLERANCE_MM3);
+        let recorded = outcome("interference");
+        if clashes && recorded.is_some_and(|recorded| recorded != Outcome::Failed) {
+            return refuse(
+                "interference",
+                "they show a clash or a solid that is not valid",
+            );
+        }
+        if record.rules < rules_now() {
+            return Ok(());
+        }
+        let content = state.products.revision(&record.product_revision)?;
+        let part_lines: Vec<usize> = content
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| matches!(line.item, Item::PartRevision(_)))
+            .map(|(index, _)| index)
+            .collect();
+        // The worker was given each part line whose geometry is exact.
+        let all_read = facts.parts.len() == part_lines.len();
+        let all_seen = all_read
+            && part_lines.len() == content.lines.len()
+            && !facts.instances.is_empty()
+            && content.lines.iter().all(|line| !line.placements.is_empty());
+        let whole = if all_seen {
+            Outcome::Passed
+        } else {
+            Outcome::Uncertain
+        };
+        let interference = if clashes { Outcome::Failed } else { whole };
+        for (name, now) in [("completeness", whole), ("interference", interference)] {
+            if outcome(name) != Some(now) {
+                return refuse(name, "it is another outcome");
+            }
+        }
+        let interfaces = state.products.assembly.interface_digest(&content.product)?;
+        // With a part line not read, which line each part is of is not known.
+        if !all_read || record.interfaces != interfaces {
+            return Ok(());
+        }
+        Self::unit_axes(&mut facts);
+        let line_of_part = part_lines.into_iter().enumerate().collect();
+        let joints = Self::check_joints(state, content, &facts, &line_of_part);
+        let named = |checks: &[CheckResult]| -> Vec<(String, Outcome)> {
+            checks
+                .iter()
+                .filter(|check| {
+                    check.check.starts_with("interface:") || check.check.starts_with("fastener:")
+                })
+                .map(|check| (check.check.clone(), check.outcome))
+                .collect()
+        };
+        let (now, recorded) = (named(&joints), named(&record.checks));
+        if now != recorded {
+            let at = now.iter().zip(&recorded).find(|(now, then)| now != then);
+            let name = at.map_or("interface", |((name, _), _)| name);
+            return refuse(name, "it is another outcome, or a joint is left out");
+        }
+        Ok(())
     }
 
     /// The product's interfaces that do not apply to `revision`, each with
@@ -640,71 +725,211 @@ impl Hub {
         Ok(())
     }
 
-    fn check_fastener(
+    /// Judges every interface of the product that applies to a revision, and
+    /// the screwed joint on each, from the holes of its placed parts. One
+    /// whose two lines are not both in the revision does not apply to it and
+    /// gives no result (`interfaces_left_out` names it).
+    fn check_joints(
         state: &TenantState,
-        interface: &InterfaceContent,
-        fastener: &Fastener,
-        lines: &[Line],
-        matched: bool,
-        pairs: &[(&Hole, &Hole)],
-        needed: Option<&(u64, Vec<&str>)>,
-    ) -> CheckResult {
-        let name = format!("fastener:{}", interface.name);
-        if !matched {
-            return result(
-                name,
-                Outcome::Uncertain,
-                "The hole pattern does not match, so the joint is not judged.",
-            );
+        content: &ProductRevisionContent,
+        facts: &AssemblyFacts,
+        line_of_part: &BTreeMap<usize, usize>,
+    ) -> Vec<CheckResult> {
+        let instances: Vec<&[Hole]> = facts
+            .instances
+            .iter()
+            .map(|instance| instance.holes.as_slice())
+            .collect();
+        let line_of_instance: Vec<Option<usize>> = facts
+            .instances
+            .iter()
+            .map(|instance| line_of_part.get(&instance.part).copied())
+            .collect();
+        let lines = &content.lines;
+        let line_by =
+            |designator: &Designator| lines.iter().position(|line| &line.designator == designator);
+        let applying: Vec<(&InterfaceContent, usize, usize)> = state
+            .products
+            .assembly
+            .interfaces_of(&content.product)
+            .filter_map(|interface| {
+                Some((interface, line_by(&interface.a)?, line_by(&interface.b)?))
+            })
+            .collect();
+        // The hole pairs each screw line must fill, across every interface
+        // that names it.
+        let mut screws_needed: BTreeMap<&Designator, (u64, Vec<&str>)> = BTreeMap::new();
+        let mut bores_of: BTreeMap<usize, Vec<Bore<'_>>> = BTreeMap::new();
+        for (interface, a, b) in &applying {
+            if let Some(fastener) = &interface.fastener {
+                let entry = screws_needed.entry(&fastener.screw).or_default();
+                entry.0 = entry.0.saturating_add(u64::from(interface.holes));
+                entry.1.push(&interface.name);
+            }
+            for side in [a, b] {
+                bores_of.entry(*side).or_insert_with(|| {
+                    line_of_instance
+                        .iter()
+                        .zip(&instances)
+                        .enumerate()
+                        .filter(|(_, (line, _))| **line == Some(*side))
+                        .flat_map(|(at, (_, holes))| bores(at, holes))
+                        .collect()
+                });
+            }
         }
-        let screw_line = lines.iter().find(|line| line.designator == fastener.screw);
-        let attributes = screw_line.and_then(|line| match &line.item {
-            Item::Catalogue(id) => state
-                .products
-                .sourcing
-                .catalogue
-                .get(id)
-                .map(|record| &record.content.attributes),
+        let placed = |line: usize| line_of_instance.contains(&Some(line));
+
+        // The joints each interface stands for. A screwed interface takes
+        // the pairs whose holes suit its screws where there are more in line
+        // than it declares; one with no screws then takes what is left.
+        let mut met: Vec<Option<Met<'_>>> = applying
+            .iter()
+            .map(|(interface, a, b)| {
+                (placed(*a) && placed(*b)).then(|| Met {
+                    interface,
+                    screws: interface
+                        .fastener
+                        .as_ref()
+                        .map(|fastener| Self::screws_on(state, lines, &fastener.screw)),
+                    all: joints(&bores_of[a], &bores_of[b]),
+                    own: None,
+                })
+            })
+            .collect();
+        let exactly =
+            |wanted: u32, found: Vec<usize>| (found.len() == wanted as usize).then_some(found);
+        for one in met.iter_mut().flatten() {
+            let everything = (0..one.all.len()).collect();
+            one.own = exactly(one.interface.holes, everything).or_else(|| {
+                let thread = one.thread()?;
+                let suited = one.all.iter().enumerate();
+                let suited = suited.filter(|(_, joint)| joint.takes(thread));
+                exactly(one.interface.holes, suited.map(|(at, _)| at).collect())
+            });
+        }
+        let left: Vec<Option<Vec<usize>>> = met
+            .iter()
+            .map(|one| {
+                let one = one.as_ref()?;
+                if one.own.is_some() || one.screws.is_some() {
+                    return None;
+                }
+                let beside = one.all.iter().enumerate().filter(|(_, joint)| {
+                    !met.iter()
+                        .flatten()
+                        .filter(|other| other.screws.is_some())
+                        .flat_map(Met::joints)
+                        .any(|taken| joint.is_within(taken))
+                });
+                exactly(one.interface.holes, beside.map(|(at, _)| at).collect())
+            })
+            .collect();
+        for (one, left) in met.iter_mut().zip(left) {
+            if let (Some(one), Some(left)) = (one, left) {
+                one.own = Some(left);
+            }
+        }
+
+        let mut checks = Vec::new();
+        for ((interface, ..), one) in applying.iter().zip(&met) {
+            let Some(one) = one else {
+                checks.push(result(
+                    format!("interface:{}", interface.name),
+                    Outcome::Uncertain,
+                    format!(
+                        "Line {} or {} is not a placed part with exact geometry.",
+                        interface.a, interface.b
+                    ),
+                ));
+                continue;
+            };
+            checks.push(one.pattern());
+            if let Some(fastener) = &interface.fastener {
+                let least = fastener.min_engagement_mm.as_f64();
+                let (outcome, finding) = Self::check_fastener(
+                    one,
+                    &fastener.screw,
+                    least,
+                    screws_needed.get(&fastener.screw),
+                    &instances,
+                );
+                checks.push(result(
+                    format!("fastener:{}", interface.name),
+                    outcome,
+                    finding,
+                ));
+            }
+        }
+        checks
+    }
+
+    /// The screws a line holds: how many, and their thread, length and head,
+    /// or why they are not known.
+    fn screws_on(
+        state: &TenantState,
+        lines: &[Line],
+        screw: &Designator,
+    ) -> std::result::Result<(u64, Screw), String> {
+        let line = lines.iter().find(|line| &line.designator == screw);
+        let item = line.and_then(|line| match &line.item {
+            Item::Catalogue(id) => state.products.sourcing.catalogue.get(id),
             _ => None,
         });
-        let (Some(line), Some(attributes)) = (screw_line, attributes) else {
-            return result(
-                name,
-                Outcome::Uncertain,
-                format!(
-                    "Line {} is not a catalogue item in this product revision.",
-                    fastener.screw
-                ),
-            );
+        let (Some(line), Some(item)) = (line, item) else {
+            return Err(format!(
+                "Line {screw} is not a catalogue item in this product revision."
+            ));
         };
+        let attributes = &item.content.attributes;
         let (Some(thread), Some(length)) = (thread_mm(attributes), length_mm(attributes, "length"))
         else {
             let unit = unknown_unit(attributes, "length").map_or(String::new(), |unit| {
                 format!(" Its length unit \"{unit}\" is not understood; use mm, cm or m.")
             });
-            return result(
-                name,
-                Outcome::Uncertain,
-                format!("The screw on line {} needs a thread attribute such as M5 and a length attribute in mm.{unit}", fastener.screw),
-            );
+            return Err(format!("The screw on line {screw} needs a thread attribute such as M5 and a length attribute in mm.{unit}"));
         };
         // As the mass check treats it: a line not counted in whole items
         // says nothing about how many screws there are.
-        let Some(count) = line.quantity.count() else {
-            return result(
-                name,
+        let count = line.quantity.count().ok_or_else(|| {
+            format!("Line {screw} is not counted in whole items (unit each), so the number of screws is not known.")
+        })?;
+        Ok((
+            count,
+            Screw {
+                thread_mm: thread,
+                pitch_mm: pitch_mm(attributes),
+                length_mm: length,
+                head: screw_head(&item.content),
+            },
+        ))
+    }
+
+    /// Judges the screwed joints of one interface: enough screws, then each
+    /// joint from its own stack. The first that fails says so, else the
+    /// first that cannot be told.
+    fn check_fastener(
+        one: &Met<'_>,
+        line: &Designator,
+        least: f64,
+        needed: Option<&(u64, Vec<&str>)>,
+        instances: &[&[Hole]],
+    ) -> (Outcome, String) {
+        if one.own.is_none() {
+            return (
                 Outcome::Uncertain,
-                format!(
-                    "Line {} is not counted in whole items (unit each), so the number of screws is not known.",
-                    fastener.screw
-                ),
+                "The hole pattern does not match, so the joint is not judged.".to_owned(),
             );
+        }
+        let (count, screw) = match &one.screws {
+            Some(Ok((count, screw))) => (*count, screw),
+            Some(Err(why)) => return (Outcome::Uncertain, why.clone()),
+            None => return (Outcome::Uncertain, "It names no screw.".to_owned()),
         };
-        let (total, sharing) = match needed {
-            Some((total, names)) => (*total, names.as_slice()),
-            None => (pairs.len() as u64, &[][..]),
-        };
-        let total = total.max(pairs.len() as u64);
+        let own = one.joints().count() as u64;
+        let (total, sharing) = needed.map_or((own, &[][..]), |(total, names)| {
+            (own.max(*total), names.as_slice())
+        });
         if count < total {
             let across = if sharing.len() > 1 {
                 let names: Vec<String> = sharing.iter().map(|name| (*name).to_owned()).collect();
@@ -715,25 +940,46 @@ impl Hub {
             } else {
                 String::new()
             };
-            return result(
-                name,
+            return (
                 Outcome::Failed,
-                format!(
-                    "Line {} has {count} screw(s) for {total} hole pair(s){across}.",
-                    fastener.screw
-                ),
+                format!("Line {line} has {count} screw(s) for {total} hole pair(s){across}."),
             );
         }
-        let engagement = fastener.min_engagement_mm.as_f64();
-        match fastener_problem(pairs, thread, length, engagement) {
-            Err(reason) => result(name, Outcome::Uncertain, reason),
-            Ok(Some(problem)) => result(name, Outcome::Failed, format!("{problem}.")),
-            Ok(None) => result(
-                name,
-                Outcome::Passed,
-                format!("{} M{thread} x {length} screw(s) clear side {}, and engage side {} by at least {engagement} mm without bottoming out.", pairs.len(), interface.a, interface.b),
-            ),
+        let mut unknown = None;
+        let mut noted = None;
+        let mut engaged = f64::INFINITY;
+        for (index, joint) in one.joints().enumerate() {
+            let others = instances
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| !joint.joins(*at))
+                .flat_map(|(_, holes)| holes.iter());
+            let pair = index + 1;
+            match joint.judge(screw, least, &joint.on_axis(others)) {
+                Verdict::Fails(why) => return (Outcome::Failed, format!("pair {pair}: {why}.")),
+                Verdict::Unknown(why) => {
+                    unknown.get_or_insert_with(|| format!("pair {pair}: {why}."));
+                }
+                Verdict::Sound { engaged_mm, note } => {
+                    engaged = engaged.min(engaged_mm);
+                    noted = noted.or(note.map(|note| format!(" Pair {pair}: {note}.")));
+                }
+            }
         }
+        if let Some(why) = unknown {
+            return (Outcome::Uncertain, why);
+        }
+        (
+            Outcome::Passed,
+            format!(
+                "{own} M{} x {} screw(s) clear side {}, and engage side {} by {engaged:.3} mm, at least {least} mm, without bottoming out.{}",
+                screw.thread_mm,
+                screw.length_mm,
+                one.interface.a,
+                one.interface.b,
+                noted.unwrap_or_default()
+            ),
+        )
     }
 
     fn plan_assembly_import(
@@ -768,9 +1014,8 @@ impl Hub {
         // already holds keeps its designator, matched on the exact part
         // revision first, then on the part; new parts take numbers that no
         // revision of the product used and no interface of it names.
-        let parent_lines: &[Line] = record
-            .revisions
-            .last()
+        let parent = state.products.head(&product);
+        let parent_lines: &[Line] = parent
             .and_then(|parent| state.products.revisions.get(parent))
             .map_or(&[], |content| content.lines.as_slice());
         let mut used: BTreeSet<Designator> = record
@@ -790,9 +1035,14 @@ impl Hub {
         let mut next_number = 0_usize;
         // The part revision each geometry stands for. Among revisions with
         // the same geometry: the one a parent line holds, then the latest
-        // revision of its part, then the lowest digest.
+        // revision of its part, then the lowest digest. A proposal nobody
+        // adopted stands for no part.
         let mut by_geometry: BTreeMap<&Digest, Vec<(&Digest, &RevisionContent)>> = BTreeMap::new();
-        for (revision, content) in &state.revisions {
+        for (revision, content) in state
+            .revisions
+            .iter()
+            .filter(|(revision, _)| state.not_adopted(revision).is_none())
+        {
             if let Some(geometry) = content.artifacts.get("geometry") {
                 by_geometry
                     .entry(geometry)
@@ -967,7 +1217,7 @@ impl Hub {
             .collect();
         let content = ProductRevisionContent {
             product: product.clone(),
-            parent: record.revisions.last().cloned(),
+            parent: parent.cloned(),
             lines,
         };
         let revision = content.id()?;

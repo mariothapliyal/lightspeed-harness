@@ -1,10 +1,14 @@
 //! `lsh`: a command-line client for the harness hub. Prints each result as JSON.
 
 mod auth;
+mod command_catalogue;
 mod job;
 mod job_check;
 mod order;
 mod run_ledger;
+#[cfg(target_os = "linux")]
+mod sandbox_linux;
+mod sign;
 mod tooling;
 mod worker;
 
@@ -21,7 +25,7 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::{AutonomyCommand, ClassContent, DesignLevel, Versions};
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::design::{
-    DesignCommand, DesignRequestInput, FileBytes, Parameter, Prediction, PreflightInput,
+    DesignCommand, DesignRequestInput, FileBytes, ParameterEdit, Prediction, PreflightInput,
     ProposalInput, ProposalSource, SourceInput, SubmitInput, MAX_SOURCE_BYTES, MAX_SOURCE_FILES,
 };
 use harness_core::exchange::{self, Format};
@@ -42,7 +46,9 @@ use harness_core::{
     Hub, Length, LengthUnit, PartId, PracticeId, ProductId, Role, StudyId, TenantId,
 };
 use harness_gateway::http::{
-    Credentials, HttpConfig, HttpServer, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_WORKERS,
+    Credentials, HttpConfig, HttpServer, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_CONNECTIONS_PER_ADDRESS, DEFAULT_MAX_WORKERS, DEFAULT_TRIAL_RATE_LIMIT_PER_MINUTE,
+    DEFAULT_TRIAL_REGISTRATIONS_PER_ADDRESS_PER_HOUR, DEFAULT_TRIAL_STORAGE_QUOTA_BYTES,
 };
 use harness_gateway::{mcp, Identity};
 use harness_geometry::LocalGeometryWorker;
@@ -71,8 +77,43 @@ struct Cli {
     /// Link a hub command to an open attempt as RUN/STEP/ATTEMPT.
     #[arg(long, global = true, value_name = "RUN/STEP/ATTEMPT")]
     link: Option<String>,
+    /// Sign the command with this P-256 private key (PEM), as a person with a registered key.
+    #[arg(long, env = "LSH_SIGN_KEY", global = true, value_name = "PATH")]
+    sign_key: Option<PathBuf>,
+    /// Ask the program that started lsh for a signature when one is needed: lsh prints one line of JSON, {"sign": ...}, and reads one line back.
+    #[arg(long, global = true, conflicts_with = "sign_key")]
+    sign_with_caller: bool,
     #[command(subcommand)]
     action: Action,
+}
+
+/// A named person's signing key (decision 0004).
+#[derive(Subcommand)]
+enum Person {
+    /// Make a new P-256 key in a PEM file only this account may read, and print its public key.
+    NewKey {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Register a key that signs an approver's acts from now on. The first in a tenant is signed with itself; later ones by an approver who has a key.
+    RegisterKey {
+        /// The SEC1 P-256 public key in hex. Defaults to the public half of --sign-key.
+        #[arg(long)]
+        public_key: Option<String>,
+        /// Whose key it is, when you admit another approver's. Defaults to you.
+        #[arg(long)]
+        person: Option<String>,
+        /// A second key for the same person, kept somewhere else: a key file, or a public key in hex.
+        #[arg(long, value_name = "PATH|HEX")]
+        recovery_key: Option<String>,
+        /// Go ahead though this would be the only key that can sign in the tenant.
+        #[arg(long, conflicts_with = "recovery_key")]
+        no_recovery: bool,
+    },
+    /// Revoke a key: your own, or another approver's lost one.
+    RevokeKey { person: String, key: String },
+    /// List the tenant's signing keys.
+    Keys,
 }
 
 #[derive(Subcommand)]
@@ -145,6 +186,12 @@ enum Action {
         /// The feature it applies to, as named by inspect-geometry.
         #[arg(long)]
         feature: Option<String>,
+    },
+    /// Take back a requirement of a part that no longer applies, saying why
+    WithdrawRequirement {
+        requirement: String,
+        #[arg(long)]
+        reason: String,
     },
     /// Raise an open question about a part.
     RaiseQuestion {
@@ -255,6 +302,9 @@ enum Action {
     /// Manage hub-backed gateway bearer credentials (issue, revoke, list; zero-downtime).
     #[command(subcommand)]
     Auth(auth::Action),
+    /// Register and revoke the keys that sign a named person's acts.
+    #[command(subcommand)]
+    Person(Person),
     /// Serve MCP tools over stdio for the configured tenant and actor, as a customer.
     ServeMcp {
         /// Serve as Lightspeed staff, which adds the product development tools.
@@ -282,9 +332,18 @@ enum Action {
         /// Maximum HTTP request body size, in bytes.
         #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
         max_body_bytes: u64,
-        /// Maximum concurrent HTTP worker threads.
+        /// Maximum concurrent HTTP worker threads, which is also the most
+        /// connections open at once; more are answered 503.
         #[arg(long, default_value_t = DEFAULT_MAX_WORKERS)]
         max_workers: usize,
+        /// Most connections one client address may hold open at once (an
+        /// IPv6 client is counted by its /64). A trusted proxy is not limited.
+        #[arg(long, default_value_t = DEFAULT_MAX_CONNECTIONS_PER_ADDRESS)]
+        max_connections_per_address: usize,
+        /// Address of a reverse proxy in front of the server (repeat for
+        /// more). Its connections are not limited per address.
+        #[arg(long = "trusted-proxy", value_name = "IP")]
+        trusted_proxies: Vec<std::net::IpAddr>,
         /// Optional per-token rate limit (requests per minute; omit for unlimited).
         #[arg(long)]
         rate_limit_per_minute: Option<u32>,
@@ -298,17 +357,42 @@ enum Action {
         /// minting isolated $0-mandate trial credentials.
         #[arg(long)]
         allow_trial_registration: bool,
-        /// Rate limit for POST /v1/tokens/trial across all callers (requests per minute).
+        /// Rate limit for POST /v1/tokens/trial across all callers (requests
+        /// per minute): a ceiling behind the per-address limit.
         #[arg(long, default_value_t = 30)]
         trial_registrations_per_minute: u32,
+        /// Trial sign-ups one client address may make in an hour (an IPv6
+        /// client is counted by its /64; behind a --trusted-proxy, the address
+        /// is the last in X-Forwarded-For).
+        #[arg(long, default_value_t = DEFAULT_TRIAL_REGISTRATIONS_PER_ADDRESS_PER_HOUR)]
+        trial_registrations_per_address_per_hour: u32,
+        /// Calls one trial token may make in a minute.
+        #[arg(long, default_value_t = DEFAULT_TRIAL_RATE_LIMIT_PER_MINUTE)]
+        trial_rate_limit_per_minute: u32,
+        /// What one trial tenant may store, in MiB, before calls that write
+        /// are refused; a trial request body may be no larger.
+        #[arg(long, default_value_t = DEFAULT_TRIAL_STORAGE_QUOTA_BYTES / (1024 * 1024))]
+        trial_storage_quota_mib: u64,
         /// Lifetime in hours for self-registered trial tokens.
         #[arg(long, default_value_t = 24)]
         trial_ttl_hours: u64,
+        /// For local development only: run a design or assembly worker
+        /// declared "sandbox": "none", which runs with this account's files
+        /// and network. Still refused for more than one tenant.
+        #[arg(long)]
+        allow_unsandboxed_workers: bool,
     },
     /// Show the tenant's current state.
     State,
     /// Rebuild the state from the log and check every stored artifact.
-    Verify,
+    Verify {
+        /// First record the newest entry again, when events.head is an old copy: every entry after it is read and checked, and none is lost.
+        #[arg(long)]
+        restore_head: bool,
+    },
+    /// Print, as JSON, every lsh command and flag, every hub command name and
+    /// every gateway tool with its input schema. Reads no data.
+    Commands,
 }
 
 #[derive(Subcommand)]
@@ -364,6 +448,8 @@ enum Research {
         #[arg(long)]
         reason: String,
     },
+    /// Print one experiment: its specification, trials and conclusion.
+    Show { experiment: String },
     /// List practices in force, narrowed by subject and conditions.
     Practices {
         /// strategy, tool, material, setting or design.
@@ -460,8 +546,8 @@ enum Product {
 /// Why a new revision of a baselined product is made, and what it closes.
 #[derive(Args)]
 struct ChangeArgs {
-    /// Why this change is made. Required while the product's latest revision, or the new
-    /// revision's parent, holds a gate level.
+    /// Why this change is made. Required once the product is baselined, until a change from
+    /// that baseline is recorded.
     #[arg(long)]
     reason: Option<String>,
     /// A gate finding key, or a failed requirement, this change closes. May be given more than once.
@@ -557,6 +643,59 @@ enum Build {
         run: Option<String>,
         #[arg(long, group = "source")]
         stock: Option<String>,
+        /// Why more arrived, once the line is in hand or the build finished.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Correct a delivery that was recorded wrong. What you give replaces what
+    /// was recorded; give nothing to withdraw it. Only a person named in the
+    /// sourcing policy may.
+    CorrectDelivery {
+        build: String,
+        #[command(flatten)]
+        line: LineArgs,
+        /// Its place in the line's deliveries, from 0, as as-built lists them.
+        #[arg(long)]
+        delivery: usize,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        quantity: Option<String>,
+        #[arg(long)]
+        lot: Option<String>,
+        #[arg(long, group = "source")]
+        offer: Option<String>,
+        #[arg(long, requires = "offer")]
+        order_reference: Option<String>,
+        #[arg(long, group = "source")]
+        run: Option<String>,
+        #[arg(long, group = "source")]
+        stock: Option<String>,
+    },
+    /// Correct an install that was recorded wrong, or record that a part was
+    /// taken out and what was fitted instead. Only a person named in the
+    /// sourcing policy may.
+    CorrectInstall {
+        build: String,
+        #[command(flatten)]
+        line: LineArgs,
+        /// Its place in the line's installs, from 0, as as-built lists them.
+        #[arg(long)]
+        install: usize,
+        #[arg(long)]
+        reason: String,
+        /// The part was in the unit and was taken out. Without this, the
+        /// record was wrong from the start.
+        #[arg(long)]
+        taken_out: bool,
+        /// The unit that holds the part.
+        #[arg(long)]
+        serial: Option<String>,
+        /// The lot it is from.
+        #[arg(long)]
+        lot: Option<String>,
+        #[arg(long)]
+        quantity: Option<String>,
     },
     /// Give each unit of a build its serial number.
     Serials { build: String, serials: Vec<String> },
@@ -949,7 +1088,8 @@ enum Design {
         #[arg(long = "claim")]
         claimed: Vec<String>,
     },
-    /// Rebuild a submission again and check that the same files come out.
+    /// Rebuild a design again and check that the same files come out. Name a
+    /// submission, a proposal, or a part revision either of them made.
     Rebuild { submission: String },
     /// Show a submission with its outputs, measurements and rebuild checks.
     Show { submission: String },
@@ -979,7 +1119,7 @@ enum Design {
         /// Quantity override for pricing.
         #[arg(long)]
         quantity: Option<u32>,
-        /// Optional JSON file of parameter overrides (same map shape as design submit's `parameters`).
+        /// JSON file of parameters to change, as in design submit's `parameters`. The rest are the base's.
         #[arg(long)]
         parameters: Option<PathBuf>,
     },
@@ -995,6 +1135,9 @@ enum Design {
         /// Entry file when --source is a folder (defaults to design.json).
         #[arg(long)]
         entry: Option<String>,
+        /// JSON file of parameters to change, as in design submit's `parameters`. The rest are the base's.
+        #[arg(long)]
+        parameters: Option<PathBuf>,
         /// Optional JSON file of predictions by output name.
         #[arg(long)]
         predictions: Option<PathBuf>,
@@ -1075,15 +1218,21 @@ struct DesignSpec {
     /// The file the worker runs, for script source.
     #[serde(default)]
     entry: Option<String>,
+    /// Left out, those the base was built with. An empty list means none; a
+    /// list changes the ones it names, and drops one given as null.
     #[serde(default)]
-    parameters: BTreeMap<String, Parameter>,
+    parameters: ParameterEdit,
     /// Each output name and the part it is a revision of.
     outputs: BTreeMap<String, String>,
     /// Expected part revision by output name; null means the part has no revisions.
     base_revisions: BTreeMap<String, Option<Digest>>,
-    /// The material of an output, by output name.
+    /// The material of an output, by output name. One left out keeps its
+    /// base's; null means none.
     #[serde(default)]
-    materials: BTreeMap<String, String>,
+    materials: BTreeMap<String, Option<String>>,
+    /// The quantity of an output, by output name, as for its material.
+    #[serde(default)]
+    quantities: BTreeMap<String, Option<u32>>,
     #[serde(default)]
     predictions: BTreeMap<String, Prediction>,
 }
@@ -1154,6 +1303,11 @@ fn source_files(root: &Path) -> Result<BTreeMap<String, FileBytes>, Error> {
     Ok(files)
 }
 
+/// What a file says about an edit's parameters; with no file, nothing.
+fn parameter_edit(file: Option<&Path>) -> Result<ParameterEdit, Error> {
+    Ok(file.map(spec_file).transpose()?.unwrap_or_default())
+}
+
 fn design(action: Design) -> Result<Request, Error> {
     let command = match action {
         Design::Submit {
@@ -1217,6 +1371,7 @@ fn design(action: Design) -> Result<Request, Error> {
                 outputs,
                 base_revisions: spec.base_revisions,
                 materials: spec.materials,
+                quantities: spec.quantities,
                 predictions: spec.predictions,
                 claimed: claims,
             }))
@@ -1240,16 +1395,12 @@ fn design(action: Design) -> Result<Request, Error> {
             quantity,
             parameters,
         } => {
-            let parameters: BTreeMap<String, Parameter> = match parameters {
-                Some(path) => spec_file(&path)?,
-                None => BTreeMap::new(),
-            };
             let ProposalSource { files, entry } = proposal_source(&source, entry)?;
             DesignCommand::Preflight(Box::new(PreflightInput {
                 files,
                 entry,
                 base: Digest::parse(&base)?,
-                parameters,
+                parameters: parameter_edit(parameters.as_deref())?,
                 output,
                 material,
                 quantity,
@@ -1262,6 +1413,7 @@ fn design(action: Design) -> Result<Request, Error> {
             base,
             rationale,
             entry,
+            parameters,
             predictions,
             request_id,
         } => DesignCommand::Propose(Box::new(ProposalInput {
@@ -1269,6 +1421,7 @@ fn design(action: Design) -> Result<Request, Error> {
             source: proposal_source(&source, entry)?,
             base: Digest::parse(&base)?,
             rationale,
+            parameters: parameter_edit(parameters.as_deref())?,
             predictions: predictions
                 .as_deref()
                 .map(spec_file)
@@ -1371,12 +1524,15 @@ enum Offer {
 /// A read that does not go through a command.
 enum Query {
     State,
-    Verify,
+    Verify {
+        restore_head: bool,
+    },
     GetArtifact {
         artifact: Digest,
         out: Option<PathBuf>,
     },
     Run(run_ledger::Query),
+    Experiment(ExperimentId),
     Practices {
         subject: Option<Subject>,
         conditions: BTreeMap<String, String>,
@@ -1493,6 +1649,11 @@ fn research(action: Research) -> Result<Request, Error> {
             practice: PracticeId::parse(&practice)?,
             reason,
         },
+        Research::Show { experiment } => {
+            return Ok(Request::Query(Query::Experiment(ExperimentId::parse(
+                &experiment,
+            )?)));
+        }
         Research::Practices {
             subject,
             conditions,
@@ -1522,6 +1683,7 @@ fn research(action: Research) -> Result<Request, Error> {
 /// and is reported as such.
 fn read_back(mut result: harness_core::ToolResult, out: &Path) -> (harness_core::ToolResult, bool) {
     let program = released_program(&result);
+    let what = exported_words(&result);
     if !is_regular(out) {
         result.findings.push(format!(
             "{} is not a regular file, so the program was not read back from it.",
@@ -1538,12 +1700,12 @@ fn read_back(mut result: harness_core::ToolResult, out: &Path) -> (harness_core:
             let agrees = digest.as_str() == program;
             result.findings.push(if agrees {
                 format!(
-                    "Written to {} and read back: SHA-256 {digest} is the released program.",
+                    "Written to {} and read back: SHA-256 {digest} is {what}.",
                     out.display()
                 )
             } else {
                 format!(
-                    "The file read back from {} has SHA-256 {digest}, not the released program {program}. Do not run it; export again.",
+                    "The file read back from {} has SHA-256 {digest}, not {what} {program}. Do not run it; export again.",
                     out.display()
                 )
             });
@@ -1559,6 +1721,15 @@ fn read_back(mut result: harness_core::ToolResult, out: &Path) -> (harness_core:
                 false,
             )
         }
+    }
+}
+
+/// What a job export's answer gave: a released program, or the program for
+/// one qualification step, which is never called released.
+fn exported_words(result: &harness_core::ToolResult) -> String {
+    match result.metadata.get("step") {
+        Some(step) => format!("the program for qualification step {step} only"),
+        None => "the released program".to_owned(),
     }
 }
 
@@ -1641,7 +1812,12 @@ fn write_released_program(
         let cleared = clear_bad_program(out, existed);
         let program = released_program(&result);
         result.findings.push(format!(
-            "The release is recorded, but the program could not be written to {} ({error}). {cleared} The program is stored in the hub as artifact {program}: export again to write it.",
+            "The {} is recorded, but the program could not be written to {} ({error}). {cleared} The program is stored in the hub as artifact {program}: export again to write it.",
+            if result.metadata.contains_key("step") {
+                "export"
+            } else {
+                "release"
+            },
             out.display()
         ));
         return (result, false);
@@ -1753,6 +1929,7 @@ fn build(action: Build) -> Result<Request, Error> {
             order_reference,
             run,
             stock,
+            reason,
         } => units(UnitCommand::Receive {
             build: id(&build)?,
             line: line_ref(line)?,
@@ -1760,6 +1937,49 @@ fn build(action: Build) -> Result<Request, Error> {
             lot: harness_core::LotId::parse(&lot)?,
             source: build_source(offer, order_reference, run, stock)?
                 .ok_or_else(|| Error::invalid("source", "give --offer, --run or --stock"))?,
+            reason,
+        }),
+        Build::CorrectDelivery {
+            build,
+            line,
+            delivery,
+            reason,
+            quantity,
+            lot,
+            offer,
+            order_reference,
+            run,
+            stock,
+        } => units(UnitCommand::CorrectDelivery {
+            build: id(&build)?,
+            line: line_ref(line)?,
+            delivery,
+            reason,
+            quantity: quantity.as_deref().map(amount).transpose()?,
+            lot: lot.as_deref().map(harness_core::LotId::parse).transpose()?,
+            source: build_source(offer, order_reference, run, stock)?,
+        }),
+        Build::CorrectInstall {
+            build,
+            line,
+            install,
+            reason,
+            taken_out,
+            serial,
+            lot,
+            quantity,
+        } => units(UnitCommand::CorrectInstall {
+            build: id(&build)?,
+            line: line_ref(line)?,
+            install,
+            reason,
+            taken_out,
+            unit: serial
+                .as_deref()
+                .map(harness_core::SerialId::parse)
+                .transpose()?,
+            lot: lot.as_deref().map(harness_core::LotId::parse).transpose()?,
+            quantity: quantity.as_deref().map(amount).transpose()?,
         }),
         Build::Serials { build, serials } => units(UnitCommand::AssignSerials {
             build: id(&build)?,
@@ -2249,6 +2469,13 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
                 },
             },
         },
+        Action::WithdrawRequirement {
+            requirement,
+            reason,
+        } => Command::WithdrawRequirement {
+            requirement: Digest::parse(&requirement)?,
+            reason,
+        },
         Action::ConfirmRequirement {
             requirement,
             feature,
@@ -2323,6 +2550,36 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             content: serde_json::from_slice(&read_bounded("price book", &file, MAX_CONFIG_BYTES)?)?,
         },
         Action::GetCapabilities => Command::GetCapabilities,
+        Action::Person(Person::RegisterKey {
+            public_key,
+            person,
+            recovery_key,
+            no_recovery,
+        }) => Command::RegisterPersonKey {
+            public_key: public_key.ok_or_else(|| {
+                Error::invalid(
+                    "--public-key",
+                    "give the public key, or --sign-key to register its public half",
+                )
+            })?,
+            person: person.as_deref().map(ActorId::parse).transpose()?,
+            recovery_key: recovery_key
+                .as_deref()
+                .map(sign::public_key_or_file)
+                .transpose()?,
+            no_recovery,
+        },
+        Action::Person(Person::RevokeKey { person, key }) => Command::RevokePersonKey {
+            person: ActorId::parse(&person)?,
+            key: Digest::parse(&key)?,
+        },
+        Action::Person(Person::Keys) => Command::PersonKeys,
+        Action::Person(Person::NewKey { .. }) => {
+            return Err(Error::invalid(
+                "lsh person new-key",
+                "is answered before any data is read",
+            ))
+        }
         Action::CheckDfm { revision } => Command::CheckDfm {
             revision: Digest::parse(&revision)?,
         },
@@ -2379,7 +2636,15 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Catalogue(action) => return catalogue(action),
         Action::Offer(action) => return offer(action),
         Action::State => return Ok(Request::Query(Query::State)),
-        Action::Verify => return Ok(Request::Query(Query::Verify)),
+        Action::Verify { restore_head } => {
+            return Ok(Request::Query(Query::Verify { restore_head }))
+        }
+        Action::Commands => {
+            return Err(Error::invalid(
+                "lsh commands",
+                "is answered before any data is read",
+            ))
+        }
     })))
 }
 
@@ -2522,6 +2787,10 @@ fn not_ready(form: &harness_core::ToolResult, text: &str, hint: &str) -> harness
 }
 
 fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
+    if matches!(cli.action, Action::Commands) {
+        let tree = <Cli as clap::CommandFactory>::command();
+        return Ok(Some((command_catalogue::catalogue(&tree), 0)));
+    }
     let link = cli
         .link
         .as_deref()
@@ -2534,6 +2803,30 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         )
     {
         return Err(Error::invalid("run link", "cannot be set for a server"));
+    }
+    if let Action::Person(Person::NewKey { out }) = &cli.action {
+        let public_key = sign::new_key(out)?;
+        let result = harness_core::ToolResult::success(format!(
+            "Made a new key in {}.",
+            out.display()
+        ))
+        .meta("public_key", public_key)
+        .next(
+            "Keep the file somewhere only you can reach. Register it with lsh person register-key.",
+        );
+        return Ok(Some((serde_json::to_value(result)?, 0)));
+    }
+    let mut cli = cli;
+    if let Action::Person(Person::RegisterKey {
+        public_key: public_key @ None,
+        ..
+    }) = &mut cli.action
+    {
+        *public_key = cli
+            .sign_key
+            .as_deref()
+            .map(sign::public_key_of)
+            .transpose()?;
     }
     let root = cli
         .root
@@ -2555,6 +2848,16 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         cli.action,
         Action::ServeMcp { .. } | Action::ServeHttp { .. }
     );
+    // A server signs for nobody: only a person at their own machine does.
+    let signer = if serves {
+        None
+    } else {
+        sign::from_flags(cli.sign_key.as_deref(), cli.sign_with_caller)?
+    };
+    let hub = match signer {
+        Some(signer) => hub.with_person_signer(signer),
+        None => hub,
+    };
     let uses_design_worker = serves
         || matches!(
             cli.action,
@@ -2601,12 +2904,18 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         credentials,
         max_body_bytes,
         max_workers,
+        max_connections_per_address,
+        trusted_proxies,
         rate_limit_per_minute,
         public_url,
         access_log,
         allow_trial_registration,
         trial_registrations_per_minute,
+        trial_registrations_per_address_per_hour,
+        trial_rate_limit_per_minute,
+        trial_storage_quota_mib,
         trial_ttl_hours,
+        allow_unsandboxed_workers,
     } = &cli.action
     {
         let credentials = match credentials {
@@ -2647,6 +2956,11 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         };
         check_shared_design_worker(tenants, unsandboxed_design)?;
         check_shared_assembly_worker(tenants, unsandboxed_assembly)?;
+        check_sandboxed_workers(
+            *allow_unsandboxed_workers,
+            unsandboxed_design,
+            unsandboxed_assembly,
+        )?;
         let trial_ttl_ms = (*trial_ttl_hours)
             .max(1)
             .checked_mul(3_600_000)
@@ -2661,6 +2975,14 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             trial_registrations_per_minute: *trial_registrations_per_minute,
             trial_ttl_ms,
             allow_hub_tokens,
+            max_connections_per_address: *max_connections_per_address,
+            trusted_proxies: trusted_proxies.clone(),
+            trial_registrations_per_address_per_hour: *trial_registrations_per_address_per_hour,
+            trial_rate_limit_per_minute: *trial_rate_limit_per_minute,
+            trial_storage_quota_bytes: trial_storage_quota_mib
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| Error::invalid("trial-storage-quota-mib", "too large"))?,
+            ..HttpConfig::default()
         };
         let server = HttpServer::bind_with_config(bind, &hub, credentials, config)?;
         let address = server.local_addr()?;
@@ -2784,7 +3106,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 .map_err(|error| {
                     Error::invalid("--out", format!("{} cannot be written: {error}", out.display()))
                 })?;
-            let is_job_export = matches!(*command, Command::Job(harness_core::job::JobCommand::Export { .. }));
+            let is_job_export = matches!(*command, Command::Job(harness_core::job::JobCommand::Export { .. } | harness_core::job::JobCommand::QualificationExport { .. }));
             let mut result = hub.execute(&context, *command);
             let mut code = if result.ok { 0 } else { REFUSED };
             if !result.ok && !existed {
@@ -2858,8 +3180,19 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 "cannot be set on read-only queries",
             ));
         }
-        Request::Query(Query::Verify) => {
-            Ok((serde_json::to_value(hub.verify(&context.tenant)?)?, 0))
+        Request::Query(Query::Verify { restore_head }) => {
+            if restore_head {
+                let newest = hub.restore_head(&context.tenant)?;
+                eprintln!("The newest entry is recorded as entry {newest}.");
+            }
+            let state = hub.verify(&context.tenant)?;
+            for file in hub.set_aside_files(&context.tenant)? {
+                eprintln!(
+                    "{} holds what a command that was stopped part-way had written. It never happened; the file may be removed.",
+                    file.display()
+                );
+            }
+            Ok((serde_json::to_value(state)?, 0))
         }
         Request::Query(Query::State) => Ok((serde_json::to_value(hub.state(&context.tenant)?)?, 0)),
         Request::Query(Query::GetArtifact { artifact, out }) => {
@@ -2890,6 +3223,15 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             Ok((value, 0))
         }
         Request::Query(Query::Run(query)) => Ok((query.execute(&hub, &context)?, 0)),
+        Request::Query(Query::Experiment(experiment)) => {
+            let state = hub.state(&context.tenant)?;
+            let found = state
+                .research
+                .experiments
+                .get(&experiment)
+                .ok_or_else(|| Error::not_found("experiment", &experiment))?;
+            Ok((serde_json::to_value(found)?, 0))
+        }
         Request::Query(Query::Practices {
             subject,
             conditions,
@@ -2972,9 +3314,36 @@ fn check_shared_assembly_worker(tenants: usize, unsandboxed: bool) -> Result<(),
     Ok(())
 }
 
+/// `serve-http` answers callers over the network, so it runs a worker only
+/// in a sandbox, unless it is told otherwise for local development.
+fn check_sandboxed_workers(allowed: bool, design: bool, assembly: bool) -> Result<(), Error> {
+    let unsandboxed = [("design worker", design), ("assembly worker", assembly)]
+        .into_iter()
+        .find(|(_, unsandboxed)| *unsandboxed);
+    match unsandboxed {
+        Some((what, _)) if !allowed => Err(Error::invalid(
+            what,
+            "it is declared with \"sandbox\": \"none\", and serve-http runs a worker only in a sandbox; declare the sandbox this system has (\"linux\" or \"macos\"), or, for local development only, pass --allow-unsandboxed-workers",
+        )),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_http_runs_an_unsandboxed_worker_only_when_told_to() {
+        assert!(check_sandboxed_workers(false, false, false).is_ok());
+        assert!(check_sandboxed_workers(true, true, true).is_ok());
+        for (design, assembly) in [(true, false), (false, true), (true, true)] {
+            assert!(matches!(
+                check_sandboxed_workers(false, design, assembly),
+                Err(Error::Invalid { .. })
+            ));
+        }
+    }
 
     #[test]
     fn only_a_shared_gateway_refuses_an_unsandboxed_design_worker() {

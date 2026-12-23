@@ -8,14 +8,25 @@ enum STLUnit: String, CaseIterable, Identifiable, Sendable {
 
     var id: Self { self }
     var label: String { self == .um ? "µm" : rawValue }
-}
 
-enum DesignLogWatch {
-    static func inode(at log: URL) -> UInt64? {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: log.path)
-        return (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
+    /// The unit for a picker, never in capitals: the capital of µ is Μ, which cannot be told from M.
+    var name: String {
+        switch self {
+        case .um: "microns"
+        case .mm: "mm"
+        case .cm: "cm"
+        case .m: "metres"
+        case .in: "inches"
+        case .ft: "feet"
+        }
     }
 
+    /// The order a picker shows them in, the usual ones first.
+    static let choices: [STLUnit] = [.mm, .in, .cm, .m, .ft, .um]
+}
+
+/// Wakes when a tenant's log, or the folder its head is replaced in, changes.
+enum LogWatch {
     static func start(at log: URL, onChange: @escaping @Sendable () -> Void) -> [DispatchSourceFileSystemObject] {
         let tenant = log.deletingLastPathComponent()
         var sources = [log, tenant].compactMap { watch($0, onChange: onChange) }
@@ -42,6 +53,31 @@ enum DesignLogWatch {
         source.setCancelHandler { _ = Darwin.close(fd) }
         source.resume()
         return source
+    }
+}
+
+/// The Design tab runs SolidCraft's worker with the Mac's own `/usr/bin/python3`. Without Apple's
+/// Command Line Tools (or Xcode) that program is only a stub, which opens a system install dialog and
+/// fails. This says so before the tab runs it, in words a person can act on.
+enum DesignPython {
+    static let program = URL(fileURLWithPath: "/usr/bin/python3")
+
+    static let missingMessage = """
+        The Design tab needs Python 3 from Apple's Command Line Tools, and this Mac does not have them. \
+        Install them with xcode-select --install in Terminal, then open the design again.
+        """
+
+    /// Nil when `/usr/bin/python3` will run; otherwise the message to show.
+    static func problem() -> String? {
+        guard let found = try? Lsh.run(URL(fileURLWithPath: "/usr/bin/xcode-select"), ["-p"], timeoutSeconds: 10),
+              found.exited, found.status == 0,
+              let developer = String(data: found.stdout, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !developer.isEmpty,
+              FileManager.default.isExecutableFile(atPath: developer + "/usr/bin/python3") else {
+            return missingMessage
+        }
+        return nil
     }
 }
 
@@ -393,13 +429,33 @@ enum Lsh {
         let status: Int32
     }
 
+    /// What a program prints until it ends, answering each line `{"sign": ...}` it prints first
+    /// (`lsh --sign-with-caller`). Such lines are not part of what it returns.
+    private static func readAnswering(_ output: FileHandle, to input: FileHandle, _ answer: (JSON) -> JSON) -> Data {
+        var data = Data()
+        while true {
+            let chunk = output.availableData
+            if chunk.isEmpty { break }
+            data.append(chunk)
+            while let end = data.firstIndex(of: 10), let question = try? JSON.parse(Data(data[..<end]))["sign"] {
+                data = Data(data[data.index(after: end)...])
+                guard var line = try? JSONEncoder().encode(answer(question)) else { continue }
+                line.append(10)
+                try? input.write(contentsOf: line)
+            }
+        }
+        try? input.close()
+        return data
+    }
+
     /// Runs a program with an empty environment. Standard error goes to its own
     /// file so it cannot fill a pipe while standard output is read. A timeout
     /// stops the program and throws; a cancelled token stops it and throws
     /// `HarnessError.cancelled`.
     static func run(
         _ executable: URL, _ arguments: [String], in directory: URL? = nil,
-        timeoutSeconds: Double? = nil, cancelToken: ProcessCancelToken? = nil, input: Data? = nil
+        timeoutSeconds: Double? = nil, cancelToken: ProcessCancelToken? = nil, input: Data? = nil,
+        answer: ((JSON) -> JSON)? = nil
     ) throws -> Output {
         let process = Process()
         let output = Pipe()
@@ -430,6 +486,12 @@ enum Lsh {
             inputFile = file
             process.standardInput = try FileHandle(forReadingFrom: file)
         }
+        let questions = answer.map { _ in Pipe() }
+        if let questions {
+            // A program that has ended reads no answer: the write then fails, and does not end the app.
+            _ = fcntl(questions.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            process.standardInput = questions
+        }
 
         if let cancelToken, !cancelToken.attach(process) {
             throw HarnessError.cancelled
@@ -457,7 +519,12 @@ enum Lsh {
         }
         defer { timer?.cancel() }
 
-        let data = output.fileHandleForReading.readDataToEndOfFile()
+        let data: Data
+        if let answer, let questions {
+            data = readAnswering(output.fileHandleForReading, to: questions.fileHandleForWriting, answer)
+        } else {
+            data = output.fileHandleForReading.readDataToEndOfFile()
+        }
         process.waitUntilExit()
         timer?.cancel()
 
@@ -480,6 +547,96 @@ enum Lsh {
     }
 }
 
+/// Signs a named person's acts (decision 0004): ECDSA over P-256 with
+/// SHA-256, the curve the Secure Enclave holds.
+protocol ActSigner: Sendable {
+    /// The person the key was made for: it signs for no other name.
+    var actor: String { get }
+    /// The SEC1 public key, uncompressed, in lower-case hex.
+    var publicKeyHex: String { get }
+    /// A DER signature over `message`. A key that asks the person asks for
+    /// every signature, and shows `reason`: nobody signs what they were not told.
+    func sign(_ message: Data, reason: String) throws -> Data
+}
+
+extension ActSigner {
+    /// The key's digest, as the hub names it.
+    var keyDigest: String { SigningKeyState.digest(of: publicKeyHex) ?? "" }
+}
+
+/// What a person can do about their signing key in one workspace, from the key this Mac holds for
+/// them and what the workspace's log says (decision 0004).
+enum SigningKeyState: Equatable, Sendable {
+    /// No key on this Mac: make one.
+    case noKey
+    /// A key here, in a workspace where nobody signs yet: register it.
+    case unregistered
+    /// The key here is one of the person's registered keys: every change is signed with it.
+    case registered
+    /// A key here that is not registered, where people sign: someone who signs admits it.
+    case waiting
+    /// A key here that was registered and revoked. A key is registered once, so make a new one.
+    case revoked
+
+    /// `registered` holds the person's public keys in hex, `known` the digest of every key ever registered.
+    static func of(local: (any ActSigner)?, registered: [String], known: Set<String>) -> SigningKeyState {
+        guard let local else { return .noKey }
+        if registered.contains(local.publicKeyHex) { return .registered }
+        if known.contains(local.keyDigest) { return .revoked }
+        return known.isEmpty ? .unregistered : .waiting
+    }
+
+    /// A public key's digest, as the hub names the key; nil when the text is not hex.
+    static func digest(of publicKeyHex: String) -> String? {
+        Hex.decode(publicKeyHex).map { Format.hexString(SHA256.hash(data: $0)) }
+    }
+}
+
+/// A P-256 key held in memory: for the smoke test, and for a person who
+/// keeps their key outside the Secure Enclave.
+struct SoftwareActSigner: ActSigner {
+    let actor: String
+    let rawKey: Data
+
+    init(actor: String) {
+        self.actor = actor
+        rawKey = P256.Signing.PrivateKey().rawRepresentation
+    }
+
+    var publicKeyHex: String {
+        (try? P256.Signing.PrivateKey(rawRepresentation: rawKey)).map { Format.hexString($0.publicKey.x963Representation) } ?? ""
+    }
+
+    func sign(_ message: Data, reason: String) throws -> Data {
+        try P256.Signing.PrivateKey(rawRepresentation: rawKey).signature(for: message).derRepresentation
+    }
+}
+
+enum Hex {
+    /// The bytes of lower- or upper-case hex, or nil when it is not hex.
+    static func decode(_ text: String) -> Data? {
+        let digits = Array(text.utf8)
+        guard digits.count % 2 == 0 else { return nil }
+        var bytes = Data(capacity: digits.count / 2)
+        var index = 0
+        while index < digits.count {
+            guard let high = value(digits[index]), let low = value(digits[index + 1]) else { return nil }
+            bytes.append(high << 4 | low)
+            index += 2
+        }
+        return bytes
+    }
+
+    private static func value(_ digit: UInt8) -> UInt8? {
+        switch digit {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"): digit - UInt8(ascii: "0")
+        case UInt8(ascii: "a")...UInt8(ascii: "f"): digit - UInt8(ascii: "a") + 10
+        case UInt8(ascii: "A")...UInt8(ascii: "F"): digit - UInt8(ascii: "A") + 10
+        default: nil
+        }
+    }
+}
+
 /// Runs `lsh` for one tenant and actor. Every call passes its identity on the
 /// command line, so nothing depends on the caller's environment.
 struct HarnessClient: Sendable {
@@ -493,6 +650,10 @@ struct HarnessClient: Sendable {
     /// inspection sets one.
     var timeoutSeconds: Double? = nil
     var cancelToken: ProcessCancelToken? = nil
+    /// Signs every command when the actor's key is registered in this
+    /// tenant (decision 0004): `lsh` names what to sign, the key signs it,
+    /// and `lsh` runs the command with the signature.
+    var signer: (any ActSigner)? = nil
 
     /// Where the hub keeps a stored file: `<root>/<tenant>/artifacts/<first two characters>/<digest>`.
     nonisolated static func artifactURL(root: URL, tenant: String, digest: String) -> URL {
@@ -500,11 +661,60 @@ struct HarnessClient: Sendable {
             .appendingPathComponent(String(digest.prefix(2))).appendingPathComponent(digest)
     }
 
-    func with(tenant: String, actor: String? = nil) -> HarnessClient {
+    /// The same client for another tenant or actor. A key is registered
+    /// per tenant and belongs to one person, so the signer is given again.
+    func with(tenant: String, actor: String? = nil, signer: (any ActSigner)? = nil) -> HarnessClient {
         HarnessClient(
             executable: executable, root: root, tenant: tenant, actor: actor ?? self.actor, shop: shop,
-            timeoutSeconds: timeoutSeconds, cancelToken: cancelToken
+            timeoutSeconds: timeoutSeconds, cancelToken: cancelToken, signer: signer
         )
+    }
+
+    /// Who the app writes as when what it writes is nobody's statement: a drawing made to show a part, a
+    /// file kept for the act that will name it, the measurement that follows a new revision by itself.
+    /// Never a person, so it asks for no key, and the one question an act does ask is about the act.
+    static let appActor = "mac-app"
+    var asApp: HarnessClient { with(tenant: tenant, actor: Self.appActor) }
+
+    /// Stores a file the person chose, as the app. Nothing rests on it until an act names its digest, and
+    /// that act is theirs.
+    func storeFile(_ file: URL, mediaType: String) throws -> String {
+        try asApp.addArtifact(file, mediaType: mediaType)
+    }
+
+    // MARK: Signing keys
+
+    /// Registers `signer`'s key as the actor's in this tenant, signed with it. The first key in a tenant
+    /// comes with a second for the same person, or with nil when they go ahead with one.
+    func registerPersonKey(_ signer: any ActSigner, recovery: URL?) throws -> Reply {
+        try with(tenant: tenant, signer: signer).command(["person", "register-key"], [
+            .value("public-key", signer.publicKeyHex), recovery.map { .value("recovery-key", $0.path) } ?? .flag("no-recovery")
+        ])
+    }
+
+    /// Admits a key as `person`'s, signed by the actor: another approver's, or the actor's on another Mac.
+    func admitPersonKey(_ publicKeyHex: String, for person: String) throws -> Reply {
+        try command(["person", "register-key"], [.value("public-key", publicKeyHex), .value("person", person)])
+    }
+
+    /// Makes a new key in a file only this account can read, to keep somewhere else.
+    func newKeyFile(at file: URL) throws {
+        _ = try command(["person", "new-key"], [.value("out", file.path)])
+    }
+
+    /// Revokes a person's key: the actor's own, or a lost one of another approver.
+    func revokePersonKey(_ person: String, digest: String) throws -> Reply {
+        try command(["person", "revoke-key"], positionals: [person, digest])
+    }
+
+    /// The tenant's registered keys: each person's public keys, in hex.
+    func personKeys() throws -> [String: [String]] {
+        let reply = try command(["person", "keys"])
+        var keys: [String: [String]] = [:]
+        for entry in reply.metadata["keys"]?.array ?? [] {
+            if let person = entry["person"]?.string, let key = entry["public_key"]?.string { keys[person, default: []].append(key) }
+        }
+        return keys
     }
 
     // MARK: Design agent (local MCP stdio)
@@ -568,6 +778,8 @@ struct HarnessClient: Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let declaration = directory.appendingPathComponent("worker.json")
+        // Asked first, since xcrun opens a system dialog when the tools are missing.
+        if let problem = DesignPython.problem() { throw HarnessError.message(problem) }
         let lookup = try Lsh.run(URL(fileURLWithPath: "/usr/bin/xcrun"), ["--find", "python3"], timeoutSeconds: 10)
         let python = String(decoding: lookup.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard lookup.exited, lookup.status == 0, python.hasPrefix("/"),
@@ -694,31 +906,54 @@ struct HarnessClient: Sendable {
     }
 
     private func designMCPRequest(_ method: String, _ params: [String: JSON]) throws -> JSON {
-        let calls: [JSON] = [
+        let response = try with(tenant: tenant, actor: "design-prompt")
+            .mcpRequests([(method: method, params: params)], staff: true, timeoutSeconds: 30)[0]
+        if let error = response["error"]?["message"]?.string { throw HarnessError.message(error) }
+        guard let result = response["result"] else { throw incomplete }
+        return result
+    }
+
+    /// Calls the hub's agent tools in order, each with its response as it came.
+    private func mcp(_ tools: [(name: String, arguments: [String: JSON])], staff: Bool, timeoutSeconds: Double) throws -> [JSON] {
+        try mcpRequests(tools.map { tool in
+            (method: "tools/call", params: ["name": .string(tool.name), "arguments": .object(tool.arguments)])
+        }, staff: staff, timeoutSeconds: timeoutSeconds)
+    }
+
+    /// Sends requests in order through one `lsh serve-mcp` process, and gives each one's response as it
+    /// came. Many small reads cost one process and one read of the logs, not one each.
+    private func mcpRequests(_ requests: [(method: String, params: [String: JSON])], staff: Bool,
+                             timeoutSeconds: Double) throws -> [JSON] {
+        var calls: [JSON] = [
             .object(["jsonrpc": .string("2.0"), "id": .number(1), "method": .string("initialize"),
                      "params": .object(["protocolVersion": .string("2025-06-18"), "capabilities": .object([:]),
                                         "clientInfo": .object(["name": .string("Lightspeed Harness"), "version": .string("1")])])]),
-            .object(["jsonrpc": .string("2.0"), "method": .string("notifications/initialized")]),
-            .object(["jsonrpc": .string("2.0"), "id": .number(2), "method": .string(method), "params": .object(params)])
+            .object(["jsonrpc": .string("2.0"), "method": .string("notifications/initialized")])
         ]
+        for (index, request) in requests.enumerated() {
+            calls.append(.object(["jsonrpc": .string("2.0"), "id": .number(Double(index + 2)), "method": .string(request.method),
+                                  "params": .object(request.params)]))
+        }
         var input = Data()
         for call in calls {
             input.append(try JSONEncoder().encode(call))
             input.append(10)
         }
-        let promptClient = with(tenant: tenant, actor: "design-prompt")
-        let server = Lsh.arguments(identity: promptClient.identity, ["serve-mcp"], options: [.flag("staff")])
-        let output = try Lsh.run(executable, server,
-                                 in: root, timeoutSeconds: 30, input: input)
+        let server = Lsh.arguments(identity: identity, ["serve-mcp"], options: staff ? [.flag("staff")] : [])
+        let output = try Lsh.run(executable, server, in: root, timeoutSeconds: timeoutSeconds, input: input)
         guard output.exited, output.status == 0 else {
-            throw HarnessError.message("Could not start the local Design MCP server. \(output.stderr)")
+            throw HarnessError.message("Could not start the local MCP server. \(output.stderr)")
         }
-        let responses = try output.stdout.split(separator: 10).map { try JSON.parse(Data($0)) }
-        guard responses.first(where: { $0["id"]?.int == 1 })?["result"]?["protocolVersion"]?.string == "2025-06-18",
-              let response = responses.first(where: { $0["id"]?.int == 2 }) else { throw incomplete }
-        if let error = response["error"]?["message"]?.string { throw HarnessError.message(error) }
-        guard let result = response["result"] else { throw incomplete }
-        return result
+        var responses: [Int: JSON] = [:]
+        for line in output.stdout.split(separator: 10) {
+            let response = try JSON.parse(Data(line))
+            if let id = response["id"]?.int { responses[id] = response }
+        }
+        guard responses[1]?["result"]?["protocolVersion"]?.string == "2025-06-18" else { throw incomplete }
+        return try requests.indices.map { index in
+            guard let response = responses[index + 2] else { throw incomplete }
+            return response
+        }
     }
 
     // MARK: Parts, files and revisions
@@ -757,13 +992,14 @@ struct HarnessClient: Sendable {
             return nil
         }
         guard !source.parameters.isEmpty else { return text }
+        if let problem = DesignPython.problem() { throw HarnessError.message(problem) }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: directory) }
         try data.write(to: directory.appendingPathComponent("design.json"))
         try JSONEncoder().encode(source.parameters).write(to: directory.appendingPathComponent("parameters.json"))
-        let result = try Lsh.run(URL(fileURLWithPath: "/usr/bin/python3"),
+        let result = try Lsh.run(DesignPython.program,
                                  [worker.appendingPathComponent("solidcraft_worker.py").path,
                                   worker.appendingPathComponent("solidcraft-cli").path, directory.path, "--materialize"],
                                  in: directory, timeoutSeconds: 130)
@@ -771,30 +1007,12 @@ struct HarnessClient: Sendable {
         return try String(contentsOf: directory.appendingPathComponent("editable.json"), encoding: .utf8)
     }
 
-    var designLogURL: URL { root.appendingPathComponent(tenant).appendingPathComponent("events.jsonl") }
-
-    func designChanges(afterSeq: Int, part: String? = nil) throws -> DesignChangePage {
-        var options: [LshOption] = [.value("after-seq", String(afterSeq))]
-        if let part { options.append(.value("part", part)) }
-        let reply = try command(["design", "changes"], options)
-        guard let page = DesignChangePage(metadata: reply.metadata, afterSeq: afterSeq) else { throw incomplete }
-        return page
-    }
+    /// The tenant's event log. A long log goes on in further segments beside it.
+    var logURL: URL { root.appendingPathComponent(tenant).appendingPathComponent("events.jsonl") }
 
     func designAutoApplyStart() throws -> DesignAutoApply {
         guard let seq = try state()["seq"]?.int, seq >= 0 else { throw incomplete }
         return DesignAutoApply(afterSeq: seq)
-    }
-
-    func drainDesignChanges(afterSeq: Int) throws -> (nextSeq: Int, hasChanges: Bool) {
-        var cursor = afterSeq
-        var changed = false
-        while true {
-            let page = try designChanges(afterSeq: cursor)
-            cursor = page.nextSeq
-            changed = changed || page.hasChanges
-            if !page.hasMore { return (cursor, changed) }
-        }
     }
 
     func adoptDesignProposal(_ id: String) throws -> Reply {
@@ -841,6 +1059,7 @@ struct HarnessClient: Sendable {
     func submitDesign(_ text: String, outputs: [String: String], baseRevisions: [String: String],
                       materials: [String: String],
                       parameters: [String: JSON] = [:], worker: URL) throws -> Reply {
+        if let problem = DesignPython.problem() { throw HarnessError.message(problem) }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -863,7 +1082,7 @@ struct HarnessClient: Sendable {
                            positionals: [spec.path])
     }
 
-    private func designWorkerDeclaration(_ worker: URL, python: String = "/usr/bin/python3",
+    private func designWorkerDeclaration(_ worker: URL, python: String = DesignPython.program.path,
                                          sandbox: String = "none") throws -> Data {
         try JSONSerialization.data(withJSONObject: [
             "name": "solidcraft", "version": "0.68.0", "sandbox": sandbox, "timeout_seconds": 280,
@@ -928,6 +1147,19 @@ struct HarnessClient: Sendable {
 
     func getQuote(_ quote: String) throws -> Reply {
         try command(["get-quote"], positionals: [quote])
+    }
+
+    /// What the hub says of each of these quotes now, all read by one `lsh` process. A quote the hub
+    /// refused to answer for is left out.
+    func quoteAnswers(_ quotes: [String]) throws -> [String: QuoteAnswer] {
+        guard !quotes.isEmpty else { return [:] }
+        let responses = try mcp(quotes.map { (name: "quote.get", arguments: ["quote": JSON.string($0)]) }, staff: false, timeoutSeconds: 120)
+        let now = Date()
+        var answers: [String: QuoteAnswer] = [:]
+        for (quote, response) in zip(quotes, responses) {
+            answers[quote] = QuoteAnswer(reply: response["result"]?["structuredContent"], askedAt: now)
+        }
+        return answers
     }
 
     // MARK: Requirements and questions
@@ -1023,17 +1255,50 @@ struct HarnessClient: Sendable {
         return incomplete
     }
 
+    /// Runs `lsh`. When it asks for the person's signature over what it is about to write, their key
+    /// signs, and the person reads what the act does in the hub's own words.
+    private func execute(_ arguments: [String]) throws -> (JSON, Int32, String) {
+        guard let signer else { return try run(arguments, answer: nil) }
+        guard signer.actor == actor else {
+            throw HarnessError.message("This Mac’s signing key is \(signer.actor)’s, not \(actor)’s. Open Settings → General to make a key for \(actor).")
+        }
+        var asked = 0
+        return try run([LshOption.flag("sign-with-caller").argument] + arguments) { question in
+            asked += 1
+            guard let message = question["message_hex"]?.string.flatMap(Hex.decode) else {
+                return .object(["refused": .string("the app could not read what to sign")])
+            }
+            do {
+                let signature = try signer.sign(message, reason: Self.signingReason(question, again: asked > 1))
+                return .object(["public_key": .string(signer.publicKeyHex), "signature": .string(Format.hexString(signature))])
+            } catch {
+                return .object(["refused": .string(error.localizedDescription)])
+            }
+        }
+    }
+
+    /// What the Touch ID prompt says after "Lightspeed Harness is trying to". Digests are cut as they are on
+    /// screen, so that the prompt has room for the whole act. The hub asks `again` within one command only
+    /// when the act is no longer the one just signed, or was signed too late.
+    static func signingReason(_ question: JSON, again: Bool = false) -> String {
+        let summary = (question["summary"]?.string ?? "a change").replacing(/[0-9a-f]{64}/) { "\($0.output.prefix(12))…" }
+        let shown = summary.count > 200 ? String(summary.prefix(200)) + "…" : summary
+        let who = "as \(question["actor"]?.string ?? "you") in \(question["tenant"]?.string ?? "this workspace")"
+        return again ? "sign again \(who), because something it rests on changed, or too long passed, while you signed: \(shown)"
+            : "sign \(who): \(shown)"
+    }
+
     private var identity: [LshOption] {
         var identity: [LshOption] = [.value("root", root.path), .value("tenant", tenant), .value("actor", actor)]
         if let shop { identity.append(.value("shop", shop)) }
         return identity
     }
 
-    private func execute(_ arguments: [String]) throws -> (JSON, Int32, String) {
+    private func run(_ arguments: [String], answer: ((JSON) -> JSON)?) throws -> (JSON, Int32, String) {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let output = try Lsh.run(
             executable, Lsh.arguments(identity: identity, []) + arguments, in: root,
-            timeoutSeconds: timeoutSeconds, cancelToken: cancelToken
+            timeoutSeconds: timeoutSeconds, cancelToken: cancelToken, answer: answer
         )
         guard output.exited, let json = try? JSON.parse(output.stdout) else {
             throw HarnessError.message(Lsh.stoppedMessage(output.stderr))
@@ -1065,7 +1330,7 @@ extension HarnessClient {
     }
 
     /// Adds the rows of a bom.toml, CSV or Markdown parts list to a product.
-    /// A product whose latest revision holds a gate level needs the reason for the change.
+    /// A baselined product needs the reason for the change (`ProductsModel.baseline`).
     func importPartsList(product: String, file: URL, reason: String? = nil) throws -> Reply {
         try command(["product", "import"], reason.map { [.value("reason", $0)] } ?? [], positionals: [product, file.path])
     }
@@ -1125,6 +1390,11 @@ extension HarnessClient {
         )
     }
 
+    /// The gate levels a product revision passed, whether each still stands and why not. Writes nothing.
+    func gateShow(_ revision: String) throws -> Reply {
+        try command(["gate", "show"], positionals: [revision])
+    }
+
     func finishBuild(_ id: String) throws -> Reply {
         try command(["build", "finish"], positionals: [id])
     }
@@ -1175,7 +1445,7 @@ extension HarnessClient {
     func measureTool(_ assembly: String, _ draft: ToolMeasureDraft, evidence file: URL) throws -> Reply {
         guard draft.options != nil else { throw HarnessError.message("The measurement is not complete.") }
         var draft = draft
-        draft.evidence = try addArtifact(file, mediaType: ToolMeasureDraft.evidenceMediaType(file))
+        draft.evidence = try storeFile(file, mediaType: ToolMeasureDraft.evidenceMediaType(file))
         return try measureTool(assembly, draft)
     }
 
@@ -1316,6 +1586,11 @@ extension HarnessClient {
         try command(["job", "approve"], positionals: [result])
     }
 
+    /// A named person takes back every standing approval of a result's manifest and program, with a reason.
+    func jobWithdrawApproval(_ result: String, reason: String) throws -> Reply {
+        try command(["job", "withdraw-approval"], [.value("reason", reason)], positionals: [result])
+    }
+
     /// A named person records one qualification step, naming a file already stored in this tenant.
     func jobQualify(_ result: String, step: Int, evidence: String, note: String?) throws -> Reply {
         var options: [LshOption] = [.value("step", "\(step)"), .value("evidence", evidence)]
@@ -1326,7 +1601,7 @@ extension HarnessClient {
     /// Stores the evidence file in this tenant (the job's), then records the qualification step naming
     /// its digest. Two hub commands: a refused step leaves the stored file behind, which changes nothing else.
     func jobQualify(_ result: String, step: Int, evidenceFile file: URL, note: String?) throws -> Reply {
-        let evidence = try addArtifact(file, mediaType: ToolMeasureDraft.evidenceMediaType(file))
+        let evidence = try storeFile(file, mediaType: ToolMeasureDraft.evidenceMediaType(file))
         return try jobQualify(result, step: step, evidence: evidence, note: note)
     }
 
@@ -1336,8 +1611,18 @@ extension HarnessClient {
     /// file could not be written). A refusal throws with each failure the hub named. A reply with a
     /// non-zero exit code is a release the hub recorded whose file is not good; its findings say why.
     func jobExport(_ result: String, to file: URL) throws -> Reply {
-        let (json, status, stderr) = try execute(Lsh.arguments(["job", "export"], options: [.value("out", file.path)],
-                                                               positionals: [result]))
+        try exportProgram(Lsh.arguments(["job", "export"], options: [.value("out", file.path)], positionals: [result]))
+    }
+
+    /// Saves the approved program for the machine's next qualification step only, 2 (the dry run) or 3
+    /// (the test cut), to `file`. A named person's act, and not a release: the file and its setup sheet say so.
+    func jobQualificationExport(_ result: String, step: Int, to file: URL) throws -> Reply {
+        try exportProgram(Lsh.arguments(["job", "qualification-export"],
+                                        options: [.value("step", "\(step)"), .value("out", file.path)], positionals: [result]))
+    }
+
+    private func exportProgram(_ arguments: [String]) throws -> Reply {
+        let (json, status, stderr) = try execute(arguments)
         let reply: Reply
         do {
             reply = try Reply(json: Self.withoutProgramText(json), exitCode: status)

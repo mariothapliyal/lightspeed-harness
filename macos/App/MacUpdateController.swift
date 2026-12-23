@@ -5,6 +5,8 @@ import SwiftUI
 final class MacUpdateController: ObservableObject {
     @Published private(set) var checking = false
     @Published private(set) var installing = false
+    /// Asked before the app restarts: it knows what is not finished.
+    weak var delegate: HarnessAppDelegate?
     private var checkedOnLaunch = false
 
     func checkOnLaunch() async {
@@ -51,6 +53,11 @@ final class MacUpdateController: ObservableObject {
             let candidate = try await preparation.value
             let stage = candidate.deletingLastPathComponent().deletingLastPathComponent()
             guard !stopIfDialogsAreOpen(discarding: stage) else { return }
+            // Asked before the installer starts, since from then on it waits for this app to quit.
+            guard delegate?.mayLeave(.update) ?? true else {
+                try? FileManager.default.removeItem(at: stage)
+                return
+            }
             do {
                 let installer = Process()
                 installer.executableURL = app.appendingPathComponent("Contents/MacOS/LightspeedHarness")
@@ -60,6 +67,7 @@ final class MacUpdateController: ObservableObject {
                 try? FileManager.default.removeItem(at: stage)
                 throw error
             }
+            delegate?.agreedToQuit = true
             NSApp.terminate(nil)
         } catch {
             Self.show("Couldn’t install the update", error.localizedDescription)

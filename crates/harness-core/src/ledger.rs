@@ -34,9 +34,14 @@ const CREDENTIAL_MARKERS: &[&str] = &[
     "hf_",
     "Bearer ",
     "eyJ",
+    "lsh_live_",
+    "lsh_trial_",
 ];
 
-fn looks_like_credential(text: &str) -> bool {
+/// Whether `text` holds something shaped like a key, token or private key.
+/// `lightspeed_agent._common.CREDENTIAL_MARKERS` is a copy of the markers, so
+/// that the agent takes them out before it asks; a Python test compares them.
+pub(crate) fn looks_like_credential(text: &str) -> bool {
     if CREDENTIAL_MARKERS
         .iter()
         .any(|marker| text.contains(marker))
@@ -123,13 +128,13 @@ impl RunEnvironment {
                     .map(|(key, digest)| (key.as_str(), digest.as_str())),
             );
         for (index, (key, value)) in entries.enumerate() {
-            if index >= MAX_ENV_ENTRIES {
+            if crate::rules::over(index + 1, MAX_ENV_ENTRIES) {
                 return Err(Error::invalid(
                     "run environment",
                     format!("names more than {MAX_ENV_ENTRIES} entries"),
                 ));
             }
-            if key.len().saturating_add(value.len()) > MAX_ENV_ENTRY_BYTES {
+            if crate::rules::over(key.len().saturating_add(value.len()), MAX_ENV_ENTRY_BYTES) {
                 return Err(Error::invalid(
                     "run environment",
                     format!("entry exceeds {MAX_ENV_ENTRY_BYTES} bytes"),
@@ -511,10 +516,23 @@ pub enum RunFilter {
 }
 
 fn check_reason(reason: &str) -> Result<()> {
-    if reason.len() > MAX_REASON_BYTES {
+    if crate::rules::over(reason.len(), MAX_REASON_BYTES) {
         return Err(Error::invalid(
             "reason",
             format!("exceeds {MAX_REASON_BYTES} bytes"),
+        ));
+    }
+    check_no_credential("reason", reason)
+}
+
+/// Refuses new free text that holds something shaped like a credential. The
+/// log cannot be edited, so a key written there stays there. A log that
+/// already holds one still reads.
+pub(crate) fn check_no_credential(what: &'static str, text: &str) -> Result<()> {
+    if crate::rules::admitting() && looks_like_credential(text) {
+        return Err(Error::invalid(
+            what,
+            "it matches a credential pattern, and the log cannot be edited; leave the key or token out",
         ));
     }
     Ok(())
@@ -698,7 +716,9 @@ impl LedgerState {
             if attempts.iter().any(|attempt| attempt.finish.is_none()) {
                 return Err(Error::invalid(
                     "run",
-                    format!("step {step} has an open attempt"),
+                    format!(
+                        "step {step} has an open attempt; close it with `lsh run done --outcome failed --reason <why> {id} {step}`, then finish the run"
+                    ),
                 ));
             }
         }
@@ -955,7 +975,7 @@ impl LedgerState {
                 if content.steps.is_empty() {
                     return Err(Error::invalid("procedure", "it names no steps"));
                 }
-                if content.steps.len() > MAX_PROCEDURE_STEPS {
+                if crate::rules::over(content.steps.len(), MAX_PROCEDURE_STEPS) {
                     return Err(Error::invalid(
                         "procedure",
                         format!("names more than {MAX_PROCEDURE_STEPS} steps"),

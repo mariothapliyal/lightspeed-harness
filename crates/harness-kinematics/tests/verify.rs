@@ -1,15 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use harness_kinematics::{
-    stock::{Stock, TargetRefinement},
+    stock::{Material, Stock, TargetRefinement},
     verify::{
-        Body, BodyFrame, CuttingLimits, Evidence, JointMove, LimitFinding, MotionMode, MoveKind,
-        MoveReport, Obstacle, TargetDifference, ToolMember, VerificationError, VerificationScope,
-        VerificationSetup,
+        Body, BodyFrame, CuttingLimits, Evidence, InPlaceMoveReport, JointMove, LimitFinding,
+        MotionMode, MoveKind, MoveReport, Obstacle, TargetDifference, ToolMember,
+        VerificationError, VerificationScope, VerificationSetup,
     },
     Cutter, InverseOptions, JointPose, Machine, MachineProfile, ProfilePoint, RotaryEnvelope,
-    RotaryKind, RotaryLoad, Side, ToolAssembly, ToolSegment, Vec3, WorkOffset, Workpiece,
-    WorkpieceViolation,
+    RotaryKind, RotaryLoad, Side, ToolAssembly, ToolSegment, ToolSettings, Vec3, WorkOffset,
+    Workpiece, WorkpieceViolation,
 };
 
 const HOME: WorkOffset = WorkOffset::identity();
@@ -1228,6 +1228,334 @@ fn tilted_axial_retracts_pass_for_both_rapid_and_feed_modes() {
     }
 }
 
+/// A 6 mm cylinder on a head that tilts about Y, with the tip at the part
+/// origin when every joint is at `at(b, 0, 0)`.
+fn tilting_mill() -> (Machine, ToolAssembly) {
+    let machine = Machine::new(
+        serde_json::from_str(
+            r#"{
+              "linear": [
+                {"name":"X","direction":[1,0,0],"travel_mm":{"min":-500,"max":500},"max_rate":60000},
+                {"name":"Y","direction":[0,1,0],"travel_mm":{"min":-500,"max":500},"max_rate":60000},
+                {"name":"Z","direction":[0,0,1],"travel_mm":{"min":-500,"max":500},"max_rate":60000}
+              ],
+              "rotary": [
+                {"name":"B","side":"head","direction":[0,1,0],"pivot_mm":[0,0,0],
+                 "travel_deg":{"min":-95,"max":95},"max_rate":6000}
+              ],
+              "spindle_nose_mm":[0,0,40],
+              "tool_axis":[0,0,1]
+            }"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    (machine, mill(3.0, 3.0))
+}
+
+/// A mill whose table turns about Z, with the tip at the part origin when
+/// every joint is at zero.
+fn turning_mill() -> Machine {
+    let mut profile = tilting_mill().0.profile().clone();
+    let axis = &mut profile.rotary[0];
+    axis.name = "C".into();
+    axis.side = Side::Table;
+    axis.direction = Vec3(0.0, 0.0, 1.0);
+    axis.travel_deg.min = -180.0;
+    axis.travel_deg.max = 180.0;
+    Machine::new(profile).unwrap()
+}
+
+/// A cutter 12 mm long, all of it cutting, `tip` in radius at the tip and
+/// `top` where it meets a thinner shank.
+fn mill(tip: f64, top: f64) -> ToolAssembly {
+    let segment = |points: [(f64, f64); 2]| ToolSegment {
+        profile: points
+            .into_iter()
+            .map(|(z_mm, radius_mm)| ProfilePoint { z_mm, radius_mm })
+            .collect(),
+    };
+    ToolAssembly::new(
+        40.0,
+        Cutter {
+            segment: segment([(0.0, tip), (12.0, top)]),
+            cutting_length_mm: 12.0,
+        },
+        segment([(12.0, 1.5), (25.0, 1.5)]),
+        segment([(25.0, 8.0), (40.0, 8.0)]),
+        segment([(40.0, 12.0), (50.0, 12.0)]),
+    )
+    .unwrap()
+}
+
+/// Cuts at `from`, then lifts to `to` in a rapid, and returns the lift's report.
+fn cut_then_lift(
+    machine: &Machine,
+    tool: &ToolAssembly,
+    stock: &Stock,
+    [from, to]: [&JointPose; 2],
+    whole_box: bool,
+) -> InPlaceMoveReport {
+    let far = solid(Vec3(900.0, 900.0, 900.0), Vec3(901.0, 901.0, 901.0));
+    let mut setup = setup(machine, tool, &far);
+    setup.rotary_workpieces = &[None];
+    let mut session = setup.prepare().unwrap();
+    let mut live = stock.clone();
+    let cut = JointMove {
+        start: from,
+        end: from,
+        duration_s: 100.0,
+        kind: MoveKind::Cut,
+        mode: MotionMode::Feed,
+    };
+    assert!(
+        session
+            .verify_move_in_place(cut, &mut live)
+            .unwrap()
+            .applied
+    );
+    let lift = JointMove {
+        end: to,
+        kind: MoveKind::Traverse,
+        mode: MotionMode::Rapid,
+        ..cut
+    };
+    if whole_box {
+        session.verify_box_move_in_place(lift, &mut live)
+    } else {
+        session.verify_move_in_place(lift, &mut live)
+    }
+    .unwrap()
+}
+
+/// Joint positions are rounded, so a lift along a tilted tool is never
+/// exactly axial. Rounding alone must not refuse it; a real drift must.
+#[test]
+fn a_lift_along_a_tilted_tool_survives_rounding_but_not_a_sideways_drift() {
+    let (machine, tool) = tilting_mill();
+    // 1 mm into a 2 mm plate, tilted by each angle.
+    let plate = Stock::new(Vec3(-10.0, -10.0, -1.0), Vec3(10.0, 10.0, 1.0), [40, 40, 8]).unwrap();
+    for b in [0.0, 30.0, 37.0, 90.0] {
+        let bottom = JointPose {
+            linear_mm: [0.1, 0.2, 0.3],
+            rotary_deg: vec![b],
+        };
+        let axis = machine.forward(&bottom, &tool, &HOME).unwrap().axis;
+        let along = |lift: f64, drift: f64| JointPose {
+            linear_mm: [0.1 + lift * axis.0, 0.2 + drift, 0.3 + lift * axis.2],
+            rotary_deg: vec![b],
+        };
+        for lift in [1.0, 20.0, 33.3] {
+            let clear = cut_then_lift(&machine, &tool, &plate, [&bottom, &along(lift, 0.0)], false);
+            assert!(clear.applied, "B {b} lift {lift}: {clear:?}");
+            let drifting = along(lift, lift * 1e-6);
+            let blocked = cut_then_lift(&machine, &tool, &plate, [&bottom, &drifting], false);
+            assert!(!blocked.applied, "B {b} lift {lift} drifts sideways");
+        }
+    }
+}
+
+/// Only a cylinder of exactly known radius may rub the wall it has just cut on
+/// the way out. A cutter wider at its tip, or of uncertain radius, may not.
+#[test]
+fn only_an_exact_cylinder_may_lift_against_the_wall_it_cut() {
+    let (machine, cylinder) = tilting_mill();
+    let block = Stock::new(
+        Vec3(-10.0, -10.0, -1.0),
+        Vec3(10.0, 10.0, 3.0),
+        [40, 40, 16],
+    )
+    .unwrap();
+    let at = |z: f64| JointPose {
+        linear_mm: [0.0, 0.0, z],
+        rotary_deg: vec![0.0],
+    };
+    let lift =
+        |tool: &ToolAssembly| cut_then_lift(&machine, tool, &block, [&at(0.0), &at(20.0)], false);
+    let rubs = |report: &InPlaceMoveReport| {
+        report.contacts.iter().any(|contact| {
+            contact.tool_member == Some(ToolMember::Cutter) && contact.obstacle == Obstacle::Stock
+        })
+    };
+    assert!(lift(&cylinder).applied);
+    // 5 mm at the tip and about 4.1 mm where it leaves the block: the tip
+    // pulls through the wall above it.
+    let dovetail = lift(&mill(5.0, 1.5));
+    assert!(!dovetail.applied && rubs(&dovetail), "{dovetail:?}");
+    let uncertain = cylinder.with_cutter_radial_tolerance(0.2, 0.2).unwrap();
+    let uncertain = lift(&uncertain);
+    assert!(!uncertain.applied && rubs(&uncertain), "{uncertain:?}");
+}
+
+/// Along a tilted tool two axes move. Moving together they draw it straight
+/// out; each at its own rate they may first drag it through the wall.
+#[test]
+fn a_tilted_lift_is_not_excused_when_its_axes_move_apart() {
+    let (machine, tool) = tilting_mill();
+    let plate = Stock::new(Vec3(-10.0, -10.0, -1.0), Vec3(10.0, 10.0, 1.0), [40, 40, 8]).unwrap();
+    let bottom = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![30.0],
+    };
+    let axis = machine.forward(&bottom, &tool, &HOME).unwrap().axis;
+    let lifted = JointPose {
+        linear_mm: [20.0 * axis.0, 0.0, 20.0 * axis.2],
+        rotary_deg: vec![30.0],
+    };
+    let ends = [&bottom, &lifted];
+    assert!(cut_then_lift(&machine, &tool, &plate, ends, false).applied);
+    let apart = cut_then_lift(&machine, &tool, &plate, ends, true);
+    assert!(
+        apart.contacts.iter().any(|contact| {
+            contact.tool_member == Some(ToolMember::Cutter) && contact.obstacle == Obstacle::Stock
+        }),
+        "{apart:?}"
+    );
+}
+
+/// The cutter is 0.5 mm in radius with its tip at (10, 0, 0). A post 0.55 mm
+/// from its axis is clear of it, and in reach of one up to 0.1 mm oversize.
+#[test]
+fn an_oversize_cutter_is_checked_at_its_largest_radius() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let grid = remote_grid();
+    let post = [Body {
+        id: "post",
+        frame: BodyFrame::Part,
+        min_mm: Vec3(10.55, -0.1, 0.2),
+        max_mm: Vec3(10.75, 0.1, 0.6),
+        allow_stock_contact: false,
+    }];
+    let contacts = |tool: &ToolAssembly| {
+        let mut setup = setup(&machine, tool, &grid);
+        setup.bodies = &post;
+        let still = joint(0.0, 0.0);
+        run(&setup, &grid, &still, &still, 1.0, MoveKind::Traverse).contacts
+    };
+    assert_eq!(contacts(&tool()), []);
+    let oversize = tool().with_cutter_radial_tolerance(0.0, 0.1).unwrap();
+    let found = contacts(&oversize);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].tool_member, Some(ToolMember::Cutter));
+    assert_eq!(found[0].obstacle, Obstacle::Body("post".into()));
+}
+
+/// Measured 0.4 mm longer than nominal, the tool stands further out of its
+/// holder, so more shank shows: 2.0 to 2.4 mm above the tip, at z 1.6 to 2.0.
+#[test]
+fn a_longer_measured_gauge_leaves_no_gap_between_shank_and_holder() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let grid = remote_grid();
+    let post = [body("post", BodyFrame::Part, Vec3(10.3, 0.0, 1.8), 0.05)];
+    let longer = tool()
+        .with_settings(ToolSettings {
+            measured_gauge_mm: Some(3.4),
+            measured_tolerance_mm: Some(0.5),
+            ..ToolSettings::default()
+        })
+        .unwrap();
+    let mut setup = setup(&machine, &longer, &grid);
+    setup.bodies = &post;
+    let still = joint(0.0, 0.0);
+    let found = run(&setup, &grid, &still, &still, 1.0, MoveKind::Traverse).contacts;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].tool_member, Some(ToolMember::Shank));
+}
+
+/// A move that starts outside the travel is refused even when it ends inside:
+/// X runs to 50 mm less a 2 mm margin.
+#[test]
+fn a_move_that_starts_outside_the_travel_is_refused() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    let grid = remote_grid();
+    let mut outside = joint(0.0, 0.0);
+    outside.linear_mm = [49.0, -40.0, 0.0];
+    let mut inside = outside.clone();
+    inside.linear_mm[0] = 40.0;
+    let setup = setup(&machine, &tool, &grid);
+    let report = run(&setup, &grid, &outside, &inside, 100.0, MoveKind::Traverse);
+    assert!(
+        matches!(
+            report.limits.as_slice(),
+            [LimitFinding::Travel { axis, position, .. }] if axis == "X" && *position == 49.0
+        ),
+        "{report:?}"
+    );
+    assert!(report.next_stock.is_none());
+}
+
+/// A straight cut leaves an exact slot however few samples it is checked at:
+/// a 240 mm pass checked in one piece. A rotary axis at rest changes nothing.
+#[test]
+fn a_long_straight_cut_clears_its_whole_slot_in_one_subdivision() {
+    for machine in [tilting_mill().0, turning_mill()] {
+        let tool = mill(5.1, 5.1);
+        let far = solid(Vec3(900.0, 900.0, 900.0), Vec3(901.0, 901.0, 901.0));
+        let mut setup = setup(&machine, &tool, &far);
+        setup.rotary_workpieces = &[None];
+        setup.subdivisions = 1;
+        // Cells are 2 x 0.5 x 0.5 mm. The slot is 10.2 mm wide and its floor is
+        // at z 1.9, so the cells within 5 mm of the line and above z 2 are gone.
+        let blank =
+            Stock::new(Vec3(0.0, -10.0, 0.0), Vec3(240.0, 10.0, 4.0), [120, 40, 8]).unwrap();
+        let at = |x: f64, z: f64| JointPose {
+            linear_mm: [x, 0.0, z],
+            rotary_deg: vec![0.0],
+        };
+        let cut = |start: &JointPose, end: &JointPose| {
+            let report = run(&setup, &blank, start, end, 100.0, MoveKind::Cut);
+            assert!(report.contacts.is_empty(), "{report:?}");
+            report.next_stock.unwrap()
+        };
+        let slotted = cut(&at(-6.0, 1.9), &at(246.0, 1.9)).volume_bounds();
+        let blank_mm3 = 240.0 * 20.0 * 4.0;
+        let true_mm3 = blank_mm3 - 240.0 * 10.2 * 2.1;
+        assert!(slotted.certain_mm3 <= true_mm3 && true_mm3 <= slotted.possible_mm3);
+        let without_gone_cells = blank_mm3 - 240.0 * 10.0 * 2.0;
+        assert!(
+            (slotted.possible_mm3 - without_gone_cells).abs() < 1e-6,
+            "{slotted:?}, expected at most {without_gone_cells}"
+        );
+
+        // A cut that stops at x 100 ends in a round nose, not a square one: the
+        // cell from x 102 to 104 and y 3.5 to 4 is only partly inside it.
+        let stopped = cut(&at(-6.0, 1.9), &at(100.0, 1.9));
+        assert_eq!(stopped.material_at([51, 27, 5]), Some(Material::Possible));
+
+        // A ramp from z 3 at one end to z 1 at the other is not a level slot: the
+        // cells it has not reached yet, low down near its start, must stay.
+        let ramped = cut(&at(0.0, 3.0), &at(240.0, 1.0));
+        let low_cell_at_start = ramped.material_at([1, 20, 4]).unwrap();
+        assert_ne!(low_cell_at_start, Material::Empty);
+    }
+}
+
+/// A turning table carries the cutter along an arc, so the straight line
+/// between the ends of the move is not cut.
+#[test]
+fn a_turning_table_does_not_clear_the_chord_of_its_arc() {
+    let machine = turning_mill();
+    let tool = mill(3.0, 3.0);
+    let far = solid(Vec3(900.0, 900.0, 900.0), Vec3(901.0, 901.0, 901.0));
+    let mut setup = setup(&machine, &tool, &far);
+    setup.rotary_workpieces = &[None];
+    // In one piece the sweep's enclosure reaches every cell, the chord's too.
+    setup.subdivisions = 1;
+    let at = |c: f64| JointPose {
+        linear_mm: [40.0, 0.0, -1.0],
+        rotary_deg: vec![c],
+    };
+    // The tip goes from (20, 34.6) to (20, -34.6) through (40, 0) in the part.
+    let plate = Stock::new(Vec3(0.0, -40.0, 0.0), Vec3(50.0, 40.0, 1.0), [50, 80, 1]).unwrap();
+    let report = run(&setup, &plate, &at(-60.0), &at(60.0), 100.0, MoveKind::Cut);
+    assert!(report.contacts.is_empty(), "{report:?}");
+    let cut = report.next_stock.unwrap();
+    let cell = |x: usize, y: usize| cut.material_at([x, y, 0]).unwrap();
+    assert_eq!(cell(20, 74), Material::Empty, "the start of the arc is cut");
+    assert_ne!(cell(20, 40), Material::Empty, "the chord is not");
+}
+
 #[test]
 fn shared_head_rotation_cancels_without_inflating_head_mounted_body() {
     let machine = Machine::new(declared_profile()).unwrap();
@@ -1354,6 +1682,42 @@ fn verification_session_in_place_matches_verify_move_and_rolls_back_on_finding()
     assert_eq!(live.volume_bounds(), vol_before_bad);
 }
 
+/// A traverse runs through one check whether or not a session holds it, so
+/// both name the same contacts in the same order.
+#[test]
+fn a_blocked_traverse_reads_the_same_with_and_without_a_session() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    // The tool stands 3 mm deep in a blank, above a protected base it also
+    // enters, so cutter and shank each meet the stock and the cutter the base.
+    let stock = Stock::new(Vec3(8.0, -5.0, -2.0), Vec3(18.0, 5.0, 3.0), [20, 21, 10]).unwrap();
+    let base = [Vec3(8.0, -5.0, -2.0), Vec3(18.0, 5.0, 0.75)];
+    let target = stock.box_on_grid(base, base).unwrap();
+    let setup = setup(&machine, &tool, &target);
+    let start = joint(0.0, 0.0);
+    let mut end = start.clone();
+    end.linear_mm[0] = 1.0;
+    let traverse = JointMove {
+        start: &start,
+        end: &end,
+        duration_s: 10.0,
+        kind: MoveKind::Traverse,
+        mode: MotionMode::Feed,
+    };
+    let alone = setup.verify_move(traverse, &stock).unwrap();
+    let mut live = stock.clone();
+    let session = setup
+        .prepare()
+        .unwrap()
+        .verify_move_in_place(traverse, &mut live)
+        .unwrap();
+    let met = |member, obstacle| has_tool_contact(&alone, member, obstacle, Evidence::Witnessed);
+    assert!(met(ToolMember::Cutter, Obstacle::Stock));
+    assert!(met(ToolMember::Shank, Obstacle::Stock));
+    assert!(met(ToolMember::Cutter, Obstacle::Target));
+    assert_eq!(alone.contacts, session.contacts);
+}
+
 /// A session's "part-frame bodies are clear of this stock" must not carry over
 /// to a different stock with more material, even one cloned from the same blank.
 #[test]
@@ -1431,4 +1795,113 @@ fn verification_session_does_not_reuse_stock_clearance_for_a_stock_with_more_mat
         .verify_move_in_place(traverse, &mut original)
         .unwrap();
     assert!(jaw_hits_stock(&report.contacts), "{report:?}");
+}
+
+/// A rapid whose axes each move at their own rate may pass anywhere in the
+/// box between its ends. A post off the straight line, in that box, is
+/// missed by the straight-line check and caught by the box check; one at an
+/// end is witnessed.
+#[test]
+fn an_uncoordinated_rapid_is_checked_over_the_whole_box_its_joints_span() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    let stock = remote_grid();
+    let start = joint(0.0, 0.0);
+    let mut end = joint(0.0, 0.0);
+    end.linear_mm = [30.0, 30.0, 0.0];
+    let rapid = JointMove {
+        start: &start,
+        end: &end,
+        duration_s: 10.0,
+        kind: MoveKind::Traverse,
+        mode: MotionMode::Rapid,
+    };
+    // The tip runs from (10, 0, 0) to (40, 30, 0) in the part frame. The
+    // straight line passes (38, 28, 0); the post stands at (38, 2, 1).
+    let corner = [body("post", BodyFrame::Part, Vec3(38.0, 2.0, 1.0), 1.0)];
+    let mut on_corner = setup(&machine, &tool, &stock);
+    on_corner.bodies = &corner;
+    let mut live = stock.clone();
+    let line = on_corner
+        .prepare()
+        .unwrap()
+        .verify_move_in_place(rapid, &mut live)
+        .unwrap();
+    assert!(line.applied && line.contacts.is_empty(), "{line:?}");
+    let boxed = on_corner
+        .prepare()
+        .unwrap()
+        .verify_box_move_in_place(rapid, &mut live)
+        .unwrap();
+    assert!(!boxed.applied);
+    assert!(boxed.limits.is_empty(), "{boxed:?}");
+    let post = Obstacle::Body("post".into());
+    assert!(
+        boxed
+            .contacts
+            .iter()
+            .all(|c| c.obstacle == post && c.evidence == Evidence::Possible),
+        "{boxed:?}"
+    );
+    assert!(!boxed.contacts.is_empty());
+
+    // A post at the end of the move is hit whatever the path: witnessed.
+    let at_end = [body("post", BodyFrame::Part, Vec3(40.0, 30.0, 1.0), 1.0)];
+    let mut ending = setup(&machine, &tool, &stock);
+    ending.bodies = &at_end;
+    let report = ending
+        .prepare()
+        .unwrap()
+        .verify_box_move_in_place(rapid, &mut live)
+        .unwrap();
+    assert!(report
+        .contacts
+        .iter()
+        .any(|c| c.obstacle == post && c.evidence == Evidence::Witnessed));
+
+    // Along one axis the box is the line, and both checks agree.
+    let mut along_x = joint(0.0, 0.0);
+    along_x.linear_mm = [30.0, 0.0, 0.0];
+    let single = JointMove {
+        end: &along_x,
+        ..rapid
+    };
+    let clear = on_corner
+        .prepare()
+        .unwrap()
+        .verify_box_move_in_place(single, &mut live)
+        .unwrap();
+    let straight = on_corner
+        .prepare()
+        .unwrap()
+        .verify_move_in_place(single, &mut live)
+        .unwrap();
+    let found = |report: &InPlaceMoveReport| -> Vec<(Option<ToolMember>, Evidence)> {
+        report
+            .contacts
+            .iter()
+            .map(|c| (c.tool_member, c.evidence))
+            .collect()
+    };
+    assert_eq!(found(&clear), found(&straight));
+    assert!(!clear.contacts.is_empty(), "the post is beside the X line");
+
+    // A feed move or a cut is not a rapid.
+    let mut session = on_corner.prepare().unwrap();
+    for (kind, mode) in [
+        (MoveKind::Traverse, MotionMode::Feed),
+        (MoveKind::Cut, MotionMode::Rapid),
+    ] {
+        let movement = JointMove {
+            kind,
+            mode,
+            ..rapid
+        };
+        assert_eq!(
+            session
+                .verify_box_move_in_place(movement, &mut live)
+                .unwrap_err(),
+            VerificationError::BoxMove
+        );
+    }
 }

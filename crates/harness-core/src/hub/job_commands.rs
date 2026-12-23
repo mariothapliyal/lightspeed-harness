@@ -12,10 +12,12 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 
+use super::person_keys::Try;
 use super::{Command, Context, Hub, Plan, Role};
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::ids::{Digest, JobId, TenantId};
+use crate::job::editor::StoredVersion;
 use crate::job::reads::{self, ReadEnv};
 use crate::job::release_gate::{self, GateEnv};
 use crate::job::reports::{self, Outputs};
@@ -220,11 +222,15 @@ impl Hub {
                 }
                 None => no_engine(),
             },
-            JobCommand::Run { .. } | JobCommand::Recheck { .. } | JobCommand::Export { .. } => {
+            JobCommand::Run { .. }
+            | JobCommand::Recheck { .. }
+            | JobCommand::Export { .. }
+            | JobCommand::QualificationExport { .. } => {
                 return Err(Error::invalid("job command", "it runs on the engine path"));
             }
             command @ (JobCommand::AcceptFinding { .. }
             | JobCommand::Approve { .. }
+            | JobCommand::WithdrawApproval { .. }
             | JobCommand::Qualify { .. }
             | JobCommand::DeclareStock { .. }
             | JobCommand::DeclareFixture { .. }
@@ -257,18 +263,13 @@ impl Hub {
         let crate::job::ImportCheck { file, summary, .. } = checked;
         let job = JobId::parse(&summary.job_id)?;
         let version = Digest::of(&bytes);
-        if let Some(owner) = state.jobs.version_owner(&version) {
-            return Err(Error::invalid(
-                "job file",
-                format!("this version is already imported, as a version of job {owner}"),
-            ));
-        }
-        let versions = state
-            .jobs
-            .jobs
-            .get(&job)
-            .map_or(0, |record| record.versions.len())
-            + 1;
+        let record = state.jobs.jobs.get(&job);
+        let versions = record.map_or(0, |record| record.versions.len()) + 1;
+        let again = record
+            .and_then(|record| record.number(&version))
+            .map(|number| format!(" It is the job file of version {number} again."))
+            .unwrap_or_default();
+        let index = StoredVersion::read(job.clone(), versions, version.clone(), &bytes)?.index()?;
         let mut plan = Plan::new(ToolResult::success(""));
         plan.add_artifact(state, bytes, "application/json", "job-file.json");
         let summary_digest = plan.add_artifact(
@@ -277,8 +278,11 @@ impl Hub {
             "application/json",
             "job-summary.json",
         );
+        state
+            .jobs
+            .check_new_version(&job, &version, &summary_digest)?;
         let mut result = ToolResult::success(format!(
-            "Imported job {job}, version {versions}, for revision {}.",
+            "Imported job {job}, version {versions}, for revision {}.{again}",
             summary.revision
         ))
         .artifact(version.clone())
@@ -289,6 +293,9 @@ impl Hub {
         .meta("machine", file.machine.clone())
         .meta("library_tools", serde_json::to_value(file.tool_refs())?)
         .next("Run it with job.run.");
+        result
+            .findings
+            .extend(state.superseded_text(&summary.revision));
         if file.machine.is_none() {
             result.findings.push(
                 "This is a bare manifest: it names no shop machine, so it can run but can never be exported."
@@ -310,6 +317,7 @@ impl Hub {
                 machine: file.machine.clone(),
                 library_tools: file.tool_refs(),
                 summary: summary_digest,
+                index: Some(index),
             },
         });
         Ok(plan)
@@ -330,12 +338,13 @@ impl Hub {
             return Ok(no_engine());
         };
         let state = self.state(&context.tenant)?;
-        if via_gateway && state.products.sourcing.is_approver(&context.actor) {
+        if via_gateway && state.products.sourcing.is_declared(&context.actor) {
             return Ok(Self::gateway_approver_refusal(
                 &context.tenant,
                 &context.actor,
             ));
         }
+        self.can_sign(context, &state)?;
         run(cam, state)
     }
 
@@ -402,12 +411,18 @@ impl Hub {
             Some(estimate) => {
                 let work = estimate.work();
                 if work > WORK_CAP {
+                    // What to change is what makes most of the work.
+                    let hint = if estimate.metal as f64 > estimate.simulation() {
+                        "Widen the step-over (stepover_mm), or cut in fewer levels: the passes lie so close together that finding the metal each one meets takes most of the work. Then import the job again."
+                    } else {
+                        "Coarsen the grid, lower verification_subdivisions, widen the step-over or split the job, then import it again."
+                    };
                     return Ok(ToolResult::refusal(
                         format!(
-                            "Work estimate {work:.2e} (cells {}, moves {}, subdivisions {}, twice for stage 8) is over the cap of {WORK_CAP:.2e}. Nothing was run.",
-                            estimate.cells, estimate.moves, estimate.subdivisions
+                            "Work estimate {work:.2e} (cells {}, moves {}, subdivisions {}, twice for stage 8, and {:.2e} to find the metal each move meets) is over the cap of {WORK_CAP:.2e}. Nothing was run.",
+                            estimate.cells, estimate.moves, estimate.subdivisions, estimate.metal as f64
                         ),
-                        "Coarsen the grid, lower verification_subdivisions or split the job, then import it again.",
+                        hint,
                     ));
                 }
                 Some(WorkRecord {
@@ -415,6 +430,7 @@ impl Hub {
                     cells: estimate.cells,
                     moves: estimate.moves,
                     subdivisions: estimate.subdivisions,
+                    metal: Some(estimate.metal),
                     work: Number::new(work)?,
                 })
             }
@@ -426,18 +442,21 @@ impl Hub {
             Err(refusal) => return Ok(refusal),
         };
 
-        // Commit: under the locks, against the state as it is now.
+        // Commit: under the locks, against the state as it is now. When the
+        // person must sign what the run found, they are asked with no lock
+        // held and this part is done again; the engine is not.
+        self.signing(|given| {
         let (writer, _shop_lock) = self.lock_pair(&context.tenant, &shop)?;
-        let at_ms = self.clock.now_ms();
+        let at_ms = given.map_or_else(|| self.clock.now_ms(), |given| given.at_ms);
         let shop_now = self.shop_snapshot(&context.tenant, &shop)?;
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state_now = self.loaded(&mut cached, &context.tenant)?;
-        if via_gateway && state_now.products.sourcing.is_approver(&context.actor) {
-            return Ok(Self::gateway_approver_refusal(
+        if via_gateway && state_now.products.sourcing.is_declared(&context.actor) {
+            return Ok(Try::Done(Self::gateway_approver_refusal(
                 &context.tenant,
                 &context.actor,
-            ));
+            )));
         }
         self.checked_link(context, state_now, &command)?;
         let shop_view_now = shop_now.as_ref().unwrap_or(state_now);
@@ -449,13 +468,13 @@ impl Hub {
         };
         let now = match file.resolve_library(shop_view_now) {
             Ok(now) => now,
-            Err(error) => return Ok(changed(error.to_string())),
+            Err(error) => return Ok(Try::Done(changed(error.to_string()))),
         };
         if Digest::of(&cam.resolve(&file.manifest, &now.tools)?) != manifest {
-            return Ok(changed(library_change_text(
+            return Ok(Try::Done(changed(library_change_text(
                 &resolution.entries,
                 &now.entries,
-            )));
+            ))));
         }
         let check = tool_check(shop_view_now, file.machine.as_deref(), &found.library_tools);
         let counts = FindingCounts::of(&checked.derived.findings);
@@ -468,15 +487,16 @@ impl Hub {
             library: now.entries,
             tool_check: check,
             engine: cam.revision(),
-            stages: checked.stages,
-            stopped: checked.stopped,
-            digests: checked.derived.digests,
+            stages: checked.stages.clone(),
+            stopped: checked.stopped.clone(),
+            digests: checked.derived.digests.clone(),
             facts: checked.derived.facts,
             findings: checked
                 .derived
                 .findings
-                .into_iter()
+                .iter()
                 .take(MAX_RECORDED_FINDINGS)
+                .cloned()
                 .collect(),
             finding_counts: counts,
             work,
@@ -501,6 +521,9 @@ impl Hub {
             .meta("tool_check", content.tool_check.word())
             .meta("engine", content.engine)
             .next("Read every stage, finding and number with job.result.");
+        result
+            .findings
+            .extend(state_now.superseded_text(&content.revision));
         if let Some(stopped) = &content.stopped {
             result.findings.push(format!(
                 "Stopped at {}: {}",
@@ -515,13 +538,13 @@ impl Hub {
             ));
         }
         let mut plan = Plan::new(result);
-        plan.add_artifact(state_now, resolved, "application/json", "job-manifest.json");
-        for (bytes, name) in checked.outputs {
-            plan.add_artifact(state_now, bytes, "application/json", name);
+        plan.add_artifact(state_now, resolved.clone(), "application/json", "job-manifest.json");
+        for (bytes, name) in &checked.outputs {
+            plan.add_artifact(state_now, bytes.clone(), "application/json", name);
         }
         plan.add_artifact(
             state_now,
-            checked.summary,
+            checked.summary.clone(),
             "application/json",
             "job-result-summary.json",
         );
@@ -531,7 +554,8 @@ impl Hub {
                 content: Box::new(content),
             },
         });
-        self.commit_plan(&mut cached, context, &writer, at_ms, plan)
+        self.commit_plan(&mut cached, context, &writer, at_ms, plan, given)
+        })
     }
 
     pub(super) fn job_recheck(
@@ -592,16 +616,17 @@ impl Hub {
         let agreed = differed.is_empty();
         let engine = cam.revision();
         let engine_changed = engine != content.engine;
+        self.signing(|given| {
         let writer = self.log.lock_tenant(&context.tenant)?;
-        let at_ms = self.clock.now_ms();
+        let at_ms = given.map_or_else(|| self.clock.now_ms(), |given| given.at_ms);
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state_now = self.loaded(&mut cached, &context.tenant)?;
-        if via_gateway && state_now.products.sourcing.is_approver(&context.actor) {
-            return Ok(Self::gateway_approver_refusal(
+        if via_gateway && state_now.products.sourcing.is_declared(&context.actor) {
+            return Ok(Try::Done(Self::gateway_approver_refusal(
                 &context.tenant,
                 &context.actor,
-            ));
+            )));
         }
         self.checked_link(context, state_now, &command)?;
         let summary = match (agreed, engine_changed) {
@@ -629,14 +654,15 @@ impl Hub {
         )
         .event(EventKind::Job {
             record: JobEvent::JobPipelineRechecked {
-                result,
+                result: result.clone(),
                 engine,
                 agreed,
-                differed,
+                differed: differed.clone(),
                 engine_changed,
             },
         });
-        self.commit_plan(&mut cached, context, &writer, at_ms, plan)
+        self.commit_plan(&mut cached, context, &writer, at_ms, plan, given)
+        })
     }
 
     /// Derives a recorded result's findings and facts from its stored

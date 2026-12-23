@@ -16,9 +16,19 @@ use serde_json::Value;
 use crate::design::{FileBytes, WorkerId};
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, ProductId};
+use crate::joint::Head;
 use crate::product::{Decimal, Designator, ProductState};
-use crate::sourcing::AttrValue;
+use crate::sourcing::{AttrValue, CatalogueItem};
 use crate::verification::Outcome;
+
+/// The number of the rules an assembly check is judged by now. Rules 1 judge
+/// a screwed joint from the stack along its axis (see [`crate::joint`]).
+pub const ASSEMBLY_RULES: u32 = 1;
+
+/// `ASSEMBLY_RULES`, or in a test the number of a later build.
+pub(crate) fn rules_now() -> u32 {
+    ASSEMBLY_RULES + crate::rules::later()
+}
 
 /// Two placed items clash when they share more than this volume.
 pub const OVERLAP_TOLERANCE_MM3: f64 = 0.001;
@@ -358,6 +368,32 @@ pub struct AssemblyCheckContent {
     /// had none, as in checks recorded before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interfaces: Option<Digest>,
+    /// The number of the rules it was judged by: `ASSEMBLY_RULES`. Left out
+    /// for the first, which did not judge a joint from its stack.
+    #[serde(default, skip_serializing_if = "crate::gate::is_first_rules")]
+    pub rules: u32,
+}
+
+impl AssemblyCheckContent {
+    /// Whether another check of the same revision came out alike: judged
+    /// against the same interfaces, with the same outcomes in the same words
+    /// and the same mass. Prices in the shop's book, or a worker that writes
+    /// its facts another way, do not make it say something else.
+    pub(crate) fn says_the_same(&self, other: &Self) -> bool {
+        self.product_revision == other.product_revision
+            && self.interfaces == other.interfaces
+            && self.checks == other.checks
+            && self.mass_mg == other.mass_mg
+    }
+
+    /// Whether it judged a screwed joint by rules earlier than number `rules`.
+    fn judged_joints_before(&self, rules: u32) -> bool {
+        self.rules < rules
+            && self
+                .checks
+                .iter()
+                .any(|check| check.check.starts_with("fastener:"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +463,22 @@ impl AssemblyState {
             .find(|record| &record.content.product_revision == revision)
     }
 
+    /// The check of `revision` whose content has this digest.
+    pub(crate) fn recorded_as(
+        &self,
+        revision: &Digest,
+        digest: &Digest,
+    ) -> Result<Option<&AssemblyCheckContent>> {
+        for record in self.checks.iter().rev() {
+            if &record.content.product_revision == revision
+                && &crate::canonical::digest(&record.content)? == digest
+            {
+                return Ok(Some(&record.content));
+            }
+        }
+        Ok(None)
+    }
+
     /// The digest of every interface of `product`, in key order, or `None`
     /// when it has none.
     pub fn interface_digest(&self, product: &ProductId) -> Result<Option<Digest>> {
@@ -437,12 +489,45 @@ impl AssemblyState {
         crate::canonical::digest(&interfaces).map(Some)
     }
 
-    /// Whether the latest assembly check of `revision` (a revision of
-    /// `product`) was judged against the product's interfaces as they are
-    /// now. False when no check is recorded, or the interfaces have been
-    /// defined or redefined since. A check recorded before the interface
-    /// digest was kept is current only while the product has no interfaces.
+    /// Why the latest assembly check of `revision` (a revision of `product`)
+    /// no longer counts;
+    /// `None` when it counts, or none is recorded. It was judged against
+    /// interfaces that have been defined or redefined since (one recorded
+    /// before their digest was kept counts only while the product has none),
+    /// or its screwed joints were judged by earlier rules.
+    pub fn out_of_date(&self, revision: &Digest, product: &ProductId) -> Option<&'static str> {
+        self.out_of_date_by(revision, product, rules_now())
+    }
+
+    /// [`Self::out_of_date`] by the assembly rules numbered `rules`, which a
+    /// recorded gate pass was judged by. The first, 0, look at the
+    /// interfaces only.
+    pub(crate) fn out_of_date_by(
+        &self,
+        revision: &Digest,
+        product: &ProductId,
+        rules: u32,
+    ) -> Option<&'static str> {
+        let record = self.latest(revision)?;
+        if !self.has_current_interfaces(revision, product) {
+            Some(
+                "the product's interfaces changed after the latest assembly check of this revision",
+            )
+        } else if record.content.judged_joints_before(rules) {
+            Some("the latest assembly check of this revision judged its screwed joints by earlier rules, which passed some that do not hold")
+        } else {
+            None
+        }
+    }
+
+    /// Whether an assembly check of `revision` is recorded and still counts.
     pub fn is_current(&self, revision: &Digest, product: &ProductId) -> bool {
+        self.latest(revision).is_some() && self.out_of_date(revision, product).is_none()
+    }
+
+    /// Whether the latest check of `revision` was judged against the
+    /// product's interfaces of now.
+    fn has_current_interfaces(&self, revision: &Digest, product: &ProductId) -> bool {
         match (self.latest(revision), self.interface_digest(product)) {
             (Some(record), Ok(now)) => record.content.interfaces == now,
             _ => false,
@@ -499,23 +584,30 @@ impl AssemblyState {
                 if known.is_some_and(|known| &known.content == content) {
                     return Err(Error::invalid("interface", "it is already defined so"));
                 }
-                // A new interface names lines the product's latest revision
-                // holds. Before the product has a revision, interfaces may be
-                // agreed ahead of design; one a revision does not hold both
-                // lines of gives that revision no check result.
-                let latest = products
-                    .product(&content.product)?
-                    .revisions
-                    .last()
-                    .and_then(|revision| products.revisions.get(revision));
-                if let (None, Some(latest)) = (known, latest) {
-                    for side in [&content.a, &content.b] {
-                        if !latest.lines.iter().any(|line| &line.designator == side) {
-                            return Err(Error::invalid(
-                                "interface",
-                                format!("line {side} is not in the latest revision of product {}; name lines that revision holds", content.product),
-                            ));
-                        }
+                // A new interface names lines one revision holds: the
+                // product's latest, or the variant a study chose. Before the
+                // product has a revision, interfaces may be agreed ahead of
+                // design; one a revision does not hold both lines of gives
+                // that revision no check result.
+                let head = products.head(&content.product);
+                let latest = products.product(&content.product)?.revisions.last();
+                let named = || {
+                    [head, latest]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|revision| products.revisions.get(revision))
+                };
+                let missing = |held: &crate::product::ProductRevisionContent| {
+                    [&content.a, &content.b]
+                        .into_iter()
+                        .find(|side| !held.lines.iter().any(|line| &&line.designator == side))
+                };
+                if known.is_none() && named().all(|held| missing(held).is_some()) {
+                    if let Some(side) = named().find_map(missing) {
+                        return Err(Error::invalid(
+                            "interface",
+                            format!("line {side} is not in the latest revision of product {}; name lines that revision holds", content.product),
+                        ));
                     }
                 }
                 Ok(())
@@ -529,6 +621,13 @@ impl AssemblyState {
                     return Err(Error::invalid(
                         "assembly check",
                         "it records no checks; run assembly.check",
+                    ));
+                }
+                let now = rules_now();
+                if content.rules > now || (crate::rules::admitting() && content.rules != now) {
+                    return Err(Error::invalid(
+                        "assembly check",
+                        format!("it was judged by assembly rules {}, and this hub knows rules up to {now}; use the hub that wrote it or a newer one", content.rules),
                     ));
                 }
                 // A record with no digest was written before it was kept;
@@ -567,7 +666,7 @@ impl AssemblyState {
     }
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(crate) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
@@ -586,54 +685,131 @@ pub fn coaxial(a: &Hole, b: &Hole) -> bool {
     across <= COAXIAL_TOLERANCE_MM
 }
 
-/// Each hole of side A with the first hole of side B on the same axis.
-pub fn hole_pairs<'a>(a: &[&'a Hole], b: &[&'a Hole]) -> Vec<(&'a Hole, &'a Hole)> {
-    let mut used = vec![false; b.len()];
-    let mut pairs = Vec::new();
-    for hole in a {
-        let found = b
-            .iter()
-            .enumerate()
-            .find(|(index, other)| !used[*index] && coaxial(hole, other));
-        if let Some((index, other)) = found {
-            used[index] = true;
-            pairs.push((*hole, *other));
-        }
-    }
-    pairs
-}
-
-/// The clearance hole a metric screw takes: closest, normal and loosest
-/// diameter in millimetres, by thread size. Sizes not listed are not judged.
-pub fn clearance_range_mm(thread_mm: f64) -> Option<(f64, f64, f64)> {
-    const TABLE: [(f64, (f64, f64, f64)); 7] = [
-        (3.0, (3.2, 3.4, 3.6)),
-        (4.0, (4.3, 4.5, 4.8)),
-        (5.0, (5.3, 5.5, 5.8)),
-        (6.0, (6.4, 6.6, 7.0)),
-        (8.0, (8.4, 9.0, 10.0)),
-        (10.0, (10.5, 11.0, 12.0)),
-        (12.0, (13.0, 13.5, 14.5)),
-    ];
-    TABLE
-        .iter()
-        .find(|(size, _)| (size - thread_mm).abs() < 1e-9)
-        .map(|(_, range)| *range)
-}
-
 /// The thread size of a screw from its catalogue attributes: `thread` as
 /// words such as "M5" or "M5x0.8".
 pub fn thread_mm(attributes: &BTreeMap<String, AttrValue>) -> Option<f64> {
     let AttrValue::Text { text } = attributes.get("thread")? else {
         return None;
     };
-    let digits: String = text
-        .trim()
-        .strip_prefix(['M', 'm'])?
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    digits.parse().ok().filter(|size: &f64| *size > 0.0)
+    leading_number(text.trim().strip_prefix(['M', 'm'])?).filter(|size| *size > 0.0)
+}
+
+/// The number `text` starts with, with a decimal point or a decimal comma.
+fn leading_number(text: &str) -> Option<f64> {
+    let digits = |text: &str| text.chars().take_while(char::is_ascii_digit).count();
+    let whole = digits(text);
+    let after = text.get(whole..)?;
+    let places = after.strip_prefix(['.', ',']).map_or(0, digits);
+    let number = text.get(
+        ..if places == 0 {
+            whole
+        } else {
+            whole + 1 + places
+        },
+    )?;
+    number.replace(',', ".").parse().ok()
+}
+
+/// The pitch a `thread` attribute states, such as 1.25 in "M10x1.25". A
+/// number too large to be a pitch, such as the length in "M5x16", is not one.
+pub fn pitch_mm(attributes: &BTreeMap<String, AttrValue>) -> Option<f64> {
+    let AttrValue::Text { text } = attributes.get("thread")? else {
+        return None;
+    };
+    let (_, after) = text.split_once(['x', 'X', '\u{d7}'])?;
+    let thread = thread_mm(attributes)?;
+    leading_number(after.trim()).filter(|pitch| *pitch > 0.0 && *pitch < thread / 4.0)
+}
+
+/// Screw standards by head, each by the number after ISO or DIN. A cap
+/// screw's have the head sizes of ISO 4762.
+const CAP_STANDARDS: [u32; 3] = [912, 4762, 14579];
+const FLAT_STANDARDS: [u32; 13] = [
+    84, 85, 931, 933, 1207, 1580, 4014, 4017, 7045, 7380, 7984, 7985, 14583,
+];
+const COUNTERSUNK_STANDARDS: [u32; 12] = [
+    963, 964, 965, 966, 2009, 2010, 7046, 7047, 7991, 10642, 14581, 14582,
+];
+
+/// What a catalogue item says of its screw's head, in its standard, its
+/// name, its class or its `head` attribute. A sign that it is countersunk
+/// outweighs the rest, then its standard outweighs words. What none of these
+/// says is [`Head::NotStated`].
+pub fn screw_head(item: &CatalogueItem) -> Head {
+    let head = match item.attributes.get("head") {
+        Some(AttrValue::Text { text }) => text.as_str(),
+        _ => "",
+    };
+    let words = |text: &str| {
+        let plain = text.to_lowercase();
+        let plain = plain.split(|c: char| !c.is_alphanumeric());
+        let plain: Vec<&str> = plain.filter(|word| !word.is_empty()).collect();
+        format!(" {} ", plain.join(" "))
+    };
+    let (all, head) = (
+        words(&format!("{} {} {head}", item.name, item.class)),
+        words(head),
+    );
+    let has = |phrases: &[&str]| {
+        phrases
+            .iter()
+            .any(|phrase| all.contains(&format!(" {phrase} ")))
+    };
+    let is = |phrases: &[&str]| phrases.iter().any(|phrase| head.trim() == *phrase);
+    let mut standards = standard_numbers(item.standard.as_deref().unwrap_or_default(), true);
+    standards.extend(standard_numbers(&item.name, false));
+    let made_to = |numbers: &[u32]| standards.iter().any(|number| numbers.contains(number));
+
+    let socket = has(&["socket"]);
+    if made_to(&COUNTERSUNK_STANDARDS)
+        || all.contains("countersunk")
+        || has(&["csk", "flat head", "flathead", "oval head", "raised head"])
+        || is(&["flat", "oval"])
+    {
+        Head::Countersunk
+    } else if has(&["shoulder", "set screw", "grub"]) {
+        Head::NotStated
+    } else if made_to(&FLAT_STANDARDS) {
+        Head::Flat
+    } else if made_to(&CAP_STANDARDS) {
+        Head::Cap
+    } else if has(&[
+        "button", "pan", "cheese", "flange", "flanged", "truss", "low head",
+    ]) || (has(&["hex", "hexagon", "hexagonal"]) && !socket)
+    {
+        Head::Flat
+    } else if has(&["cap screw", "cap head", "socket head", "shcs"]) || is(&["cap", "socket"]) {
+        Head::Cap
+    } else {
+        Head::NotStated
+    }
+}
+
+/// The numbers `text` gives after ISO, DIN or EN, such as 4762 in
+/// "DIN EN ISO 4762:2004". With `bare`, the first number counts too.
+fn standard_numbers(text: &str, bare: bool) -> Vec<u32> {
+    let lower = text.to_lowercase();
+    let mut found = Vec::new();
+    let mut named = bare;
+    let mut rest = lower.as_str();
+    while let Some(first) = rest.chars().next() {
+        let same = |c: char| {
+            (c.is_ascii_digit(), c.is_alphabetic())
+                == (first.is_ascii_digit(), first.is_alphabetic())
+        };
+        let end = rest.find(|c| !same(c)).unwrap_or(rest.len());
+        let (token, after) = rest.split_at(end);
+        if first.is_ascii_digit() {
+            if named {
+                found.extend(token.parse::<u32>().ok());
+            }
+            named = false;
+        } else if first.is_alphabetic() {
+            named = matches!(token, "iso" | "din" | "en");
+        }
+        rest = after;
+    }
+    found
 }
 
 /// Millimetres per unit of a length symbol. Exact SI symbols, and the
@@ -692,59 +868,11 @@ pub fn mass_mg(attributes: &BTreeMap<String, AttrValue>) -> Option<u128> {
     Some((u128::from(value.micro()) * per_unit + 500_000) / 1_000_000)
 }
 
-/// Judges one screwed joint from its pairs of holes. Returns the first
-/// problem found, or `None` when every pair is sound.
-pub fn fastener_problem(
-    pairs: &[(&Hole, &Hole)],
-    thread: f64,
-    screw_length: f64,
-    min_engagement: f64,
-) -> std::result::Result<Option<String>, String> {
-    let (closest, _, loosest) = clearance_range_mm(thread).ok_or_else(|| {
-        format!(
-            "no clearance hole size is listed for an M{thread} thread, so the joint is not judged"
-        )
-    })?;
-    for (index, (through, into)) in pairs.iter().enumerate() {
-        let at = index + 1;
-        if through.diameter_mm < closest - 1e-6 {
-            return Ok(Some(format!(
-                "pair {at}: the clearance hole is {:.3} mm, too tight for M{thread} (at least {closest})",
-                through.diameter_mm
-            )));
-        }
-        if through.diameter_mm > loosest + 1e-6 {
-            return Ok(Some(format!(
-                "pair {at}: the clearance hole is {:.3} mm, too loose for M{thread} (at most {loosest})",
-                through.diameter_mm
-            )));
-        }
-        if into.diameter_mm >= thread - 1e-6 {
-            return Ok(Some(format!(
-                "pair {at}: the hole the screw goes into is {:.3} mm, so it leaves no material for an M{thread} thread",
-                into.diameter_mm
-            )));
-        }
-        let engaged = screw_length - through.length_mm;
-        if engaged < min_engagement - 1e-6 {
-            return Ok(Some(format!(
-                "pair {at}: the screw is {screw_length} mm and passes through {:.3} mm, leaving {engaged:.3} mm of thread engaged; at least {min_engagement} is needed",
-                through.length_mm
-            )));
-        }
-        if engaged > into.length_mm + 1e-6 {
-            return Ok(Some(format!(
-                "pair {at}: the screw would go {engaged:.3} mm into a hole {:.3} mm deep",
-                into.length_mm
-            )));
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
 
     use super::*;
 
@@ -809,61 +937,63 @@ mod tests {
     }
 
     #[test]
-    fn holes_pair_only_when_they_share_an_axis() {
-        let a = [
-            hole(0.0, 0.0, 10.0, 5.5, 10.0),
-            hole(40.0, 0.0, 10.0, 5.5, 10.0),
-        ];
-        let b = [
-            hole(40.0, 0.0, 0.0, 4.2, 10.0),
-            hole(0.0, 0.04, 0.0, 4.2, 10.0),
-        ];
-        fn refs(holes: &[Hole]) -> Vec<&Hole> {
-            holes.iter().collect()
-        }
-        assert_eq!(hole_pairs(&refs(&a), &refs(&b)).len(), 2);
-        // The planted fault: one hole of side B is 1 mm off.
-        let shifted = [
-            hole(40.0, 0.0, 0.0, 4.2, 10.0),
-            hole(1.0, 0.0, 0.0, 4.2, 10.0),
-        ];
-        assert_eq!(hole_pairs(&refs(&a), &refs(&shifted)).len(), 1);
-        // A hole along another direction never pairs.
-        let mut sideways = hole(0.0, 0.0, 0.0, 4.2, 10.0);
+    fn holes_are_in_line_only_when_they_share_an_axis() {
+        let through = hole(40.0, 0.0, 10.0, 5.5, 10.0);
+        assert!(coaxial(&through, &hole(40.0, 0.04, 0.0, 4.2, 10.0)));
+        // The planted fault: a hole 1 mm off.
+        assert!(!coaxial(&through, &hole(41.0, 0.0, 0.0, 4.2, 10.0)));
+        // A hole along another direction is never in line.
+        let mut sideways = hole(40.0, 0.0, 0.0, 4.2, 10.0);
         sideways.axis = [1.0, 0.0, 0.0];
-        assert!(!coaxial(&a[0], &sideways));
+        assert!(!coaxial(&through, &sideways));
         // Opposite directions along the same line are the same axis.
-        let mut flipped = hole(0.0, 0.0, 30.0, 4.2, 10.0);
+        let mut flipped = hole(40.0, 0.0, 30.0, 4.2, 10.0);
         flipped.axis = [0.0, 0.0, -1.0];
-        assert!(coaxial(&a[0], &flipped));
+        assert!(coaxial(&through, &flipped));
     }
 
     #[test]
-    fn a_screwed_joint_fails_on_each_planted_fault() {
-        let through = hole(0.0, 0.0, 10.0, 5.5, 10.0);
-        let into = hole(0.0, 0.0, 0.0, 4.2, 12.0);
-        let judge = |through: &Hole, into: &Hole, length: f64| {
-            fastener_problem(&[(through, into)], 5.0, length, 5.0).unwrap()
+    fn a_screws_head_is_told_by_its_standard_or_its_words_and_never_guessed() {
+        let head = |name: &str, standard: Option<&str>, head: Option<&str>| {
+            let mut item =
+                json!({ "name": name, "class": "screw", "standard": standard, "attributes": {} });
+            if let Some(head) = head {
+                item["attributes"]["head"] = json!({ "text": head });
+            }
+            screw_head(&serde_json::from_value(item).unwrap())
         };
-        // A 16 mm screw through 10 mm engages 6 mm: sound.
-        assert_eq!(judge(&through, &into, 16.0), None);
-        assert!(judge(&through, &into, 12.0)
-            .unwrap()
-            .contains("leaving 2.000 mm"));
-        assert!(judge(&through, &into, 25.0)
-            .unwrap()
-            .contains("would go 15.000 mm into a hole 12.000 mm deep"));
-        assert!(judge(&hole(0.0, 0.0, 10.0, 5.1, 10.0), &into, 16.0)
-            .unwrap()
-            .contains("too tight"));
-        assert!(judge(&hole(0.0, 0.0, 10.0, 6.5, 10.0), &into, 16.0)
-            .unwrap()
-            .contains("too loose"));
-        assert!(judge(&through, &hole(0.0, 0.0, 0.0, 5.5, 12.0), 16.0)
-            .unwrap()
-            .contains("no material"));
-        // A size with no listed clearance hole is not judged at all.
-        assert!(fastener_problem(&[(&through, &into)], 7.0, 16.0, 5.0).is_err());
+        for (name, standard, attribute, expected) in [
+            ("M5 x 12", Some("ISO 14581"), None, Head::Countersunk),
+            ("M5 x 12", Some("DIN 965"), None, Head::Countersunk),
+            (
+                "M5 x 12",
+                Some("DIN EN ISO 7046-1:2011"),
+                None,
+                Head::Countersunk,
+            ),
+            ("M5 x 12", Some("10642"), None, Head::Countersunk),
+            ("Screw DIN965 M5x12", None, None, Head::Countersunk),
+            ("Flat head socket cap screw", None, None, Head::Countersunk),
+            ("M5 screw", None, Some("Countersunk"), Head::Countersunk),
+            // A standard's year is not its number: 2009 is countersunk.
+            ("M5 x 12", Some("ISO 4762:2009"), None, Head::Cap),
+            ("M5 x 12", Some("DIN 912"), None, Head::Cap),
+            ("M5x12 ISO 14579 A2-70", None, None, Head::Cap),
+            ("Hexagon socket head cap screw", None, None, Head::Cap),
+            ("M5 screw", None, Some("cap"), Head::Cap),
+            ("Button head socket cap screw", None, None, Head::Flat),
+            ("Hex head bolt", Some("ISO 4017"), None, Head::Flat),
+            ("Pan Torx M5", None, None, Head::Flat),
+            ("Socket head shoulder screw", None, None, Head::NotStated),
+            ("M5 x 16 screw", None, None, Head::NotStated),
+            ("M5 x 16 screw", Some("ISO 99999"), None, Head::NotStated),
+        ] {
+            assert_eq!(
+                head(name, standard, attribute),
+                expected,
+                "{name:?} {standard:?} {attribute:?}"
+            );
+        }
     }
 
     #[test]
@@ -873,6 +1003,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(thread_mm(&attributes), Some(5.0));
+        assert_eq!(pitch_mm(&attributes), Some(0.8));
+        for (thread, pitch) in [
+            ("M10x1.25", Some(1.25)),
+            ("M5", None),
+            ("M5x16", None),
+            // A decimal comma is a decimal point, and a list's comma is not.
+            ("M8x1,25", Some(1.25)),
+            ("M8 x 1,25 x 30", Some(1.25)),
+            ("M8x1, zinc plated", Some(1.0)),
+        ] {
+            let stated = BTreeMap::from([(
+                "thread".to_owned(),
+                AttrValue::Text {
+                    text: thread.to_owned(),
+                },
+            )]);
+            assert_eq!(pitch_mm(&stated), pitch, "{thread}");
+        }
+        let odd: BTreeMap<String, AttrValue> =
+            serde_json::from_str(r#"{"thread":{"text":"M3,5x0,6"}}"#).unwrap();
+        assert_eq!((thread_mm(&odd), pitch_mm(&odd)), (Some(3.5), Some(0.6)));
         assert_eq!(length_mm(&attributes, "length"), Some(16.0));
         assert_eq!(mass_mg(&attributes), Some(2500));
         let vague: BTreeMap<String, AttrValue> =

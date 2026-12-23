@@ -13,6 +13,9 @@ from .hub import Hub, HubError, Refused
 from .research import RunnerError
 
 
+# What the owner set: how much faster people rebuild a failed run, in measured trials.
+PRIMARY = "reconstruct_failed_run_s"
+SILVER_PERCENT = 20
 GOLD_PERCENT = 30
 
 
@@ -25,7 +28,10 @@ def _concluded_tier(hub: Hub) -> str | None:
     improvement = candidate.get("improvement_percent") if candidate is not None else None
     if improvement is None:
         raise HubError("the ledger-value conclusion has no recorded improvement percentage for the ledger arm")
-    if candidate["verdict"] != "supported":
+    # The hub decides against the rule the experiment was opened with. An experiment opened with a
+    # weaker one can be supported and still earn no tier.
+    set_rule = conclusion["evidence"] == "measured" and experiment["spec"]["criterion"]["primary"] == PRIMARY
+    if candidate["verdict"] != "supported" or not set_rule or improvement < SILVER_PERCENT:
         return "none"
     return "gold" if improvement >= GOLD_PERCENT else "silver"
 

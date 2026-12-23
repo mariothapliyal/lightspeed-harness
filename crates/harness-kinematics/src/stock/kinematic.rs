@@ -70,6 +70,10 @@ impl JointMotion<'_> {
         self.tool_at(BodyFrame::Part, t)
     }
 
+    /// Whether the move is a straight line along the tool axis, away from the
+    /// tip, with no rotary motion. Joint positions are rounded to binary64, so
+    /// a true axial line still has a sideways part near 1e-16 of its position;
+    /// up to 1e-10 of the length counts as none.
     pub(super) fn is_axial_retract(&self) -> bool {
         if self.start.rotary_deg != self.end.rotary_deg {
             return false;
@@ -81,11 +85,9 @@ impl JointMotion<'_> {
             return false;
         }
         let cross = [y * c - z * b, z * a - x * c, x * b - y * a];
-        cross.into_iter().all(|component| {
-            component.lo <= 0.0
-                && component.hi >= 0.0
-                && component.lo.abs().max(component.hi.abs()) <= 1e-10 * len_hi
-        })
+        cross
+            .into_iter()
+            .all(|component| component.lo.abs().max(component.hi.abs()) <= 1e-10 * len_hi)
     }
 
     fn with_linear_velocity(&self, mut velocity: Vector) -> Vector {
@@ -452,6 +454,18 @@ fn interpolate(a: f64, b: f64, t: I) -> I {
     }
 }
 
+/// One less the square of a unit vector's component. It is exactly zero for a
+/// rotation about a machine axis, so a tool along that axis stays exactly along
+/// it: rounding outward here would hide that a tool still stands along Z on a
+/// table that turns about Z.
+fn one_minus(square: I) -> I {
+    if square == I::point(1.0) {
+        I::point(0.0)
+    } else {
+        (I::point(1.0) - square).clamp(0.0, 1.0)
+    }
+}
+
 /// Interval rotation matrix avoiding Rodrigues vector-dependency bloat by
 /// referencing each component of `v` once.
 struct Rotation {
@@ -470,9 +484,9 @@ impl Rotation {
         let aa = a.square();
         let bb = b.square();
         let cc = c.square();
-        let one_minus_aa = (I::point(1.0) - aa).clamp(0.0, 1.0);
-        let one_minus_bb = (I::point(1.0) - bb).clamp(0.0, 1.0);
-        let one_minus_cc = (I::point(1.0) - cc).clamp(0.0, 1.0);
+        let one_minus_aa = one_minus(aa);
+        let one_minus_bb = one_minus(bb);
+        let one_minus_cc = one_minus(cc);
         let ab = a * b;
         let ac = a * c;
         let bc = b * c;
@@ -508,9 +522,9 @@ impl RotationWithDeriv {
         let aa = a.square();
         let bb = b.square();
         let cc = c.square();
-        let one_minus_aa = (I::point(1.0) - aa).clamp(0.0, 1.0);
-        let one_minus_bb = (I::point(1.0) - bb).clamp(0.0, 1.0);
-        let one_minus_cc = (I::point(1.0) - cc).clamp(0.0, 1.0);
+        let one_minus_aa = one_minus(aa);
+        let one_minus_bb = one_minus(bb);
+        let one_minus_cc = one_minus(cc);
         let ab = a * b;
         let ac = a * c;
         let bc = b * c;

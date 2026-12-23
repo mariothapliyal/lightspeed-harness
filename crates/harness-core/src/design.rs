@@ -64,6 +64,44 @@ pub struct Parameter {
     pub max: Option<Decimal>,
 }
 
+/// What a caller says about the parameters of an edit. Left out, the edit
+/// is built with the parameters its base was built with. An empty list means
+/// none. A list that names some changes those, or drops the ones given as
+/// null, and keeps the rest of the base's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ParameterEdit(pub Option<BTreeMap<String, Option<Parameter>>>);
+
+impl ParameterEdit {
+    /// No parameter, whatever the base was built with.
+    pub fn none() -> Self {
+        Self(Some(BTreeMap::new()))
+    }
+
+    /// States one parameter, keeping the rest.
+    pub fn set(&mut self, name: impl Into<String>, parameter: Parameter) {
+        self.0
+            .get_or_insert_default()
+            .insert(name.into(), Some(parameter));
+    }
+
+    /// The parameters to build with, given those the base was built with.
+    pub(crate) fn over(self, base: &BTreeMap<String, Parameter>) -> BTreeMap<String, Parameter> {
+        let given = match self.0 {
+            Some(given) if given.is_empty() => return BTreeMap::new(),
+            given => given.unwrap_or_default(),
+        };
+        let mut all = base.clone();
+        for (name, parameter) in given {
+            match parameter {
+                Some(parameter) => all.insert(name, parameter),
+                None => all.remove(&name),
+            };
+        }
+        all
+    }
+}
+
 /// What the agent expects an output to measure.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,13 +139,16 @@ pub enum SourceInput {
 #[derive(Clone, Debug, Serialize)]
 pub struct SubmitInput {
     pub source: SourceInput,
-    pub parameters: BTreeMap<String, Parameter>,
+    pub parameters: ParameterEdit,
     /// Each output the source produces, and the part it is a revision of.
     pub outputs: BTreeMap<String, PartId>,
     /// The expected head of each output's part, or None for a part with no revisions.
     pub base_revisions: BTreeMap<String, Option<Digest>>,
-    /// The material of an output, where the design states one.
-    pub materials: BTreeMap<String, String>,
+    /// The material of an output. One left out keeps its base's; null means none.
+    pub materials: BTreeMap<String, Option<String>>,
+    /// The quantity of an output. One left out keeps its base's; null means none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub quantities: BTreeMap<String, Option<u32>>,
     pub predictions: BTreeMap<String, Prediction>,
     /// Digests of the agent's own outputs, if it sends any. They must equal the rebuild.
     pub claimed: BTreeMap<String, Digest>,
@@ -121,8 +162,8 @@ pub struct PreflightInput {
     pub entry: String,
     /// Expected current revision of the target part. Checked before rebuilding.
     pub base: Digest,
-    /// Optional parameter overrides applied by the design worker.
-    pub parameters: BTreeMap<String, Parameter>,
+    /// Parameter overrides the design worker applies, over the base's.
+    pub parameters: ParameterEdit,
     /// Optional output name to treat as the primary body when the source builds multiple bodies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
@@ -148,6 +189,8 @@ pub struct ProposalInput {
     pub source: ProposalSource,
     pub base: Digest,
     pub rationale: String,
+    /// Parameter overrides the design worker applies, over the base's.
+    pub parameters: ParameterEdit,
     pub predictions: BTreeMap<String, Prediction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<Digest>,
@@ -160,6 +203,10 @@ pub struct ProposalContent {
     pub rationale: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<Digest>,
+    /// The parameters it was built with. Left out by earlier builds, which
+    /// built every proposal with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<BTreeMap<String, Parameter>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +355,53 @@ pub enum DesignCommand {
     },
 }
 
+impl crate::state::TenantState {
+    /// Why a part revision may not be used: it is a design proposal that no
+    /// named person adopted, and so is not a revision of its part. `None`
+    /// for every other revision.
+    pub(crate) fn not_adopted(&self, revision: &Digest) -> Option<&'static str> {
+        match &self.design_proposals.get(revision)?.decision {
+            Some((ProposalDecision::Adopted, _, _)) => None,
+            Some((ProposalDecision::Declined { .. }, _, _)) => Some("was declined"),
+            None => Some("waits for a named person to adopt it"),
+        }
+    }
+
+    /// The revision `revision` was derived from with the same source and the
+    /// same geometry, such as by a change of material.
+    pub(crate) fn same_design_before(&self, revision: &Digest) -> Option<&Digest> {
+        let content = self.revisions.get(revision)?;
+        let parent = content.parent.as_ref()?;
+        let earlier = self.revisions.get(parent)?;
+        let same = |name: &str| {
+            let of = content.artifacts.get(name);
+            of.is_some() && of == earlier.artifacts.get(name)
+        };
+        (content.part == earlier.part && same("design_source") && same("geometry"))
+            .then_some(parent)
+    }
+
+    /// Every revision of `part` a line may name: those of the part, and the
+    /// proposals for it, which an older log may hold in a line.
+    pub(crate) fn named_revisions<'a>(
+        &'a self,
+        part: &'a PartId,
+    ) -> impl Iterator<Item = &'a Digest> + 'a {
+        self.parts
+            .get(part)
+            .into_iter()
+            .flat_map(|record| &record.revisions)
+            .chain(
+                self.design_proposals
+                    .iter()
+                    .filter_map(move |(id, record)| {
+                        (&record.content.revision.part == part && self.not_adopted(id).is_some())
+                            .then_some(id)
+                    }),
+            )
+    }
+}
+
 /// The worker that rebuilt a submission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerId {
@@ -383,16 +477,25 @@ pub enum DesignEvent {
         reproduced: bool,
         worker: WorkerId,
     },
+    /// A design proposal rebuilt again, as a submission is.
+    ProposalRebuilt {
+        proposal: Digest,
+        reproduced: bool,
+        worker: WorkerId,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesignState {
     pub submissions: BTreeMap<Digest, SubmissionRecord>,
+    /// Later rebuilds of each design proposal, by its part revision.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub proposal_rebuilds: BTreeMap<Digest, Vec<RebuildCheck>>,
 }
 
 impl DesignState {
     pub fn is_empty(&self) -> bool {
-        self.submissions.is_empty()
+        self.submissions.is_empty() && self.proposal_rebuilds.is_empty()
     }
 
     pub fn submission(&self, submission: &Digest) -> Result<&SubmissionRecord> {
@@ -402,12 +505,8 @@ impl DesignState {
     }
 
     /// Checks that `record` is allowed, before it is written and on replay.
-    pub fn check(
-        &self,
-        record: &DesignEvent,
-        revisions: &BTreeMap<Digest, crate::revision::RevisionContent>,
-        artifacts: &BTreeMap<Digest, crate::state::ArtifactInfo>,
-    ) -> Result<()> {
+    pub fn check(&self, record: &DesignEvent, tenant: &crate::state::TenantState) -> Result<()> {
+        let (revisions, artifacts) = (&tenant.revisions, &tenant.artifacts);
         match record {
             DesignEvent::Submitted {
                 submission,
@@ -426,7 +525,9 @@ impl DesignState {
                     ));
                 }
                 // The same rules planning applies before the worker runs.
-                if content.outputs.is_empty() || content.outputs.len() > MAX_OUTPUTS {
+                if content.outputs.is_empty()
+                    || crate::rules::over(content.outputs.len(), MAX_OUTPUTS)
+                {
                     return Err(Error::invalid(
                         "design submission",
                         format!("declare 1 to {MAX_OUTPUTS} outputs"),
@@ -489,10 +590,23 @@ impl DesignState {
                 }
                 Ok(())
             }
+            DesignEvent::ProposalRebuilt { proposal, .. } => {
+                if tenant.design_proposals.contains_key(proposal) {
+                    Ok(())
+                } else {
+                    Err(Error::not_found("design proposal", proposal))
+                }
+            }
         }
     }
 
     pub fn apply(&mut self, record: &DesignEvent, actor: &ActorId, at_ms: u64) {
+        let rebuilt = |reproduced: bool, worker: &WorkerId| RebuildCheck {
+            reproduced,
+            worker: worker.clone(),
+            by: actor.clone(),
+            at_ms,
+        };
         match record {
             DesignEvent::Submitted {
                 submission,
@@ -514,14 +628,18 @@ impl DesignState {
                 worker,
             } => {
                 if let Some(record) = self.submissions.get_mut(submission) {
-                    record.rebuilds.push(RebuildCheck {
-                        reproduced: *reproduced,
-                        worker: worker.clone(),
-                        by: actor.clone(),
-                        at_ms,
-                    });
+                    record.rebuilds.push(rebuilt(*reproduced, worker));
                 }
             }
+            DesignEvent::ProposalRebuilt {
+                proposal,
+                reproduced,
+                worker,
+            } => self
+                .proposal_rebuilds
+                .entry(proposal.clone())
+                .or_default()
+                .push(rebuilt(*reproduced, worker)),
         }
     }
 }
@@ -700,7 +818,7 @@ pub fn check_output_name(name: &str) -> Result<()> {
 }
 
 pub fn check_parameters(parameters: &BTreeMap<String, Parameter>) -> Result<()> {
-    if parameters.len() > MAX_PARAMETERS {
+    if crate::rules::over(parameters.len(), MAX_PARAMETERS) {
         return Err(Error::invalid(
             "design submission",
             format!("give at most {MAX_PARAMETERS} parameters"),
@@ -713,7 +831,7 @@ pub fn check_parameters(parameters: &BTreeMap<String, Parameter>) -> Result<()> 
                 format!("{name:?} is not 1 to 64 letters, digits, '_' and '-'"),
             )
         })?;
-        if parameter.unit.len() > MAX_FIELD_LEN {
+        if crate::rules::over(parameter.unit.len(), MAX_FIELD_LEN) {
             return Err(Error::invalid(
                 "parameter",
                 format!("the unit of {name} is longer than {MAX_FIELD_LEN} bytes"),

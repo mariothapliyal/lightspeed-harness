@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, ExperimentId, PracticeId};
+use crate::ledger::check_no_credential;
 use crate::result::ToolResult;
 use crate::state::{check_text, ArtifactInfo};
 
@@ -389,7 +390,7 @@ pub struct ResearchState {
 
 fn check_name(what: &'static str, text: &str) -> Result<()> {
     let valid = !text.is_empty()
-        && text.len() <= MAX_NAME_LEN
+        && !crate::rules::over(text.len(), MAX_NAME_LEN)
         && text
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
@@ -404,7 +405,7 @@ fn check_name(what: &'static str, text: &str) -> Result<()> {
 }
 
 fn check_entries(what: &'static str, entries: &BTreeMap<String, String>) -> Result<()> {
-    if entries.len() > MAX_ENTRIES {
+    if crate::rules::over(entries.len(), MAX_ENTRIES) {
         return Err(Error::invalid(
             what,
             format!("has more than {MAX_ENTRIES} entries"),
@@ -447,7 +448,7 @@ impl ExperimentSpec {
             ));
         }
         check_entries("condition", &self.conditions)?;
-        if self.metrics.is_empty() || self.metrics.len() > MAX_METRICS {
+        if self.metrics.is_empty() || crate::rules::over(self.metrics.len(), MAX_METRICS) {
             return Err(Error::invalid(
                 "metrics",
                 format!("declare 1 to {MAX_METRICS} metrics"),
@@ -457,7 +458,7 @@ impl ExperimentSpec {
             check_name("metric name", name)?;
             check_text("metric unit", &metric.unit, MAX_NAME_LEN)?;
         }
-        if self.arms.len() < 2 || self.arms.len() > MAX_ARMS {
+        if self.arms.len() < 2 || crate::rules::over(self.arms.len(), MAX_ARMS) {
             return Err(Error::invalid(
                 "arms",
                 format!("declare a baseline and 1 to {} other arms", MAX_ARMS - 1),
@@ -498,13 +499,16 @@ impl ExperimentSpec {
                 format!("at least {MIN_TRIALS_FLOOR} trials per arm are needed to see noise"),
             ));
         }
-        if criterion.min_trials as usize * self.arms.len() > MAX_TRIALS {
+        if crate::rules::over(
+            (criterion.min_trials as usize).saturating_mul(self.arms.len()),
+            MAX_TRIALS,
+        ) {
             return Err(Error::invalid(
                 "minimum trials",
                 format!("an experiment holds at most {MAX_TRIALS} trials"),
             ));
         }
-        if criterion.limits.len() > MAX_METRICS {
+        if crate::rules::over(criterion.limits.len(), MAX_METRICS) {
             return Err(Error::invalid("limits", "there are too many"));
         }
         for limit in &criterion.limits {
@@ -709,6 +713,42 @@ impl Experiment {
             None => format!("attempt {attempt} on arm {arm} is out of order; the next is attempt {next}"),
         };
         Err(Error::invalid("attempt", detail))
+    }
+
+    /// A completed trial must bring something of its own. The noise test reads
+    /// the spread between trials, and one result recorded three times has none.
+    ///
+    /// A measured trial may share no evidence with another: one measurement is
+    /// one trial. A simulated trial may share an input file, but not all of its
+    /// evidence: a calculation that gives the same files gave the same result.
+    fn check_evidence_is_new(&self, truth: TruthKind, evidence: &[Digest]) -> Result<()> {
+        let used_by = |digest: &Digest| {
+            self.trials
+                .iter()
+                .find(|trial| trial.evidence.contains(digest))
+        };
+        let used: Vec<(&Digest, &Trial)> = evidence
+            .iter()
+            .filter_map(|digest| used_by(digest).map(|trial| (digest, trial)))
+            .collect();
+        let Some((digest, trial)) = used.first() else {
+            return Ok(());
+        };
+        let held = format!(
+            "{digest} already backs trial {} on arm {}",
+            trial.n, trial.arm
+        );
+        match truth {
+            TruthKind::Measured => Err(Error::invalid(
+                "trial evidence",
+                format!("{held}: one measurement is one trial. Measure again and store the new report; if every trial shares a file, such as a calibration certificate, name it in the note instead"),
+            )),
+            TruthKind::Simulated if used.len() == evidence.len() => Err(Error::invalid(
+                "trial evidence",
+                format!("{held}, and this trial has no other: a calculation that gives the same files again is one result, not another trial. Change an input the comparison varies, and change it on every arm"),
+            )),
+            TruthKind::Simulated => Ok(()),
+        }
     }
 
     fn check_stock_trial(&self, arm: &str, run: &StockRun) -> Result<()> {
@@ -1055,6 +1095,27 @@ fn judge(
 }
 
 impl ResearchState {
+    /// Works out each recorded conclusion again from its trials, for
+    /// `verify`. A conclusion made by a rule this code does not know is left
+    /// as it was recorded.
+    pub(crate) fn rederive_conclusions(&self) -> Result<()> {
+        for (id, record) in &self.experiments {
+            let Some(conclusion) = &record.conclusion else {
+                continue;
+            };
+            if ![VERDICT_RULE, STOCK_VERDICT_RULE].contains(&conclusion.rule.as_str()) {
+                continue;
+            }
+            if record.conclude()? != *conclusion {
+                return Err(Error::invalid(
+                    "conclusion",
+                    format!("of experiment {id} does not follow from its recorded trials"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn experiment(&self, id: &ExperimentId) -> Result<&Experiment> {
         self.experiments
             .get(id)
@@ -1262,7 +1323,7 @@ impl ResearchState {
                 note,
                 ..
             } => {
-                if evidence.len() > MAX_TRIAL_EVIDENCE {
+                if crate::rules::over(evidence.len(), MAX_TRIAL_EVIDENCE) {
                     return Err(Error::invalid(
                         "trial evidence",
                         format!("names more than {MAX_TRIAL_EVIDENCE} artifacts"),
@@ -1270,16 +1331,20 @@ impl ResearchState {
                 }
                 if let Outcome::Failed { reason } = outcome {
                     check_text("failure reason", reason, MAX_TEXT_LEN)?;
+                    check_no_credential("failure reason", reason)?;
                 }
                 if let Some(note) = note {
                     check_text("trial note", note, MAX_TEXT_LEN)?;
+                    check_no_credential("trial note", note)?;
                 }
             }
             ResearchEvent::PracticePromoted { statement, .. } => {
                 check_text("practice statement", statement, MAX_TEXT_LEN)?;
+                check_no_credential("practice statement", statement)?;
             }
             ResearchEvent::PracticeRetired { reason, .. } => {
                 check_text("retirement reason", reason, MAX_TEXT_LEN)?;
+                check_no_credential("retirement reason", reason)?;
             }
         }
         Ok(())
@@ -1315,7 +1380,7 @@ impl ResearchState {
                 ..
             } => {
                 let found = self.open_experiment(experiment)?;
-                if found.trials.len() >= MAX_TRIALS {
+                if crate::rules::over(found.trials.len() + 1, MAX_TRIALS) {
                     return Err(Error::invalid(
                         "trial",
                         format!("the experiment already holds {MAX_TRIALS} trials"),
@@ -1387,6 +1452,10 @@ impl ResearchState {
                     if !artifacts.contains_key(artifact) {
                         return Err(Error::not_found("artifact", artifact));
                     }
+                }
+                // Older logs may hold a trial that repeats another's evidence; they still read.
+                if crate::rules::admitting() && *outcome == Outcome::Completed {
+                    found.check_evidence_is_new(*truth, evidence)?;
                 }
                 Ok(())
             }

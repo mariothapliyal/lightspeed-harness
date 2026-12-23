@@ -16,6 +16,7 @@ use crate::assembly::SignedDecimal;
 pub use crate::build::Signed;
 use crate::canonical;
 use crate::error::{Error, Result};
+use crate::gate::Judge;
 use crate::ids::{ActorId, BuildId, Digest, ProductId};
 use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
@@ -86,6 +87,11 @@ pub enum Check {
 }
 
 impl Check {
+    /// Whether the outcome moves with offers, quotes and the sourcing policy.
+    pub(crate) fn reads_prices(&self) -> bool {
+        matches!(self, Self::CostAtMost { .. } | Self::LeadTimeAtMost { .. })
+    }
+
     /// The kind of truth a result of this check is.
     pub fn truth(&self) -> Truth {
         match self {
@@ -111,7 +117,9 @@ pub struct Engine {
 /// The numbers of a structural report, held exactly to six decimal places.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructuralMeasurements {
-    /// Along the total load; its sign says which way.
+    /// How far the loaded face that moved most moved. In records made before
+    /// the worker judged each face, the mean over the loaded faces along the
+    /// net force, whose sign said which way.
     pub deflection_mm: SignedDecimal,
     pub max_displacement_mm: Decimal,
     /// Reported for reference only: it is not held to the mesh check.
@@ -271,39 +279,6 @@ pub struct Bound {
     /// check read: facts, price book, outcomes, mass and interfaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assembly_check: Option<Digest>,
-}
-
-/// Why a requirement's latest result no longer counts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Stale {
-    /// It rests on an assumption that was answered differently.
-    RestsOnRejected,
-    /// A hub result whose offers, quotes, policy or read record changed,
-    /// with each cause.
-    Superseded(Vec<String>),
-}
-
-impl Stale {
-    /// What a reader is told about a stale result: each cause, then the
-    /// result's own finding when it was not a pass, since that may name a
-    /// remedy that running the check again would not.
-    pub(crate) fn reason(&self, result: &ResultContent) -> String {
-        match self {
-            Stale::RestsOnRejected => {
-                "the result rests on an assumption that was answered differently".to_owned()
-            }
-            Stale::Superseded(causes) => {
-                let mut reason = format!(
-                    "what the check used has changed: {}; run verification.check again",
-                    causes.join("; ")
-                );
-                if result.outcome != Outcome::Passed {
-                    reason.push_str(&format!(". The stale result said: {}", result.finding));
-                }
-                reason
-            }
-        }
-    }
 }
 
 /// One result for one requirement on one exact product revision.
@@ -710,7 +685,13 @@ impl VerificationState {
                         "its identifier is not the hash of its contents",
                     ));
                 }
-                if self.requirements.contains_key(requirement) {
+                // One that was withdrawn may be proposed again, and its
+                // results still count.
+                if self
+                    .requirements
+                    .get(requirement)
+                    .is_some_and(|record| record.withdrawn.is_none())
+                {
                     return Err(Error::invalid(
                         "product requirement",
                         format!("an identical requirement {requirement} already exists"),
@@ -895,13 +876,23 @@ impl VerificationState {
                         "an outside analysis names the stored report behind it",
                     ));
                 }
+                let nested: BTreeSet<&ProductId> = if content.assumptions.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    products
+                        .nested_revisions(&content.product_revision)
+                        .into_iter()
+                        .filter_map(|nested| products.revisions.get(nested))
+                        .map(|nested| &nested.product)
+                        .collect()
+                };
                 for assumption in &content.assumptions {
                     let named = &self.assumption(assumption)?.content.product;
-                    if named != &requirement.content.product {
+                    if !nested.contains(named) {
                         return Err(Error::invalid(
                             "result",
                             format!(
-                                "assumption {assumption} is about product {named}, not {}; name only assumptions about the requirement's product",
+                                "assumption {assumption} is about product {named}, not {}; name only assumptions about the requirement's product or a sub-assembly of the revision",
                                 requirement.content.product
                             ),
                         ));
@@ -1064,20 +1055,6 @@ impl ProductState {
             .any(|(item, _, _)| matches!(item, Item::PartRevision(found) if found == part)))
     }
 
-    /// `revision` and every revision it replaced, newest first.
-    fn lineage(&self, revision: &Digest) -> Vec<Digest> {
-        let mut chain = Vec::new();
-        let mut current = Some(revision.clone());
-        while let Some(digest) = current {
-            current = self
-                .revisions
-                .get(&digest)
-                .and_then(|content| content.parent.clone());
-            chain.push(digest);
-        }
-        chain
-    }
-
     /// Notes, once an assumption is answered, how many revisions its product
     /// had then. Called after the event is applied.
     pub(crate) fn note_answer(&mut self, record: &VerificationEvent) {
@@ -1094,37 +1071,6 @@ impl ProductState {
         if let Some(answer) = &mut found.answer {
             answer.revisions_then = Some(count);
         }
-    }
-
-    /// Assumptions a product revision rests on, itself or through a revision it
-    /// replaced. An assumption answered differently stops at the first revision
-    /// recorded after the answer.
-    pub(crate) fn assumptions_under(
-        &self,
-        revision: &Digest,
-    ) -> Vec<(&Digest, &crate::verification::AssumptionRecord)> {
-        let chain = self.lineage(revision);
-        self.verification
-            .assumptions
-            .iter()
-            .filter(|(_, record)| chain.iter().any(|digest| record.rests.contains(digest)))
-            .filter(|(_, record)| {
-                let Some(then) = record
-                    .answer
-                    .as_ref()
-                    .filter(|answer| !answer.confirmed)
-                    .and_then(|answer| answer.revisions_then)
-                else {
-                    return true;
-                };
-                self.products
-                    .get(&record.content.product)
-                    .and_then(|product| {
-                        product.revisions.iter().position(|known| known == revision)
-                    })
-                    .is_some_and(|position| position < then)
-            })
-            .collect()
     }
 
     /// Runs one hub check. A check that cannot decide is uncertain. The
@@ -1293,7 +1239,17 @@ impl ProductState {
             ));
         };
         let check = canonical::digest(&record.content)?;
-        let (outcome, finding) = decide(record);
+        // A check judged against interfaces that have changed since decides nothing.
+        let outdated = self
+            .assembly
+            .out_of_date(revision, &self.revision(revision)?.product);
+        let (outcome, finding) = match outdated {
+            None => decide(record),
+            Some(why) => (
+                Outcome::Uncertain,
+                format!("The assembly check no longer counts: {why}; run assembly.check again, then verification.check."),
+            ),
+        };
         let suffix = format!(" (assembly facts {})", record.content.facts);
         Ok((
             outcome,
@@ -1361,194 +1317,6 @@ impl ProductState {
         (outcome, finding, bound)
     }
 
-    /// Whether the assembly check a result read is the latest one of
-    /// `revision`. A result that read no check is current only while there is
-    /// none.
-    pub(crate) fn read_latest_assembly_check(
-        &self,
-        revision: &Digest,
-        bound: &Bound,
-    ) -> Result<bool> {
-        let latest = self.assembly.latest(revision);
-        Ok(latest
-            .map(|record| canonical::digest(&record.content))
-            .transpose()?
-            == bound.assembly_check)
-    }
-
-    /// Why a requirement's latest result no longer counts, tested in this
-    /// order: it rests on an assumption answered differently, or it is a hub
-    /// result whose bound is not current. With no `env` (a gate acceptance on
-    /// replay) only the first is tested.
-    pub(crate) fn result_stale(
-        &self,
-        check: Option<&Check>,
-        revision: &Digest,
-        result: &ResultContent,
-        env: Option<&Env<'_>>,
-    ) -> Result<Option<Stale>> {
-        let rests_on_rejected = result.assumptions.iter().any(|assumption| {
-            self.verification
-                .assumptions
-                .get(assumption)
-                .is_some_and(AssumptionRecord::is_rejected)
-        });
-        if rests_on_rejected {
-            return Ok(Some(Stale::RestsOnRejected));
-        }
-        Ok(match env {
-            Some(env) if result.by_hub => {
-                let causes = self.bound_changes(check, revision, &result.bound, env)?;
-                (!causes.is_empty()).then_some(Stale::Superseded(causes))
-            }
-            _ => None,
-        })
-    }
-
-    /// What a hub result was computed from that is no longer current:
-    /// everything `read_changes` and `sourcing_changes` list.
-    pub(crate) fn bound_changes(
-        &self,
-        check: Option<&Check>,
-        revision: &Digest,
-        bound: &Bound,
-        env: &Env<'_>,
-    ) -> Result<Vec<String>> {
-        let mut causes = self.read_changes(check, revision, bound)?;
-        causes.extend(self.sourcing_changes(bound, env)?);
-        causes.extend(self.pick_changes(check, revision, bound, env));
-        Ok(causes)
-    }
-
-    /// Whether the roll-up, run again now for a cost or lead-time check's
-    /// revision and quantity, would use other offers or quotes than the
-    /// result's bound. A result whose bound names no policy came from a
-    /// roll-up that failed; it changed only if the roll-up now succeeds.
-    pub(crate) fn pick_changes(
-        &self,
-        check: Option<&Check>,
-        revision: &Digest,
-        bound: &Bound,
-        env: &Env<'_>,
-    ) -> Vec<String> {
-        let (Some(Check::CostAtMost { build_quantity, .. })
-        | Some(Check::LeadTimeAtMost { build_quantity, .. })) = check
-        else {
-            return Vec::new();
-        };
-        let now = self.sourcing.picks_at(revision, *build_quantity, self, env);
-        let same = match (&bound.sourcing_policy, now) {
-            (Some(_), Ok((offers, quotes))) => {
-                offers == bound.offers.iter().cloned().collect::<BTreeSet<_>>()
-                    && quotes == bound.quotes.iter().cloned().collect::<BTreeSet<_>>()
-            }
-            (Some(_), Err(_)) => false,
-            (None, now) => now.is_err(),
-        };
-        if same {
-            Vec::new()
-        } else {
-            vec!["the cost would now be worked out from other offers or quotes".to_owned()]
-        }
-    }
-
-    /// Why the record a structural or assembly check result read no longer
-    /// stands for `revision`: a newer structural record or assembly check is
-    /// recorded, or the product's interfaces changed since the latest
-    /// assembly check.
-    pub(crate) fn read_changes(
-        &self,
-        check: Option<&Check>,
-        revision: &Digest,
-        bound: &Bound,
-    ) -> Result<Vec<String>> {
-        let mut causes = Vec::new();
-        match check {
-            Some(
-                Check::DeflectionAtMost { feature, .. }
-                | Check::FirstFrequencyAtLeast { feature, .. },
-            ) => {
-                let latest = self
-                    .verification
-                    .latest_structural(revision, feature)
-                    .map(|record| &record.content.report);
-                if latest != bound.structural_report.as_ref() {
-                    causes.push(format!("a newer structural record for feature \"{feature}\" on the old revision is recorded than the one the result read"));
-                }
-            }
-            Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
-                if !self.read_latest_assembly_check(revision, bound)? {
-                    causes.push(
-                        "a newer assembly check of the old revision is recorded than the one the result read"
-                            .to_owned(),
-                    );
-                }
-                // A check judged against interfaces that have changed since is not current.
-                if self.assembly.latest(revision).is_some()
-                    && !self
-                        .revisions
-                        .get(revision)
-                        .is_some_and(|content| self.assembly.is_current(revision, &content.product))
-                {
-                    causes.push(
-                        "the product's interfaces changed after the latest assembly check of the old revision"
-                            .to_owned(),
-                    );
-                }
-            }
-            Some(
-                Check::CostAtMost { .. }
-                | Check::LeadTimeAtMost { .. }
-                | Check::DistinctItemsAtMost { .. },
-            )
-            | None => {}
-        }
-        Ok(causes)
-    }
-
-    /// The offers, quotes and policy a hub check used that are no longer current.
-    pub(crate) fn sourcing_changes(&self, bound: &Bound, env: &Env<'_>) -> Result<Vec<String>> {
-        let mut causes = Vec::new();
-        if let Some(policy) = &bound.sourcing_policy {
-            let current = self
-                .sourcing
-                .policy
-                .as_ref()
-                .map(crate::sourcing::SourcingPolicy::id)
-                .transpose()?;
-            if current.as_ref() != Some(policy) {
-                causes.push(format!(
-                    "the sourcing policy {} it used was replaced",
-                    policy.short()
-                ));
-            }
-        }
-        for offer in &bound.offers {
-            match self.sourcing.offers.get(offer) {
-                Some(record) if record.rejected.is_some() => {
-                    causes.push(format!("offer {} it used was rejected", offer.short()));
-                }
-                Some(record) if self.sourcing.is_stale(record, env.now_ms) => {
-                    causes.push(format!(
-                        "offer {} it used is past its validity period",
-                        offer.short()
-                    ));
-                }
-                Some(_) => {}
-                None => causes.push(format!("offer {} it used is not recorded", offer.short())),
-            }
-        }
-        for quote in &bound.quotes {
-            if !env.valid_quotes.iter().any(|(digest, _)| *digest == quote) {
-                causes.push(format!(
-                    "quote {} it used is no longer valid",
-                    quote.short()
-                ));
-            }
-        }
-        Ok(causes)
-    }
-
     /// Works out what a verification command will record and what it replies.
     pub(crate) fn plan_verification(
         &self,
@@ -1569,6 +1337,16 @@ impl ProductState {
                     result
                         .findings
                         .push("It names no verification method, so it is an open item.".to_owned());
+                }
+                if let Some((by, reason)) = state
+                    .requirements
+                    .get(&requirement)
+                    .and_then(|earlier| earlier.withdrawn.as_ref())
+                {
+                    result.findings.push(format!(
+                        "It was withdrawn by {} ({reason}). Results recorded for it before still count.",
+                        by.by
+                    ));
                 }
                 Ok((
                     vec![event(VerificationEvent::RequirementAdded {
@@ -1756,6 +1534,8 @@ impl ProductState {
                             .any(|digest| record.rests.contains(digest))
                     })
                     .collect();
+                // Products that hold one of those as a sub-assembly rest on it too.
+                let holders = self.holders(&stale.iter().map(|digest| (*digest).clone()).collect());
                 let mut result = ToolResult::success(if confirmed {
                     format!("Confirmed assumption {assumption}. It is now a fact.")
                 } else {
@@ -1767,9 +1547,15 @@ impl ProductState {
                 .meta("assumption", assumption.as_str())
                 .meta("confirmed", confirmed);
                 if !confirmed {
-                    result = result.meta("stale_product_revisions", json!(stale)).next(
-                        "Revise the product for the real answer, then verify the new revision.",
-                    );
+                    result = result
+                        .meta("stale_product_revisions", json!(stale))
+                        .meta("holders_of_stale_revisions", json!(holders))
+                        .next(
+                            "Revise the product for the real answer, then verify the new revision.",
+                        );
+                    if !holders.is_empty() {
+                        result = result.next("Move each product that holds one of them to the new revision with product.update.");
+                    }
                 }
                 Ok((
                     vec![event(VerificationEvent::AssumptionAnswered {
@@ -1913,6 +1699,35 @@ impl ProductState {
         ))
     }
 
+    /// Reads a structural record's stored report again, for `verify`.
+    pub(crate) fn rederive_structural(
+        &self,
+        content: &StructuralContent,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let (events, _) = self.plan_structural(
+            content.product_revision.clone(),
+            content.report.clone(),
+            bytes,
+        )?;
+        let read = ProductEvent::Verification {
+            record: VerificationEvent::StructuralRecorded {
+                content: content.clone(),
+            },
+        };
+        if events == [read] {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                "structural report",
+                format!(
+                    "the stored report {} does not give what is recorded from it",
+                    content.report
+                ),
+            ))
+        }
+    }
+
     /// Each confirmed requirement's state for one exact product revision.
     pub(crate) fn matrix(&self, revision: &Digest, env: &Env<'_>) -> Result<ToolResult> {
         Ok(self.matrix_rows(revision, env)?.into_result())
@@ -1932,7 +1747,7 @@ impl ProductState {
             .filter(|(_, record)| record.is_rejected())
             .map(|(digest, _)| *digest)
             .collect();
-        let open: Vec<(&Digest, &AssumptionRecord)> = under
+        let mut open: Vec<(&Digest, &AssumptionRecord)> = under
             .iter()
             .filter(|(_, record)| record.is_open())
             .copied()
@@ -1947,7 +1762,7 @@ impl ProductState {
                 for_revision.insert(&result.content.requirement, result);
             }
         }
-        let mut rows = Vec::new();
+        let mut rows: Vec<MatrixRow<'_>> = Vec::new();
         let mut proposals = Vec::new();
         let mut counts: BTreeMap<&'static str, u32> = BTreeMap::new();
         for (requirement, record) in &state.requirements {
@@ -1970,14 +1785,9 @@ impl ProductState {
                     "no_method",
                     "the requirement names no verification method".to_owned(),
                 )
-            } else if let Some(result) = latest {
-                let result = &result.content;
-                match self.result_stale(
-                    record.content.check.as_ref(),
-                    revision,
-                    result,
-                    Some(env),
-                )? {
+            } else if let Some(found) = latest {
+                let result = &found.content;
+                match self.result_stale(record.content.check.as_ref(), found, Judge::now(env))? {
                     Some(stale) => ("stale", stale.reason(result)),
                     None => {
                         let status = match (result.outcome, result.truth) {
@@ -2012,6 +1822,16 @@ impl ProductState {
                 latest,
             });
         }
+        // What a result rests on counts as much as what the revision does.
+        open.extend(
+            self.open_in_results(
+                rows.iter()
+                    .filter(|row| row.verified())
+                    .filter_map(|row| row.latest)
+                    .map(|result| &result.content),
+                &under,
+            ),
+        );
         Ok(Matrix {
             product: &content.product,
             revision,
@@ -2034,6 +1854,12 @@ pub(crate) struct MatrixRow<'a> {
     pub(crate) latest: Option<&'a ResultRecord>,
 }
 
+impl MatrixRow<'_> {
+    fn verified(&self) -> bool {
+        self.state.starts_with("verified")
+    }
+}
+
 /// The verification matrix of one product revision.
 pub(crate) struct Matrix<'a> {
     pub(crate) product: &'a ProductId,
@@ -2042,20 +1868,18 @@ pub(crate) struct Matrix<'a> {
     /// Requirements not yet confirmed.
     pub(crate) proposals: Vec<(&'a Digest, &'a RequirementRecord)>,
     pub(crate) counts: BTreeMap<&'static str, u32>,
-    /// Open assumptions the revision rests on.
+    /// Open assumptions the revision, a sub-assembly of it or a counted
+    /// result rests on.
     pub(crate) open: Vec<(&'a Digest, &'a AssumptionRecord)>,
     /// Assumptions it rests on that were answered differently.
     pub(crate) rejected: Vec<&'a Digest>,
 }
 
 impl Matrix<'_> {
-    /// Every row is verified, and there is at least one.
+    /// Every row is verified, there is at least one, and none of it rests on
+    /// an open assumption.
     pub(crate) fn all_verified(&self) -> bool {
-        !self.rows.is_empty()
-            && self
-                .rows
-                .iter()
-                .all(|row| row.state.starts_with("verified"))
+        !self.rows.is_empty() && self.open.is_empty() && self.rows.iter().all(MatrixRow::verified)
     }
 
     /// The matrix as the hub replies with it.

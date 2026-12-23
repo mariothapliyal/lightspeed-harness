@@ -23,7 +23,11 @@ struct HarnessSmokeTest {
                      "A typed amount that cannot be held is refused")
 
         solidCraftRecordRules()
+        #if HARNESS_SMOKE_TEST
         designAgentDraftRules()
+        try openWorkRules()
+        refusalRules()
+        #endif
 
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()
@@ -46,6 +50,10 @@ struct HarnessSmokeTest {
         try hubCacheRules()
         let gateLine = Data(#"{"seq":1,"kind":{"type":"product","record":{"record":{"gate_event":"passed"}}}}"#.utf8)
         precondition(LedgerEvent(line: gateLine)?.title == "Product: passed", "A gate event reads as a sentence in Activity")
+        let keyLine = Data(#"{"seq":3,"kind":{"type":"person_key","record":{"kind":"registered","person":"mario","key":"abcdef0123456789"}},"signed":{"key":"abcdef0123456789"}}"#.utf8)
+        precondition(LedgerEvent(line: keyLine)?.title == "Registered signing key \(Format.short("abcdef0123456789")) for mario"
+                     && LedgerEvent(line: keyLine)?.signedBy == "abcdef0123456789"
+                     && LedgerEvent(line: gateLine)?.signedBy == nil, "A key event reads as a sentence and its signature is read")
         let raised = Data(#"{"seq":2,"kind":{"type":"question_raised"}}"#.utf8)
         precondition(LedgerEvent(line: raised)?.category == .requirements, "A raised question files under Requirements with its answer")
         precondition(!LedgerEvent.Category.allCases.map(\.rawValue).contains("Shop"),
@@ -53,18 +61,28 @@ struct HarnessSmokeTest {
         formRules()
         toolFormRules()
         characteristicRules()
+        try inspectionNoticeRules()
         dimensionRules()
         shopDraftRules()
         themeRules()
         jobModelRules()
+        #if HARNESS_SMOKE_TEST
+        try setupSheetPageRules()
+        #endif
+        approverRules()
         toolpathRules()
 
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         let stlFixture = URL(fileURLWithPath: CommandLine.arguments[3])
         let jobFixtures = URL(fileURLWithPath: CommandLine.arguments[4], isDirectory: true)
+        #if !os(Linux)
+        // Foundation on Linux replaces a file by other steps, so what it does there says nothing.
         try designDownloadRules(root: root)
+        #endif
+        #if HARNESS_SMOKE_TEST
         try updaterRules(app: app, root: root)
+        #endif
         try optimizationRules(root: root)
         let harness = Harness(
             executable: app.appendingPathComponent("Contents/MacOS/lsh"),
@@ -147,7 +165,14 @@ struct HarnessSmokeTest {
                      "An open mesh should return a failed inspection report, not a refusal")
 
         try workspaceFlow(app: app, root: root, step: step)
-        try jobFlow(app: app, root: root, fixtures: jobFixtures)
+        #if HARNESS_SMOKE_TEST
+        try storeFlow(app: app, root: root, step: step)
+        #endif
+        try signingFlow(app: app, root: root)
+        let job = try jobFlow(app: app, root: root, fixtures: jobFixtures)
+        #if HARNESS_SMOKE_TEST
+        try paperFlow(workspace: job.workspace, result: job.result)
+        #endif
         try releaseFlow(app: app, root: root, fixtures: jobFixtures)
         try jobEditorModelRules()
         try jobEditorFlow(app: app, root: root, fixtures: jobFixtures)
@@ -161,86 +186,256 @@ struct HarnessSmokeTest {
         precondition(designScope.changed(to: "workspace-b"), "A different workspace clears the design editor")
         precondition(designScope.changed(to: "workspace-a"), "Returning to a workspace starts a fresh editor")
         try structuralPartNames()
+        try gateFlow(app: app, root: root, step: step)
+        try requirementsFlow(app: app, root: root, step: step)
+        try quoteFlow(app: app, root: root, step: step)
+        #if !os(Linux)
+        // These need the SolidCraft editor and worker the app bundles, which are built for a Mac.
         try designFlow(app: app, root: root, stlFixture: stlFixture)
         try designProposalFlow(app: app, root: root, fixtures: jobFixtures)
+        #endif
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox, design request and Design agent MCP smoke tests.")
+        #if os(Linux)
+        print("The Mac app's client passed every flow but the app's own screens, the updater and the Design tab.")
+        #else
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, signing, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox, design request and Design agent MCP smoke tests.")
+        #endif
     }
 
-    @MainActor static func designAgentDraftRules() {
-        let store = WorkspaceStore()
-        store.route = .design
-        precondition(store.designAutoApply == nil, "Automatic adoption must be off unless a person opts in")
-        let draft = DesignAgentDraft(goal: "Thicken this wall to 2 mm", revision: "chosen-revision", includeTarget: false)
-        store.designAgentDraft = draft
-        store.toggleDesignFullScreen()
-        precondition(store.designFullScreen && store.designAgentDraft == draft)
-        store.toggleDesignFullScreen()
-        precondition(!store.designFullScreen && store.designAgentDraft == draft,
-                     "Leaving Design Full Screen must restore the unsent prompt, part and selection choice")
+    /// A signer that keeps what it was asked to sign, or refuses as a cancelled prompt does.
+    final class CountingSigner: ActSigner, @unchecked Sendable {
+        private let key: SoftwareActSigner
+        private let cancels: Bool
+        private(set) var reasons: [String] = []
+        /// What somebody else does while the next prompt is on screen.
+        var meanwhile: (() throws -> Void)?
+
+        init(_ key: SoftwareActSigner, cancels: Bool = false) {
+            self.key = key
+            self.cancels = cancels
+        }
+
+        var actor: String { key.actor }
+        var publicKeyHex: String { key.publicKeyHex }
+
+        func sign(_ message: Data, reason: String) throws -> Data {
+            reasons.append(reason)
+            let other = meanwhile
+            meanwhile = nil
+            try other?()
+            if cancels { throw HarnessError.message("The prompt was cancelled.") }
+            return try key.sign(message, reason: reason)
+        }
     }
 
-    /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
-    static func updaterRules(app: URL, root: URL) throws {
-        guard let installed = MacReleaseVersion("0.9.2"), let newer = MacReleaseVersion("0.10.0") else {
-            preconditionFailure("Numbered versions must parse")
+    /// Decision 0004 through the client: a key and a recovery key registered, a change refused unsigned
+    /// and recorded once signed, a cancelled prompt, and a new Mac's key added and the old one revoked.
+    /// A software key stands in for the Secure Enclave, which CI Macs do not have.
+    static func signingFlow(app: URL, root: URL) throws {
+        precondition(Hex.decode("00ff7Fa0") == Data([0x00, 0xff, 0x7f, 0xa0]) && Hex.decode("abc") == nil
+                     && Hex.decode("zz") == nil && Hex.decode("") == Data(), "Hex reads both cases and refuses odd or bad digits")
+        let unsigned = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                     root: root.appendingPathComponent("Signing data"), tenant: "acme", actor: "mario", shop: nil)
+        let policyFile = root.appendingPathComponent("signing-policy.json")
+        try JSONEncoder().encode(JSON.object([
+            "offer_validity_days": .number(30), "gst_basis_points": .number(1500), "approvers": .array([.string("mario")])
+        ])).write(to: policyFile)
+        _ = try unsigned.declareSourcingPolicy(policyFile)
+        let key = SoftwareActSigner(actor: "mario")
+        let hex = key.publicKeyHex
+        precondition(SigningKeyState.of(local: nil, registered: [hex], known: [key.keyDigest]) == .noKey
+                     && SigningKeyState.of(local: key, registered: [], known: []) == .unregistered
+                     && SigningKeyState.of(local: key, registered: ["04", hex], known: ["x", key.keyDigest]) == .registered
+                     && SigningKeyState.of(local: key, registered: ["04"], known: ["x"]) == .waiting
+                     && SigningKeyState.of(local: key, registered: [], known: [key.keyDigest]) == .revoked,
+                     "Settings offers what fits the key here and what the log says")
+        precondition(Set(STLUnit.choices) == Set(STLUnit.allCases) && Set(STLUnit.choices.map(\.name)).count == STLUnit.allCases.count
+                     && !STLUnit.choices.contains { $0.name.contains("\u{39C}") || $0.name.contains("µ") },
+                     "Every STL unit has a name that cannot be read as another")
+        precondition(key.publicKeyHex.count == 130 && key.publicKeyHex.hasPrefix("04"), "A public key is uncompressed SEC1 hex")
+        let recoveryFile = root.appendingPathComponent("recovery key.pem")
+        try unsigned.newKeyFile(at: recoveryFile)
+        let registered = try unsigned.registerPersonKey(key, recovery: recoveryFile)
+        precondition(registered.summary.contains("recovery key"), registered.summary)
+        let keys = try unsigned.personKeys()
+        precondition(keys["mario"]?.count == 2 && keys["mario"]?.contains(hex) == true, "Both keys read back as mario's: \(keys)")
+        precondition(HarnessClient.signingReason(.object(["actor": .string("mario"), "tenant": .string("acme"), "summary": .string("Created part plate.")]))
+                     == "sign as mario in acme: Created part plate.", "The prompt says who signs what, where")
+        let long = "Approved job job-face-plate-release: manifest \(String(repeating: "4d", count: 32)) and program \(String(repeating: "08", count: 32)), as mario."
+        precondition(HarnessClient.signingReason(.object(["actor": .string("mario"), "tenant": .string("acme"), "summary": .string(long)]))
+                     == "sign as mario in acme: Approved job job-face-plate-release: manifest 4d4d4d4d4d4d… and program 080808080808…, as mario.",
+                     "Digests are cut, so that the prompt holds the whole act")
+        let summary = try refusal("An unsigned change by a person with a key is refused") {
+            try unsigned.command(["create-part"], positionals: ["plate", "Plate"])
         }
-        precondition(newer > installed && MacReleaseVersion("0.10.0-rc.1") == nil && MacReleaseVersion("+0.10.0") == nil)
-        let tag = MacUpdate.releases.appendingPathComponent("tag/v\(newer)")
-        let available = try MacUpdate.release(at: tag, newerThan: installed)
-        let unchanged = try MacUpdate.release(at: tag, newerThan: newer)
-        let noReleases = try MacUpdate.release(at: MacUpdate.releases, newerThan: installed)
-        precondition(available == newer && unchanged == nil && noReleases == nil)
-        do {
-            _ = try MacUpdate.release(at: URL(string: "https://example.org/tag/v0.10.0")!, newerThan: installed)
-            preconditionFailure("An unrelated redirect must not identify a release")
-        } catch MacUpdateError.invalidRelease {}
-
-        let fm = FileManager.default
-        let stage = root.appendingPathComponent("test-update", isDirectory: true)
-        let source = stage.appendingPathComponent(MacUpdate.appName, isDirectory: true)
-        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
-        try fm.copyItem(at: app, to: source)
-        let plist = source.appendingPathComponent("Contents/Info.plist")
-        let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil)
-        guard var properties = info as? [String: Any] else { preconditionFailure("App plist is not a dictionary") }
-        properties["CFBundleShortVersionString"] = newer.description
-        properties["LightspeedReleaseBuild"] = true
-        try PropertyListSerialization.data(fromPropertyList: properties, format: .xml, options: 0).write(to: plist)
-        let signed = try MacUpdate.run("/usr/bin/codesign", ["--force", "--sign", "-", source.path])
-        precondition(signed, "Signing the packaged update fixture should succeed")
-        let zip = stage.appendingPathComponent(MacUpdate.archiveName)
-        let zipped = try MacUpdate.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", source.path, zip.path])
-        precondition(zipped, "Archiving the packaged update fixture should succeed")
-        let checksum = stage.appendingPathComponent(MacUpdate.archiveName + ".sha256")
-        try "\(String(repeating: "0", count: 64))  \(MacUpdate.archiveName)\n".write(to: checksum, atomically: true, encoding: .utf8)
-        do {
-            _ = try MacUpdate.unpack(zip, checksum: checksum, in: stage, version: newer)
-            preconditionFailure("A mismatched release checksum must be refused before unpacking")
-        } catch MacUpdateError.checksumMismatch {}
-        let digest = SHA256.hash(data: try Data(contentsOf: zip)).map { String(format: "%02x", $0) }.joined()
-        try "\(digest)  \(MacUpdate.archiveName)\n".write(to: checksum, atomically: true, encoding: .utf8)
-        let candidate = try MacUpdate.unpack(zip, checksum: checksum, in: stage, version: newer)
-        let installedCopy = root.appendingPathComponent("Renamed Lightspeed.app", isDirectory: true)
-        try fm.copyItem(at: app, to: installedCopy)
-        let marker = installedCopy.appendingPathComponent("old-app")
-        try Data().write(to: marker)
-        do {
-            try MacUpdate.install(candidate, over: installedCopy) { _ in throw CocoaError(.executableNotLoadable) }
-            preconditionFailure("A failed relaunch must report the error")
-        } catch let error as CocoaError where error.code == .executableNotLoadable {}
-        precondition(fm.fileExists(atPath: marker.path), "A failed relaunch must restore the old app")
-        try MacUpdate.install(candidate, over: installedCopy) { path in
-            precondition(path == installedCopy, "Relaunch uses the user's existing app path")
-            precondition(!fm.fileExists(atPath: marker.path), "The new bundle must be in place before relaunch")
+        precondition(summary.contains("must be signed"), summary)
+        let counting = CountingSigner(key)
+        let signed = unsigned.with(tenant: "acme", signer: counting)
+        _ = try signed.command(["create-part"], positionals: ["plate", "Plate"])
+        precondition(counting.reasons == ["sign as mario in acme: Created part plate."], "Asked once, and told what for: \(counting.reasons)")
+        let state = WorkspaceState(json: try signed.state())
+        precondition(state.parts.contains { $0.id == "plate" } && state.personKeys["mario"]?.contains(hex) == true && counting.reasons.count == 1,
+                     "The signed change is recorded, and a read asks for nothing")
+        // Each act has its own prompt, and a file stored for one asks for none.
+        _ = try signed.storeFile(policyFile, mediaType: "application/json")
+        _ = try signed.command(["create-part"], positionals: ["cover", "Cover"])
+        precondition(counting.reasons.count == 2 && counting.reasons.last == "sign as mario in acme: Created part cover.",
+                     "The prompt is about the act: \(counting.reasons)")
+        // A person who cancels the prompt writes nothing, and reads why.
+        let cancelled = try refusal("A cancelled prompt writes nothing") {
+            try unsigned.with(tenant: "acme", signer: CountingSigner(key, cancels: true)).command(["create-part"], positionals: ["lid", "Lid"])
         }
-        precondition(fm.fileExists(atPath: candidate.appendingPathComponent("old-app").path))
-        print("Mac updater: validated release selection, checksum, bundle, atomic replacement and relaunch rollback.")
+        let unchanged = WorkspaceState(json: try unsigned.state())
+        precondition(cancelled.contains("was cancelled") && !unchanged.parts.contains { $0.id == "lid" }, cancelled)
+        // Drawing a part to show it is nobody's act: it runs as the app, unsigned.
+        let drawing = signed.with(tenant: "acme", actor: HarnessClient.appActor)
+        _ = try drawing.command(["create-part"], positionals: ["shown", "Shown"])
+        // A key made under one name signs for no other, before anything is sent.
+        do {
+            _ = try unsigned.with(tenant: "acme", signer: SoftwareActSigner(actor: "mariot"))
+                .command(["create-part"], positionals: ["other", "Other"])
+            preconditionFailure("A key made for mariot must not sign for mario")
+        } catch HarnessError.message(let text) {
+            precondition(text.contains("mariot’s"), text)
+        }
+        let other = SoftwareActSigner(actor: "mario")
+        let wrong = try refusal("A change signed with another key is refused") {
+            try unsigned.with(tenant: "acme", signer: other).command(["create-part"], positionals: ["lid", "Lid"])
+        }
+        precondition(wrong.contains("not a key of mario"), wrong)
+        // A new Mac's key is added with one that signs; the old one is then revoked, and is spent.
+        _ = try signed.admitPersonKey(other.publicKeyHex, for: "mario")
+        _ = try unsigned.with(tenant: "acme", signer: other).revokePersonKey("mario", digest: key.keyDigest)
+        let after = WorkspaceState(json: try unsigned.state())
+        precondition(after.personKeys["mario"]?.contains(hex) == false && after.personKeys["mario"]?.contains(other.publicKeyHex) == true
+                     && SigningKeyState.of(local: key, registered: after.personKeys["mario"] ?? [], known: after.knownKeys) == .revoked,
+                     "A revoked key reads as revoked")
+        _ = try unsigned.verify()
     }
 
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
         do { _ = try call() } catch HarnessError.refused(let summary, _, _) { return summary }
         preconditionFailure(expected)
+    }
+
+    /// A quote promises working days from the day it is confirmed. The date comes from what the hub answers
+    /// now, and a quote the backlog has overtaken does not read as one that can be ordered.
+    static func quoteFlow(app: URL, root: URL, step: URL) throws {
+        let client = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                   root: root.appendingPathComponent("Quote data"), tenant: "acme", actor: "mario", shop: "shop")
+        let shop = client.with(tenant: "shop", actor: "staff")
+        let profile = MachineProfile(name: "example-mill", travel_mm: [300, 200, 150], materials: ["6061-T6"],
+                                     tools: [.init(diameter_mm: 20, reach_mm: 15)])
+        let profileFile = root.appendingPathComponent("quote-profile.json"), bookFile = root.appendingPathComponent("quote-book.json")
+        try JSONEncoder().encode(profile).write(to: profileFile)
+        try Data(#"""
+        {"materials": {"6061-T6": {"density_kg_m3": 2700, "price_per_kg_cents": 1000, "removal_rate_mm3_min": 5000}},
+         "machine_rate_cents_per_hour": {"example-mill": 6000}, "setup_cents": 250, "per_hole_minutes": 0.25,
+         "stock_allowance_mm_per_side": 1, "gst_basis_points": 1500, "validity_days": 14,
+         "lead_time": {"handling_business_days": 2, "available_hours_per_business_day": 1, "default_material_lead_days": 3}}
+        """#.utf8).write(to: bookFile)
+        _ = try shop.declareMachineProfile(profileFile)
+        _ = try shop.declarePriceBook(bookFile)
+        try client.createPart("plate", name: "Plate")
+        let revision = try client.createRevision(part: "plate", artifacts: ["geometry": client.addArtifact(step, mediaType: "model/step")],
+                                                 material: "6061-T6", quantity: 40)
+        _ = try client.inspect(revision)
+        _ = try client.checkDFM(revision)
+        let quotes = try [40, 41].map { quantity in
+            let reply = try client.requestQuote(revision, quantity: quantity)
+            guard let id = reply.metadata["quote"]?.string else { preconditionFailure("A quote names itself: \(reply.summary)") }
+            return id
+        }
+        guard let lead = WorkspaceState(json: try client.state()).quotes.first(where: { $0.id == quotes[1] })?.leadTime else {
+            preconditionFailure("The book declares lead times, so the quote has one")
+        }
+        precondition(lead.text == "Standard · \(lead.workingDays) working days from confirmation", "The promise is days, not a date: \(lead.text)")
+        let before = try client.quoteAnswers(quotes)
+        precondition(quotes.allSatisfy { before[$0]?.standing == .valid && (before[$0]?.shipsAt ?? .distantPast) > Date()
+                                            && before[$0]?.shipText?.contains(" if confirmed ") == true },
+                     "While it can be ordered the hub gives a date for today: \(before)")
+
+        let intent = try client.command(["order", "intent"], [.value("idempotency-key", "first"), .value("recipient", "Goods in"),
+                                                              .value("destination", "1 Example Street")], positionals: [quotes[0]])
+        guard let order = intent.metadata["order"]?.string else { preconditionFailure("An intent names its order: \(intent.metadata.prettyText)") }
+        _ = try client.command(["order", "confirm"], positionals: [order])
+        let after = try client.quoteAnswers(quotes)
+        guard let overtaken = after[quotes[1]] else { preconditionFailure("The hub answers for each quote") }
+        precondition(overtaken.standing == .requote && overtaken.shipsAt == nil && overtaken.shipText == nil
+                     && overtaken.findings.first?.hasPrefix("The shop's backlog has grown: this job now needs ") == true
+                     && overtaken.nextActions == ["Request a fresh quote; this one cannot be ordered."]
+                     && overtaken.statusText.hasPrefix("valid, but it cannot be ordered. The shop's backlog"),
+                     "A valid quote that confirmation would refuse does not read as valid, and says why: \(overtaken)")
+        precondition(QuoteAnswer(reply: nil, askedAt: Date()) == nil && LeadTime(nil) == nil && LeadTime(.null) == nil,
+                     "No answer and no lead time are neither a status nor a promise")
+    }
+
+    /// What a requirements check says of a part whose only open requirement is one the hub cannot check: the
+    /// hub's words, and not that the requirements are not met.
+    static func requirementsFlow(app: URL, root: URL, step: URL) throws {
+        let data = root.appendingPathComponent("Requirement data")
+        let client = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                   root: data, tenant: "acme", actor: "mario", shop: nil)
+        try client.createPart("plate", name: "Plate")
+        let revision = try client.createRevision(part: "plate", artifacts: ["geometry": client.addArtifact(step, mediaType: "model/step")],
+                                                 material: "6061-T6", quantity: 1)
+        _ = try client.inspect(revision)
+        let request = root.appendingPathComponent("thread.txt")
+        try Data("- Tapped M6\n".utf8).write(to: request)
+        _ = try client.readIntake(part: "plate", artifact: client.storeFile(request, mediaType: "text/plain"))
+        let requirements = { WorkspaceState(json: try client.state()).requirements(for: "plate") }
+        guard let thread = try requirements().first?.id else { preconditionFailure("The request states a thread") }
+        _ = try client.confirmRequirement(thread, feature: nil)
+        let checked = try client.checkRequirements(revision)
+        let notice = InspectionNotice.requirementsChecked(checked)
+        let state = WorkspaceState(json: try client.state())
+        guard let check = state.latestEvidence("requirements.check", for: revision), let digest = check.report else {
+            preconditionFailure("The check is recorded with its report")
+        }
+        let report = try JSON.parse(Data(contentsOf: HarnessClient.artifactURL(root: data, tenant: "acme", digest: digest)))
+        precondition(!notice.passed && notice.title == checked.summary && notice.title.hasSuffix("the hub can check; 1 cannot be checked here.")
+                     && RequirementsVerdict(passed: check.passed, report: report) == .notChecked(1),
+                     "The notice says what the hub said: \(notice)")
+    }
+
+    /// A gate level that was passed reads as standing only while the hub says that it does.
+    static func gateFlow(app: URL, root: URL, step: URL) throws {
+        let client = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                   root: root.appendingPathComponent("Gate data"), tenant: "acme", actor: "mario", shop: nil)
+        func file(_ name: String, _ json: JSON) throws -> String {
+            let url = root.appendingPathComponent("gate-\(name).json")
+            try JSONEncoder().encode(json).write(to: url)
+            return url.path
+        }
+        _ = try client.declareSourcingPolicy(URL(fileURLWithPath: file("policy", .object([
+            "offer_validity_days": .number(30), "gst_basis_points": .number(1500), "approvers": .array([.string("mario")])]))))
+        try client.createPart("plate", name: "Plate")
+        let part = try client.createRevision(part: "plate", artifacts: ["geometry": client.addArtifact(step, mediaType: "model/step")],
+                                             material: "6061-T6", quantity: 1)
+        _ = try client.inspect(part)
+        _ = try client.createProduct("stand", name: "Stand")
+        let made = try client.command(["product", "revise"], positionals: ["stand", file("lines", .array([.object([
+            "designator": .string("P1"), "item": .object(["part_revision": .string(part)]), "route": .string("make"),
+            "quantity": .object(["value": .string("1"), "unit": .string("each")])])]))])
+        let added = try client.command(["requirement", "add"], positionals: [file("requirement", .object([
+            "product": .string("stand"), "statement": .string("Holds a 10 kg load"), "source": .string("brief")]))])
+        guard let revision = made.metadata["product_revision"]?.string, let requirement = added.metadata["requirement"]?.string else {
+            preconditionFailure("The product and its requirement name themselves")
+        }
+        _ = try client.confirmProductRequirement(requirement)
+        let none = GateStanding(metadata: try client.gateShow(revision).metadata, revision: revision)
+        _ = try client.command(["gate", "pass"], positionals: [revision, "concept"])
+        let passed = GateStanding(metadata: try client.gateShow(revision).metadata, revision: revision)
+        precondition(none?.text == "No level passed yet" && passed?.text == "Concept" && passed?.lapsed.isEmpty == true,
+                     "A passed level that stands is shown: \(String(describing: passed))")
+        _ = try client.command(["requirement", "withdraw"], [.value("reason", "No load now")], positionals: [requirement])
+        let lapsed = GateStanding(metadata: try client.gateShow(revision).metadata, revision: revision)
+        precondition(lapsed?.text == "No level stands now" && lapsed?.holds == "concept" && lapsed?.lapsed.map(\.level) == ["concept"]
+                     && lapsed?.lapsed.first?.reasons.first?.contains("has no confirmed requirement") == true,
+                     "A level that lapsed does not read as held, and says why: \(String(describing: lapsed))")
+        let state = WorkspaceState(json: try client.state())
+        precondition(state.products.heldLevel(of: revision) == "concept" && state.products.product("stand").map(state.products.changeNeedsReason) == true,
+                     "A change still needs its reason, as the hub asks for one after any level passed")
     }
 
     static func structuralPartNames() throws {
@@ -362,7 +557,7 @@ struct HarnessSmokeTest {
             return source
         }
         let appeared = DispatchSemaphore(value: 0)
-        let fallback = DesignLogWatch.start(at: client.designLogURL) { appeared.signal() }
+        let fallback = LogWatch.start(at: client.logURL) { appeared.signal() }
         defer { fallback.forEach { $0.cancel() } }
         try client.createPart("plate", name: "Plate")
         precondition(appeared.wait(timeout: .now() + 5) == .success, "A new tenant log must wake its directory watcher")
@@ -413,7 +608,7 @@ struct HarnessSmokeTest {
         precondition(requestChanges.hasChanges)
 
         let changed = DispatchSemaphore(value: 0)
-        let watch = DesignLogWatch.start(at: client.designLogURL) { changed.signal() }
+        let watch = LogWatch.start(at: client.logURL) { changed.signal() }
         defer { watch.forEach { $0.cancel() } }
         func propose(_ name: String, length: Int, requestID: String? = nil) throws -> (String, String) {
             let source = try seed(name, length: length)
@@ -444,7 +639,7 @@ struct HarnessSmokeTest {
         }
         precondition(proposal.author == "review-agent" && proposal.rationale == "Review longer" && proposal.base == base)
         let liveTarget = DesignAgentTarget(part: proposal.part, revision: base)
-        let ledger = LedgerEvent.read(from: client.designLogURL)
+        let ledger = LedgerEvent.read(from: client.logURL)
         precondition(optIn.afterSeq == proposedCursor.nextSeq && optIn.afterSeq > requestChanges.nextSeq)
         precondition(optIn.next(in: pending.openDesignProposals, events: ledger, openRevisions: [base])?.id == declined,
                      "A proposal already on the hub at opt-in must stay manual even if the inbox has not refreshed")
@@ -519,7 +714,7 @@ struct HarnessSmokeTest {
                      && decided.designRequests[faceID]?.resolvedByProposal == id
                      && decided.designRequests[faceID]?.closedBy == client.actor
                      && decided.designRequests[faceID]?.closedAt != nil)
-        let events = LedgerEvent.read(from: client.designLogURL)
+        let events = LedgerEvent.read(from: client.logURL)
         precondition(events.contains { $0.type == "design_declined" && $0.kind["reason"]?.string == "Keep the longer plate" })
         guard let revision = decided.designRevisions(events: events).first, revision.id == id, revision.number == 2 else {
             throw HarnessError.message("The adopted revision did not appear in the Design revision picker.")
@@ -586,7 +781,7 @@ struct HarnessSmokeTest {
                      "A command-script proposal previews its recorded STEP, not the script")
         _ = try client.adoptDesignProposal(scriptID)
         let scriptAdopted = try WorkspaceState(json: client.state())
-        guard let picked = scriptAdopted.designRevisions(events: LedgerEvent.read(from: client.designLogURL)).first,
+        guard let picked = scriptAdopted.designRevisions(events: LedgerEvent.read(from: client.logURL)).first,
               picked.id == scriptID else { throw HarnessError.message("The adopted command script is missing from the picker.") }
         let scriptReopened = try client.openDesign(picked.input, worker: worker)
         let reimported = try JSON.parse(Data(scriptReopened.text.utf8))
@@ -1080,6 +1275,23 @@ struct HarnessSmokeTest {
         precondition(gated.heldLevel(of: "r2") == "prototype" && gated.heldLevel(of: "r1") == "pilot"
                      && gated.heldLevel(of: "r3") == nil, "The highest level a revision holds is read from the state")
         precondition(gated.product("p").map(gated.changeNeedsReason) == true, "A new revision after a held level needs a reason")
+        // r1 passed concept after r2 was made from it; r3 is r2 changed, with a reason.
+        func baseline(_ ids: [String], changes: [String: JSON], parents: [String: String] = ["r2": "r1", "r3": "r2"]) -> String? {
+            let model = ProductsModel(json: .object([
+                "products": .object(["p": .object(["name": .string("P"), "revisions": .array(ids.map(JSON.string))])]),
+                "revisions": .object(Dictionary(uniqueKeysWithValues: ids.map { id in
+                    (id, .object(["product": .string("p"), "parent": parents[id].map(JSON.string) ?? .null, "lines": .array([])]))
+                })),
+                "gates": .object([
+                    "passes": .array([.object(["product_revision": .string("r1"), "level": .string("concept")])]),
+                    "changes": .object(changes)
+                ])
+            ]))
+            return model.product("p").flatMap(model.baseline)
+        }
+        precondition(baseline(["r1", "r2"], changes: [:]) == "r1", "A level behind the latest revision asks for a reason")
+        precondition(baseline(["r1", "r2", "r3"], changes: ["r3": .object([:])]) == nil, "A recorded change is gone on with")
+        precondition(baseline(["r1", "r2"], changes: [:], parents: [:]) == "r1", "So does a level beside it")
         let settled = ProductsModel(json: .object([
             "sourcing": .object(["offers": .object([
                 "o1": .object(["approved_by": .string("ann")]), "o2": .object(["approved_by": .null, "rejected": .null]),
@@ -1098,6 +1310,28 @@ struct HarnessSmokeTest {
     static func length(_ value: Double, _ unit: String) -> JSON { .object(["value": .number(value), "unit": .string(unit)]) }
 
     /// The Inspect table: bands in mm whatever the stated unit, the hub's verdict, every requirement shown.
+    /// An inspection that ran and did not pass (exit code 3) is never announced as a success.
+    static func inspectionNoticeRules() throws {
+        func reply(_ exitCode: Int32, _ findings: [String]) throws -> Reply {
+            try Reply(json: .object(["ok": .bool(true), "summary": .string("s"), "findings": .array(findings.map(JSON.string)),
+                                     "artifacts": .array([]), "next_actions": .array([]), "recovery_hint": .null,
+                                     "metadata": .object([:])]), exitCode: exitCode)
+        }
+        let differs = "The two methods disagree: volume (mm3) differs: 56858.407346 against 24000.000000."
+        let bad = try reply(3, [differs]), good = try reply(0, [])
+        precondition(InspectionNotice.crossChecked(bad) != InspectionNotice.crossChecked(good)
+                     && !InspectionNotice.crossChecked(bad).passed && InspectionNotice.crossChecked(bad).detail == differs,
+                     "Two methods that disagree say so")
+        #if HARNESS_SMOKE_TEST
+        precondition(Banner(.crossChecked(bad)).kind == .info && Banner(.crossChecked(good)).kind == .success,
+                     "Only a cross-check that passed is a success")
+        #endif
+        precondition(!InspectionNotice.inspected(bad).passed && InspectionNotice.inspected(good).passed
+                     && InspectionNotice.revised("0123456789", bad).title == "Created revision 01234567, but its inspection did not pass"
+                     && InspectionNotice.revised("0123456789", good).title == "Created revision 01234567",
+                     "An inspection and a new revision say what the inspection found")
+    }
+
     static func characteristicRules() {
         func requirement(_ id: String, nominal: JSON, upper: JSON, lower: JSON, confirmedBy: String?) -> RequirementRecord {
             var record: [String: JSON] = ["content": .object([
@@ -1177,6 +1411,20 @@ struct HarnessSmokeTest {
                      && Characteristic.status(of: inches, outcome: nil) == .notChecked
                      && Characteristic.status(of: unconfirmed, outcome: nil) == .unconfirmed,
                      "The row rule gives met, not checked and unconfirmed as the table does")
+        // The measured figure has its unit, the requirement's own too, and never rounds onto a limit it is past.
+        func places(_ value: Double, _ decimals: Int) -> String { value.formatted(.number.precision(.fractionLength(0...decimals))) }
+        precondition(fresh.measuredText == "\(places(20, 3)) mm" && fresh.measuredAsStated == nil && inch.measuredText == "\(places(20, 3)) mm"
+                     && inch.measuredAsStated == "\(places(20 / 25.4, 6)) in",
+                     "A measurement is in mm, and in inches beside a requirement in inches: \(String(describing: inch.measuredAsStated))")
+        let bigger = InspectionReport(json: .object(["features": .array([
+            .object(["id": .string("f1"), "kind": .string("hole"), "diameter_mm": .number(20.0214), "through": .bool(true)])
+        ])]))
+        let past = Characteristic.rows(inspection: bigger, requirements: [microns], outcomes: []).first
+        precondition(past?.measuredText == "\(places(20.0214, 4)) mm", "20.0214 mm against 20.021 does not read as 20.021: \(String(describing: past))")
+        let middle = Characteristic.rows(inspection: bigger, requirements: [unconfirmed], outcomes: []).first
+        precondition(middle?.measuredText == "\(places(20.0214, 3)) mm", "Well inside its band it keeps three decimals")
+        precondition(Format.measured(0.0004, limits: [], decimals: 3) == places(0.0004, 4), "A small measurement is not shown as zero")
+
         let odd = requirement("d-odd", nominal: length(20, "furlong"), upper: length(1, "furlong"), lower: length(0, "furlong"),
                               confirmedBy: "mario")
         precondition(Characteristic.rows(inspection: inspection, requirements: [odd], outcomes: []).first?.bandPosition == nil,
@@ -1258,14 +1506,40 @@ struct HarnessSmokeTest {
             QuoteRecord(id: id, json: .object(["revision": .string("r"), "expires_at_ms": .number(expires)]))
         }
         let quotes = [quote("a", expires: 5_000), quote("b", expires: 2_000), quote("c", expires: 1_000)]
-        precondition(QuoteRecord.nextExpiry(quotes, statuses: ["a": "valid", "b": "valid", "c": "expired"])
+        precondition(QuoteRecord.nextExpiry(quotes, answers: ["a": QuoteAnswer(.valid), "b": QuoteAnswer(.valid), "c": QuoteAnswer(.expired)])
                      == Date(timeIntervalSince1970: 2), "The status is asked again when the next valid quote runs out")
-        precondition(QuoteRecord.nextExpiry(quotes, statuses: ["a": QuoteRecord.unknownStatus]) == nil,
+        precondition(QuoteRecord.nextExpiry(quotes, answers: ["a": .unknown]) == nil,
                      "A quote whose status is unknown is not treated as valid")
+        let heads = LogHeads(workspace: LogHead(seq: 4, digest: "d4"), shop: LogHead(seq: 2, digest: "s2"))
+        let read = QuoteStatusRead(workspace: "w", heads: heads)
+        func old(_ standings: [String: QuoteAnswer.Standing], at seconds: Double, workspace: String = "w", heads now: LogHeads? = nil) -> Bool {
+            read.isOld(workspace: workspace, heads: now ?? heads, quotes: quotes, answers: standings.mapValues { QuoteAnswer($0) }, now: Date(timeIntervalSince1970: seconds))
+        }
+        let known: [String: QuoteAnswer.Standing] = ["a": .valid, "b": .void, "c": .expired]
+        precondition(!old(known, at: 4), "Nothing moved and none ran out: the statuses stand")
+        precondition(old(known, at: 5) && old(["a": .requote, "b": .void, "c": .expired], at: 5), "A valid quote that ran out is asked about again")
+        precondition(old(["a": .valid, "b": .void], at: 4) && old(["a": .valid, "b": .void, "c": .unknown], at: 4),
+                     "A quote with no status, or an unknown one, is asked about")
+        precondition(old(known, at: 4, workspace: "other")
+                     && old(known, at: 4, heads: LogHeads(workspace: heads.workspace, shop: LogHead(seq: 3, digest: "s3"))),
+                     "A change in the shop, or another workspace, asks again")
 
         func record(_ check: String, _ passed: Bool, _ findings: [String]) -> JSON {
             .object(["revision": .string("r"), "check": .string(check), "passed": .bool(passed), "findings": .array(findings.map(JSON.string))])
         }
+        // A check no longer holds once a requirement was added, confirmed or withdrawn, and it says which.
+        func requirement(_ id: String, confirmed: Bool) -> RequirementRecord {
+            RequirementRecord(id: id, json: confirmed ? .object(["confirmed_by": .string("mario")]) : .object([:]))
+        }
+        let checkedReport = JSON.object(["outcomes": .array(["a", "b"].map { .object(["requirement": .string($0), "confirmed": .bool(true)]) })])
+        let overtook = { (now: [RequirementRecord]) in
+            StaleCheck.requirements(report: checkedReport, requirements: now, questions: [], inspection: nil)
+        }
+        let a = requirement("a", confirmed: true), b = requirement("b", confirmed: true), c = requirement("c", confirmed: false)
+        precondition(overtook([a, b]) == nil && overtook([a]) == "A requirement was withdrawn after this check."
+                     && overtook([a, b, c]) == "A requirement was added or confirmed after this check."
+                     && overtook([a, c]) == "Requirements were withdrawn, and added or confirmed, after this check.",
+                     "What overtook a check is named: \(overtook([a]) ?? "")")
         let superseded = WorkspaceState(json: .object([
             "evidence": .object(["e1": record("dfm.check", false, ["No machine"]), "e2": record("geometry.inspect", true, []),
                                  "e3": record("dfm.check", true, [])]),
@@ -1314,6 +1588,20 @@ struct HarnessSmokeTest {
         precondition(revised.x == "1016" && revised.tools.first?.diameter == "1.5875",
                      "Editor fields are written in full, without grouping: \(revised.x) \(revised.tools.first?.diameter ?? "")")
         precondition(revised.profile == machine, "Revising a machine without edits declares the same machine: \(String(describing: revised.profile))")
+        // A field the form does not show is kept, at every level, when a machine or the book is revised.
+        for (what, text, revise) in [
+            ("machine", #"{"name":"m","travel_mm":[300,200,150],"materials":["6061-T6"],"tools":[{"diameter_mm":6,"reach_mm":24,"later":"x"}],"min_wall_thickness_mm":2,"max_thin_aspect_ratio":12.5,"setup_id":"vise"}"#,
+             { (data: Data) in try JSONEncoder().encode(ProfileDraft(profile: try JSONDecoder().decode(MachineProfile.self, from: data)).profile) }),
+            ("price book", #"{"materials":{"6061-T6":{"density_kg_m3":2700,"price_per_kg_cents":1250,"removal_rate_mm3_min":8000,"later":true}},"machine_rate_cents_per_hour":{"m":9500},"setup_cents":4500,"per_hole_minutes":0.5,"stock_allowance_mm_per_side":1.5,"gst_basis_points":1500,"validity_days":14,"lead_time":{"handling_business_days":2,"expedite":{"queue_bypass_basis_points":10000}},"physics_pricing":{"drilling_feed_mm_per_min":120}}"#,
+             { (data: Data) in try JSONEncoder().encode(BookDraft(book: try JSONDecoder().decode(PriceBook.self, from: data), profiles: ["m"]).book) })
+        ] as [(String, String, (Data) throws -> Data)] {
+            let declared = Data(text.utf8)
+            let again = try? revise(declared)
+            precondition(again.flatMap { try? JSON.parse($0) } == (try? JSON.parse(declared)),
+                         "Revising a \(what) keeps every declared field: \(again.map { String(decoding: $0, as: UTF8.self) } ?? "nil")")
+        }
+        precondition(KeptFields.text(["min_wall_thickness_mm": .number(2), "lead_time": .object([:])]) == ["Lead time", "Min wall thickness mm: 2"],
+                     "The kept fields read as words")
         var halfTool = revised
         halfTool.tools.append(.init(diameter: "6", reach: ""))
         precondition(halfTool.profile == nil && halfTool.problems.contains { $0.contains("tool") },
@@ -1463,7 +1751,6 @@ struct HarnessSmokeTest {
         precondition(cache.shown("k") == nil, "A workspace switch forgets every answer")
     }
 
-    /// Drives the app's workspace path: shop declarations, a part, its checks and a quote.
     static func workspaceFlow(app: URL, root: URL, step: URL) throws {
         let data = root.appendingPathComponent("Workspace data")
         let workspace = HarnessClient(
@@ -1504,6 +1791,25 @@ struct HarnessSmokeTest {
         )
         let inspected = try workspace.inspect(revision)
         precondition(inspected.checkPassed, "The sample should inspect cleanly")
+        // The inspection that counts, as the hub picks it: a later one of another file does not hide the part's own,
+        // and measuring by one method again does not undo a cross-check that failed.
+        let counted = { (order: [String]) -> String? in
+            let record = { (inputs: [String], passed: Bool) -> JSON in
+                .object(["revision": .string("r"), "check": .string("geometry.inspect"), "passed": .bool(passed),
+                         "inputs": .array(inputs.map(JSON.string))])
+            }
+            return WorkspaceState(json: .object([
+                "revisions": .object(["r": .object(["part": .string("p"), "artifacts": .object(["geometry": .string("g")])])]),
+                "evidence": .object(["own": record(["g"], true), "fixture": record(["f"], true),
+                                     "clash": record(["g", "f"], false), "agreed": record(["g", "f"], true),
+                                     "turned": record(["f", "g"], true)]),
+                "evidence_order": .array(order.map(JSON.string))
+            ])).latestEvidence("geometry.inspect", for: "r")?.id
+        }
+        precondition(counted(["own", "fixture"]) == "own" && counted(["fixture"]) == "fixture"
+                     && counted(["clash", "own"]) == "clash" && counted(["clash", "agreed", "own"]) == "own"
+                     && counted(["own", "turned"]) == "own" && counted(["clash", "own", "turned"]) == "own",
+                     "The inspection that counts is the hub's")
         let render = try workspace.render(revision)
         precondition(render.count == 64, "A render should be stored by digest")
         // The app's parser puts each of render.rs's four quadrants in its own view.
@@ -1517,10 +1823,18 @@ struct HarnessSmokeTest {
 
         let unchecked = try workspace.checkRequirements(revision)
         precondition(!unchecked.checkPassed, "A part with no requirements cannot pass its check")
-        let quoteRefusal = try refusal("A quote needs passing requirement and DFM checks") {
+        let verdict = { () throws -> RequirementsVerdict? in
+            let now = WorkspaceState(json: try workspace.state())
+            guard let check = now.latestEvidence("requirements.check", for: revision), let report = check.report else { return nil }
+            let bytes = try Data(contentsOf: HarnessClient.artifactURL(root: data, tenant: "workspace", digest: report))
+            return RequirementsVerdict(passed: check.passed, report: try JSON.parse(bytes))
+        }
+        let noRequirements = try verdict()
+        precondition(noRequirements == .notChecked(0), "No requirement at all stops no quote, and the app says so")
+        let quoteRefusal = try refusal("A quote needs a passing DFM check") {
             try workspace.requestQuote(revision, quantity: 4)
         }
-        precondition(quoteRefusal.contains("requirements check"), "The quote refusal should say why: \(quoteRefusal)")
+        precondition(quoteRefusal.contains("DFM"), "The quote refusal should say why: \(quoteRefusal)")
 
         var state = WorkspaceState(json: try workspace.state())
         guard let inspection = state.latestEvidence("geometry.inspect", for: revision),
@@ -1537,9 +1851,14 @@ struct HarnessSmokeTest {
         state = WorkspaceState(json: try workspace.state())
         precondition(state.requirements(for: "plate").contains { $0.id == requirement && !$0.isConfirmed },
                      "A stated dimension stays unconfirmed until a person confirms it")
+        _ = try workspace.checkRequirements(revision)
+        let unconfirmed = try verdict()
+        precondition(unconfirmed == .notMet, "An unconfirmed requirement stops a quote")
         _ = try workspace.confirmRequirement(requirement, feature: hole)
         let checked = try workspace.checkRequirements(revision)
         precondition(checked.checkPassed, "The bore is within tolerance")
+        let met = try verdict()
+        precondition(met == .met, "A passing check is met")
 
         let dfm = try workspace.checkDFM(revision)
         precondition(dfm.checkPassed && DFMReport(json: dfm.metadata).capableProfiles == ["example-mill"],
@@ -1790,7 +2109,8 @@ struct HarnessSmokeTest {
             ("drill", false, true, false), ("spot_drill", false, true, false), ("chamfer", false, true, true),
             ("engraving", false, true, true)
         ].map { kind, corner, point, tip in
-            .object(["kind": .string(kind), "corner_radius": .bool(corner), "point_angle": .bool(point), "tip_diameter": .bool(tip)])
+            .object(["kind": .string(kind), "corner_radius": .bool(corner), "point_angle": .bool(point), "tip_diameter": .bool(tip),
+                     "centre_cutting": .bool(!kind.hasSuffix("drill"))])
         }),
         "holder_body_points": .object(["fewest": .number(2), "most": .number(64)])
     ])
@@ -1821,7 +2141,16 @@ struct HarnessSmokeTest {
                              pointAngle: "118", substrate: " carbide ", coating: "  ")
         precondition(text(cutter.spec) == #"{"cutting_length_mm":15,"diameter_mm":6,"flutes":3,"kind":"flat","overall_length_mm":50,"shank_diameter_mm":6,"substrate":"carbide"}"#,
                      "A flat cutter sends its fields trimmed, leaves out blank optionals and the point angle it does not take: \(text(cutter.spec))")
+        cutter.centreCutting = "true"
+        precondition(cutter.spec?["centre_cutting"] == .bool(true), "A flat cutter can be said to cut at its centre")
+        cutter.centreCutting = "false"
+        precondition(cutter.spec?["centre_cutting"] == .bool(false), "Or not to")
         cutter.kind = "drill"
+        precondition(cutter.takesCentreCutting == false && cutter.spec?["centre_cutting"] == nil, "A drill cuts at its centre by what it is")
+        let flat = { (said: JSON?) in JSON.object(["kind": .string("flat"), "centre_cutting": said ?? .null]) }
+        precondition(facts.centreCutting(flat(.bool(true))) == "Yes" && facts.centreCutting(flat(.bool(false))) == "No"
+                     && facts.centreCutting(flat(nil)) == "Not said" && facts.centreCutting(.object(["kind": .string("drill")])) == nil,
+                     "A cutter's page says whether it may be sent straight down into metal, as it was defined")
         precondition(cutter.spec?["point_angle_deg"] == .number(118) && cutter.spec?["kind"] == .string("drill"),
                      "A drill sends the point angle typed earlier")
         cutter.kind = "chamfer"
@@ -1939,7 +2268,7 @@ struct HarnessSmokeTest {
         let definedBullNose = try shop.defineCutter(bullNose.id, spec: specFile("bn6", bullNose.spec))
         precondition(definedBullNose.metadata["cutter"]?.string == "bn6", "A bull-nose with its corner radius is defined")
         let em6 = CutterDraft(facts: facts, id: "em6", kind: "flat", diameter: "6", shank: "6", flutes: "3", cuttingLength: "15",
-                              overallLength: "50", substrate: "carbide")
+                              overallLength: "50", substrate: "carbide", centreCutting: "true")
         let defined = try shop.defineCutter(em6.id, spec: specFile("em6", em6.spec))
         precondition(defined.summary == "Defined cutter em6: flat 6 mm, 3 flute(s).", "The hub's summary: \(defined.summary)")
         let redefined = try refusal("A cutter id cannot be defined twice") { try shop.defineCutter(em6.id, spec: specFile("em6", em6.spec)) }
@@ -2179,6 +2508,22 @@ struct HarnessSmokeTest {
                      "Numbers read as the hub writes them")
     }
 
+    /// Who a sourcing policy names, from what was typed.
+    static func approverRules() {
+        func names(_ typed: String, changing: Bool) -> [String]? {
+            SourcingPolicyForm.approvers(typed: typed, actor: "mario", changing: changing).names
+        }
+        precondition(names(" ann, bob ,", changing: true) == ["ann", "bob"] && names("Ann", changing: true) == nil,
+                     "Names are read as typed and checked, never rewritten")
+        precondition(names(" ", changing: false) == ["mario"], "A first policy may name the person declaring it")
+        precondition(names(" ", changing: true) == nil
+                     && SourcingPolicyForm.approvers(typed: "", actor: "mario", changing: true).problem == "Name at least one person who may approve.",
+                     "Clearing the field does not make one person the only approver")
+        precondition(JobCheckRequest(machine: "m", tools: [.init(assembly: "t1")])
+                     != JobCheckRequest(machine: "m", tools: [.init(assembly: "t1", station: 3)]),
+                     "A job check's answer is not shown for another list")
+    }
+
     static func jobModelRules() {
         precondition(JobText.of(.object(["value": .number(75.01), "unit": .string("mm"), "text": .string("75.01 mm")])) == "75.01 mm",
                      "A quantity shows the hub's own text")
@@ -2269,6 +2614,7 @@ struct HarnessSmokeTest {
                                            "failures": .array([.object(["kind": .string("missing_shop_record"),
                                                                         "text": .string("There is no stock record s1 in the shop. Declare it there.")])])])]),
             "needed": .array([.string("Condition 7 (Tool, stock and fixture records exist): There is no stock record s1 in the shop. Declare it there.")]),
+            "requirements_not_checked": .array([.string("thread M6: the geometry does not carry this")]),
             "qualification": .object(["status": .string("incomplete"), "status_text": .string("0 of 4 steps recorded; step 1 is next"),
                                       "key": .object(["machine": .string("mill-1"), "machine_profile_id": .string("p"),
                                                       "machine_profile_version": .string("1"), "machine_profile_digest": .string("d"),
@@ -2282,6 +2628,7 @@ struct HarnessSmokeTest {
         ]), summary: "The release gate did not pass.")
         precondition(gate.conditions.first?.failures.first?.text == "There is no stock record s1 in the shop. Declare it there."
                      && gate.beforeGate.first?.state == "passed" && gate.needed.count == 1 && gate.manifest == "m1"
+                     && gate.requirementsNotChecked == ["thread M6: the geometry does not carry this"]
                      && gate.allows("qualify")?.step == 1 && gate.declarations.map(\.recordID) == ["s1"]
                      && gate.declarations.first?.tenant == "shop" && gate.allows("export")?.allowed == false
                      && gate.allows("export")?.reason == "The gate did not pass." && gate.allows("approve") == nil
@@ -2408,7 +2755,8 @@ struct HarnessSmokeTest {
     /// revision as the job fixtures name them, then import, list, show, run, result, recheck and the
     /// setup sheet, a refused import, a re-measure the sheet flags, and a run stopped by its own
     /// cancel token while a read on another client goes on.
-    static func jobFlow(app: URL, root: URL, fixtures: URL) throws {
+    /// Gives the workspace's client and the result that passed.
+    static func jobFlow(app: URL, root: URL, fixtures: URL) throws -> (workspace: HarnessClient, result: String) {
         let workspace = HarnessClient(
             executable: app.appendingPathComponent("Contents/MacOS/lsh"),
             root: root.appendingPathComponent("Job data"), tenant: "acme", actor: "mario", shop: "shop"
@@ -2549,7 +2897,8 @@ struct HarnessSmokeTest {
                      && sheet.header.contains { $0.label == "Release" && $0.value == "Not released: do not run" }
                      && sheet.stockRows.contains { $0.label == "Size" && $0.value == "40 by 30 by 12 mm" }
                      && sheet.stockRows.contains { $0.label == "Cutting material" && $0.value == "6061-T6" }
-                     && sheet.workZeroRows.contains { $0.label == "Planned origin" && $0.value == "X 0 Y 0 Z 0 mm, in machine coordinates" }
+                     && sheet.workZeroRows.contains { $0.label == "Planned origin" && $0.value == "X 0 Y 0 Z 0 mm, in the machine's frame, where the gauge line is at X 0 Y 0 Z 90 mm when every axis reads 0" }
+                     && sheet.workZeroRows.contains { $0.label == "Controller register" && $0.value == "G54 X 0 Y 0 Z -90 mm" }
                      && sheet.workZeroRule.hasPrefix("Probe G54")
                      && sheet.fixtures.map(\.id) == ["vise-jaw-front", "vise-jaw-rear"]
                      && sheet.fixtures.first?.minText == "X -5 Y -12 Z -5 mm"
@@ -2559,7 +2908,11 @@ struct HarnessSmokeTest {
                      && sheet.tools[0].statusAtRun == "In service" && sheet.tools[0].changed == false
                      && sheet.operations.count == 1 && sheet.operations[0].id == "op1-face-top" && sheet.operations[0].station == "T1"
                      && sheet.operations[0].settings.contains { $0.label == "Step-down" && $0.value == "1 mm in 2 passes (at most 1 mm)" }
-                     && sheet.atTheMachine.count == 5 && sheet.footer.contains { $0.label == "Result" && $0.value == passedID }
+                     && sheet.atTheMachine.count == 6
+                     && sheet.atTheMachine.contains("Each tool's length offset is in the controller: H1 is 75.01 mm, for em10-a.")
+                     && sheet.tools[0].lengthComp == "G43 H1" && sheet.tools[0].diameterAtRun == "9.995 mm"
+                     && sheet.header.contains { $0.label == "Safe retract height" && $0.value.hasPrefix("Machine Z 118 mm") }
+                     && sheet.footer.contains { $0.label == "Result" && $0.value == passedID }
                      && sheet.sheetDigest.count == 64 && sheet.findings.isEmpty,
                      "The setup sheet is the hub's, worded and numbered by it: \(sheetReply.metadata.prettyText)")
         // The toolpath of the clean result, read through the client from the stored plan.
@@ -2607,7 +2960,8 @@ struct HarnessSmokeTest {
         precondition(workspace.cancelToken == nil && runner.cancelToken === token, "Only the run's client holds the token")
         let outcome = OutcomeBox()
         let finished = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        // A thread, not a dispatch queue: on Linux a program started from a queue's thread ignores being stopped.
+        Thread.detachNewThread {
             do {
                 _ = try runner.jobRun("job-face-plate-slow")
                 outcome.set("finished")
@@ -2645,6 +2999,7 @@ struct HarnessSmokeTest {
         let replayed = try workspace.verify()
         let shopReplayed = try shop.verify()
         precondition(replayed.ok && shopReplayed.ok, "Both logs replay with the job records")
+        return (workspace, passedID)
     }
 
     /// The shop machine, the em10-a tool loaded and measured, and part plate with the revision the
@@ -3000,7 +3355,7 @@ struct HarnessSmokeTest {
         precondition(ready.ready && ready.findings.isEmpty && ready.recordTitle == "Declare setup mill-1-setup-1",
                      "The sample's values are ready, under the id the hub fills: \(ready.findings)")
         let declared = try shop.jobDeclareSetup(write("declare", draft.json))
-        precondition(declared.summary == "Declared machine setup mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.1.0.",
+        precondition(declared.summary == "Declared machine setup mill-1-setup-1: mill-3x-v1 version 1.0.0, iso-rs274-g54 post 0.2.0.",
                      "The setup is declared: \(declared.summary)")
         draft.values["setup_id"] = "mill-1-setup-1"
         let again = try refusalInFull("The same id is refused") {
@@ -3305,7 +3660,7 @@ struct HarnessSmokeTest {
     /// export written by `lsh` and read back, the stored sheet read after release, and a job whose gate
     /// always fails refused.
     static func releaseFlow(app: URL, root: URL, fixtures: URL) throws {
-        let workspace = HarnessClient(
+        var workspace = HarnessClient(
             executable: app.appendingPathComponent("Contents/MacOS/lsh"),
             root: root.appendingPathComponent("Release data"), tenant: "acme", actor: "mario", shop: "shop"
         )
@@ -3352,7 +3707,8 @@ struct HarnessSmokeTest {
                      && gate.allows("approve")?.allowed == false
                      && gate.allows("approve")?.reason?.hasPrefix("mario is not a declared approver") == true
                      && !gate.readerIsApprover && gate.approvers == nil && gate.approverRoute == .declare
-                     && gate.allowed.allSatisfy { !$0.done }
+                     // Everything is still to do, but there is no approval yet to take back.
+                     && gate.allowed.filter(\.done).map(\.action) == ["withdraw_approval"]
                      && gate.allows("inspect_geometry")?.part == "plate"
                      && gate.needed.count == gate.conditions.reduce(0) { $0 + $1.failures.count }
                      && gate.needed.contains { $0.hasPrefix("Condition 7 (") && $0.contains("There is no stock record stock-al6061-40x30x12 in the shop") },
@@ -3441,24 +3797,72 @@ struct HarnessSmokeTest {
                      && gate.allows("qualify")?.step == 1 && gate.allows("approve")?.allowed == true,
                      "With the records and the policy, qualification and approval remain: \(recorded.metadata.prettyText)")
 
+        // From here mario signs: every act asks once, in words that name it.
+        let counting = CountingSigner(SoftwareActSigner(actor: "mario"))
+        _ = try workspace.registerPersonKey(counting, recovery: nil)
+        workspace = workspace.with(tenant: "acme", signer: counting)
+        precondition(counting.reasons.count == 1 && counting.reasons[0].hasPrefix("sign as mario in acme: Registered"),
+                     "Registering a key says so: \(counting.reasons)")
+
         // The four qualification steps, each with its evidence stored first, the step from the hub.
         let outOfOrder = try refusalInFull("A step out of order is refused") {
             try workspace.jobQualify(result, step: 2, evidenceFile: evidenceFile, note: nil)
         }
         precondition(outOfOrder.summary.contains("step 1"), "The qualify refusal is the hub's: \(outOfOrder)")
-        for _ in 1...4 {
+        // Steps 2 and 3 are run from a program, so the hub gives one for each, for that step only.
+        func saveProgram(_ step: Int) throws {
+            let offered = JobGate(metadata: try workspace.jobGate(result).metadata)
+            precondition(offered.allows("qualification_export")?.allowed == true && offered.allows("qualification_export")?.step == step
+                         && offered.allows("qualify")?.allowed == false && !offered.released,
+                         "Step \(step) waits for its program: \(offered)")
+            let file = scratch.appendingPathComponent("step-\(step)-only.nc")
+            let saved = try workspace.jobQualificationExport(result, step: step, to: file)
+            let text = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+            let sheet = JobSetupSheet(metadata: try workspace.jobSetupSheet(result).metadata)
+            precondition(saved.exitCode == 0 && saved.metadata["text"] == nil && saved.metadata["released"]?.bool == false
+                         && text.contains("(QUALIFICATION STEP \(step) ONLY: ") && !sheet.released
+                         && sheet.releaseText.hasPrefix("Qualification step \(step) only: ") && sheet.qualificationStep == step
+                         && PaperSheet(sheet: sheet, readAt: Date()).readLine.hasPrefix("Measurements are from when the program was saved, not from today."),
+                         "The file and the sheet say what they are for: \(saved.metadata.prettyText)")
+        }
+        let tooEarly = try refusalInFull("No program before step 1") {
+            try workspace.jobQualificationExport(result, step: 2, to: scratch.appendingPathComponent("early.nc"))
+        }
+        precondition(tooEarly.summary.contains("record step 1 first"), "The refusal is the hub's: \(tooEarly)")
+        func approveWhileAnAgentWrites() throws {
+            // While the approver reads the prompt, an agent asks and answers a question about the part. The approval
+            // rests on the answers, so the person is asked again, and told so; nothing is signed unseen.
+            counting.meanwhile = {
+                let agent = workspace.with(tenant: "acme", actor: "agent")
+                let raised = try agent.command(["raise-question"], [.value("said", "supplier's email")], positionals: ["plate", "May the bottom stay as sawn?"])
+                guard let question = raised.metadata["question"]?.string else { preconditionFailure("A question names itself: \(raised.metadata.prettyText)") }
+                _ = try agent.answerQuestion(question, answer: "Yes, as sawn.")
+            }
+            _ = try workspace.jobApprove(result)
+            let approvals = Array(counting.reasons.dropFirst(2))
+            precondition(approvals.count == 2 && approvals[0].hasPrefix("sign as mario in acme: Approved job job-face-plate-release: manifest ")
+                         && approvals[1].hasPrefix("sign again as mario in acme, because something it rests on changed, or too long passed, while you signed: Approved job "),
+                         "An approval that changed while it was signed asks again: \(approvals)")
+        }
+        for expected in 1...4 {
+            if expected == 2 { try approveWhileAnAgentWrites() }
+            if expected == 2 || expected == 3 { try saveProgram(expected) }
             let read = JobGate(metadata: try workspace.jobGate(result).metadata)
             guard let step = read.allows("qualify")?.step else { preconditionFailure("The hub names the next step") }
             let evidence = try write("step-\(step)", .object(["step": .number(Double(step)), "passed": .bool(true)]))
             _ = try workspace.jobQualify(result, step: step, evidenceFile: evidence, note: step == 1 ? "Decoder agreement checked by hand" : nil)
         }
+        let steps = counting.reasons.filter { $0.contains(": Recorded qualification step ") }
+        let saves = counting.reasons.filter { $0.contains(": Saved the program of job job-face-plate-release for qualification step ") }
+        precondition(saves.count == 2, "One prompt for each program, and it says which step it is for: \(counting.reasons)")
+        precondition(steps.count == 4 && zip(steps, 1...4).allSatisfy { $0.hasPrefix("sign as mario in acme: Recorded qualification step \($1) of 4 (") },
+                     "One prompt for each step, and it names the step, not the file stored for it: \(steps)")
         let qualified = JobGate(metadata: try workspace.jobGate(result).metadata)
         precondition(qualified.qualification.status == "qualified" && qualified.qualification.steps.allSatisfy { $0.recorded && $0.by == "mario" }
                      && qualified.qualification.steps.first?.note == "Decoder agreement checked by hand"
                      && qualified.allows("qualify")?.allowed == false && qualified.allows("qualify")?.done == true
-                     && qualified.conditions.filter { $0.state == "failed" }.map(\.id) == [8],
-                     "Four steps recorded, only the approval remains: \(qualified)")
-        _ = try workspace.jobApprove(result)
+                     && qualified.conditions.allSatisfy { $0.state != "failed" },
+                     "Four steps recorded and approved: \(qualified)")
         let approvedTwice = try refusalInFull("The same person approves once") { try workspace.jobApprove(result) }
         precondition(approvedTwice.summary.contains("already approved"), "The second approval is refused: \(approvedTwice)")
 
@@ -3472,11 +3876,13 @@ struct HarnessSmokeTest {
                      && gate.approvals.first?["by"]?.string == "mario",
                      "With every record the gate passes and export is allowed: \(passing.metadata.prettyText)")
         precondition(gate.beforeGate.first { $0.id == "part_size" }?.text
-                     == "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm, within 0.01 mm.",
+                     == "The inspected part, 40 by 30 by 10 mm, fits the job's finished part envelope, 40 by 30 by 9.92 mm to 40 by 30 by 10.08 mm, within 0.01 mm. Only sizes are compared: nothing compares the finished shape with the part's model. The run checked that no cut enters the protected inner box and that no stock is left outside the outer one.",
                      "After inspection the sample part fits its envelope: \(passing.metadata.prettyText)")
         let readsBefore = [passing.metadata, try workspace.jobResult(result).metadata, try workspace.jobSetupSheet(result).metadata,
                            try workspace.jobList().metadata, try workspace.jobShow("job-face-plate-release").metadata, try workspace.state()]
-        precondition(JobSetupSheet(metadata: readsBefore[2]).released == false, "Before export the sheet is not released")
+        let unreleased = JobSetupSheet(metadata: readsBefore[2])
+        precondition(!unreleased.released && unreleased.nowTitle == "Measured now, status"
+                     && PaperSheet(sheet: unreleased, readAt: Date()).readLine.hasPrefix("Read from the hub "), "Before export the sheet is not released")
 
         // Export: lsh writes the file and reads it back; the reply holds no program text.
         let exported = try workspace.jobExport(result, to: out)
@@ -3511,6 +3917,17 @@ struct HarnessSmokeTest {
                      && sheet.header.contains { $0.label == "Released at" && $0.value == release.releasedAt }
                      && sheet.footer.contains { $0.label == "Release" && $0.value == release.releaseDigest },
                      "The released sheet is the stored one: \(sheetReply.metadata.prettyText)")
+        // The stored sheet never changes, so its paper says that, and what the hub says has changed since.
+        let paper = PaperSheet(sheet: sheet, readAt: Date())
+        precondition(paper.warning == nil && paper.readLine.hasPrefix("Measurements are from the release, not from today.")
+                     && paper.readLine.hasSuffix("the hub named no tool changed since.") && sheet.nowTitle == "Measured at the release, status",
+                     "A released page never says its figures are of the minute it was read: \(paper.readLine)")
+        _ = try shop.measureTool("em10-a", ToolMeasureDraft(gauge: "74.01", diameter: "9.995", method: "presetter", instrument: "presetter PS-1"))
+        let later = try workspace.jobSetupSheet(result)
+        let laterPaper = PaperSheet(sheet: JobSetupSheet(metadata: later.metadata, findings: later.findings), readAt: Date())
+        precondition(laterPaper.warning == "Tool em10-a (T1) changed after the release: gauge length 74.01 mm now, 75.01 mm on this sheet."
+                     && laterPaper.sheet.sheetDigest == sheet.sheetDigest && laterPaper.readLine.contains("Page 1 says what the hub named as changed"),
+                     "A tool measured after the release is named before its sheet is printed: \(laterPaper.warning ?? "nothing")")
         let listed = JobRow.list(try workspace.jobList().metadata)
         precondition(listed.first?.state == "released", "The list says released")
 
@@ -3527,6 +3944,20 @@ struct HarnessSmokeTest {
         precondition(typedRefusal.summary.contains("conditions failed: 7") && typedRefusal.findings.contains { $0.contains("is typed in the manifest") }
                      && !FileManager.default.fileExists(atPath: typedOut.path),
                      "The refusal names the typed tool and no file is left: \(typedRefusal)")
+
+        // An approval taken back: the gate closes, and the release already made says so beside it.
+        precondition(after.allows("withdraw_approval")?.allowed == true, "A standing approval can be taken back: \(after)")
+        _ = try workspace.jobWithdrawApproval(result, reason: "The vise jaw is cracked")
+        precondition(counting.reasons.last?.hasPrefix("sign as mario in acme: Took back the approval of job job-face-plate-release given by mario") == true,
+                     "The prompt says what is taken back: \(counting.reasons.last ?? "nothing")")
+        let closed = JobGate(metadata: try workspace.jobGate(result).metadata)
+        let takenSheet = try workspace.jobSetupSheet(result)
+        precondition(closed.conditions.filter { $0.state == "failed" }.map(\.id).contains(8) && closed.released
+                     && closed.allows("withdraw_approval")?.done == true && closed.allows("export")?.allowed == false
+                     && closed.releases.first?.withdrawnText?.contains("The vise jaw is cracked. Do not run its program.") == true
+                     && PaperSheet(sheet: JobSetupSheet(metadata: takenSheet.metadata, findings: takenSheet.findings), readAt: Date())
+                        .warning?.contains("The approval behind this release no longer stands") == true,
+                     "The gate, the release and the paper say the approval was taken back: \(closed)")
 
         let replayed = try workspace.verify()
         let shopReplayed = try shop.verify()
@@ -3687,6 +4118,45 @@ struct HarnessSmokeTest {
         }
         try? FileManager.default.removeItem(at: headURL)
 
+        // The Design tab's Python check: the build machine has the Command Line Tools, so it finds Python;
+        // the message a person sees otherwise names the fix.
+        #if !os(Linux)
+        precondition(DesignPython.problem() == nil, "This Mac has the Command Line Tools, so the Design tab's Python runs")
+        #endif
+        precondition(DesignPython.missingMessage.contains("xcode-select --install"),
+                     "The message names the command that installs Python")
+
+        // A log of more than one segment: entries go on in `<name>.1.jsonl`, one chain across both.
+        let segmentURL = root.appendingPathComponent("incremental-events.1.jsonl")
+        try Data((line1 + line2).utf8).write(to: logURL)
+        try Data(line3.utf8).write(to: segmentURL)
+        defer { try? FileManager.default.removeItem(at: segmentURL) }
+        precondition(LedgerEvent.segmentURLs(of: logURL).map(\.path) == [logURL.path, segmentURL.path], "Segments are found in order")
+        let s1 = LedgerEvent.readIncremental(from: logURL, cache: c3)
+        precondition(s1.events.map(\.seq) == [1, 2, 3] && s1.event(seq: 3)?.actor == "bob",
+                     "Every segment is read, in order")
+        precondition(LedgerEvent.readIncremental(from: logURL, cache: s1) == s1, "An unchanged log returns the same cache")
+        let line4 = #"{"seq":4,"at_ms":4000,"actor":"bob","prev":"d3","digest":"d4","kind":{"type":"quote_recorded"}}"# + "\n"
+        let grow = try FileHandle(forWritingTo: segmentURL)
+        try grow.seekToEnd()
+        try grow.write(contentsOf: Data(line4.utf8))
+        try grow.close()
+        // Segment 0 overwritten in place: a read of every segment would stop at its first line, so
+        // finding every entry shows only the last segment's new bytes were read.
+        try Data((String(repeating: "x", count: (line1 + line2).utf8.count - 1) + "\n").utf8).write(to: logURL)
+        let s2 = LedgerEvent.readIncremental(from: logURL, cache: s1)
+        precondition(s2.events.map(\.seq) == [1, 2, 3, 4] && s2.event(seq: 4)?.digest == "d4",
+                     "An entry appended to the last segment is read, and only it")
+        precondition(s2.offset == UInt64((line3 + line4).utf8.count), "The cache goes on from the end of the last segment")
+        try Data((line1 + line2).utf8).write(to: logURL)
+        try Data(#"{"seq":3,"digest":"d3"}"#.utf8).write(to: headURL)
+        let s3 = LedgerEvent.readIncremental(from: logURL, cache: s2)
+        precondition(s3.events.map(\.seq) == [1, 2, 3], "Only the entries the head commits are kept across segments")
+        try? FileManager.default.removeItem(at: headURL)
+        try? FileManager.default.removeItem(at: segmentURL)
+        precondition(LedgerEvent.readIncremental(from: logURL, cache: s3).events.map(\.seq) == [1, 2],
+                     "With one segment again, the log is read as one file")
+
         // 6. JobEditorItem stable rowIDs across append, middle deletion, and cell edit.
         var item = JobEditorItem(values: ["id": "drill-1"], rows: [["10", "20"], ["30", "40"], ["50", "60"]])
         let beforeIDs = item.identifiedRows.map(\.id)
@@ -3704,6 +4174,34 @@ struct HarnessSmokeTest {
                      "Appending a row preserves existing row UUIDs")
         let sameValues = JobEditorItem(values: ["id": "drill-1"], rows: [["10", "20"], ["50", "99"], ["70", "80"]])
         precondition(item == sameValues, "JobEditorItem equality stays value-based and ignores rowIDs")
+    }
+}
+
+/// A value a main actor task hands back to the test.
+@MainActor final class MainBox<T> {
+    var value: T?
+}
+
+/// The design change feed, as an agent reads it. The app itself compares the logs' heads (`LogHeads`).
+private extension HarnessClient {
+    func designChanges(afterSeq: Int, part: String? = nil) throws -> DesignChangePage {
+        let reply = try command(["design", "changes"],
+                                [.value("after-seq", String(afterSeq))] + (part.map { [.value("part", $0)] } ?? []))
+        guard let page = DesignChangePage(metadata: reply.metadata, afterSeq: afterSeq) else {
+            throw HarnessError.message("The change feed is not complete: \(reply.summary)")
+        }
+        return page
+    }
+
+    func drainDesignChanges(afterSeq: Int) throws -> (nextSeq: Int, hasChanges: Bool) {
+        var cursor = afterSeq
+        var changed = false
+        while true {
+            let page = try designChanges(afterSeq: cursor)
+            cursor = page.nextSeq
+            changed = changed || page.hasChanges
+            if !page.hasMore { return (cursor, changed) }
+        }
     }
 }
 

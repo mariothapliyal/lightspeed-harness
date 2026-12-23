@@ -54,6 +54,19 @@ pub(super) enum Action {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Save the program for the machine's next qualification step only, as a
+    /// named person: step 2, a dry run with no stock in the machine, or step
+    /// 3, a test cut in soft material. The file and its setup sheet say so.
+    /// It is not a release: every check and condition of the gate must pass
+    /// but the machine's qualification. A refusal writes nothing.
+    QualificationExport {
+        result: String,
+        /// 2 for the dry run, 3 for the test cut. It must be the next step.
+        #[arg(long)]
+        step: u8,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Accept one blocking finding of a result, as a named person, with a reason.
     AcceptFinding {
         result: String,
@@ -63,6 +76,15 @@ pub(super) enum Action {
     },
     /// Approve a result's manifest and program for release, as a named person.
     Approve { result: String },
+    /// Take back every standing approval of a result's manifest and program,
+    /// as a named person, with a reason. Its program cannot be exported until
+    /// someone approves it again. A release already made stays recorded, and
+    /// a file already written is not stopped.
+    WithdrawApproval {
+        result: String,
+        #[arg(long)]
+        reason: String,
+    },
     /// Record one qualification step (1 to 4, in order) for the shop machine
     /// of a result's job and the profile and post of its manifest, as a named person.
     Qualify {
@@ -172,6 +194,10 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             finding: Digest::parse(&finding)?,
             reason,
         },
+        Action::WithdrawApproval { result, reason } => JobCommand::WithdrawApproval {
+            result: Digest::parse(&result)?,
+            reason,
+        },
         Action::Approve { result } => JobCommand::Approve {
             result: Digest::parse(&result)?,
         },
@@ -251,6 +277,13 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             } else {
                 Request::Command(command)
             });
+        }
+        Action::QualificationExport { result, step, out } => {
+            let command = JobCommand::QualificationExport {
+                result: Digest::parse(&result)?,
+                step,
+            };
+            return Ok(Request::Export(Box::new(Command::Job(command)), out));
         }
         Action::Export { result, out } => {
             let command = JobCommand::Export {

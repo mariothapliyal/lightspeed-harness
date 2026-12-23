@@ -76,9 +76,16 @@ fn build_source() -> Value {
     )
 }
 
+fn correction() -> Value {
+    object(
+        json!({"reason": text(), "taken_out": flag(), "replaced_by": unsigned(), "signed": signed()}),
+    )
+}
+
 fn deliveries() -> Value {
     rows(
-        json!({"quantity": decimal(), "lot": name(), "source": build_source(), "signed": signed()}),
+        json!({"quantity": decimal(), "lot": name(), "source": build_source(), "reason": text(),
+        "signed": signed(), "corrected": correction(), "item": item()}),
     )
 }
 
@@ -89,7 +96,8 @@ fn build_view() -> Value {
             "status": build_status(), "source": nullable(build_source()), "received": decimal(),
             "history": rows(json!({"status": build_status(), "by": name(), "at_ms": unsigned()})),
             "deliveries": deliveries(), "as_designed": flag(), "used": described(json!({})),
-            "installed": rows(json!({"unit": name(), "lot": name(), "quantity": decimal(), "signed": signed()}))}))),
+            "installed": rows(json!({"unit": name(), "lot": name(), "quantity": decimal(), "signed": signed(),
+                "corrected": correction(), "item": item()}))}))),
         "serials": array(name()), "units": rows(json!({"serial": name(),
             "lines": rows(json!({"line": unsigned(), "item": item(),
                 "lots": rows(json!({"lot": name(), "quantity": decimal()}))}))})),
@@ -213,6 +221,14 @@ fn parameters() -> Value {
     ))
 }
 
+/// What an edit kept from its base, and the base's parameters it dropped.
+fn inherited() -> Value {
+    object(
+        json!({"parameters": parameters(), "parameters_left_out": parameters(),
+        "materials": map(text()), "quantities": map(count())}),
+    )
+}
+
 fn measured() -> Value {
     object(json!({"volume_mm3": decimal(), "bbox_mm": vector(3, decimal())}))
 }
@@ -289,7 +305,8 @@ fn design_estimates() -> Value {
 
 fn design_preflight() -> Value {
     let estimates = design_estimates();
-    json!({"committed": {"const": false}, "stale": flag(), "passed": flag(), "part": name(),
+    json!({"parameters": parameters(), "inherited": inherited(),
+        "committed": {"const": false}, "stale": flag(), "passed": flag(), "part": name(),
         "base_revision": digest(), "current_revision": nullable(digest()), "primary_output": design_output_name(),
         "material": nullable(text()), "quantity": count(), "worker": worker(), "geometry_valid": flag(),
         "measurements": measurements(), "features": features(), "thin_sections": thin_sections(),
@@ -331,7 +348,8 @@ fn part_revision() -> Value {
 
 fn proposal_content() -> Value {
     object(
-        json!({"revision": part_revision(), "output": design_output_name(), "rationale": text(), "request_id": digest()}),
+        json!({"revision": part_revision(), "output": design_output_name(), "rationale": text(), "request_id": digest(),
+            "parameters": parameters()}),
     )
 }
 
@@ -349,7 +367,7 @@ fn design_proposal_context() -> Value {
         "report": digest(),
         "verification": object(json!({
             "part": name(), "base": digest(), "rationale": text(), "source": digest(), "geometry": digest(),
-            "predictions": map(measured()), "verification": object(design_proposal_verification()),
+            "parameters": parameters(), "predictions": map(measured()), "verification": object(design_proposal_verification()),
             "findings": strings(), "request_id": digest()
         }))
     }))
@@ -489,8 +507,9 @@ fn level() -> Value {
 fn basis() -> Value {
     object(
         json!({"as_of_ms": unsigned(), "requirements": digests(), "results": digests(), "assumptions": digests(),
-        "submissions": digests(), "assembly_check": digest(), "build": name(), "sourcing_policy": digest(),
-        "offers": digests(), "quotes": digests(), "evidence": digests(), "acceptances": digests()}),
+        "submissions": digests(), "proposals": digests(), "assembly_check": digest(), "build": name(), "sourcing_policy": digest(),
+        "offers": digests(), "quotes": digests(), "evidence": digests(), "acceptances": digests(),
+        "measured_builds": array(name()), "rules": unsigned()}),
     )
 }
 
@@ -515,7 +534,7 @@ fn impact() -> Value {
             "changed": rows(json!({"designator": text(), "fields": strings(), "from": line, "to": line}))})),
         "requirements": rows(json!({"requirement": digest(), "statement": text(), "check": nullable(check()),
             "old_result": nullable(object(json!({"outcome": outcome(), "truth": truth(), "finding": text()}))),
-            "can_rely_on": {"const": false}, "class": enumeration(&["no_result", "basis_unchanged", "basis_changed"]),
+            "can_rely_on": {"const": false}, "class": enumeration(&["no_result", "basis_unknown", "basis_unchanged", "basis_changed"]),
             "causes": strings(), "reason": text()})),
         "requirement_counts": map(unsigned()), "costs_void": strings(),
         "builds_of_old_revision": rows(json!({"build": name(), "quantity": count(), "finished": flag()})),
@@ -577,7 +596,8 @@ fn autonomy() -> Value {
 pub(super) fn metadata(tool: &str) -> Option<Value> {
     Some(match tool {
         "product.create" => json!({"product": name()}),
-        "product.revise" => json!({"product": name(), "product_revision": digest()}),
+        "product.revise" => json!({"product": name(), "product_revision": digest(),
+            "stale": flag(), "parent": digest(), "latest": digest(), "changed_since": strings()}),
         "product.update" => {
             json!({"product": name(), "product_revision": digest(), "updated_lines": strings()})
         }
@@ -623,7 +643,9 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         "build.where_lot" => json!({"lot": name(), "builds": array(name()), "units": array(name()),
             "uses": array(described(json!({"build": name(), "product_revision": digest(), "line": unsigned(),
                 "delivered": decimal(), "not_installed": decimal(), "deliveries": deliveries(),
-                "units": rows(json!({"serial": name(), "quantity": decimal()}))})))}),
+                "units": rows(json!({"serial": name(), "quantity": decimal()})),
+                "no_longer_in": rows(json!({"serial": name(), "quantity": decimal(), "taken_out": flag(),
+                    "reason": text(), "signed": signed()}))})))}),
         "build.plan_assembly" => json!({"product_revision": digest(), "plan": digest()}),
         "product.requirement.add" => json!({"requirement": digest()}),
         "verification.check" => json!({"product_revision": digest(), "passed": flag(),
@@ -640,10 +662,12 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         }
         "design.submit" => {
             json!({"submission": digest(), "kind": design_kind(), "worker": nullable(worker()),
-            "outputs": design_outputs(), "predictions_hold": flag(), "output": name(), "part": name(), "current_revision": nullable(digest())})
+            "parameters": parameters(), "inherited": inherited(),
+            "unchanged": flag(), "outputs": design_outputs(), "predictions_hold": flag(), "output": name(), "part": name(), "current_revision": nullable(digest())})
         }
         "design.rebuild" => {
-            json!({"submission": digest(), "passed": flag(), "worker": worker(), "same_worker_version": flag()})
+            json!({"submission": digest(), "proposal": digest(), "passed": flag(), "worker": worker(),
+                "same_worker_version": flag()})
         }
         "design.show" => json!({"submission": digest(), "record": object(json!({
             "content": object(json!({"kind": design_kind(), "tree": nullable(digest()), "parameters": parameters(),
@@ -665,7 +689,7 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         "assembly.show" => {
             json!({"current": flag(), "record": object(json!({"by": name(), "at_ms": unsigned(),
             "content": object(json!({"product_revision": digest(), "worker": worker(), "facts": digest(),
-                "price_book": nullable(digest()), "checks": assembly_checks(), "mass_mg": nullable(unsigned()), "interfaces": digest()}))}))})
+                "price_book": nullable(digest()), "checks": assembly_checks(), "mass_mg": nullable(unsigned()), "interfaces": digest(), "rules": unsigned()}))}))})
         }
         "assembly.import_step" => {
             json!({"product": name(), "product_revision": digest(), "not_carried_over": strings(),
@@ -695,7 +719,9 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         }
         "gate.show" => json!({"product": name(), "revisions": rows(json!({
             "product_revision": digest(), "holds": nullable(level()), "change": nullable(change_record()),
-            "levels": rows(json!({"level": level(), "by": name(), "at_ms": unsigned(), "basis": basis()})),
+            "stands_at": nullable(level()),
+            "levels": rows(json!({"level": level(), "by": name(), "at_ms": unsigned(), "basis": basis(),
+                "stands": flag(), "lapsed_because": conditions()})),
             "acceptances": rows(json!({"acceptance": digest(), "level": level(), "key": text(), "reason": text(),
                 "by": name(), "at_ms": unsigned()}))}))}),
         "autonomy.show" => autonomy(),

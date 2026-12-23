@@ -60,9 +60,15 @@ pub fn to_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 
 pub fn digest<T: Serialize>(value: &T) -> Result<Digest> {
     let mut tree = serde_json::to_value(value)?;
-    normalize(&mut tree);
+    digest_tree(&mut tree)
+}
+
+/// The digest of JSON already read into a tree, as [`digest`] gives for the
+/// value it came from. Normalises the tree in place.
+pub(crate) fn digest_tree(tree: &mut Value) -> Result<Digest> {
+    normalize(tree);
     let mut writer = Sha256Writer(Sha256::new());
-    serde_json::to_writer(&mut writer, &tree)?;
+    serde_json::to_writer(&mut writer, tree)?;
     let hash = writer.0.finalize();
     Ok(Digest::from_hash(&hash))
 }

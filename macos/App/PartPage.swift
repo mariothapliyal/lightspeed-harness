@@ -19,12 +19,14 @@ enum PartStep: Int, CaseIterable, Identifiable {
 
 enum StepState {
     case pending, passed, failed, running
+    /// It ran, and something it rested on has changed since.
+    case stale
 
     var tone: Tone {
         switch self {
         case .pending: .neutral
         case .passed: .positive
-        case .failed: .warning
+        case .failed, .stale: .warning
         case .running: .accent
         }
     }
@@ -125,40 +127,47 @@ struct PartPage: View {
 
     private func stepStates(part: PartRecord, revision: RevisionRecord) -> [PartStep: StepState] {
         let state = store.state
-        func evidenceState(_ check: String, busyKey: String) -> StepState {
+        func evidenceState(_ check: String, busyKey: String, stale: String? = nil) -> StepState {
             if store.isBusy(busyKey) { return .running }
             guard let evidence = state.latestEvidence(check, for: revision.id) else { return .pending }
+            if stale != nil { return .stale }
             return evidence.passed ? .passed : .failed
         }
+        var requirements = evidenceState("requirements.check", busyKey: "requirements-check:\(revision.id)",
+                                         stale: store.staleRequirements(revision))
+        // What the hub cannot check stops nothing.
+        if requirements == .failed, store.requirementsVerdict(for: revision.id)?.allowsQuote == true { requirements = .passed }
         var quote: StepState = .pending
         if store.isBusy("quote:\(revision.id)") {
             quote = .running
-        } else if state.quotes.contains(where: { $0.revision == revision.id && store.quoteStatus[$0.id] == "valid" }) {
+        } else if state.quotes.contains(where: { $0.revision == revision.id && store.quoteAnswers[$0.id]?.standing == .valid }) {
             quote = .passed
         }
         return [
             .inspect: evidenceState("geometry.inspect", busyKey: "inspect:\(revision.id)"),
-            .requirements: evidenceState("requirements.check", busyKey: "requirements-check:\(revision.id)"),
-            .manufacture: evidenceState("dfm.check", busyKey: "dfm:\(revision.id)"),
+            .requirements: requirements,
+            .manufacture: evidenceState("dfm.check", busyKey: "dfm:\(revision.id)", stale: store.staleManufacturability(revision)),
             .quote: quote
         ]
     }
 
     private func stepSubtitles(part: PartRecord, revision: RevisionRecord) -> [PartStep: String] {
         let state = store.state
-        func line(_ check: String, pass: String, fail: String) -> String {
+        func line(_ check: String, pass: String, fail: String, stale: String? = nil) -> String {
             guard let evidence = state.latestEvidence(check, for: revision.id) else { return "Not run" }
-            return "\(evidence.passed ? pass : fail) · \(Format.short(evidence.id))"
+            return "\(stale != nil ? "Check again" : evidence.passed ? pass : fail) · \(Format.short(evidence.id))"
         }
         var quote = "Not requested"
         if let latest = state.quotes.first(where: { $0.revision == revision.id }) {
-            let status = store.quoteStatus[latest.id] ?? "checking"
-            quote = "\(status.capitalized) · \(Format.short(latest.id))"
+            let status = store.quoteAnswers[latest.id].map(\.standing.label) ?? "Checking"
+            quote = "\(status) · \(Format.short(latest.id))"
         }
         return [
             .inspect: line("geometry.inspect", pass: "Passed", fail: "Did not pass"),
-            .requirements: line("requirements.check", pass: "Met", fail: "Not met"),
-            .manufacture: line("dfm.check", pass: "Capable", fail: "Blocked"),
+            .requirements: line("requirements.check", pass: "Met",
+                                fail: store.requirementsVerdict(for: revision.id)?.allowsQuote == true ? "Not all checked" : "Not met",
+                                stale: store.staleRequirements(revision)),
+            .manufacture: line("dfm.check", pass: "Capable", fail: "Blocked", stale: store.staleManufacturability(revision)),
             .quote: quote
         ]
     }
@@ -387,7 +396,7 @@ private struct StepBar: View {
                 Circle().fill(selected ? Palette.accent : Palette.inverse).frame(width: 18, height: 18)
                 Image(systemName: "checkmark").font(.system(size: 8.5, weight: .bold))
                     .foregroundStyle(selected ? Palette.onAccent : Palette.onInverse)
-            case .failed:
+            case .failed, .stale:
                 Circle().fill(Palette.warning).frame(width: 18, height: 18)
                 Image(systemName: "exclamationmark").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Palette.canvas)
             case .running:
@@ -458,7 +467,7 @@ private struct PartRail: View {
         }
         if !evidence.passed { return "The geometry did not pass inspection" }
         if store.state.latestEvidence("dfm.check", for: revision.id)?.passed == false { return "No declared machine can make it yet" }
-        if store.state.quotes(for: part).contains(where: { $0.revision == revision.id && store.quoteStatus[$0.id] == "valid" }) {
+        if store.state.quotes(for: part).contains(where: { $0.revision == revision.id && store.quoteAnswers[$0.id]?.standing == .valid }) {
             return "Quoted and ready"
         }
         return "Inspected and measured"
@@ -475,7 +484,7 @@ private struct PartRail: View {
     private var findings: [(String, Tone, String)] {
         var result: [(String, Tone, String)] = []
         for evidence in store.state.latestEvidence(for: revision.id) {
-            let tone: Tone = evidence.passed ? .neutral : .warning
+            let tone: Tone = store.needsAttention(evidence) ? .warning : .neutral
             for finding in evidence.findings {
                 result.append((finding, tone, evidence.checkTitle))
             }

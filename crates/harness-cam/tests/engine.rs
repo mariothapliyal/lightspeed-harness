@@ -146,8 +146,13 @@ fn resolve(file: &Value) -> (Vec<u8>, JobFile) {
         .map(|spec| LibraryTool {
             record_id: spec.assembly.to_string(),
             station: spec.station,
-            tool: state.engine_tool(&spec.assembly, &nose).unwrap(),
+            tool: {
+                let mut tool = state.engine_tool(&spec.assembly, &nose).unwrap();
+                tool.centre_cutting = tool.centre_cutting.or(spec.centre_cutting);
+                tool
+            },
             structural_sections: spec.structural_sections.clone(),
+            structural_sections_from: spec.structural_sections_from,
         })
         .collect();
     let resolved = LocalCamEngine.resolve(&file.manifest, &tools).unwrap();
@@ -397,6 +402,38 @@ fn a_job_too_large_to_plan_is_estimated_over_the_work_cap_without_planning() {
     assert!(bound >= planned as f64, "{bound} < {planned}");
 }
 
+/// Passes so close together that every point is measured from thousands of
+/// cuts take far longer to follow through the metal than to run through the
+/// stock grid. That is worked out before the run does it, counted against the
+/// work cap, and small for a step-over a person would choose.
+#[test]
+fn finding_the_metal_between_close_passes_counts_against_the_work_cap() {
+    let estimate = |stepover: f64| {
+        let mut manifest = library_manifest(fixture_revision());
+        manifest.stock.refinement = None;
+        if let harness_cam::Strategy3Axis::Face { stepover_mm, .. } =
+            &mut manifest.operations[0].strategy
+        {
+            *stepover_mm = stepover;
+        }
+        let (resolved, _) = resolve(&job_file(&manifest));
+        estimate_in_time(resolved)
+    };
+    let cap = harness_core::job::WORK_CAP;
+    let usual = estimate(5.0);
+    assert!(usual.metal > 0, "{usual:?}");
+    assert!((usual.metal as f64) < 1e-4 * cap, "{usual:?}");
+    // 0.001 mm typed for 1 mm: the grid's part alone would let it run.
+    let close = estimate(0.001);
+    assert!(close.simulation() < 0.1 * cap, "{close:?}");
+    assert!(close.work() > cap, "{close:?}");
+    // Twice as close is twice the passes, each near twice the cuts.
+    let (one, two) = (estimate(0.02), estimate(0.01));
+    let grown = two.metal as f64 / one.metal as f64;
+    assert!((3.0..4.5).contains(&grown), "{grown}");
+    assert!(two.work() < cap, "{two:?}");
+}
+
 fn source_files(crate_dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
     let mut stack = vec![crate_dir.join("src")];
     while let Some(dir) = stack.pop() {
@@ -531,8 +568,7 @@ fn measure_the_work_cap() {
             println!("scale {scale} {divisions:?}: does not compile or plan");
             continue;
         };
-        let work =
-            estimate.cells as f64 * estimate.moves as f64 * f64::from(estimate.subdivisions) * 2.0;
+        let work = estimate.work();
         let start = Instant::now();
         let run = LocalCamEngine.run(&resolved).unwrap();
         println!(
@@ -585,18 +621,27 @@ fn the_setup_sheet_has_the_fixture_jobs_stock_work_zero_fixtures_tools_and_opera
     assert_eq!(stock["inner_text"], Value::Null);
     assert_eq!(sheet["cutting_material"], "6061-T6");
 
-    // Work zero: G54 at the identity offset, in machine coordinates, and
-    // the part origin on the stock's lower corner.
+    // Work zero: what G54 must hold, the gauge line's 90 mm below the
+    // planned origin; the origin's own place, with what it is measured from;
+    // and the part origin on the stock's lower corner.
     let zero = &sheet["work_zero"];
     assert_eq!(zero["code"], "G54");
     assert_eq!(zero["frame"], "machine");
-    assert_eq!(zero["frame_text"], "machine coordinates");
+    assert_eq!(zero["register"]["text"], "G54 X 0 Y 0 Z -90 mm");
+    assert!(zero["register"]["assumes"]
+        .as_str()
+        .unwrap()
+        .contains("each tool length offset H is that tool's length from the gauge line"));
+    assert_eq!(
+        zero["place_text"],
+        "The part origin is planned at X 0 Y 0 Z 0 mm, measured in the machine's frame, where the gauge line is at X 0 Y 0 Z 90 mm when every axis reads 0."
+    );
     assert_eq!(zero["origin_text"], "X 0 Y 0 Z 0 mm");
     assert_eq!(zero["x_axis_text"], "(1, 0, 0)");
     assert_eq!(zero["z_axis_text"], "(0, 0, 1)");
     assert!(
         zero["rule"].as_str().unwrap().starts_with(
-            "Probe G54 and compare it with the planned offset above. If they differ, do not run"
+            "Probe G54 and compare the controller's G54 register with the values above. If they differ, do not run"
         ),
         "{zero:#}"
     );
@@ -677,9 +722,9 @@ fn the_setup_sheet_has_the_fixture_jobs_stock_work_zero_fixtures_tools_and_opera
 #[test]
 fn a_part_frame_fixture_is_converted_through_the_work_offset_and_others_are_named_only() {
     let mut manifest = library_manifest(fixture_revision());
-    // Part X along machine Y, so part Y = Z cross X runs along machine -X.
+    // The work zero is shifted from the machine's zero; the axes stay the
+    // machine's, the only work offset the ISO RS-274 post can run.
     manifest.work_offset.origin_mm = Vec3(20.0, 10.0, -5.0);
-    manifest.work_offset.x_axis = Vec3(0.0, 1.0, 0.0);
     let mut machine_fixture = manifest.fixtures[0].clone();
     machine_fixture.record_id = "table-stop".into();
     machine_fixture.frame = harness_cam::DeclaredBodyFrame::Machine;
@@ -693,24 +738,24 @@ fn a_part_frame_fixture_is_converted_through_the_work_offset_and_others_are_name
     let fixtures = sheet["fixtures"].as_array().unwrap();
 
     // The front jaw, part X -5 to 45, Y -12 to 0, Z -5 to 7, worked by hand:
-    // machine X = 20 - part Y, machine Y = 10 + part X, machine Z = -5 + part Z.
+    // machine X = 20 + part X, machine Y = 10 + part Y, machine Z = -5 + part Z.
     let jaw = &fixtures[0];
     assert_eq!(jaw["min_text"], "X -5 Y -12 Z -5 mm");
-    assert_eq!(jaw["converted"]["min_text"], "X 20 Y 5 Z -10 mm");
-    assert_eq!(jaw["converted"]["max_text"], "X 32 Y 55 Z 2 mm");
+    assert_eq!(jaw["converted"]["min_text"], "X 15 Y -2 Z -10 mm");
+    assert_eq!(jaw["converted"]["max_text"], "X 65 Y 10 Z 2 mm");
     assert!(jaw["converted_text"]
         .as_str()
         .unwrap()
-        .starts_with("In machine coordinates through the planned work offset"));
+        .starts_with("In the machine's frame through the planned work offset"));
     assert_eq!(sheet["work_zero"]["origin_text"], "X 20 Y 10 Z -5 mm");
-    assert_eq!(sheet["work_zero"]["x_axis_text"], "(0, 1, 0)");
+    assert_eq!(sheet["work_zero"]["x_axis_text"], "(1, 0, 0)");
 
     let stop = &fixtures[2];
     assert_eq!(stop["frame"], "machine");
     assert_eq!(stop["converted"], Value::Null);
     assert_eq!(
         stop["converted_text"],
-        "Given in machine coordinates. Not converted."
+        "Given in the machine's frame. Not converted."
     );
     let guard = &fixtures[3];
     assert_eq!(guard["frame_text"], "Head, on the linear axes");
@@ -719,6 +764,191 @@ fn a_part_frame_fixture_is_converted_through_the_work_offset_and_others_are_name
         .as_str()
         .unwrap()
         .starts_with("Not converted: this frame moves with a machine axis"));
+}
+
+#[test]
+fn the_register_on_the_sheet_puts_every_axis_where_the_plan_has_it() {
+    for (gauge_line, origin, text) in [
+        // The sample machine, and one whose axes read 0 with the spindle
+        // over the middle of its table.
+        (
+            Vec3(0.0, 0.0, 90.0),
+            Vec3(12.5, -7.25, 4.0),
+            "G54 X 12.5 Y -7.25 Z -86 mm",
+        ),
+        (
+            Vec3(150.0, 100.0, 412.5),
+            Vec3(130.0, 95.125, 330.0),
+            "G54 X -20 Y -4.875 Z -82.5 mm",
+        ),
+    ] {
+        let mut manifest = library_manifest(fixture_revision());
+        manifest.machine_profile.spindle_nose_mm = gauge_line;
+        manifest.work_offset.origin_mm = origin;
+        let (resolved, plan_bytes, plan) = planned(&job_file(&manifest));
+        let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+        let register = &sheet["work_zero"]["register"];
+        assert_eq!(register["text"], text);
+        let value = |axis: usize| register["values"][axis]["value"].as_f64().unwrap();
+        // What the operator enters for the tool: its measured length.
+        let offset_h = sheet["tools"][0]["measured_gauge_length"]["value"]
+            .as_f64()
+            .unwrap();
+        let mut compared = 0;
+        for op in &plan.operations {
+            for mv in op.moves.iter().filter(|mv| !mv.machine_retract) {
+                // The program's words are the tip in part coordinates.
+                let word = [
+                    mv.end_part_tip_mm.0,
+                    mv.end_part_tip_mm.1,
+                    mv.end_part_tip_mm.2,
+                ];
+                for (axis, word) in word.into_iter().enumerate() {
+                    let length = if axis == 2 { offset_h } else { 0.0 };
+                    let controller = value(axis) + word + length;
+                    let planned = mv.end_joints.linear_mm[axis];
+                    assert!(
+                        (controller - planned).abs() < 1e-9,
+                        "{} move {} axis {axis}: {controller} against {planned}",
+                        op.operation_id,
+                        mv.index
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 90, "{compared}");
+    }
+    // With no compensation the one tool's length is in Z, and nothing is added.
+    let mut manifest = library_manifest(fixture_revision());
+    manifest.dialect.use_tool_length_comp = false;
+    let (resolved, plan_bytes, plan) = planned(&job_file(&manifest));
+    let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+    let register = &sheet["work_zero"]["register"];
+    assert_eq!(
+        register["text"],
+        "G54 X 0 Y 0 Z -14.99 mm, with em10-a in the spindle, 75.01 mm from the gauge line to its tip"
+    );
+    for mv in plan.operations[0]
+        .moves
+        .iter()
+        .filter(|mv| !mv.machine_retract)
+    {
+        let z = register["values"][2]["value"].as_f64().unwrap() + mv.end_part_tip_mm.2;
+        assert!(
+            (z - mv.end_joints.linear_mm[2]).abs() < 1e-9,
+            "{}",
+            mv.index
+        );
+    }
+    // Every machine compile takes has one: a direction worked out from
+    // measurements may miss a whole number by a hair. One it refuses has none.
+    for (lean, compiles) in [(0.0, true), (2e-7, true), (9e-7, true), (2e-6, false)] {
+        let mut manifest = library_manifest(fixture_revision());
+        manifest.machine_profile.linear[0].direction = Vec3(-1.0, lean, 0.0);
+        let (resolved, _) = resolve(&job_file(&manifest));
+        let mut stored: Value = serde_json::from_slice(&plan_bytes).unwrap();
+        stored["manifest_digest"] = json!(Digest::of(&resolved));
+        let sheet = LocalCamEngine
+            .sheet(&resolved, &serde_json::to_vec(&stored).unwrap())
+            .unwrap();
+        let register = &sheet["work_zero"]["register"];
+        let taken: JobManifest = serde_json::from_slice(&resolved).unwrap();
+        assert_eq!(taken.compile().is_ok(), compiles, "{lean}");
+        assert_eq!(
+            register["values"].is_array(),
+            compiles,
+            "{lean}: {register}"
+        );
+    }
+    // An axis that runs the other way has no one register value. Compile
+    // refuses such a machine now; a job stored before it did can still be read.
+    let mut stored: Value = serde_json::from_slice(&resolved).unwrap();
+    stored["machine_profile"]["linear"][0]["direction"] = json!([1.0, 0.0, 0.0]);
+    let resolved = serde_json::to_vec(&stored).unwrap();
+    let mut plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+    plan["manifest_digest"] = json!(Digest::of(&resolved));
+    let plan_bytes = serde_json::to_vec(&plan).unwrap();
+    let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+    assert_eq!(
+        sheet["work_zero"]["register"]["text"],
+        "Not given: axis X moves the tool along (-1, 0, 0) relative to the work, not +X, so no one number per axis puts the work zero there."
+    );
+}
+
+#[test]
+fn the_sheet_prints_every_decimal_the_program_has() {
+    let mut manifest = library_manifest(fixture_revision());
+    manifest.dialect.feed_decimals = 4;
+    manifest.operations[0].cutting.feed_mm_min = 1199.8125;
+    let harness_cam::Strategy3Axis::Face { bottom_z_mm, .. } = &mut manifest.operations[0].strategy
+    else {
+        panic!("the sample faces");
+    };
+    *bottom_z_mm = 10.0004;
+    let (resolved, plan_bytes, _) = planned(&job_file(&manifest));
+    let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+    let op = &sheet["operations"][0];
+    assert_eq!(setting(op, "Feed"), "1199.8125 mm/min");
+    assert_eq!(setting(op, "Bottom"), "Z 10.0004 mm");
+    let program = LocalCamEngine.post(&resolved, &plan_bytes).unwrap();
+    for word in ["F1199.8125", "Z10.0004"] {
+        assert!(
+            program.text().contains(word),
+            "{word} is not in the program"
+        );
+    }
+}
+
+#[test]
+fn the_sheet_gives_the_floor_and_the_feed_the_program_cuts_with() {
+    use harness_cam::{DrillRetract, MillingDirection, Strategy3Axis};
+    let sheet_of = |strategy: Strategy3Axis| {
+        let mut manifest = library_manifest(fixture_revision());
+        manifest.target.check_leftover = false;
+        manifest.operations[0].strategy = strategy;
+        manifest.operations[0].cutting.plunge_feed_mm_min = 250.0;
+        manifest.operations[0].cutting.max_deflection_mm = None;
+        let mut file = job_file(&manifest);
+        file["library_tools"][0]["centre_cutting"] = json!(true);
+        let (resolved, plan_bytes, _) = planned(&file);
+        let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+        let program = LocalCamEngine.post(&resolved, &plan_bytes).unwrap();
+        (sheet["operations"][0].clone(), program.text().to_owned())
+    };
+    // A pocket with stock left on its floor is cut to where that stock ends.
+    let (pocket, program) = sheet_of(Strategy3Axis::PocketRect {
+        min_xy_mm: [5.0, 5.0],
+        max_xy_mm: [35.0, 25.0],
+        bottom_z_mm: 10.0,
+        max_stepdown_mm: 1.0,
+        stepover_mm: 5.0,
+        radial_stock_to_leave_mm: 0.2,
+        axial_stock_to_leave_mm: 0.3,
+        direction: MillingDirection::Climb,
+    });
+    assert_eq!(
+        setting(&pocket, "Bottom"),
+        "Z 10.3 mm, leaving 0.3 mm on Z 10 mm"
+    );
+    assert_eq!(setting(&pocket, "Depth"), "1.7 mm");
+    assert!(program.contains("Z10.3000") && !program.contains("Z10.0000"));
+    // A drill moves down at the plunge feed, so no other feed is printed.
+    let (drill, program) = sheet_of(Strategy3Axis::Drill {
+        holes_xy_mm: vec![[20.0, 15.0]],
+        bottom_z_mm: 11.0,
+        peck_depth_mm: None,
+        retract: DrillRetract::Feed { feed_mm_min: 400.0 },
+    });
+    let labels: Vec<&str> = drill["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["label"].as_str().unwrap())
+        .collect();
+    assert!(!labels.contains(&"Feed"), "{labels:?}");
+    assert_eq!(setting(&drill, "Plunge feed"), "250 mm/min");
+    assert!(program.contains("F250.0") && !program.contains("F1200"));
 }
 
 #[test]

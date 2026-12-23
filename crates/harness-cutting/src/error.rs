@@ -14,6 +14,10 @@ pub enum CuttingError {
     RadialExceedsDiameter,
     #[error("Kienzle exponent must be at least 0 and below 1")]
     KienzleExponent,
+    #[error("a length of edge cannot be shorter than the height it covers")]
+    EdgeShorterThanItsHeight,
+    #[error("lip angle must be above 0 and at most 90 degrees")]
+    LipAngle,
     #[error("Poisson's ratio must be at least 0 and below 0.5")]
     PoissonsRatio,
     #[error("a tool needs at least one section")]

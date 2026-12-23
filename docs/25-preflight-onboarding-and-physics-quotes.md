@@ -1,7 +1,7 @@
 ---
 title: "Harness: 3-turn preflight, zero-friction onboarding and physics-grounded quotes"
 status: Current
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # 3-turn preflight, zero-friction onboarding and physics-grounded quotes
@@ -36,11 +36,13 @@ Supply a tenant-local `idempotency_key` (or the HTTP `Idempotency-Key` header). 
 
 Implemented in `crates/harness-core/src/hub/shop_commands.rs` (`Hub::plan_submit_quote`):
 
-- Atomically creates the part (if new), attaches the STEP artifact, creates the next immutable revision (linking to the latest revision as `parent` if the part already exists), runs and records geometry inspection and DFM evidence, and records a binding NZD quote (`standard` or `expedite` tier) in **one single tenant commit** under the tenant lock.
-- **All-or-nothing**: if geometry inspection fails, DFM is blocked, or open requirements/questions prevent quoting, `quote.submit` refuses cleanly and **writes nothing** to disk.
-- Every emitted event (`PartCreated`, `ArtifactAdded`, `RevisionCreated`, `EvidenceRecorded` for inspection and DFM, `QuoteRecorded`) is standard, append-only, and replays identically under `lsh verify`.
+- Atomically creates the part (if new), attaches the STEP artifact, creates the next immutable revision (linking to the latest revision as `parent` if the part already exists), or reuses the latest one when the file and material are the same, runs and records geometry inspection and DFM evidence, and records a binding NZD quote (`standard` or `expedite` tier) in **one single tenant commit** under the tenant lock.
+- **Quotes of one file stand together**: asking again for the same file and material at another quantity or tier quotes the same revision, so every quote stays valid and can be compared or ordered. A changed file or material is a new revision. That voids the quotes given before it, and the reply names them (`voided_quotes`) and any order waiting to be confirmed on them (`stopped_orders`).
+- **All-or-nothing**: if geometry inspection fails, DFM is blocked, a requirement is not met or not confirmed, or a question is open, `quote.submit` refuses cleanly and **writes nothing** to disk.
+- A part with recorded requirements is checked against them in the same commit. A requirement the hub cannot check, such as a thread, is named in the quote as not checked and not priced.
+- Every emitted event (`PartCreated`, `ArtifactAdded`, `RevisionCreated`, `EvidenceRecorded` for inspection, requirements and DFM, `QuoteRecorded`) is standard, append-only, and replays identically under `lsh verify`.
 
-The granular tools (`part.create`, `file.attach`, `revision.create`, `geometry.inspect`, `dfm.check`, `quote.request`) remain available for multi-file cross-checks and explicit requirement workflows.
+The granular tools (`part.create`, `file.attach`, `revision.create`, `geometry.inspect`, `dfm.check`, `quote.request`) remain available for multi-file cross-checks and step-by-step work.
 
 ## 2. Zero-friction onboarding and hub-backed credentials
 
@@ -69,8 +71,11 @@ Security boundaries:
 - **Opt-in by default**: disabled unless `lsh serve-http` is launched with `--allow-trial-registration` (otherwise returns HTTP `403 Forbidden`).
 - **Isolated `$0`-mandate trial tenants**: each registration mints a unique `trial-<16 hex>` tenant with `Role::Customer`, a bounded TTL (`--trial-ttl-hours`, default 24 hours, clamped to 60 seconds–30 days), and the default `$0` NZD ex GST autonomous spending mandate. Active trial tokens are capped separately from operator-issued credentials so expired or revoked trials can never exhaust staff token issuance. A trial agent can run `part.preflight`, `quote.submit`, `order.intent`, and `handoff.request` immediately, can never confirm an order autonomously without human approval, can never see staff tools, and can never read another tenant's data.
 - **Dedicated registration rate limit and tight body cap**: `--trial-registrations-per-minute` (default 30) enforces a token bucket returning `429 Too Many Requests` + `Retry-After`, and unauthenticated registration payloads are capped at 4 KiB.
+- **Sign-ups limited per client address**: one client address may sign up `--trial-registrations-per-address-per-hour` times an hour (default 5). An IPv6 client is counted by its /64. The address is checked first, so one caller cannot use up the shared per-minute limit. That limit stays as a ceiling on all sign-ups together. Behind a reverse proxy, name it with `--trusted-proxy`: the client address is then the last entry of the proxy's `X-Forwarded-For`. Without it, every client has the proxy's address and shares one limit.
+- **Limits on each trial token**: a trial token may make `--trial-rate-limit-per-minute` calls a minute (default 60), whatever `--rate-limit-per-minute` says. A trial tenant may store `--trial-storage-quota-mib` (default 16 MiB), counting its log and its artifacts. Once it has stored that much, a tool that writes is refused and nothing is changed; tools that only read still work. The check runs before a call, so one call can take a tenant past the limit by at most one request body. A trial request body may be no larger than the quota.
+- **Idle trial state let go of**: a trial tenant's state is dropped from memory 10 minutes after its last call. It is read again from its log on the next call.
 - **Separate trial credential retention**: new trial credentials live in a bounded store outside the shop event log. Expired credentials stop authenticating immediately and are pruned on the next issuance; revocation removes the trial credential immediately. The separate [trial audit file](12-security-tenancy-observability.md) retains up to 1,000 issuance and revocation entries, independently of credential pruning. Neither operation deletes the trial tenant's work or rewrites historical shop events. Previously recorded credentials still obey their original expiry and revocation rules.
-- **Optional `--credentials`**: `lsh serve-http` can now run purely on hub-backed credentials (and/or `--allow-trial-registration`) without a static credentials file, and enforces multi-tenant sandboxing guards whenever `--shop`, trial registration, or multi-tenant credentials are active.
+- **Optional `--credentials`**: `lsh serve-http` can now run purely on hub-backed credentials (and/or `--allow-trial-registration`) without a static credentials file, and enforces multi-tenant sandboxing guards whenever `--shop`, trial registration, or multi-tenant credentials are active. It also refuses any worker declared `"sandbox": "none"` unless given `--allow-unsandboxed-workers`, which is for local development only.
 
 ## 3. Quote-to-spindle physics and auto-drafted shop CAM jobs
 
@@ -94,16 +99,16 @@ When configured, `profile_check` evaluates every `ThinSection` already measured 
 - `tool_change_minutes`: overhead per distinct hole diameter (rounded to 0.01 mm) beyond the base roughing/finishing tool
 - `thin_section_finish_factor_bps`: basis-point multiplier (≥ 10,000, e.g. `15000` = 1.5×) slowing finishing time when thin walls or floors are present
 
-When `physics_pricing` is `None`, the exact legacy volumetric MRR + per-hole pricing formula is preserved bit-for-bit.
+With `physics_pricing`, the drilling and tool-change terms replace the price book's `per_hole_minutes`, so a hole is never charged both ways. Without it, machining time is volumetric roughing plus `per_hole_minutes` for each hole.
 
 ### Auto-drafted shop CAM jobs (`lsh order job-draft`)
 
 When `order.confirm` commits an order into the shop tenant's production queue (`crates/harness-core/src/hub/order_commands.rs`, `Hub::build_order_job_draft`), the hub automatically builds and stores inside the shop tenant commit:
 
-- A `ShopJobBrief` attached to `ShopQueueEntry` (suggested `JobId`, linked `setup_id`, exact stock envelope in micrometres `stock_um`, hole count, material, quantity, and digest of the stored draft JSON artifact).
-- A canonical `lightspeed-job-draft-1` JSON artifact (`crates/harness-core/src/job/editor.rs::Draft`) using the native job editor schema (`job_id`, `part`, `revision`, linked `setup` as `shop:<setup_id>`, matched `material` force record or `none`, and Z-aligned holes grouped by diameter and bottom Z into 2-column `[X, Y]` drill operations bounded by `MAX_DRAFT_ROWS`).
+- A `ShopJobBrief` attached to `ShopQueueEntry` (suggested `JobId`, linked `setup_id`, exact stock envelope in micrometres `stock_um`, hole count, material, quantity, the part's requirements and answered questions as they stood at confirmation, the holes left to another setup, and digest of the stored draft JSON artifact).
+- A canonical `lightspeed-job-draft-1` JSON artifact (`crates/harness-core/src/job/editor.rs::Draft`) using the native job editor schema (`job_id`, `part`, `revision`, `machine`, linked `setup` as `shop:<setup_id>`, a declared `stock` record of the material and size if there is one, the stock's lower corner, matched `material` force record or `none`, and drill operations). The draft is in the model's own frame: the stock corner is the inspected box's lower corner less the allowance, so a hole lies in the stock where it lies in the part, wherever the model was drawn. Only holes that open upward are drafted, grouped by diameter and bottom Z into 2-column `[X, Y]` drill operations bounded by `MAX_DRAFT_ROWS`. A hole that opens on the underside, or that does not run along Z, is named as needing another setup (`another_setup`, and a finding of `lsh order job-draft`). Only the hole's own ends are looked at, not whether other material stands in the way above it.
 
-The shop queue projection also materializes the ordered revision's exact artifacts, units, quantity and material as a shop-local snapshot. Its part ID is namespaced by the source tenant and revision, so unrelated customers can order parts with the same name. The brief retains the original part and revision for traceability; the draft selects the snapshot in the shop editor. This does not release a job or replace independent shop checks.
+The shop queue projection also materializes the ordered revision's exact artifacts, units, quantity, material and requirements as a shop-local snapshot. Its part ID is namespaced by the source tenant, the revision and the set of requirements, so unrelated customers can order parts with the same name, and two orders of one revision with different requirements stay apart. The customer's requirements start unconfirmed in the shop: the release gate's first condition waits until a person there confirms each (`lsh confirm-requirement`). The brief retains the original part and revision for traceability; the draft selects the snapshot in the shop editor. This does not release a job or replace independent shop checks.
 
 Shop staff inspect the draft via `lsh order job-draft <order> --customer <tenant>` (`OrderCommand::JobDraft`). The queue identifies orders by customer tenant and order digest; staff may omit the customer only if the digest is unambiguous. This command is strictly staff-only on the hub and never exposed on the customer or staff gateway.
 
@@ -112,14 +117,15 @@ Shop staff inspect the draft via `lsh order job-draft <order> --customer <tenant
 - Rust unit and integration tests:
   - `crates/harness-core/src/shop.rs`: thin-wall/floor 3D DFM checks, aspect-ratio limits, and `PhysicsPricingConfig` cycle-time scaling.
   - `crates/harness-gateway/tests/live_ordering.rs`: end-to-end tests for `POST /v1/preflight` (real `thin_wall.step` and `blind_hole.step` with zero event writes), atomic `quote.submit`, `order.confirm` → `OrderCommand::JobDraft`, MCP header validation, proprietary `POST /v1/tokens/trial` (`403` when disabled, `201` when enabled, `429` when rate-limited), `$0` trial mandate enforcement, and zero-restart token issuance and revocation.
+  - `crates/harness-gateway/tests/trial_limits.rs`: sign-ups limited per address with the shared limit behind them, a trial token's call limit, storage quota and expiry by default, and an idle trial tenant's state let go of.
   - `crates/harness-gateway/tests/product.rs`: verifies `order.job_draft`, `auth.issue_token`, `auth.revoke_token`, and `auth.list_tokens` are never registered on the gateway.
   - `crates/harness-cli/tests/order.rs`: verifies `lsh auth issue|list|revoke`, `lsh order job-draft`, and `lsh serve-http --allow-trial-registration` without `--credentials`.
 - Python conversion benchmark (`python/lightspeed_agent/agent_conversion.py`, `python/tests/test_agent_conversion.py`):
-  - `test_fast_path_3_turn_conversion_cuts_tool_calls_and_auto_drafts_shop_job`: proves a blocked CAD task completes end-to-end (discover → `part.preflight` blocked → fix → `part.preflight` pass → `quote.submit` → `order.intent` → `order.confirm` → verified `lightspeed-job-draft-1`) in 5 tool calls (down from 15–16).
+  - `test_fast_path_3_turn_conversion_cuts_tool_calls_and_auto_drafts_shop_job`: proves a blocked CAD task completes end-to-end (discover → `part.preflight` blocked → fix → `part.preflight` pass → `quote.submit` → `order.intent` → `order.confirm` → verified `lightspeed-job-draft-1`) in 5 tool calls (down from 15–16). The judge then sends `quote.submit` and `order.intent` once more each, to check that the hub gives back the same quote and order.
   - `test_zero_onboarding_open_internet_trial_agent_converts_without_pre_shared_token`: proves a cold-start agent with zero pre-shared token discovers the proprietary trial endpoint, self-registers a `trial-*` tenant, fixes DFM blockers via `POST /v1/preflight`, submits a binding quote, records `order.intent`, hits the `$0` mandate guard on `order.confirm`, escalates via `handoff.request`, and passes `lsh verify` on both `shop` and the trial tenant.
 
 ## Limits of proof
 
 - Automated conversion runs used deterministic zero-knowledge reference agents locally against loopback `lsh serve-http` and `lsh serve-mcp`; no live external LLM API (`openai`, `anthropic`, `gemini`) was invoked, and `lsh serve-http` has not been run behind a public internet-facing TLS reverse proxy.
 - Trial tokens do not implement OAuth or payment settlement. For MCP HTTP, send the negotiated `MCP-Protocol-Version: 2025-06-18` after initialization (an omitted header is accepted for legacy clients). If present, `Origin` must match `--public-url` or the loopback listener origin; unknown origins are rejected with HTTP 403.
-- Auto-drafted `lightspeed-job-draft-1` drafts pre-populate machine, setup, stock envelope, material, and hole drill geometry for shop staff review; they do not bypass cutter selection, workholding checks, or the CAM release gate (`lsh job gate` / `lsh job export`), which still require explicit staff sign-off before any G-code is released.
+- Auto-drafted `lightspeed-job-draft-1` drafts pre-populate machine, setup, stock corner, a matching stock record, material, and the drill geometry of holes that open upward, for shop staff review; they do not bypass cutter selection, workholding checks, or the CAM release gate (`lsh job gate` / `lsh job export`), which still require explicit staff sign-off before any G-code is released.

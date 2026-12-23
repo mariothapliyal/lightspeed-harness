@@ -21,31 +21,36 @@ use crate::research::Number;
 use crate::state::TenantState;
 use crate::tooling::JobTool;
 
+pub mod approval;
 pub mod editor;
 pub mod engine;
 pub mod export;
 pub mod forces;
 pub mod plain;
+pub mod qualification_export;
+pub mod qualified;
 pub mod reads;
 pub mod records;
 pub mod release;
 pub mod release_gate;
 pub mod reports;
+pub mod requirements;
 pub mod setup;
 pub mod sheet;
 pub mod stock;
 pub mod toolpath;
 
 pub use engine::{
-    AxisSpan, CamEngine, EngineRun, GateEvidence, GateInput, GateOutcome, LibraryTool,
-    ManifestSummary, OperationRef, ProfileIdentity, Program, Released, Stage, StockSize, Stopped,
-    StructuralSection, TypedTool, WorkEstimate,
+    sections_order_unsaid, AxisSpan, CamEngine, EngineRun, GateEvidence, GateInput, GateOutcome,
+    LibraryTool, ManifestSummary, OperationRef, ProfileIdentity, Program, Released, SectionsFrom,
+    Stage, StockSize, Stopped, StructuralSection, TypedTool, WorkEstimate,
 };
 pub use records::{
     library_digest, Acceptance, Approval, FindingCounts, JobEnv, JobEvent, JobRecord, JobState,
-    JobVersion, LibraryEntry, LibraryToolRef, MeasurementRef, PipelineResult, QualificationKey,
-    QualificationStep, Release, ResultRecord, StageRecord, ToolCheck, ToolCheckRow, WorkRecord,
-    MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
+    JobVersion, LibraryEntry, LibraryToolRef, MeasurementRef, PipelineResult, QualificationExport,
+    QualificationKey, QualificationStep, Release, ResultRecord, StageRecord, ToolCheck,
+    ToolCheckRow, VersionIndex, Withdrawal, WorkRecord, MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS,
+    QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
 };
 pub use reports::{Facts, FindingRow, ReportDigests};
 pub use stock::{
@@ -108,6 +113,9 @@ pub enum JobCommand {
     },
     /// A named person approves a result's manifest and program.
     Approve { result: Digest },
+    /// A named person takes back every standing approval of a result's
+    /// manifest and program, with a reason.
+    WithdrawApproval { result: Digest, reason: String },
     /// A named person records one qualification step for the shop machine
     /// of a result's job and the machine profile and post of its manifest.
     Qualify {
@@ -130,6 +138,10 @@ pub enum JobCommand {
     /// setup sheet with `job_released` in one commit, and returns the program
     /// text for the file the person chose.
     Export { result: Digest },
+    /// A named person saves the approved program for the next qualification
+    /// step, 2 or 3, marked for that step only. Every check and condition of
+    /// the gate must pass but the machine's qualification. Not a release.
+    QualificationExport { result: Digest, step: u8 },
     /// The job editor's answer for a draft: the form, every problem against
     /// its field, and the job file `job.import` would record. Writes nothing.
     Draft { draft: editor::Draft },
@@ -159,34 +171,36 @@ pub enum JobCommand {
     },
 }
 
-impl JobCommand {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::Import { .. } => "job.import",
-            Self::Run { .. } => "job.run",
-            Self::Recheck { .. } => "job.recheck",
-            Self::List => "job.list",
-            Self::Show { .. } => "job.show",
-            Self::ShowResult { .. } => "job.result",
-            Self::SetupSheet { .. } => "job.setup_sheet",
-            Self::Toolpath { .. } => "job.toolpath",
-            Self::Gate { .. } => "job.gate",
-            Self::AcceptFinding { .. } => "job.accept_finding",
-            Self::Approve { .. } => "job.approve",
-            Self::Qualify { .. } => "job.qualify",
-            Self::DeclareStock { .. } => "job.declare_stock",
-            Self::DeclareFixture { .. } => "job.declare_fixture",
-            Self::ShopRecords => "job.shop_records",
-            Self::Export { .. } => "job.export",
-            Self::Draft { .. } => "job.draft",
-            Self::DraftFrom { .. } => "job.draft_from",
-            Self::SetupForm { .. } => "job.setup_form",
-            Self::DeclareSetup { .. } => "job.declare_setup",
-            Self::MaterialForm { .. } => "job.material_form",
-            Self::DeclareMaterialForces { .. } => "job.declare_material_forces",
-        }
+command_names! {
+    JobCommand {
+        Self::Import { .. } => "job.import",
+        Self::Run { .. } => "job.run",
+        Self::Recheck { .. } => "job.recheck",
+        Self::List => "job.list" reads,
+        Self::Show { .. } => "job.show" reads,
+        Self::ShowResult { .. } => "job.result" reads,
+        Self::SetupSheet { .. } => "job.setup_sheet" reads,
+        Self::Toolpath { .. } => "job.toolpath" reads,
+        Self::Gate { .. } => "job.gate" reads,
+        Self::AcceptFinding { .. } => "job.accept_finding",
+        Self::Approve { .. } => "job.approve",
+        Self::WithdrawApproval { .. } => "job.withdraw_approval",
+        Self::Qualify { .. } => "job.qualify",
+        Self::DeclareStock { .. } => "job.declare_stock",
+        Self::DeclareFixture { .. } => "job.declare_fixture",
+        Self::ShopRecords => "job.shop_records" reads,
+        Self::Export { .. } => "job.export",
+        Self::QualificationExport { .. } => "job.qualification_export",
+        Self::Draft { .. } => "job.draft" reads,
+        Self::DraftFrom { .. } => "job.draft_from" reads,
+        Self::SetupForm { .. } => "job.setup_form" reads,
+        Self::DeclareSetup { .. } => "job.declare_setup",
+        Self::MaterialForm { .. } => "job.material_form" reads,
+        Self::DeclareMaterialForces { .. } => "job.declare_material_forces",
     }
+}
 
+impl JobCommand {
     /// Whether the command reads the shop's records.
     pub fn reads_shop(&self) -> bool {
         matches!(
@@ -205,32 +219,6 @@ impl JobCommand {
     }
 }
 
-/// Every hub command name of jobs, for the router's name list.
-pub const COMMAND_KINDS: &[&str] = &[
-    "job.import",
-    "job.run",
-    "job.recheck",
-    "job.list",
-    "job.show",
-    "job.result",
-    "job.setup_sheet",
-    "job.toolpath",
-    "job.gate",
-    "job.accept_finding",
-    "job.approve",
-    "job.qualify",
-    "job.declare_stock",
-    "job.declare_fixture",
-    "job.shop_records",
-    "job.export",
-    "job.draft",
-    "job.draft_from",
-    "job.setup_form",
-    "job.declare_setup",
-    "job.material_form",
-    "job.declare_material_forces",
-];
-
 /// The refusal text when no shop tenant is configured.
 pub const NO_SHOP: &str = "No shop is set, so the tool library, stock and fixtures cannot be checked. Set the shop tenant, then run the job again.";
 /// What to do about it.
@@ -245,6 +233,15 @@ pub struct LibraryToolSpec {
     pub station: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub structural_sections: Vec<StructuralSection>,
+    /// Which end the sections start from: `tip`, with the last at the holder
+    /// face. None on a file written before the order was fixed; one whose
+    /// sections differ from end to end can no longer be imported without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structural_sections_from: Option<SectionsFrom>,
+    /// Whether the cutter cuts at its centre, for a cutter whose record in the
+    /// tool library does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_cutting: Option<bool>,
 }
 
 /// One point of a spindle nose outline: a height above the gauge line and
@@ -391,6 +388,16 @@ impl JobFile {
                 ));
             }
             check_tool_ref(&tool.assembly, tool.station, &mut assemblies)?;
+            if sections_order_unsaid(&tool.structural_sections, tool.structural_sections_from) {
+                return Err(Error::invalid(
+                    "library tools",
+                    format!(
+                        "{} has {} structural sections and does not say which end they start from; list them from the tip up to the holder face, and add \"structural_sections_from\": \"tip\"",
+                        tool.assembly,
+                        tool.structural_sections.len()
+                    ),
+                ));
+            }
             if !stations.insert(tool.station) {
                 return Err(Error::invalid(
                     "library tools",
@@ -421,13 +428,28 @@ impl JobFile {
         };
         for spec in &self.library_tools {
             let entry = library_entry(shop, &spec.assembly, spec.station)?;
-            let tool = shop.tooling.engine_tool(&spec.assembly, nose)?;
+            let mut tool = shop.tooling.engine_tool(&spec.assembly, nose)?;
+            match (tool.centre_cutting, spec.centre_cutting) {
+                (Some(record), Some(job)) if record != job => {
+                    return Err(Error::invalid(
+                        "library tools",
+                        format!(
+                            "the job says {} {} at its centre, and its cutter's record in the tool library says it {}; leave centre_cutting out of the job",
+                            spec.assembly,
+                            if job { "cuts" } else { "does not cut" },
+                            if record { "does" } else { "does not" },
+                        ),
+                    ))
+                }
+                (record, job) => tool.centre_cutting = record.or(job),
+            }
             resolution.entries.push(entry);
             resolution.tools.push(LibraryTool {
                 record_id: spec.assembly.to_string(),
                 station: spec.station,
                 tool,
                 structural_sections: spec.structural_sections.clone(),
+                structural_sections_from: spec.structural_sections_from,
             });
         }
         Ok(resolution)
@@ -539,16 +561,27 @@ impl Resolution {
     }
 }
 
-/// Says which library tools differ between two resolutions, in words.
+/// Says which library tools differ between two resolutions, in words. Only
+/// what goes into the manifest counts, as the gate judges it: a new
+/// measurement of the same length and a new status change no program.
 pub fn library_changes(before: &[LibraryEntry], now: &[LibraryEntry]) -> Vec<String> {
+    let length = |entry: &LibraryEntry| entry.measurement.as_ref().map(|m| m.gauge_length_mm);
+    // The entry without what does not reach the manifest.
+    let declared = |entry: &LibraryEntry| LibraryEntry {
+        measurement: None,
+        status: String::new(),
+        ..entry.clone()
+    };
     let mut changes = Vec::new();
     for entry in before {
         match now.iter().find(|found| found.assembly == entry.assembly) {
             None => changes.push(format!("{} can no longer be used", entry.assembly)),
-            Some(found) if found.measurement != entry.measurement => {
+            Some(found) if length(found) != length(entry) => {
                 changes.push(format!("{} was measured again", entry.assembly));
             }
-            Some(found) if found != entry => changes.push(format!("{} changed", entry.assembly)),
+            Some(found) if declared(found) != declared(entry) => {
+                changes.push(format!("{} changed", entry.assembly));
+            }
             Some(_) => {}
         }
     }

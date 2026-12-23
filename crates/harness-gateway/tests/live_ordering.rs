@@ -96,6 +96,7 @@ fn setup_hub(root: &Path, clock: Arc<AtomicU64>) -> Hub {
             default_material_lead_days: 2,
             material_lead_days: BTreeMap::from([(AL.to_owned(), 0)]),
             queue_buffer_business_days: 1,
+            utc_offset_minutes: None,
             expedite: Some(ExpediteOption {
                 price_multiplier_basis_points: 13_500,
                 handling_business_days: 1,
@@ -164,6 +165,7 @@ fn record_plate_intent(
                 notes: None,
             },
             evidence_level: EvidenceLevel::FinishedPartOnly,
+            repeat: false,
         }),
     );
     assert!(intent.ok, "{intent:#?}");
@@ -184,6 +186,7 @@ fn advance_order(order: &Digest, status: OrderStatus) -> Command {
         tracking_number: None,
         evidence_artifacts: Vec::new(),
         action_required: None,
+        without_evidence: None,
     })
 }
 
@@ -319,7 +322,7 @@ fn reopening_reconciles_queue_add_and_drain_after_shop_publish_failure() {
 }
 
 #[test]
-fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
+fn a_shop_log_past_the_old_size_limit_goes_on_in_a_new_segment() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
     let hub = setup_hub(dir.path(), Arc::clone(&clock));
@@ -370,23 +373,19 @@ fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
     out.flush().unwrap();
     assert_eq!(remaining, 0);
 
+    // The log once held at most this much in all. Now the shop's next
+    // entries begin a second segment.
     let hub = reopen_hub(dir.path(), clock).with_geometry(Box::new(LocalGeometryWorker));
-    let error = hub
+    let confirmed = hub
         .try_execute(
             &pending,
             Command::Order(OrderCommand::Confirm {
                 order: pending_order.clone(),
             }),
         )
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            harness_core::Error::ShopQueueProjection(ref source)
-                if matches!(source.as_ref(), harness_core::Error::Invalid { what: "event log", .. })
-        ),
-        "{error:?}"
-    );
+        .unwrap();
+    assert!(confirmed.ok, "{}", confirmed.summary);
+    assert_eq!(FsEventLog::new(dir.path()).segment_files(&shop).len(), 2);
     let quote = hub.try_execute(
         &staff("new", "mario"),
         quote_submission(4, ServiceTier::Standard),
@@ -409,7 +408,7 @@ fn shop_log_at_capacity_does_not_block_quotes_or_an_unrelated_queue_update() {
     assert!(state
         .orders
         .queue_entry(&pending.tenant, &pending_order)
-        .is_none());
+        .is_some());
     assert_eq!(
         state
             .orders
@@ -508,7 +507,9 @@ fn queue_backfills_open_cam_snapshots_and_draft_reads_backfill_only_the_requeste
                 .iter()
                 .cloned()
                 .map(|entry| EventKind::Order {
-                    record: harness_core::order::OrderEvent::ShopQueueAdded { entry },
+                    record: harness_core::order::OrderEvent::ShopQueueAdded {
+                        entry: Box::new(entry),
+                    },
                 })
                 .collect(),
         )
@@ -580,8 +581,8 @@ fn fixed_clock_identical_order_digests_get_independent_queue_entries() {
     let first = staff("first", "mario");
     let second = staff("second", "mario");
     let staff = staff("shop", "mario");
-    let (quote_a, order) = record_plate_intent(&hub, &first, 60, ServiceTier::Expedite);
-    let (quote_b, order_b) = record_plate_intent(&hub, &second, 60, ServiceTier::Expedite);
+    let (quote_a, order) = record_plate_intent(&hub, &first, 1, ServiceTier::Expedite);
+    let (quote_b, order_b) = record_plate_intent(&hub, &second, 1, ServiceTier::Expedite);
     assert_eq!(quote_a, quote_b);
     assert_eq!(order, order_b);
     for customer in [&first, &second] {
@@ -651,7 +652,7 @@ fn fixed_clock_identical_order_digests_get_independent_queue_entries() {
 }
 
 #[test]
-fn confirmation_refuses_backlog_or_elapsed_date_slippage_without_committing() {
+fn confirmation_refuses_a_grown_backlog_without_committing_but_not_elapsed_days() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START_MS));
     let hub = setup_hub(dir.path(), Arc::clone(&clock));
@@ -678,22 +679,22 @@ fn confirmation_refuses_backlog_or_elapsed_date_slippage_without_committing() {
         3
     );
     let shop_seq = hub.state(&tenant("shop")).unwrap().seq;
-    for (buyer, order) in [(&second, &order_b), (&third, &order_c)] {
-        if buyer.tenant == third.tenant {
-            clock.fetch_add(3 * 86_400_000, Ordering::Relaxed);
-        }
-        let customer_seq = hub.state(&buyer.tenant).unwrap().seq;
-        let refused = confirm(buyer, order);
-        assert!(!refused.ok, "{refused:#?}");
-        assert!(
-            refused.metadata["current_lead_time"]["estimated_ship_at_ms"]
-                .as_u64()
-                .unwrap()
-                > refused.metadata["quoted_ship_at_ms"].as_u64().unwrap()
-        );
-        assert_eq!(hub.state(&buyer.tenant).unwrap().seq, customer_seq);
-    }
+    let customer_seq = hub.state(&second.tenant).unwrap().seq;
+    let refused = confirm(&second, &order_b);
+    assert!(!refused.ok, "{refused:#?}");
+    assert!(
+        refused.metadata["current_lead_time"]["total_business_days"]
+            .as_u64()
+            .unwrap()
+            > refused.metadata["quoted_business_days"].as_u64().unwrap()
+    );
+    assert_eq!(hub.state(&second.tenant).unwrap().seq, customer_seq);
     assert_eq!(hub.state(&tenant("shop")).unwrap().seq, shop_seq);
+    // Three days on, the expedite order still ships within its working days,
+    // counted from now.
+    clock.fetch_add(3 * 86_400_000, Ordering::Relaxed);
+    let later = confirm(&third, &order_c);
+    assert!(later.ok, "{later:#?}");
 }
 
 #[test]
@@ -1424,6 +1425,9 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
             Command::Order(OrderCommand::DeclareMandate {
                 content: OrderMandateContent {
                     max_order_ex_gst_cents: 500_000,
+                    max_total_ex_gst_cents: None,
+                    total_period_days: None,
+                    max_open_orders: None,
                     max_quantity: Some(250),
                     allowed_materials: Some(BTreeSet::from([AL.to_owned()])),
                     allowed_actors: None,
@@ -1735,6 +1739,7 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
                     tracking_number: None,
                     evidence_artifacts: Vec::new(),
                     action_required: Some("Confirm 0.5 mm edge break is acceptable.".to_owned()),
+                    without_evidence: None,
                 })
             )
             .ok
@@ -1771,6 +1776,7 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
                     tracking_number: None,
                     evidence_artifacts: Vec::new(),
                     action_required: None,
+                    without_evidence: None,
                 })
             )
             .ok
@@ -1789,6 +1795,7 @@ fn ordering_mandates_live_shop_queue_lead_times_and_fulfillment_lifecycle() {
                     tracking_number: Some("NZP-99887766".to_owned()),
                     evidence_artifacts: Vec::new(),
                     action_required: None,
+                    without_evidence: Some("The report follows by email on Friday.".to_owned()),
                 })
             )
             .ok
@@ -1862,6 +1869,7 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
             default_material_lead_days: 2,
             material_lead_days: BTreeMap::from([(AL.to_owned(), 0)]),
             queue_buffer_business_days: 1,
+            utc_offset_minutes: None,
             expedite: Some(ExpediteOption {
                 price_multiplier_basis_points: 13_500,
                 handling_business_days: 1,
@@ -1895,6 +1903,9 @@ fn fast_path_preflight_thin_wall_physics_submit_quote_and_auto_job_draft() {
             Command::Order(OrderCommand::DeclareMandate {
                 content: OrderMandateContent {
                     max_order_ex_gst_cents: 500_000,
+                    max_total_ex_gst_cents: None,
+                    total_period_days: None,
+                    max_open_orders: None,
                     max_quantity: Some(100),
                     allowed_materials: None,
                     allowed_actors: None,
@@ -2698,4 +2709,183 @@ fn proprietary_trial_onboarding_and_live_token_revocation() {
         hub.verify(&tenant(&trial_tenant)).unwrap();
         bg.join().unwrap();
     });
+}
+
+fn confirm_order(order: &Digest) -> Command {
+    Command::Order(OrderCommand::Confirm {
+        order: order.clone(),
+    })
+}
+
+/// A shop read keeps each customer's confirmed orders under the digest of the
+/// customer's newest entry, and does not read a customer's log again while
+/// that entry is unchanged and the queue shows its orders.
+#[test]
+fn a_shop_read_does_not_read_a_customer_log_that_has_not_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+    let shop = tenant("shop");
+    let first = staff("first", "mario");
+    let second = staff("second", "mario");
+    let (_, order_a) = record_plate_intent(&hub, &first, 4, ServiceTier::Standard);
+    assert!(hub.try_execute(&first, confirm_order(&order_a)).unwrap().ok);
+    let (_, order_b) = record_plate_intent(&hub, &second, 4, ServiceTier::Standard);
+    let quote = hub
+        .try_execute(
+            &staff("new", "mario"),
+            quote_submission(4, ServiceTier::Standard),
+        )
+        .unwrap();
+    assert!(quote.ok, "{quote:#?}");
+    assert!(dir.path().join("shop/shop-queue.cache.json").exists());
+    drop(hub);
+
+    // The first customer's oldest entry is changed; its head is not.
+    let log = dir.path().join("first/events.jsonl");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let (line, rest) = text.split_once('\n').unwrap();
+    let mut entry: Value = serde_json::from_str(line).unwrap();
+    entry["at_ms"] = json!(entry["at_ms"].as_u64().unwrap() + 1);
+    std::fs::write(&log, format!("{entry}\n{rest}")).unwrap();
+
+    // A fresh hub confirms the second order without reading the first log:
+    // the backlog it needs is the queue and what was kept.
+    let hub =
+        reopen_hub(dir.path(), Arc::clone(&clock)).with_geometry(Box::new(LocalGeometryWorker));
+    let confirmed = hub.try_execute(&second, confirm_order(&order_b)).unwrap();
+    assert!(confirmed.ok, "{confirmed:#?}");
+    let state = hub.state(&shop).unwrap();
+    assert!(state.orders.queue_entry(&first.tenant, &order_a).is_some());
+    assert!(state.orders.queue_entry(&second.tenant, &order_b).is_some());
+    assert!(matches!(
+        hub.state(&first.tenant),
+        Err(harness_core::Error::DamagedLog { seq: 1, .. })
+    ));
+
+    // Without what was kept, the shop reads every log and finds the damage.
+    drop(hub);
+    std::fs::remove_file(dir.path().join("shop/shop-queue.cache.json")).unwrap();
+    let hub = reopen_hub(dir.path(), clock).with_geometry(Box::new(LocalGeometryWorker));
+    let (_, order_c) =
+        record_plate_intent(&hub, &staff("third", "mario"), 4, ServiceTier::Standard);
+    let refused = hub
+        .try_execute(&staff("third", "mario"), confirm_order(&order_c))
+        .unwrap();
+    assert!(
+        refused
+            .summary
+            .contains("shop backlog could not be verified"),
+        "{refused:#?}"
+    );
+}
+
+/// What a shop read keeps only lets it skip a log. A changed file cannot put
+/// an order status in the queue that the customer's log does not hold.
+#[test]
+fn a_shop_queue_cache_that_disagrees_with_the_queue_is_read_past() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+    let shop = tenant("shop");
+    let first = staff("first", "mario");
+    let (_, order) = record_plate_intent(&hub, &first, 4, ServiceTier::Standard);
+    assert!(hub.try_execute(&first, confirm_order(&order)).unwrap().ok);
+    let quote = hub
+        .try_execute(
+            &staff("new", "mario"),
+            quote_submission(4, ServiceTier::Standard),
+        )
+        .unwrap();
+    assert!(quote.ok, "{quote:#?}");
+    let shop_seq = hub.state(&shop).unwrap().seq;
+    drop(hub);
+
+    let cache = dir.path().join("shop/shop-queue.cache.json");
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    assert_eq!(
+        kept["customers"]["first"]["orders"][0]["status"],
+        "confirmed"
+    );
+    kept["customers"]["first"]["orders"][0]["status"] = json!("dispatched");
+    std::fs::write(&cache, serde_json::to_vec(&kept).unwrap()).unwrap();
+
+    let hub = reopen_hub(dir.path(), clock).with_geometry(Box::new(LocalGeometryWorker));
+    let quote = hub
+        .try_execute(
+            &staff("other", "mario"),
+            quote_submission(4, ServiceTier::Standard),
+        )
+        .unwrap();
+    assert!(quote.ok, "{quote:#?}");
+    let state = hub.state(&shop).unwrap();
+    assert_eq!(state.seq, shop_seq);
+    assert_eq!(
+        state
+            .orders
+            .queue_entry(&first.tenant, &order)
+            .unwrap()
+            .status,
+        OrderStatus::Confirmed
+    );
+    let kept: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    assert_eq!(
+        kept["customers"]["first"]["orders"][0]["status"],
+        "confirmed"
+    );
+}
+
+/// A shop read visits the customers with work in the queue, not every tenant
+/// ever made. All are visited every ten minutes, and when staff read the queue.
+#[test]
+fn a_shop_read_visits_only_customers_with_work_in_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START_MS));
+    let hub = setup_hub(dir.path(), Arc::clone(&clock));
+    let first = staff("first", "mario");
+    let second = staff("second", "mario");
+    let made = hub.execute(
+        &staff("idle", "mario"),
+        Command::CreatePart {
+            part: PartId::parse("bracket").unwrap(),
+            name: "Bracket".to_owned(),
+        },
+    );
+    assert!(made.ok, "{made:#?}");
+    let (_, order_a) = record_plate_intent(&hub, &first, 4, ServiceTier::Standard);
+    assert!(hub.try_execute(&first, confirm_order(&order_a)).unwrap().ok);
+    let (_, order_b) = record_plate_intent(&hub, &second, 4, ServiceTier::Standard);
+
+    // Any visit to the idle tenant now finds a head it cannot read, and a
+    // confirmation is refused while any customer's work is unknown.
+    let head = dir.path().join("idle/events.head");
+    let good = std::fs::read(&head).unwrap();
+    std::fs::write(&head, "not a head").unwrap();
+    let hub =
+        reopen_hub(dir.path(), Arc::clone(&clock)).with_geometry(Box::new(LocalGeometryWorker));
+    let confirmed = hub.try_execute(&second, confirm_order(&order_b)).unwrap();
+    assert!(confirmed.ok, "{confirmed:#?}");
+
+    // The customer list itself is short.
+    let cache = dir.path().join("shop/shop-queue.cache.json");
+    let kept = || -> Value { serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap() };
+    let names =
+        |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+    assert_eq!(names(&kept()["customers"]), ["first", "second", "shop"]);
+    assert_eq!(kept()["pending"], json!([]));
+
+    // Ten minutes on, every customer is visited, and stays under watch until read.
+    let mut earlier = kept();
+    let swept_at_ms = earlier["swept_at_ms"].as_u64().unwrap();
+    earlier["swept_at_ms"] = json!(swept_at_ms - 10 * 60 * 1000);
+    std::fs::write(&cache, serde_json::to_vec(&earlier).unwrap()).unwrap();
+    let third = staff("third", "mario");
+    let (_, order_c) = record_plate_intent(&hub, &third, 4, ServiceTier::Standard);
+    assert_eq!(kept()["unread"], json!(["idle"]));
+    let refused = hub.try_execute(&third, confirm_order(&order_c)).unwrap();
+    assert!(!refused.ok, "{refused:#?}");
+    std::fs::write(&head, good).unwrap();
+    let confirmed = hub.try_execute(&third, confirm_order(&order_c)).unwrap();
+    assert!(confirmed.ok, "{confirmed:#?}");
+    assert_eq!(kept()["unread"], json!([]));
 }

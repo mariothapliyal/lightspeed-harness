@@ -12,14 +12,21 @@ use super::{Context, Hub, Plan};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::EventKind;
-use crate::ids::{ActorId, TenantId};
-use crate::job::records::{not_named, ACCEPT_FINDING, APPROVE_RELEASE, RECORD_QUALIFICATION};
+use crate::ids::{ActorId, Digest, TenantId};
+use crate::job::approval::ApprovalBasis;
+use crate::job::qualification_export;
+use crate::job::qualified::{self, QualifiedEnv};
+use crate::job::records::{
+    not_named, ACCEPT_FINDING, APPROVE_RELEASE, RECORD_QUALIFICATION, WITHDRAW_APPROVAL,
+};
+use crate::job::requirements;
 use crate::job::{
-    CamEngine, FindingCounts, JobCommand, JobEvent, PipelineResult, QualificationKey,
-    QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
+    FindingCounts, JobCommand, JobEvent, PipelineResult, QUALIFICATION_STEPS,
+    QUALIFY_BEFORE_PHASE_5,
 };
 use crate::result::ToolResult;
 use crate::state::TenantState;
+use crate::study::rfc3339;
 
 /// The refusal when stock, a fixture or a machine setup is declared outside the shop.
 pub(super) fn not_the_shop(what: &str, shop: Option<&TenantId>, tenant: &TenantId) -> ToolResult {
@@ -41,18 +48,6 @@ fn named(state: &TenantState, actor: &ActorId, action: &str) -> Result<()> {
     } else {
         Err(not_named(actor, action))
     }
-}
-
-/// The qualification key of a result: its job's shop machine, and the
-/// machine profile and post its stored manifest gives.
-pub(crate) fn qualification_key(
-    cam: &dyn CamEngine,
-    state: &TenantState,
-    content: &PipelineResult,
-    manifest: &[u8],
-) -> Result<QualificationKey> {
-    let machine = state.jobs.shop_machine(content)?.to_owned();
-    Ok(QualificationKey::new(machine, cam.profile(manifest)?))
 }
 
 /// What is still open on a result, in words, from its open finding counts.
@@ -152,6 +147,7 @@ impl Hub {
                     result: result.clone(),
                     manifest: content.manifest.clone(),
                     program: program.clone(),
+                    basis: Some(Box::new(ApprovalBasis::of(state, content)?)),
                 };
                 let mut reply = ToolResult::success(format!(
                     "Approved job {}: manifest {} and program {}, as {actor}.",
@@ -161,8 +157,85 @@ impl Hub {
                 .meta("manifest", content.manifest.as_str())
                 .meta("program", program.as_str())
                 .meta("by", actor.as_str())
-                .next("The approval holds for this manifest and program only. A new run with a changed manifest needs approving again.");
+                .next("The approval holds for this manifest and program on this shop machine only, and stops counting when something it rests on changes: a requirement or answer about the part, its geometry inspection or requirements check, or an accepted finding.");
                 reply.findings = still_open(open_counts(state, content));
+                // What the approval covers that no check does.
+                let artifact = |digest: &Digest| self.stored_report(context, state, digest);
+                let requirements = requirements::read(state, content, &artifact);
+                reply.findings.extend(
+                    requirements
+                        .not_checked
+                        .iter()
+                        .map(|found| format!("The hub cannot check this requirement, so your approval covers it: {found}.")),
+                );
+                Ok(Plan::new(reply).event(EventKind::Job { record }))
+            }
+            JobCommand::WithdrawApproval { result, reason } => {
+                named(state, actor, WITHDRAW_APPROVAL)?;
+                let content = &state.jobs.result(&result)?.content;
+                let Some(program) = content.digests.program.clone() else {
+                    return Err(Error::invalid(
+                        "approval withdrawal",
+                        format!(
+                            "result {result} has no program, so it has no approval to take back"
+                        ),
+                    ));
+                };
+                let mut givers: Vec<&str> = state
+                    .jobs
+                    .standing_approvals(&content.manifest, &program)
+                    .map(|found| found.by.as_str())
+                    .collect();
+                givers.sort_unstable();
+                givers.dedup();
+                let mut reply = ToolResult::success(format!(
+                    "Took back the approval of job {} given by {}, as {actor}: {}. Its program cannot be exported until a named person approves it again.",
+                    content.job,
+                    givers.join(" and "),
+                    reason.trim_end_matches('.')
+                ))
+                .meta("result", result.as_str())
+                .meta("manifest", content.manifest.as_str())
+                .meta("program", program.as_str())
+                .meta("given_by", serde_json::json!(givers))
+                .meta("reason", reason.as_str())
+                .meta("by", actor.as_str())
+                .next("When the reason is dealt with, a named person can approve it again with job.approve.");
+                // The hub cannot reach a file that has already left it.
+                let mut copies: Vec<String> = state
+                    .jobs
+                    .releases
+                    .iter()
+                    .filter(|found| found.program == program)
+                    .map(|found| format!("released at {} by {}", rfc3339(found.at_ms), found.by))
+                    .collect();
+                copies.extend(
+                    state
+                        .jobs
+                        .qualification_exports
+                        .iter()
+                        .filter(|found| found.program == program)
+                        .map(|found| {
+                            format!(
+                                "saved for qualification step {} at {} by {}",
+                                found.step,
+                                rfc3339(found.at_ms),
+                                found.by
+                            )
+                        }),
+                );
+                if !copies.is_empty() {
+                    reply.findings.push(format!(
+                        "This program has already left the hub, and taking the approval back does not stop those files: {}. Find each one and take it off the machine.",
+                        copies.join("; ")
+                    ));
+                }
+                let record = JobEvent::JobApprovalWithdrawn {
+                    result,
+                    manifest: content.manifest.clone(),
+                    program,
+                    reason,
+                };
                 Ok(Plan::new(reply).event(EventKind::Job { record }))
             }
             JobCommand::Qualify {
@@ -177,14 +250,42 @@ impl Hub {
                 };
                 let content = &state.jobs.result(&result)?.content;
                 let manifest = self.stored_report(context, state, &content.manifest)?;
-                let key = qualification_key(cam, state, content, &manifest)?;
+                let artifact = |digest: &Digest| self.stored_report(context, state, digest);
+                let steps = QualifiedEnv {
+                    state,
+                    cam,
+                    artifact: &artifact,
+                };
+                let found = qualified::qualified(&steps, content, &manifest)?;
+                qualified::check_next(&found, step)?;
+                // A dry run or a test cut that nobody had the program for
+                // cannot have happened.
+                let export = if qualification_export::runs_program(step) {
+                    match state.jobs.exported_for(&result, step).next_back() {
+                        Some(found) => Some(found.file.clone()),
+                        None => {
+                            return Err(Error::invalid(
+                                "qualification step",
+                                qualification_export::not_exported(step, content),
+                            ))
+                        }
+                    }
+                } else {
+                    None
+                };
+                let key = found.key;
                 let title = usize::from(step)
                     .checked_sub(1)
                     .and_then(|index| QUALIFICATION_STEPS.get(index))
                     .copied()
                     .unwrap_or("not a step");
                 let next = match step {
-                    1..=3 => format!(
+                    1 | 2 => format!(
+                        "Save the program for step {} with job.qualification_export, run it at the machine, then record the step: {}.",
+                        step + 1,
+                        QUALIFICATION_STEPS[usize::from(step)]
+                    ),
+                    3 => format!(
                         "Record step {} next: {}.",
                         step + 1,
                         QUALIFICATION_STEPS[usize::from(step)]
@@ -206,6 +307,7 @@ impl Hub {
                 .meta("step", step)
                 .meta("evidence", evidence.as_str())
                 .meta("key", serde_json::to_value(&key)?)
+                .meta("export", export.as_ref().map(Digest::as_str))
                 .meta("by", actor.as_str())
                 .next(next);
                 reply.findings.push(QUALIFY_BEFORE_PHASE_5.to_owned());
@@ -215,6 +317,7 @@ impl Hub {
                     step,
                     evidence,
                     note,
+                    export,
                 };
                 Ok(Plan::new(reply).event(EventKind::Job { record }))
             }

@@ -25,6 +25,19 @@ use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEv
 pub const MAX_MEASURES: usize = 8;
 /// Maximum number of candidates a study's budget may allow.
 pub const MAX_CANDIDATES: u32 = 10_000;
+
+/// The most candidates and finalists one conclusion entry lists, well inside
+/// the size of a log entry. A longer conclusion names its lists by digest.
+const MAX_LISTED: usize = 1_000;
+
+/// How the lines of a candidate are judged a second time. A candidate is
+/// judged once, so that a ranking compares figures that do not move.
+const JUDGE_AGAIN: &str = "record them as a new revision with product.revise, naming the latest revision as its parent, and add that";
+
+/// The digest of a conclusion's three lists.
+fn lists_digest(lists: &(Vec<Digest>, Vec<Digest>, Vec<Digest>)) -> Result<Digest> {
+    crate::canonical::digest(lists)
+}
 const MINUTE_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +235,11 @@ pub enum StudyEvent {
         finalists: Vec<Digest>,
         unranked: Vec<Digest>,
         packet: Digest,
+        /// The digest of the three lists, which are then left empty here,
+        /// when they are too long for one entry. The recorded evaluations
+        /// give them again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lists: Option<Digest>,
     },
     Chosen {
         study: StudyId,
@@ -443,8 +461,7 @@ impl StudyState {
                     ));
                 }
                 products.product(&content.product)?;
-                if content.question.trim().is_empty() || content.question.len() > MAX_STATEMENT_LEN
-                {
+                if crate::rules::bad_text(&content.question, MAX_STATEMENT_LEN) {
                     return Err(Error::invalid("study question", "it is empty or too long"));
                 }
                 let names: BTreeSet<String> = content
@@ -453,7 +470,7 @@ impl StudyState {
                     .map(|spec| spec.kind.name())
                     .collect();
                 if content.measures.is_empty()
-                    || content.measures.len() > MAX_MEASURES
+                    || crate::rules::over(content.measures.len(), MAX_MEASURES)
                     || names.len() != content.measures.len()
                 {
                     return Err(Error::invalid(
@@ -473,7 +490,7 @@ impl StudyState {
                 }
                 let budget = &content.budget;
                 if budget.max_candidates == 0
-                    || budget.max_candidates > MAX_CANDIDATES
+                    || crate::rules::over(budget.max_candidates as usize, MAX_CANDIDATES as usize)
                     || budget.wall_minutes == 0
                 {
                     return Err(Error::invalid(
@@ -523,7 +540,7 @@ impl StudyState {
                 {
                     return Err(Error::invalid(
                         "candidate",
-                        format!("{revision} is already a candidate of study {study}"),
+                        format!("{revision} is already a candidate of study {study}, judged by what was known when it was added; to judge the same lines again, {JUDGE_AGAIN}"),
                     ));
                 }
                 Self::check_evaluation(&found.content, revision, evaluation, products)?;
@@ -535,6 +552,7 @@ impl StudyState {
                 finalists,
                 unranked,
                 packet,
+                lists,
             } => {
                 let found = self.open(study)?;
                 if found.candidates.is_empty() {
@@ -544,7 +562,18 @@ impl StudyState {
                     ));
                 }
                 let computed = rank(&found.content.measures, &found.candidates);
-                if (&computed.0, &computed.1, &computed.2) != (ranking, finalists, unranked) {
+                let same = match lists {
+                    None => {
+                        (&computed.0, &computed.1, &computed.2) == (ranking, finalists, unranked)
+                    }
+                    Some(lists) => {
+                        ranking.is_empty()
+                            && finalists.is_empty()
+                            && unranked.is_empty()
+                            && lists == &lists_digest(&computed)?
+                    }
+                };
+                if !same {
                     return Err(Error::invalid(
                         "study conclusion",
                         "it is not what the recorded evaluations give",
@@ -752,12 +781,18 @@ impl StudyState {
                 finalists,
                 unranked,
                 packet,
+                lists,
             } => {
                 if let Some(found) = self.studies.get_mut(study) {
+                    let (ranking, finalists, unranked) = if lists.is_some() {
+                        rank(&found.content.measures, &found.candidates)
+                    } else {
+                        (ranking.clone(), finalists.clone(), unranked.clone())
+                    };
                     found.conclusion = Some(Conclusion {
-                        ranking: ranking.clone(),
-                        finalists: finalists.clone(),
-                        unranked: unranked.clone(),
+                        ranking,
+                        finalists,
+                        unranked,
                         packet: packet.clone(),
                         concluded: signed(),
                     });
@@ -814,14 +849,19 @@ impl ProductState {
                 })
             }
             MeasureKind::Mass => {
-                self.assembly
-                    .latest(revision)
-                    .ok_or_else(|| "no assembly check is recorded for this revision".to_owned())
-                    .and_then(|record| {
-                        record.content.mass_mg.ok_or_else(|| {
-                            "the assembly check could not weigh every line".to_owned()
-                        })
-                    })
+                let product = &self.revision(revision)?.product;
+                match (
+                    self.assembly.latest(revision),
+                    self.assembly.out_of_date(revision, product),
+                ) {
+                    (None, _) => Err("no assembly check is recorded for this revision".to_owned()),
+                    // As the mass check decides: an out-of-date check decides nothing.
+                    (_, Some(why)) => Err(format!("{why}; run assembly.check again")),
+                    (Some(record), None) => record
+                        .content
+                        .mass_mg
+                        .ok_or_else(|| "the assembly check could not weigh every line".to_owned()),
+                }
             }
             MeasureKind::DistinctItems => {
                 let items: BTreeSet<_> = self
@@ -982,6 +1022,11 @@ impl ProductState {
                     found.content.budget.max_candidates as usize - found.candidates.len() - 1,
                 );
                 result.findings.clone_from(&evaluation.reasons);
+                if !evaluation.ranked {
+                    result = result.next(format!(
+                        "Once that is put right, such as a price recorded, these lines can be judged again: {JUDGE_AGAIN}."
+                    ));
+                }
                 let mut events: Vec<ProductEvent> = results
                     .into_iter()
                     .map(|record| ProductEvent::Verification { record })
@@ -1021,25 +1066,44 @@ impl ProductState {
                 .meta("packet", digest.as_str())
                 .meta("text", packet.clone())
                 .next("A named person reads the packet and picks a finalist with study.choose.");
+                let mut all = (ranking, finalists, unranked);
+                let long = all.0.len() + all.1.len() + all.2.len() > MAX_LISTED;
+                let lists = long.then(|| lists_digest(&all)).transpose()?;
+                if long {
+                    all = Default::default();
+                }
                 Ok((
                     vec![event(StudyEvent::Concluded {
                         study,
-                        ranking,
-                        finalists,
-                        unranked,
+                        ranking: all.0,
+                        finalists: all.1,
+                        unranked: all.2,
                         packet: digest,
+                        lists,
                     })],
                     result,
                     Some(packet.into_bytes()),
                 ))
             }
             StudyCommand::Choose { study, revision } => {
-                let result = ToolResult::success(format!(
+                let found = self.studies.study(&study)?;
+                let mut result = ToolResult::success(format!(
                     "Chose candidate {} of study {study}.",
                     revision.short()
                 ))
                 .meta("study", study.as_str())
                 .meta("product_revision", revision.as_str());
+                if self.only_variants_since(found, &revision) {
+                    result = result.next(format!(
+                        "Go on from it: the parent of the next revision of product {} is {revision}.",
+                        found.content.product
+                    ));
+                } else {
+                    result.findings.push(format!(
+                        "Product {} was revised since outside this study, so it goes on from its latest revision, not from the chosen one.",
+                        found.content.product
+                    ));
+                }
                 Ok((
                     vec![event(StudyEvent::Chosen { study, revision })],
                     result,
@@ -1220,8 +1284,8 @@ impl ProductState {
                 Some(record) => {
                     // As the prototype gate reports it: out of date once the
                     // product's interfaces changed after the check.
-                    if !self.assembly.is_current(revision, &content.product) {
-                        not_proven.push(format!("Candidate {label}: the assembly check was run before the product's interfaces last changed, so it is out of date; run assembly.check again."));
+                    if let Some(why) = self.assembly.out_of_date(revision, &content.product) {
+                        not_proven.push(format!("Candidate {label}: the assembly check is out of date: {why}; run assembly.check again."));
                     }
                     for check in record.content.checks.iter().filter(|check| check.outcome != Outcome::Passed) {
                         not_proven.push(format!("Candidate {label}: assembly check {} is {:?}: {}", cell(&check.check), check.outcome, cell(&check.finding)));

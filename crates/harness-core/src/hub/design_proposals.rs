@@ -68,6 +68,7 @@ impl Hub {
             source,
             base,
             rationale,
+            parameters,
             predictions,
             request_id,
         } = input;
@@ -94,7 +95,7 @@ impl Hub {
                 files: source.files,
                 entry: source.entry,
                 base: base.clone(),
-                parameters: BTreeMap::new(),
+                parameters,
                 output: None,
                 material: None,
                 quantity: None,
@@ -204,6 +205,7 @@ impl Hub {
             "base": base,
             "rationale": rationale,
             "source": source,
+            "parameters": rebuilt.parameters,
             "geometry": geometry,
             "predictions": predictions,
             "verification": plan.result.metadata,
@@ -232,7 +234,7 @@ impl Hub {
             units: BTreeMap::new(),
         };
         let proposal = revision.id()?;
-        plan.result.summary = format!("Recorded design proposal {proposal} for part {part}. The current revision is unchanged.");
+        plan.result.summary = format!("Recorded design proposal {proposal} for part {part}. The current revision is unchanged.{}", rebuilt.inherited);
         plan.result.next_actions = vec![
             "Ask a named person to review the findings and adopt or decline the proposal."
                 .to_owned(),
@@ -255,6 +257,7 @@ impl Hub {
                 output: rebuilt.primary,
                 rationale,
                 request_id,
+                parameters: Some(rebuilt.parameters),
             },
         }))
     }
@@ -425,6 +428,19 @@ fn close_linked_request(
     note: Option<String>,
 ) -> Plan {
     if let Some(request_id) = &record.content.request_id {
+        // Declining one of several answers to a request does not turn the
+        // request down while another still waits for a decision.
+        let waiting = state.design_proposals.iter().any(|(id, other)| {
+            id != &proposal
+                && other.decision.is_none()
+                && other.content.request_id.as_ref() == Some(request_id)
+        });
+        if status == DesignRequestDecision::Dismissed && waiting {
+            plan.result.findings.push(format!(
+                "Design request {request_id} stays open: another proposal for it waits for a decision."
+            ));
+            return plan;
+        }
         if state
             .design_requests
             .get(request_id)
@@ -561,7 +577,7 @@ fn revision_adds_inherited_request(
 ) -> bool {
     let mut open = state
         .products
-        .assumptions_under(revision)
+        .own_assumptions(revision)
         .into_iter()
         .filter(|(_, assumption)| assumption.is_open())
         .peekable();

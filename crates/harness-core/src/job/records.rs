@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::approval::ApprovalBasis;
 use super::engine::{ProfileIdentity, Stage, Stopped};
 use super::forces::{self, MaterialForcesRecord, MaterialForcesSpec};
+use super::qualification_export::{self, EXPORT_FOR_QUALIFICATION};
+use super::qualified;
 use super::reports::{Facts, FindingRow, ReportDigests, CODES, FINDING_STAGES, SEVERITIES};
 use super::setup::{self, SetupRecord, SetupSpec};
 use super::stock::{FixtureRecord, FixtureSpec, StockRecord, StockSpec};
@@ -19,6 +22,7 @@ use crate::research::Number;
 use crate::revision::RevisionContent;
 use crate::sourcing::SourcingState;
 use crate::state::{check_text, ArtifactInfo, MAX_FIELD_LEN, MAX_STATEMENT_LEN};
+use crate::study::rfc3339;
 
 /// Most library tools one job file may name. Keeps the import and result
 /// events well under the event line limit.
@@ -30,7 +34,7 @@ const MAX_DIFFERED: usize = 16;
 
 /// Refuses a job file that names more library tools than allowed.
 pub(crate) fn check_tool_count(count: usize) -> Result<()> {
-    if count > MAX_LIBRARY_TOOLS {
+    if crate::rules::over(count, MAX_LIBRARY_TOOLS) {
         return Err(Error::invalid(
             "job file",
             format!("it names {count} library tools; at most {MAX_LIBRARY_TOOLS} are allowed"),
@@ -184,7 +188,11 @@ pub struct WorkRecord {
     pub cells: u64,
     pub moves: u64,
     pub subdivisions: u32,
-    /// Cells times moves times subdivisions, twice for stage 8.
+    /// Finding the metal each move meets. None on a run from before engine
+    /// revision 16, which did not count it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metal: Option<u64>,
+    /// Cells times moves times subdivisions, twice for stage 8, and `metal`.
     pub work: Number,
 }
 
@@ -269,6 +277,9 @@ pub enum JobEvent {
         library_tools: Vec<LibraryToolRef>,
         /// An artifact holding the manifest summary and its display rows.
         summary: Digest,
+        /// Absent in records made before the hub wrote it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<VersionIndex>,
     },
     JobPipelineRecorded {
         result: Digest,
@@ -296,6 +307,19 @@ pub enum JobEvent {
         result: Digest,
         manifest: Digest,
         program: Digest,
+        /// What the approval rests on beside the two it names, as it was read
+        /// by its maker. Absent in entries from before it was written.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        basis: Option<Box<ApprovalBasis>>,
+    },
+    /// A named person takes back every approval of one manifest and program
+    /// that was not taken back before, whoever gave it. A release already
+    /// made stays as it was.
+    JobApprovalWithdrawn {
+        result: Digest,
+        manifest: Digest,
+        program: Digest,
+        reason: String,
     },
     /// A named person attests one step of the qualification of a shop
     /// machine with a machine profile and post, with a stored evidence file.
@@ -308,6 +332,27 @@ pub enum JobEvent {
         evidence: Digest,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// The marked program the step was run from, for a step that runs
+        /// one. None on a step recorded before the hub asked for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        export: Option<Digest>,
+    },
+    /// The approved program saved for one qualification step only. Not a
+    /// release. The artifacts are stored in the same commit.
+    JobQualificationExported {
+        result: Digest,
+        key: QualificationKey,
+        /// 2 or 3, the steps that run a program.
+        step: u8,
+        /// The approved program's digest. That program is not stored.
+        program: Digest,
+        /// The marked program text, stored.
+        file: Digest,
+        /// The setup sheet for this step, in canonical JSON.
+        sheet: Digest,
+        /// The shop tenant the gate was judged against.
+        shop: TenantId,
+        engine: u32,
     },
     /// A blank declared in the shop. Never changed: a changed blank is a new id.
     StockDeclared {
@@ -371,6 +416,7 @@ impl JobEvent {
             } => vec![version, summary],
             Self::JobPipelineRecorded { content, .. } => content.artifacts().collect(),
             Self::JobQualificationRecorded { evidence, .. } => vec![evidence],
+            Self::JobQualificationExported { file, sheet, .. } => vec![file, sheet],
             Self::JobReleased {
                 release,
                 program,
@@ -381,6 +427,7 @@ impl JobEvent {
             Self::JobPipelineRechecked { .. }
             | Self::JobFindingAccepted { .. }
             | Self::JobApproved { .. }
+            | Self::JobApprovalWithdrawn { .. }
             | Self::StockDeclared { .. }
             | Self::FixtureDeclared { .. }
             | Self::MachineSetupDeclared { .. }
@@ -394,7 +441,9 @@ impl JobEvent {
         match self {
             Self::JobFindingAccepted { .. } => Some(ACCEPT_FINDING),
             Self::JobApproved { .. } => Some(APPROVE_RELEASE),
+            Self::JobApprovalWithdrawn { .. } => Some(WITHDRAW_APPROVAL),
             Self::JobQualificationRecorded { .. } => Some(RECORD_QUALIFICATION),
+            Self::JobQualificationExported { .. } => Some(EXPORT_FOR_QUALIFICATION),
             _ => None,
         }
     }
@@ -412,10 +461,19 @@ pub struct QualificationKey {
     pub machine_profile_digest: Digest,
     pub dialect_id: String,
     pub post_version: String,
+    /// The digest of the whole controller dialect but its work coordinate:
+    /// tool length compensation, rapid motion, the safe retract height, the
+    /// decimals and any setting added later. None in a step recorded before
+    /// the key held it; [`super::qualified`] says when such a step counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_digest: Option<Digest>,
+    /// The digest of the job file's spindle nose outline, when it gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_nose_digest: Option<Digest>,
 }
 
 impl QualificationKey {
-    pub fn new(machine: String, profile: ProfileIdentity) -> Self {
+    pub fn new(machine: String, profile: ProfileIdentity, spindle_nose: Option<Digest>) -> Self {
         Self {
             machine,
             machine_profile_id: profile.machine_profile_id,
@@ -423,7 +481,30 @@ impl QualificationKey {
             machine_profile_digest: profile.machine_profile_digest,
             dialect_id: profile.dialect_id,
             post_version: profile.post_version,
+            controller_digest: Some(profile.controller_digest),
+            spindle_nose_digest: spindle_nose,
         }
+    }
+
+    /// Whether the key says which controller settings it is for.
+    pub fn has_settings(&self) -> bool {
+        self.controller_digest.is_some()
+    }
+
+    /// Whether two keys name the same machine, profile and post, whatever
+    /// their controller settings and spindle nose outline.
+    pub fn same_profile(&self, other: &Self) -> bool {
+        self.texts() == other.texts() && self.machine_profile_digest == other.machine_profile_digest
+    }
+
+    /// Whether a step recorded under this key counts for a job of key `job`.
+    /// A job file that gives no spindle nose outline names no library tool,
+    /// so it can never be exported, and there is no outline to compare.
+    pub fn covers(&self, job: &Self) -> bool {
+        self.same_profile(job)
+            && self.controller_digest == job.controller_digest
+            && (job.spindle_nose_digest.is_none()
+                || self.spindle_nose_digest == job.spindle_nose_digest)
     }
 
     fn texts(&self) -> [(&'static str, &str); 5] {
@@ -453,6 +534,7 @@ pub const QUALIFY_BEFORE_PHASE_5: &str = "Each step is your attestation, backed 
 /// in the words of the refusal and of the reads' reasons.
 pub const ACCEPT_FINDING: &str = "accept a finding";
 pub const APPROVE_RELEASE: &str = "approve a job for release";
+pub const WITHDRAW_APPROVAL: &str = "take back an approval";
 pub const RECORD_QUALIFICATION: &str = "record a qualification step";
 
 /// Why an actor who is not a named person cannot act, as the reads say it.
@@ -492,6 +574,36 @@ pub struct Approval {
     pub program: Digest,
     pub by: ActorId,
     pub at_ms: u64,
+    /// What it rests on beside the two it names, worked out as the log is
+    /// read; [`super::approval`] says when it still counts.
+    #[serde(skip)]
+    pub basis: ApprovalBasis,
+    /// Whether its maker had to sign it when it was recorded.
+    #[serde(skip)]
+    pub signed: bool,
+    /// Who took it back, when and why; none while it stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<Withdrawal>,
+}
+
+/// An approval taken back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Withdrawal {
+    pub by: ActorId,
+    pub at_ms: u64,
+    pub reason: String,
+}
+
+impl Withdrawal {
+    /// "mario took it back at 2026-12-23T10:00:00.000Z: the vise is cracked".
+    pub fn text(&self) -> String {
+        format!(
+            "{} took it back at {}: {}",
+            self.by,
+            rfc3339(self.at_ms),
+            self.reason.trim_end_matches('.')
+        )
+    }
 }
 
 /// One export of a result whose gate passed.
@@ -508,6 +620,10 @@ pub struct Release {
     pub engine: u32,
     pub by: ActorId,
     pub at_ms: u64,
+    /// Set when the approval it rested on was taken back afterwards. The
+    /// release's own record does not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<Withdrawal>,
 }
 
 /// One recorded qualification step.
@@ -519,6 +635,24 @@ pub struct QualificationStep {
     pub evidence: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<Digest>,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+/// One program saved for a qualification step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationExport {
+    pub result: Digest,
+    pub key: QualificationKey,
+    pub step: u8,
+    /// The approved program the file was made from.
+    pub program: Digest,
+    pub file: Digest,
+    pub sheet: Digest,
+    pub shop: TenantId,
+    pub engine: u32,
     pub by: ActorId,
     pub at_ms: u64,
 }
@@ -526,6 +660,8 @@ pub struct QualificationStep {
 /// One imported job file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobVersion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<VersionIndex>,
     pub version: Digest,
     pub revision: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -535,6 +671,23 @@ pub struct JobVersion {
     pub summary: Digest,
     pub by: ActorId,
     pub at_ms: u64,
+}
+
+/// Digests of what a job file holds, recorded when it is imported, so the
+/// job editor can compare every version without opening each stored file.
+/// `lsh verify` works them out again from the file. How they are worked out
+/// must not change: a new way needs a new field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionIndex {
+    /// The whole file, whatever its spacing, key order or spelling of numbers.
+    pub meaning: Digest,
+    /// The machine setup it carries, when it names a shop machine and a
+    /// spindle nose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<Digest>,
+    /// The cutting force data it carries, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forces: Option<Digest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,8 +705,21 @@ impl JobRecord {
         self.versions.last()
     }
 
+    /// The version with this job file. The same file may be imported again to
+    /// go back to it, so the last time counts.
     pub fn version(&self, version: &Digest) -> Option<&JobVersion> {
-        self.versions.iter().find(|found| &found.version == version)
+        self.versions
+            .iter()
+            .rev()
+            .find(|found| &found.version == version)
+    }
+
+    /// The place of the last version with this job file, 1 for the first.
+    pub fn number(&self, version: &Digest) -> Option<usize> {
+        self.versions
+            .iter()
+            .rposition(|found| &found.version == version)
+            .map(|index| index + 1)
     }
 
     /// The version named, or the latest when none is named.
@@ -601,6 +767,10 @@ pub struct JobEnv<'a> {
     pub artifacts: &'a BTreeMap<Digest, ArtifactInfo>,
     /// The tenant's declared machines: each name and the digest of its record in force.
     pub machine_profiles: &'a BTreeMap<String, Digest>,
+    /// For an approval being applied: what it rests on in this state.
+    pub basis: ApprovalBasis,
+    /// Whether the record's actor has to sign what they write.
+    pub signed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,6 +788,9 @@ pub struct JobState {
     /// Qualification steps, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub qualifications: Vec<QualificationStep>,
+    /// Programs saved for a qualification step, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualification_exports: Vec<QualificationExport>,
     /// Blanks, in the shop tenant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stock: BTreeMap<StockId, StockRecord>,
@@ -716,6 +889,17 @@ impl JobState {
             .filter(move |found| &found.manifest == manifest)
     }
 
+    /// The approvals of a manifest and program nobody has taken back. Whether
+    /// each still counts is for [`super::approval`] to say.
+    pub fn standing_approvals<'a>(
+        &'a self,
+        manifest: &'a Digest,
+        program: &'a Digest,
+    ) -> impl Iterator<Item = &'a Approval> {
+        self.approvals_of(manifest, program)
+            .filter(|found| found.withdrawn.is_none())
+    }
+
     /// Every approval of one manifest and program, oldest first.
     pub fn approvals_of<'a>(
         &'a self,
@@ -727,20 +911,19 @@ impl JobState {
             .filter(move |found| &found.manifest == manifest && &found.program == program)
     }
 
-    /// The qualification steps recorded for one key, in step order.
-    pub fn qualification_steps<'a>(
+    /// The qualification steps a record of `key` may follow: those that count
+    /// for it and, for a key that says its controller settings, those of
+    /// the same profile and post recorded before keys said them. Replay
+    /// cannot read which settings those had; the hub does before it records
+    /// a step, and the gate does before it counts one.
+    fn steps_before<'a>(
         &'a self,
         key: &'a QualificationKey,
     ) -> impl Iterator<Item = &'a QualificationStep> {
-        self.qualifications
-            .iter()
-            .filter(move |found| &found.key == key)
-    }
-
-    /// The next qualification step for a key, or none when all four are recorded.
-    pub fn next_step(&self, key: &QualificationKey) -> Option<u8> {
-        let done = self.qualification_steps(key).count();
-        (done < QUALIFICATION_STEPS.len()).then_some(done as u8 + 1)
+        self.qualifications.iter().filter(move |found| {
+            found.key.covers(key)
+                || (key.has_settings() && !found.key.has_settings() && found.key.same_profile(key))
+        })
     }
 
     /// The stock record a manifest names by its id. An id that does not
@@ -780,12 +963,15 @@ impl JobState {
 
     /// Checks who made a record, for the records only a named person may
     /// make. Used before a record is written and again when it is replayed,
-    /// against the sourcing policy in force at that point.
+    /// against the sourcing policy in force at that point. `basis` is what an
+    /// approval would rest on: the same person may approve again only when
+    /// that has changed.
     pub fn check_actor(
         &self,
         record: &JobEvent,
         actor: &ActorId,
         sourcing: &SourcingState,
+        basis: &ApprovalBasis,
     ) -> Result<()> {
         let Some(action) = record.named_action() else {
             return Ok(());
@@ -794,13 +980,24 @@ impl JobState {
             return Err(not_named(actor, action));
         }
         if let JobEvent::JobApproved {
-            manifest, program, ..
+            manifest,
+            program,
+            basis: said,
+            ..
         } = record
         {
-            if self
-                .approvals_of(manifest, program)
-                .any(|found| &found.by == actor)
-            {
+            if said.as_deref().is_some_and(|said| said != basis) {
+                return Err(Error::invalid(
+                    "approval",
+                    "rests on other records of the part than those that stand before it; run the approval again",
+                ));
+            }
+            if self.approvals_of(manifest, program).any(|found| {
+                &found.by == actor
+                    && found.withdrawn.is_none()
+                    && &found.basis == basis
+                    && (found.signed || !sourcing.signing)
+            }) {
                 return Err(Error::invalid(
                     "approval",
                     format!("{actor} has already approved this manifest and program"),
@@ -822,12 +1019,26 @@ impl JobState {
             .ok_or_else(|| Error::not_found("job result", result))
     }
 
-    /// The job that holds `version`, if any.
-    pub fn version_owner(&self, version: &Digest) -> Option<&JobId> {
-        self.jobs
-            .iter()
-            .find(|(_, record)| record.version(version).is_some())
-            .map(|(job, _)| job)
+    /// Refuses a job file that is the job's latest version already, read the
+    /// same way. An earlier one may be imported again: that is how a person
+    /// goes back to it. So may the latest, when this hub reads more of it
+    /// than the one that imported it did.
+    pub fn check_new_version(&self, job: &JobId, version: &Digest, summary: &Digest) -> Result<()> {
+        let owner = self.jobs.iter().find(|(name, record)| {
+            if *name == job {
+                record
+                    .latest()
+                    .is_some_and(|latest| &latest.version == version && &latest.summary == summary)
+            } else {
+                record.version(version).is_some()
+            }
+        });
+        owner.map_or(Ok(()), |(owner, _)| {
+            Err(Error::invalid(
+                "job file",
+                format!("this version is already imported, as a version of job {owner}"),
+            ))
+        })
     }
 
     /// Size limits for new records, kept apart from [`Self::check`] so older
@@ -873,8 +1084,12 @@ impl JobState {
             JobEvent::MaterialForcesDeclared { spec, .. } => {
                 forces::refusal(forces::ranges(spec))?;
             }
+            JobEvent::JobApprovalWithdrawn { reason, .. } => {
+                check_text("withdrawal reason", reason, MAX_STATEMENT_LEN)?;
+            }
             JobEvent::JobApproved { .. }
             | JobEvent::JobReleased { .. }
+            | JobEvent::JobQualificationExported { .. }
             | JobEvent::StockDeclared { .. }
             | JobEvent::FixtureDeclared { .. } => {}
         }
@@ -892,6 +1107,7 @@ impl JobState {
                 machine,
                 library_tools,
                 summary,
+                index: _,
             } => {
                 recorded(env, version)?;
                 recorded(env, summary)?;
@@ -899,12 +1115,7 @@ impl JobState {
                     .revisions
                     .get(revision)
                     .ok_or_else(|| Error::not_found("revision", revision))?;
-                if let Some(owner) = self.version_owner(version) {
-                    return Err(Error::invalid(
-                        "job file",
-                        format!("this version is already imported, as a version of job {owner}"),
-                    ));
-                }
+                self.check_new_version(job, version, summary)?;
                 if let Some(existing) = self.jobs.get(job) {
                     if existing.part != content.part {
                         return Err(Error::invalid(
@@ -1024,6 +1235,7 @@ impl JobState {
                 result,
                 manifest,
                 program,
+                ..
             } => {
                 let content = &self.result(result)?.content;
                 if &content.manifest != manifest {
@@ -1034,13 +1246,60 @@ impl JobState {
                 }
                 Self::finished_program(content, result, program, "approval", "approve")
             }
+            JobEvent::JobApprovalWithdrawn {
+                result,
+                manifest,
+                program,
+                reason,
+            } => {
+                const WHAT: &str = "approval withdrawal";
+                let content = &self.result(result)?.content;
+                if &content.manifest != manifest {
+                    return Err(Error::invalid(
+                        WHAT,
+                        format!("manifest {manifest} is not the manifest of result {result}"),
+                    ));
+                }
+                Self::finished_program(content, result, program, WHAT, "take an approval of back")?;
+                check_text("withdrawal reason", reason, MAX_STATEMENT_LEN)?;
+                if self.standing_approvals(manifest, program).next().is_none() {
+                    return Err(Error::invalid(
+                        WHAT,
+                        format!("result {result} has no approval to take back"),
+                    ));
+                }
+                Ok(())
+            }
             JobEvent::JobQualificationRecorded {
                 result,
                 key,
                 step,
                 evidence,
                 note,
-            } => self.check_qualification(env, result, key, *step, evidence, note.as_deref()),
+                export,
+            } => {
+                self.check_qualification(env, result, key, *step, evidence, note.as_deref())?;
+                match export {
+                    Some(file) if !self.exported_for(result, *step).any(|e| &e.file == file) => {
+                        Err(Error::invalid(
+                            "qualification step",
+                            format!(
+                                "{file} is not a program saved for step {step} of result {result}"
+                            ),
+                        ))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            JobEvent::JobQualificationExported {
+                result,
+                key,
+                step,
+                program,
+                file,
+                sheet,
+                ..
+            } => self.check_qualification_export(env, result, key, *step, [program, file, sheet]),
             JobEvent::JobReleased {
                 result,
                 release,
@@ -1201,7 +1460,7 @@ impl JobState {
             ));
         }
         if self
-            .approvals_of(&content.manifest, program)
+            .standing_approvals(&content.manifest, program)
             .next()
             .is_none()
         {
@@ -1221,6 +1480,58 @@ impl JobState {
             recorded(env, artifact)?;
         }
         Ok(())
+    }
+
+    /// The rules of a program saved for a qualification step that hold
+    /// without the engine: a finished, approved program on the shop machine
+    /// the key names, for the next step to record. `lsh verify` re-derives
+    /// the stored file and sheet.
+    fn check_qualification_export(
+        &self,
+        env: &JobEnv,
+        result: &Digest,
+        key: &QualificationKey,
+        step: u8,
+        [program, file, sheet]: [&Digest; 3],
+    ) -> Result<()> {
+        const WHAT: &str = "qualification export";
+        if !qualification_export::runs_program(step) {
+            return Err(Error::invalid(
+                WHAT,
+                format!("step {step} runs no program; only steps 2 and 3 do"),
+            ));
+        }
+        self.check_qualification(env, result, key, step, sheet, None)?;
+        let content = &self.result(result)?.content;
+        Self::finished_program(content, result, program, WHAT, "save")?;
+        if self
+            .standing_approvals(&content.manifest, program)
+            .next()
+            .is_none()
+        {
+            return Err(Error::invalid(
+                WHAT,
+                format!("no named person has approved the manifest and program of result {result}"),
+            ));
+        }
+        if file == program || file == sheet {
+            return Err(Error::invalid(
+                WHAT,
+                "its marked file must differ from the approved program and the setup sheet",
+            ));
+        }
+        recorded(env, file)
+    }
+
+    /// The programs saved for `step` from `result`, oldest first.
+    pub fn exported_for<'a>(
+        &'a self,
+        result: &'a Digest,
+        step: u8,
+    ) -> impl DoubleEndedIterator<Item = &'a QualificationExport> {
+        self.qualification_exports
+            .iter()
+            .filter(move |found| &found.result == result && found.step == step)
     }
 
     fn check_qualification(
@@ -1257,28 +1568,22 @@ impl JobState {
             ));
         }
         if self
-            .qualification_steps(key)
-            .any(|found| found.step == step)
+            .qualifications
+            .iter()
+            .any(|found| &found.key == key && found.step == step)
         {
             return Err(Error::invalid(
                 "qualification step",
-                format!(
-                    "step {step} is already recorded for {} with this profile and post",
-                    key.machine
-                ),
+                qualified::already_recorded(step, &key.machine),
             ));
         }
-        match self.next_step(key) {
-            Some(next) if next == step => Ok(()),
+        let missing =
+            (1..step).find(|&before| !self.steps_before(key).any(|found| found.step == before));
+        match missing {
+            None => Ok(()),
             Some(next) => Err(Error::invalid(
                 "qualification step",
-                format!(
-                    "step {step} cannot be recorded before step {next}; the steps are recorded in order, 1 to 4"
-                ),
-            )),
-            None => Err(Error::invalid(
-                "qualification step",
-                "all four steps are already recorded",
+                qualified::out_of_order(step, next),
             )),
         }
     }
@@ -1371,6 +1676,7 @@ impl JobState {
                 machine,
                 library_tools,
                 summary,
+                index,
             } => {
                 let part = env
                     .revisions
@@ -1383,6 +1689,7 @@ impl JobState {
                     results: Vec::new(),
                 });
                 entry.versions.push(JobVersion {
+                    index: index.clone(),
                     version: version.clone(),
                     revision: revision.clone(),
                     machine: machine.clone(),
@@ -1446,25 +1753,81 @@ impl JobState {
                 result,
                 manifest,
                 program,
+                ..
             } => self.approvals.push(Approval {
                 result: result.clone(),
                 manifest: manifest.clone(),
                 program: program.clone(),
                 by: actor.clone(),
                 at_ms,
+                basis: env.basis.clone(),
+                signed: env.signed,
+                withdrawn: None,
             }),
+            JobEvent::JobApprovalWithdrawn {
+                manifest,
+                program,
+                reason,
+                ..
+            } => {
+                let taken = Withdrawal {
+                    by: actor.clone(),
+                    at_ms,
+                    reason: reason.clone(),
+                };
+                let results = &self.results;
+                for release in self.releases.iter_mut().filter(|found| {
+                    &found.program == program
+                        && found.withdrawn.is_none()
+                        && results
+                            .get(&found.result)
+                            .is_some_and(|run| &run.content.manifest == manifest)
+                }) {
+                    release.withdrawn = Some(taken.clone());
+                }
+                for found in self.approvals.iter_mut().filter(|found| {
+                    &found.manifest == manifest
+                        && &found.program == program
+                        && found.withdrawn.is_none()
+                }) {
+                    found.withdrawn = Some(taken.clone());
+                }
+            }
             JobEvent::JobQualificationRecorded {
                 result,
                 key,
                 step,
                 evidence,
                 note,
+                export,
             } => self.qualifications.push(QualificationStep {
                 result: result.clone(),
                 key: key.clone(),
                 step: *step,
                 evidence: evidence.clone(),
                 note: note.clone(),
+                export: export.clone(),
+                by: actor.clone(),
+                at_ms,
+            }),
+            JobEvent::JobQualificationExported {
+                result,
+                key,
+                step,
+                program,
+                file,
+                sheet,
+                shop,
+                engine,
+            } => self.qualification_exports.push(QualificationExport {
+                result: result.clone(),
+                key: key.clone(),
+                step: *step,
+                program: program.clone(),
+                file: file.clone(),
+                sheet: sheet.clone(),
+                shop: shop.clone(),
+                engine: *engine,
                 by: actor.clone(),
                 at_ms,
             }),
@@ -1486,6 +1849,7 @@ impl JobState {
                 engine: *engine,
                 by: actor.clone(),
                 at_ms,
+                withdrawn: None,
             }),
             JobEvent::StockDeclared {
                 stock,

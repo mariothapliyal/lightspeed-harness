@@ -168,6 +168,12 @@ pub fn size_agreement(
 /// finished part envelope and still fit (page 21, decision 28).
 pub const PART_SIZE_TOLERANCE_MM: f64 = 0.01;
 
+/// How much larger than the inspected part the envelope's outer box may be,
+/// on each size. The outer box is what the leftover check allows to remain,
+/// so a loose one lets a part with stock still on it pass as finished. The
+/// sample jobs leave 0.08 mm.
+pub const PART_SIZE_ALLOWANCE_MM: f64 = 0.1;
+
 /// A box's three sizes in words, in its own axis order: "40 by 30 by 10 mm".
 fn sizes_words(size: [f64; 3]) -> String {
     let [x, y, z] = size.map(mm_number);
@@ -192,7 +198,9 @@ fn largest_first(mut size: [f64; 3]) -> [f64; 3] {
 /// whose inner and outer boxes have corners `inner` and `outer`: each size,
 /// sorted largest to smallest, must lie between the inner box's size and
 /// the outer box's size at the same place in that order, within
-/// [`PART_SIZE_TOLERANCE_MM`]. Sorting compares sizes, not positions, so it
+/// [`PART_SIZE_TOLERANCE_MM`], and the outer box may be at most
+/// [`PART_SIZE_ALLOWANCE_MM`] larger. The inner box has no such limit: a
+/// pocket or a hole needs it smaller. Sorting compares sizes, not positions, so it
 /// is blind to which way the part is turned: any swap of axes of a true fit
 /// still fits. That is the point, because the CAD file's frame is not the
 /// job's part frame. `Ok` and `Err` both hold the hub's words; the caller adds
@@ -231,6 +239,27 @@ pub fn part_size_agreement(
         })
         .collect();
     if off.is_empty() {
+        let allowance = PART_SIZE_ALLOWANCE_MM;
+        let loose: Vec<String> = ["largest", "middle", "smallest"]
+            .into_iter()
+            .enumerate()
+            .filter(|&(k, _)| o[k] - p[k] > allowance + 1e-9)
+            .map(|(k, which)| {
+                format!(
+                    "{} on its {which} size, {}",
+                    quantity_text(o[k] - p[k], "mm"),
+                    quantity_text(p[k], "mm")
+                )
+            })
+            .collect();
+        if !loose.is_empty() {
+            return Err(format!(
+                "The outer box of {envelope}, is too large for the inspected part, {}: it leaves {}, and at most {} may be left, or stock still on the part would pass as finished. Sizes are compared largest to smallest, so it does not matter which way the part is turned.",
+                sizes_words(part),
+                loose.join("; "),
+                quantity_text(allowance, "mm")
+            ));
+        }
         Ok(format!(
             "The inspected part, {}, fits {envelope}, within {}.",
             sizes_words(part),

@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use harness_core::canonical;
 use harness_core::ids::{Digest, TenantId};
+use harness_core::job::sections_order_unsaid;
+pub use harness_core::job::SectionsFrom;
 use harness_cutting::{CuttingError, MaterialToolSection};
 use harness_kinematics::{
     stock::{CylinderExtent, Stock, StockError, TargetRefinement},
     verify::BodyFrame,
-    Cutter, Machine, MachineProfile, ProfileError, ToolAssembly, ToolError, ToolSegment,
-    ToolSettings, Vec3, WorkOffset, WorkOffsetError, Workpiece,
+    ControlPoint, Cutter, LinearAxis, Machine, MachineProfile, ProfileError, Side, ToolAssembly,
+    ToolError, ToolSegment, ToolSettings, Travel, Vec3, WorkOffset, WorkOffsetError, Workpiece,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -40,7 +42,7 @@ pub enum DialectFamily {
 }
 
 /// Controller and postprocessor declaration. No dialect behavior is assumed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerDialect {
     pub dialect_id: String,
@@ -53,6 +55,57 @@ pub struct ControllerDialect {
     pub feed_decimals: u8,
     pub spindle_decimals: u8,
     pub use_tool_length_comp: bool,
+    /// The machine position of the Z axis, as the controller reads it and as
+    /// the machine profile's travel is given, that the post retracts the
+    /// spindle to with `G53 G00 Z` before a spindle stop, a tool length
+    /// cancel, a tool change and the program end. It has no default: a
+    /// manifest without it parses, so its job can be read, and compile
+    /// refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_retract_machine_z_mm: Option<f64>,
+    /// How the controller moves the axes in a G00 rapid. Left out, it is
+    /// `independent`, the safe reading: every rapid is checked over the
+    /// whole box between its ends. It is written only when `interpolated`,
+    /// so a manifest that leaves it out keeps its digest.
+    #[serde(default, skip_serializing_if = "RapidMotion::is_independent")]
+    pub rapid_motion: RapidMotion,
+}
+
+impl ControllerDialect {
+    /// The digest of every setting but the work coordinate, which each job
+    /// chooses. A qualification step counts for one set of them: what a
+    /// controller does with them is proven only at the machine. It is taken
+    /// over the settings as they are stored, so one added later changes it
+    /// only for a manifest that gives it.
+    pub fn settings_digest(&self) -> Result<Digest, CompileError> {
+        let mut settings =
+            serde_json::to_value(self).map_err(|e| CompileError::Canonical(e.to_string()))?;
+        if let Some(object) = settings.as_object_mut() {
+            object.remove("work_coordinate_code");
+        }
+        canonical_digest(&settings)
+    }
+}
+
+/// How a controller moves its axes in a rapid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RapidMotion {
+    /// Each axis moves at its own fastest rate, so the axes do not finish
+    /// together and the tool may pass anywhere in the box between the ends
+    /// of the move. Many controllers do this unless set otherwise.
+    #[default]
+    Independent,
+    /// The axes start and stop together, so the tool moves on the straight
+    /// line between the ends, as in a feed move.
+    Interpolated,
+}
+
+impl RapidMotion {
+    /// Whether this is the default, safe reading.
+    pub fn is_independent(&self) -> bool {
+        *self == Self::Independent
+    }
 }
 
 /// Declared spindle capability envelope for the machine profile.
@@ -184,8 +237,19 @@ pub struct ToolDeclaration {
     pub spindle_nose: ToolSegment,
     pub settings: ToolSettings,
     pub cutter_radial_tolerance_mm: [f64; 2],
+    /// Whether the end cuts right across to the centre. Left out, a cutter
+    /// with a flat at its tip is not taken to, and the planner refuses to
+    /// send it straight down into metal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_cutting: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The tool outside the holder as solid round sections, from the tip up to
+    /// the holder face, for the deflection check.
     pub structural_sections: Vec<MaterialToolSection>,
+    /// That the sections start from the tip. None on a manifest written before
+    /// the order was fixed: the check then takes the worse of the two orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structural_sections_from: Option<SectionsFrom>,
 }
 
 impl ToolDeclaration {
@@ -215,8 +279,26 @@ impl ToolDeclaration {
             spindle_nose,
             settings: tool.assembly.settings(),
             cutter_radial_tolerance_mm: tool.cutter_radial_tolerance_mm,
+            centre_cutting: tool.centre_cutting,
             structural_sections: Vec::new(),
+            structural_sections_from: None,
         }
+    }
+
+    /// The distance from the tip to the holder face: how far the tool stands
+    /// out of its holder, at its measured length when it has one.
+    fn stick_out_mm(&self) -> f64 {
+        let nominal = self.holder.profile.first().map_or(0.0, |point| point.z_mm);
+        let seated = self
+            .settings
+            .measured_gauge_mm
+            .map_or(0.0, |measured| measured - self.gauge_length_mm);
+        nominal + seated
+    }
+
+    /// Whether the sections could be read from either end as another tool.
+    pub fn sections_order_unsaid(&self) -> bool {
+        sections_order_unsaid(&self.structural_sections, self.structural_sections_from)
     }
 }
 
@@ -325,6 +407,24 @@ pub struct OperationDeclaration {
     pub strategy: Strategy3Axis,
 }
 
+impl OperationDeclaration {
+    /// The fastest feed any move of the operation is declared at: the
+    /// cutting feed, the plunge feed or a drill's feed retract.
+    pub fn fastest_feed_mm_min(&self) -> f64 {
+        let retract = match &self.strategy {
+            Strategy3Axis::Drill {
+                retract: DrillRetract::Feed { feed_mm_min },
+                ..
+            } => *feed_mm_min,
+            _ => 0.0,
+        };
+        self.cutting
+            .feed_mm_min
+            .max(self.cutting.plunge_feed_mm_min)
+            .max(retract)
+    }
+}
+
 /// Complete, self-contained Phase 4 job manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -367,10 +467,53 @@ pub enum CompileError {
     MissingAxisRate { axis: String },
     #[error("invalid work offset: {0}")]
     WorkOffset(#[from] WorkOffsetError),
+    #[error(
+        "the work offset turns the part's axes (x_axis {x_axis:?}, z_axis {z_axis:?}). The {dialect} \
+         post shifts the work coordinate (G54 to G59) but has no rotation, tilted-plane or \
+         tool-centre-point command, so the machine would cut the unturned path. Keep x_axis \
+         (1, 0, 0) and z_axis (0, 0, 1) and turn the part model to match the machine instead"
+    )]
+    RotatedWorkOffset {
+        dialect: &'static str,
+        x_axis: Vec3,
+        z_axis: Vec3,
+    },
+    #[error(
+        "linear axis {axis:?} moves the tool along {direction:?} relative to the work, not \
+         {wanted:?}. The program's {axis} word tells the control to move the axis named {axis}, so \
+         the part would be cut mirrored or turned while every check passed. Give the direction in \
+         which positive {axis} moves the tool over the work: on an axis that moves the table that \
+         is the opposite of the table's own motion"
+    )]
+    AxisDirection {
+        axis: &'static str,
+        direction: Vec3,
+        wanted: Vec3,
+    },
+    #[error(
+        "the machine profile has no linear axis named {missing}; it names {named}. The program \
+         moves the linear axes with X, Y and Z words only, so they must have those names"
+    )]
+    AxisNames {
+        missing: &'static str,
+        named: String,
+    },
     #[error("invalid spindle limits: {0}")]
     SpindleLimits(&'static str),
     #[error("invalid controller dialect: {0}")]
     Dialect(&'static str),
+    #[error(
+        "the controller dialect names post version {declared}, and this engine writes programs with \
+         post version {written}. A machine qualified with the older programs has not run these, so \
+         they do not count for it. Declare the machine setup again with a new profile version, \
+         then make a new version of the job with it"
+    )]
+    PostVersion {
+        declared: String,
+        written: &'static str,
+    },
+    #[error("invalid safe retract height: {0}")]
+    SafeRetract(String),
     #[error("invalid tool {record_id:?}: {reason}")]
     Tool { record_id: String, reason: String },
     #[error("duplicate tool record_id or tool_number: {0}")]
@@ -404,6 +547,13 @@ pub enum CompileError {
     },
     #[error("operation {op_id:?} invalid: {reason}")]
     Operation { op_id: String, reason: String },
+    #[error(
+        "the operations use tools {tool_numbers:?} but the controller dialect does not use tool \
+         length compensation. Without G43 every tool after the first cuts at the first tool's \
+         length, off by the difference in gauge length. Turn on tool length compensation or use \
+         one tool"
+    )]
+    ToolsWithoutLengthCompensation { tool_numbers: Vec<u32> },
     #[error("cutting physics validation failed on operation {op_id:?}: {source}")]
     CuttingPhysics { op_id: String, source: CuttingError },
     #[error("canonical serialization failed: {0}")]
@@ -414,6 +564,8 @@ pub enum CompileError {
 #[derive(Debug, Clone)]
 pub struct CompiledManifest {
     manifest: JobManifest,
+    safe_retract_z_index: usize,
+    safe_retract_machine_z_mm: f64,
     canonical_bytes: Vec<u8>,
     manifest_digest: Digest,
     machine_profile_digest: Digest,
@@ -432,6 +584,17 @@ pub struct CompiledTool {
     pub tip_radius_mm: f64,
     pub max_cutter_radius_mm: f64,
     pub constant_radius_zero_tol: bool,
+}
+
+impl CompiledTool {
+    /// Whether the tool may go straight down into metal: it is declared to
+    /// cut at its centre, or it says nothing and its edges run to a point on
+    /// its axis, as a drill's do.
+    pub fn cuts_at_centre(&self) -> bool {
+        self.declaration
+            .centre_cutting
+            .unwrap_or(self.tip_radius_mm <= 0.0)
+    }
 }
 
 fn positive_finite(v: f64) -> bool {
@@ -464,6 +627,151 @@ pub(crate) fn check_identifier(field: &'static str, value: &str) -> Result<(), C
         });
     }
     Ok(())
+}
+
+/// How far a tool's structural sections may add up from its stick-out: half a
+/// millimetre changes the bending of a 35 mm stick-out by about 4%.
+const SECTIONS_LENGTH_TOLERANCE_MM: f64 = 0.5;
+
+/// The largest stepover between two rings of a pocket or a contour, as a
+/// fraction of the cutter's certain floor diameter. The rings are rectangles
+/// with square corners. Two rings
+/// a stepover `s` apart leave a corner point uncut when it is farther than the
+/// floor radius `r` from both: from the inner ring's corner along the
+/// diagonal, a point at `t` is `t * sqrt(2)` from that corner and `s - t` from
+/// both sides of the outer ring. Such a point exists exactly when
+/// `s > r * (1 + 1 / sqrt(2))`, about `0.8536` of the diameter, so 0.85 leaves
+/// none.
+pub const RING_STEPOVER_FRACTION: f64 = 0.85;
+
+/// Rounding room above the stepover cap: a nanometre, far inside the gap
+/// between 0.85 and 0.8536 of any real cutter's diameter.
+const RING_STEPOVER_SLACK_MM: f64 = 1e-6;
+
+/// The direction the tool moves relative to the work when a linear axis
+/// moves positive: its own direction on the head, the reverse on the table.
+pub(crate) fn tool_relative_direction(axis: &LinearAxis) -> Vec3 {
+    match axis.side {
+        Side::Head => axis.direction,
+        Side::Table => axis.direction * -1.0,
+    }
+}
+
+/// A travel inset by its margin: the positions a program may command.
+pub(crate) fn effective_travel(travel: Travel) -> (f64, f64) {
+    (travel.min + travel.margin, travel.max - travel.margin)
+}
+
+/// How far an axis may lean from the direction its word means and still be
+/// that direction: 1e-6 of a radian, a micrometre across a metre of travel.
+const AXIS_WORD_TOLERANCE: f64 = 1e-6;
+
+/// Each linear word and the part direction its axis must move the tool.
+pub(crate) const AXIS_WORDS: [(&str, Vec3); 3] = [
+    ("X", Vec3(1.0, 0.0, 0.0)),
+    ("Y", Vec3(0.0, 1.0, 0.0)),
+    ("Z", Vec3(0.0, 0.0, 1.0)),
+];
+
+/// Whether positive motion of the axis moves the tool along `wanted`, a part
+/// axis: the one rule compile refuses a machine by and the setup sheet gives
+/// a work offset register by.
+pub(crate) fn moves_tool_along(axis: &LinearAxis, wanted: Vec3) -> bool {
+    let lean = tool_relative_direction(axis) - wanted;
+    [lean.0, lean.1, lean.2]
+        .iter()
+        .all(|d| d.abs() <= AXIS_WORD_TOLERANCE)
+}
+
+/// Refuses linear axes the post cannot write. A control moves the axis
+/// *named* X by the X word, and the post writes part coordinates, so the axes
+/// must be named X, Y and Z and each must move the tool toward its own
+/// positive part direction.
+fn check_axis_words(profile: &MachineProfile) -> Result<(), CompileError> {
+    for (name, wanted) in AXIS_WORDS {
+        let Some(axis) = profile.linear.iter().find(|axis| axis.name == name) else {
+            let named: Vec<&str> = profile.linear.iter().map(|a| a.name.as_str()).collect();
+            return Err(CompileError::AxisNames {
+                missing: name,
+                named: named.join(", "),
+            });
+        };
+        if !moves_tool_along(axis, wanted) {
+            return Err(CompileError::AxisDirection {
+                axis: name,
+                direction: tool_relative_direction(axis),
+                wanted,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The place of the linear axis named `Z` in the profile and the dialect's
+/// safe retract height, after checking that
+/// the dialect's safe retract height is one the post can write and the
+/// reader can read: declared, finite, exact at the linear decimals, and a
+/// position the Z axis may reach. [`check_axis_words`] has checked that Z
+/// moves the tool along +Z, away from the work, so `G53 G00 Z` raises the
+/// tool and moves nothing else.
+pub(crate) fn check_safe_retract(
+    profile: &MachineProfile,
+    dialect: &ControllerDialect,
+) -> Result<(usize, f64), CompileError> {
+    let refuse = |reason: String| Err(CompileError::SafeRetract(reason));
+    let Some(z_mm) = dialect.safe_retract_machine_z_mm else {
+        return refuse(
+            "the controller dialect declares no safe_retract_machine_z_mm. The post retracts the \
+             spindle with G53 G00 Z to this machine Z position before a spindle stop, a tool \
+             length cancel, a tool change and the program end, and there is no default for it"
+                .into(),
+        );
+    };
+    let Some(index) = profile.linear.iter().position(|axis| axis.name == "Z") else {
+        return refuse("the machine profile has no linear axis named Z for G53 Z to move".into());
+    };
+    let axis = &profile.linear[index];
+    if !z_mm.is_finite() {
+        return refuse("safe_retract_machine_z_mm must be finite".into());
+    }
+    let scale = 10_f64.powi(i32::from(dialect.linear_decimals));
+    if (z_mm * scale - (z_mm * scale).round()).abs() > 1e-6 {
+        return refuse(format!(
+            "safe_retract_machine_z_mm ({z_mm}) has more than the {} linear decimals the post \
+             writes",
+            dialect.linear_decimals
+        ));
+    }
+    let (low, high) = effective_travel(axis.travel_mm);
+    if z_mm < low || z_mm > high {
+        return refuse(format!(
+            "safe_retract_machine_z_mm ({z_mm}) is outside the Z travel inside its margin, {low} \
+             to {high} mm"
+        ));
+    }
+    Ok((index, z_mm))
+}
+
+/// How far a unit axis may lean from a machine axis and still be that axis:
+/// 1e-6 of a radian, a micrometre across a metre of part.
+const MACHINE_AXIS_TOLERANCE: f64 = 1e-6;
+
+/// True when the work offset only shifts the part: its X and Z directions,
+/// scaled to unit length, are the machine's X and Z within
+/// [`MACHINE_AXIS_TOLERANCE`]. A work offset that has passed
+/// [`WorkOffset::validate`] has finite axes of unit length within 1e-6.
+pub(crate) fn keeps_machine_axes(offset: &WorkOffset) -> bool {
+    let along = |axis: Vec3, expected: Vec3| {
+        let norm = axis.norm();
+        if !(norm.is_finite() && norm > 0.0) {
+            return false;
+        }
+        let unit = axis * norm.recip();
+        (unit.0 - expected.0).abs() <= MACHINE_AXIS_TOLERANCE
+            && (unit.1 - expected.1).abs() <= MACHINE_AXIS_TOLERANCE
+            && (unit.2 - expected.2).abs() <= MACHINE_AXIS_TOLERANCE
+    };
+    along(offset.x_axis, Vec3(1.0, 0.0, 0.0)) && along(offset.z_axis, Vec3(0.0, 0.0, 1.0))
 }
 
 fn canonical_digest<T: Serialize>(value: &T) -> Result<Digest, CompileError> {
@@ -505,6 +813,27 @@ impl JobManifest {
 
         // Work offset
         self.work_offset.validate()?;
+        match self.dialect.family {
+            // The ISO RS-274 post writes part coordinates under a plain
+            // G54..G59 shift, so the part's axes must be the machine's
+            // (docs/15-multi-axis-engine.md, "Tool-centre-point mode").
+            DialectFamily::IsoRs274 => {
+                if !keeps_machine_axes(&self.work_offset) {
+                    return Err(CompileError::RotatedWorkOffset {
+                        dialect: "ISO RS-274",
+                        x_axis: self.work_offset.x_axis,
+                        z_axis: self.work_offset.z_axis,
+                    });
+                }
+                if self.dialect.post_version != crate::post::POST_VERSION {
+                    return Err(CompileError::PostVersion {
+                        declared: self.dialect.post_version.clone(),
+                        written: crate::post::POST_VERSION,
+                    });
+                }
+                check_axis_words(&self.machine_profile)?;
+            }
+        }
 
         // Spindle limits
         if !positive_finite(self.spindle_limits.min_rpm)
@@ -547,6 +876,8 @@ impl JobManifest {
                 "spindle_decimals must be between 0 and 2",
             ));
         }
+        let (safe_retract_z_index, safe_retract_machine_z_mm) =
+            check_safe_retract(&self.machine_profile, &self.dialect)?;
 
         // Stock and target validation (proves representability and containment without allocating cells)
         validate_verification_grids(&self.stock, &self.target)?;
@@ -673,6 +1004,19 @@ impl JobManifest {
                 reason: e.to_string(),
             })?;
 
+            if let ControlPoint::OnAxis { z_mm } = tool.settings.control_point {
+                if z_mm != 0.0 {
+                    return Err(CompileError::Tool {
+                        record_id: tool.record_id.clone(),
+                        reason: format!(
+                            "its control point is {z_mm} mm above the tip. Every height of a \
+                             3-axis operation is the tip's, so the cutter would go {z_mm} mm \
+                             deeper than the job says. Leave the control point at the tip"
+                        ),
+                    });
+                }
+            }
+
             let profile = &assembly.segments()[0].profile;
             let tip_radius_mm = profile.first().map_or(0.0, |p| p.radius_mm);
             let max_cutter_radius_mm = profile
@@ -699,6 +1043,22 @@ impl JobManifest {
                     return Err(CompileError::Tool {
                         record_id: tool.record_id.clone(),
                         reason: "structural_sections require positive length_mm, diameter_mm, youngs_modulus_gpa and poissons_ratio in [0, 0.5)".into(),
+                    });
+                }
+            }
+            if !tool.structural_sections.is_empty() {
+                let total: f64 = tool.structural_sections.iter().map(|s| s.length_mm).sum();
+                let stick_out = tool.stick_out_mm();
+                if (total - stick_out).abs() > SECTIONS_LENGTH_TOLERANCE_MM {
+                    return Err(CompileError::Tool {
+                        record_id: tool.record_id.clone(),
+                        reason: format!(
+                            "its structural_sections are {} mm long together, and it stands {} mm \
+                             out of its holder. Bending grows with the cube of the length, so list \
+                             the whole of it, from the tip up to the holder face",
+                            crate::sheet::num(total),
+                            crate::sheet::num(stick_out),
+                        ),
                     });
                 }
             }
@@ -777,6 +1137,7 @@ impl JobManifest {
             return Err(CompileError::NoOperations);
         }
         let mut op_ids = BTreeSet::new();
+        let mut used_tool_numbers = BTreeSet::new();
         for op in &self.operations {
             check_identifier("operation.id", &op.id)?;
             if !op_ids.insert(op.id.clone()) {
@@ -788,12 +1149,14 @@ impl JobManifest {
                     tool_record_id: op.tool_record_id.clone(),
                 });
             };
+            used_tool_numbers.insert(tool.declaration.tool_number);
             validate_operation(
                 op,
                 tool,
                 &self.spindle_limits,
                 self.material_cutting.as_ref(),
             )?;
+            check_written_exactly(op, &self.dialect)?;
             if self.home_position_part_mm.2 < op.heights.clearance_z_mm {
                 return Err(CompileError::Operation {
                     op_id: op.id.clone(),
@@ -801,6 +1164,14 @@ impl JobManifest {
                         .into(),
                 });
             }
+        }
+        // The planner places every tool from its own declared gauge length.
+        // Without G43 the controller places every tool at the first tool's
+        // length, so a second tool would cut off by the difference.
+        if !self.dialect.use_tool_length_comp && used_tool_numbers.len() > 1 {
+            return Err(CompileError::ToolsWithoutLengthCompensation {
+                tool_numbers: used_tool_numbers.into_iter().collect(),
+            });
         }
 
         let canonical_bytes =
@@ -813,6 +1184,8 @@ impl JobManifest {
 
         Ok(CompiledManifest {
             manifest: self.clone(),
+            safe_retract_z_index,
+            safe_retract_machine_z_mm,
             canonical_bytes,
             manifest_digest,
             machine_profile_digest,
@@ -824,6 +1197,68 @@ impl JobManifest {
             tools_by_number,
         })
     }
+}
+
+/// Refuses a speed, feed or floor height the program cannot say: the post
+/// rounds each to the dialect's decimals, so the program would run a number
+/// the run did not verify and the setup sheet does not print. Positions in X
+/// and Y are not held to it: a hole on a circle has no short decimal, and
+/// the program is verified again as it is read back.
+fn check_written_exactly(
+    op: &OperationDeclaration,
+    dialect: &ControllerDialect,
+) -> Result<(), CompileError> {
+    let (rpm, feed, linear) = (
+        (dialect.spindle_decimals, "spindle speed"),
+        (dialect.feed_decimals, "feed"),
+        (dialect.linear_decimals, "height"),
+    );
+    let mut numbers = vec![
+        ("spindle_rpm", op.cutting.spindle_rpm, rpm),
+        ("plunge_feed_mm_min", op.cutting.plunge_feed_mm_min, feed),
+    ];
+    numbers.push(match &op.strategy {
+        Strategy3Axis::Face { bottom_z_mm, .. }
+        | Strategy3Axis::PocketRect { bottom_z_mm, .. }
+        | Strategy3Axis::ContourRect { bottom_z_mm, .. }
+        | Strategy3Axis::Drill { bottom_z_mm, .. } => ("bottom_z_mm", *bottom_z_mm, linear),
+    });
+    match &op.strategy {
+        Strategy3Axis::Drill {
+            retract: DrillRetract::Feed { feed_mm_min },
+            ..
+        } => numbers.push(("retract feed_mm_min", *feed_mm_min, feed)),
+        // The program's floor is the bottom and this together.
+        Strategy3Axis::PocketRect {
+            axial_stock_to_leave_mm,
+            ..
+        }
+        | Strategy3Axis::ContourRect {
+            axial_stock_to_leave_mm,
+            ..
+        } => numbers.push(("axial_stock_to_leave_mm", *axial_stock_to_leave_mm, linear)),
+        _ => {}
+    }
+    // A drill goes down at the plunge feed, and its program never says the other.
+    if !matches!(op.strategy, Strategy3Axis::Drill { .. }) {
+        numbers.push(("feed_mm_min", op.cutting.feed_mm_min, feed));
+    }
+    for (field, value, (decimals, kind)) in numbers {
+        let written = format!("{value:.*}", usize::from(decimals));
+        let same = written
+            .parse::<f64>()
+            .is_ok_and(|parsed| (parsed - value).abs() <= 1e-9 * value.abs().max(1.0));
+        if !same {
+            let plural = if decimals == 1 { "" } else { "s" };
+            return Err(CompileError::Operation {
+                op_id: op.id.clone(),
+                reason: format!(
+                    "{field} ({value}) has more than the {decimals} decimal{plural} the post writes for a {kind}, so the program would say {written}. Give {written} instead"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_operation(
@@ -880,6 +1315,29 @@ fn validate_operation(
     let diam = tool.declaration.nominal_diameter_mm;
     let r_outer = tool.max_cutter_radius_mm + tool.declaration.cutter_radial_tolerance_mm[1];
 
+    // The flat the cutter is certain to have at its tip.
+    let floor_diameter =
+        2.0 * (tool.tip_radius_mm - tool.declaration.cutter_radial_tolerance_mm[0]);
+    // Rounded down, so the number shown is always accepted.
+    let rounded_down = |mm: f64| crate::sheet::num((mm * 1000.0).floor() / 1000.0);
+    // The rings are rectangles with square corners, so material between two
+    // rings is cut only within the floor radius of either: see
+    // RING_STEPOVER_FRACTION.
+    let ring_stepover = |what: &str, stepover_mm: f64| {
+        let cap = RING_STEPOVER_FRACTION * floor_diameter;
+        if stepover_mm <= cap + RING_STEPOVER_SLACK_MM {
+            return Ok(());
+        }
+        Err(bad(format!(
+            "{what} stepover_mm ({}) is above {RING_STEPOVER_FRACTION} times the cutter's certain \
+             floor diameter ({} mm), so the square-cornered rings would leave uncut pins at their \
+             corners; use at most {} mm",
+            crate::sheet::num(stepover_mm),
+            crate::sheet::num(floor_diameter),
+            rounded_down(cap),
+        )))
+    };
+
     match &op.strategy {
         Strategy3Axis::Face {
             min_xy_mm,
@@ -913,6 +1371,17 @@ fn validate_operation(
                     "facing stepover_mm must be positive and strictly less than tool nominal_diameter_mm"
                         .into(),
                 ));
+            }
+            // Straight passes farther apart than the flat of the cutter leave
+            // a ridge as high as its corner radius between them.
+            if *stepover_mm > floor_diameter + RING_STEPOVER_SLACK_MM {
+                return Err(bad(format!(
+                    "facing stepover_mm ({}) is above the cutter's certain floor diameter ({} \
+                     mm), so ridges would stand between the passes; use at most {} mm",
+                    crate::sheet::num(*stepover_mm),
+                    crate::sheet::num(floor_diameter),
+                    rounded_down(floor_diameter),
+                )));
             }
             if !non_negative_finite(*overhang_mm) {
                 return Err(bad("overhang_mm must be finite and >= 0".into()));
@@ -972,6 +1441,7 @@ fn validate_operation(
                         .into(),
                 ));
             }
+            ring_stepover("pocket", *stepover_mm)?;
         }
         Strategy3Axis::ContourRect {
             boss_min_xy_mm,
@@ -1025,6 +1495,10 @@ fn validate_operation(
                     "contour stepover_mm must be positive and strictly less than tool nominal_diameter_mm"
                         .into(),
                 ));
+            }
+            // One pass has no second ring to leave a pin against.
+            if *radial_offset_passes > 1 {
+                ring_stepover("contour", *stepover_mm)?;
             }
         }
         Strategy3Axis::Drill {
@@ -1217,6 +1691,17 @@ impl CompiledManifest {
 
     pub fn fixtures_digest(&self) -> &Digest {
         &self.fixtures_digest
+    }
+
+    /// The place of the linear axis named Z, the one `G53 G00 Z` moves.
+    pub fn safe_retract_z_index(&self) -> usize {
+        self.safe_retract_z_index
+    }
+
+    /// The dialect's safe retract height, a machine Z position, as compile
+    /// checked it.
+    pub fn safe_retract_machine_z_mm(&self) -> f64 {
+        self.safe_retract_machine_z_mm
     }
 
     pub fn machine(&self) -> &Machine {

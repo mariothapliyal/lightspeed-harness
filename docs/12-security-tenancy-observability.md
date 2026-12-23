@@ -1,7 +1,7 @@
 ---
 title: "Harness: security, tenancy and observability"
 status: Current
-last_updated_utc: "2026-12-21"
+last_updated_utc: "2026-12-22"
 ---
 
 # Security, tenancy and observability
@@ -32,7 +32,7 @@ The gateway (`crates/harness-gateway`) runs each call with the tenant, actor and
 | Role | How it is given | What it can do |
 |---|---|---|
 | Unauthenticated (HTTP only) | No bearer token on public discovery routes | `GET /healthz`, `GET /readyz`, `GET /.well-known/mcp.json`, `GET /.well-known/agent-card.json`, `GET /v1/discovery`, `GET /v1/openapi.json`, `GET /llms.txt`, `GET /v1/capabilities`, and (only when `--allow-trial-registration` is enabled) rate-limited proprietary `POST /v1/tokens/trial` minting isolated `$0`-mandate trial tenants. Never exposes tenant data, order records, credentials or shop pricing rates |
-| Customer | A static HTTP token, hub-backed customer/trial token (`lsh auth issue` or `/v1/tokens/trial`), or `lsh serve-mcp` | The 30 customer tools, 11 of them read-only ([customer agents](08-customer-agents.md#what-a-customer-agent-can-do)). Product commands, credential administration, and staff-only ordering commands are refused by the hub |
+| Customer | A static HTTP token, hub-backed customer/trial token (`lsh auth issue` or `/v1/tokens/trial`), or `lsh serve-mcp` | The 35 customer tools, 18 of them read-only ([customer agents](08-customer-agents.md#what-a-customer-agent-can-do)). Product commands, credential administration, and staff-only ordering commands are refused by the hub |
 | Staff | A static or hub-backed HTTP token with `"role": "staff"`, or `lsh serve-mcp --staff` | The customer tools and the product development tools an agent may use ([step 11's gateway tools](19-product-development.md#built-so-far)) |
 
 A credentials file with any other role, or any other set of keys, is refused at start-up. Hub-backed credentials persist token hashes and metadata, never raw bearer secrets. Staff-issued credentials use the shop tenant's append-only log; new trial credentials use a separate bounded store. Both support expiry and immediate zero-restart revocation (`lsh auth revoke`), and neither can be issued for the shop tenant itself ([3-turn preflight, onboarding and physics quotes](25-preflight-onboarding-and-physics-quotes.md)). A customer token does not see the staff tools; calling one gets the answer an unknown tool gets.
@@ -41,7 +41,7 @@ The trial store keeps its own audit file, `<hub-root>/<shop>/trial-tokens/audit.
 
 What a staff token cannot do is listed in the [left-out table](19-product-development.md#built-so-far) under step 11's gateway tools: declaring the sourcing policy, every decision the hub keeps for a named approver, and every change to design autonomy. It can read the levels with `autonomy.show`. It also cannot declare shop machine profiles or price books, confirm part requirements, declare customer spending mandates (`order.declare_mandate`), advance shop production milestones (`order.advance`), read the cross-tenant shop queue (`order.queue`), inspect auto-drafted shop CAM job briefs (`order.job_draft`), issue/revoke/list gateway credentials (`auth.issue_token`, `auth.revoke_token`, `auth.list_tokens`), or resolve handoffs (`handoff.resolve`).
 
-The gateway refuses every call by a staff token whose actor is a declared approver ("named-person identities do not act through the gateway with a staff credential"), and the hub refuses it again under the tenant lock, so such a token cannot make those decisions. The refusal covers a staff credential only: a customer credential with an approver's actor name still calls the 30 customer tools, and no product command is reachable that way. Per-token rate limiting (`--rate-limit-per-minute`) and trial registration rate limiting (`--trial-registrations-per-minute`) return HTTP 429 with `Retry-After`, and optional `--access-log` emits structured JSON access records to stderr without bearer tokens. What the hub cannot tell, a person from an agent, is stated once, in [limits of the gateway](19-product-development.md#limits-of-the-gateway). Static tokens in `--credentials` files do not expire; hub-backed tokens support explicit TTL expiry and instant revocation. These were tested in `crates/harness-gateway/tests/product.rs`, `crates/harness-gateway/tests/live_ordering.rs`, and `crates/harness-cli/tests/order.rs`; nothing was run against an internet-facing deployed TLS proxy.
+The gateway refuses every call by a staff token whose actor is a declared approver ("named-person identities do not act through the gateway with a staff credential"), and the hub refuses it again under the tenant lock, so such a token cannot make those decisions. The refusal covers a staff credential only: a customer credential with an approver's actor name still calls the 35 customer tools, and no product command is reachable that way. Per-token rate limiting (`--rate-limit-per-minute`) and trial registration rate limiting (`--trial-registrations-per-address-per-hour`, with `--trial-registrations-per-minute` as a ceiling on all addresses) return HTTP 429 with `Retry-After`. A trial token has its own call limit and storage quota ([trial limits](25-preflight-onboarding-and-physics-quotes.md#opt-in-proprietary-trial-onboarding)), and optional `--access-log` emits structured JSON access records to stderr without bearer tokens. What the hub cannot tell, a person from an agent, is stated once, in [limits of the gateway](19-product-development.md#limits-of-the-gateway). Static tokens in `--credentials` files do not expire; hub-backed tokens support explicit TTL expiry and instant revocation. These were tested in `crates/harness-gateway/tests/product.rs`, `crates/harness-gateway/tests/live_ordering.rs`, and `crates/harness-cli/tests/order.rs`; nothing was run against an internet-facing deployed TLS proxy.
 
 ## Threats and controls
 
@@ -49,13 +49,13 @@ The gateway refuses every call by a staff token whose actor is a declared approv
 |---|---|
 | Instructions hidden in a file, drawing or email | Content is data; tools are authorised by caller identity, not by what text says; a checker reviews outputs |
 | A customer agent probing for others' data | Tenant scoping at gateway and store; red-team tests |
-| Malicious CAD or script input | Parsers and scripted CAD run in sandboxed workers: no network, limited files, a time limit and a file-size and work-area limit; memory is not limited ([limits of design submissions](19-product-development.md#limits-of-design-submissions)) |
+| Malicious CAD or script input | Parsers and scripted CAD run in sandboxed workers on macOS and Linux: no network, limited files, a time limit and a file-size and work-area limit; memory is not limited. `lsh serve-http` refuses a worker with no sandbox unless given `--allow-unsandboxed-workers`, which is for local development only ([limits of design submissions](19-product-development.md#limits-of-design-submissions)) |
 | Data sent to a model vendor | Routing policy per data class; local models for sensitive work; vendor terms checked |
 | Leaked credentials | Secrets held in a vault, passed by reference, removed from logs and model context |
 | A compromised worker | Workers have no device access and no store write access except through the hub |
 | A compromised adapter | Adapters hold no rules; the release gate and MHS ladder sit above them |
 | Supply chain | Dependencies pinned and licence-checked in CI; workers built reproducibly |
-| Abuse and cost attacks | Quotas and rate limits per account |
+| Abuse and cost attacks | Quotas and rate limits per account; on `lsh serve-http`, connection limits in all and per client address, and short deadlines for a request's head ([live ordering](24-live-ordering-and-agent-conversion.md#public-unauthenticated-discovery-and-http-production-features)); trial sign-ups limited per client address, and a call limit and storage quota on each trial token ([trial limits](25-preflight-onboarding-and-physics-quotes.md#opt-in-proprietary-trial-onboarding)) |
 | Tampering with records | Append-only log with hash chaining; artifacts addressed by hash |
 
 ## Export controls and sensitive work

@@ -34,6 +34,8 @@ private struct DesignWorkspace: View {
                 try? await Task.sleep(for: .milliseconds(400))
             }
         }
+        // The designs stay open behind the other pages: note what the last edits left unsaved.
+        .onDisappear { Task { try? await editor.refreshDocument() } }
         .task(id: DesignTargetPublication(workspace: store.workspaceKey, targets: agentTargets)) {
             await publishAgentTargets()
         }
@@ -196,8 +198,7 @@ private struct DesignWorkspace: View {
                 .id(editor.session)
                 .allowsHitTesting(!editor.busy)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !store.designFullScreen, editor.documentVisible || !store.designProposals.isEmpty || !store.designRequests.isEmpty
-                || store.designSyncError != nil {
+            if !store.designFullScreen, editor.documentVisible || !store.designProposals.isEmpty || !store.designRequests.isEmpty {
                 Divider()
                 DesignResultsPanel(results: editor.results, actionsDisabled: !editor.ready || editor.busy,
                                    preview: { preview($0) }, adopt: adopt, decline: { proposal in
@@ -651,6 +652,9 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
 
     func isPreview(_ document: String) -> Bool { previews[document] != nil }
     func markAutoPreviewed(_ proposal: String) { autoPreviewed.insert(proposal) }
+
+    /// Designs open here with edits the harness does not hold, as the editor last said.
+    var unsavedDesigns: Int { active?.unsaved(besides: Set(previews.keys)) ?? 0 }
 
     func resignEditorFocus() {
         if let view, let responder = view.window?.firstResponder as? NSView, responder.isDescendant(of: view) {

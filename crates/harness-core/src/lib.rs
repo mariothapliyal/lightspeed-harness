@@ -14,6 +14,7 @@
 //! - [`lots`]: deliveries, lots, serial numbers and the order of assembly.
 //! - [`design`]: design submissions and the worker that rebuilds them.
 //! - [`assembly`]: placements, interfaces and assembly checks.
+//! - [`joint`]: screwed joints, judged from the stack along each hole's axis.
 //! - [`study`]: design studies, ranking and the review packet.
 //! - [`gate`]: maturity gates and change impact.
 //! - [`autonomy`]: design classes, design autonomy levels and product task suite results.
@@ -28,12 +29,62 @@
 //!
 //! Every record belongs to one tenant. Nothing is edited in place.
 
+// The helpers of the proofs in `tests/common` name this crate from outside.
+#[cfg(test)]
+extern crate self as harness_core;
+
+/// Writes a domain's command names once. `kind()` on the command type and
+/// the domain's `COMMAND_KINDS` list both come from the same
+/// `pattern => "name"` list, so a name cannot be added to one and missed in
+/// the other. The hub's router reads `COMMAND_KINDS`.
+///
+/// `reads` after the name says that the command only reads: it commits no
+/// event and stores no artifact. The hub then runs it without the tenant's
+/// lock, a person who signs is asked for nothing, and the gateway's tool list
+/// tells agents so.
+macro_rules! command_names {
+    ($command:ty { $($variant:pat => $name:literal $($reads:ident)?),+ $(,)? }) => {
+        impl $command {
+            /// The command's stable name.
+            pub fn kind(&self) -> &'static str {
+                match self {
+                    $($variant => $name,)+
+                }
+            }
+
+            /// Whether the command only reads.
+            pub fn is_read_only(&self) -> bool {
+                match self {
+                    $($variant => command_reads!($($reads)?),)+
+                }
+            }
+        }
+
+        /// Every hub command name of this domain, for the router's name list.
+        pub const COMMAND_KINDS: &[&str] = &[$($name),+];
+
+        /// The same names, each with whether the command only reads.
+        pub(crate) const READS: &[(&str, bool)] = &[$(($name, command_reads!($($reads)?))),+];
+    };
+}
+
+/// Whether a command's line in its list ends in `reads`.
+macro_rules! command_reads {
+    () => {
+        false
+    };
+    (reads) => {
+        true
+    };
+}
+
 pub mod artifact;
 pub mod assembly;
 pub mod auth;
 pub mod autonomy;
 pub mod build;
 pub mod canonical;
+mod currency;
 pub mod design;
 pub mod error;
 pub mod event;
@@ -45,14 +96,17 @@ pub mod hub;
 pub mod ids;
 pub mod intake;
 pub mod job;
+pub mod joint;
 pub mod ledger;
 pub mod lots;
 pub mod order;
+pub mod person_key;
 pub mod product;
 pub mod requirement;
 pub mod research;
 pub mod result;
 pub mod revision;
+mod rules;
 pub mod shop;
 pub mod sourcing;
 pub mod state;

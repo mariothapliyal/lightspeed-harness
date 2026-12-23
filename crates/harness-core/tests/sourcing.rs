@@ -879,9 +879,10 @@ fn a_cost_too_large_to_hold_is_refused_not_wrapped() {
 }
 
 /// A policy names at most `MAX_APPROVERS` approvers and `MAX_EXCHANGE_RATES`
-/// rates, when it is declared and when its log entry is read back.
+/// rates when it is declared. The limits are not checked when its log entry is
+/// read back, so a policy written before a limit was tightened still replays.
 #[test]
-fn a_policy_with_too_many_approvers_or_rates_is_refused_when_planned_and_on_replay() {
+fn a_policy_with_too_many_approvers_or_rates_is_refused_when_planned_but_still_replays() {
     use harness_core::product::ProductEvent;
     use harness_core::sourcing::{SourcingEvent, MAX_APPROVERS, MAX_EXCHANGE_RATES};
     use harness_core::state::TenantState;
@@ -905,9 +906,9 @@ fn a_policy_with_too_many_approvers_or_rates_is_refused_when_planned_and_on_repl
     many_approvers["content"]["approvers"] = json!(approvers);
     let mut many_rates = policy();
     many_rates["content"]["fx"] = Value::Object(rates);
-    for (content, needle) in [
-        (many_approvers, "approvers"),
-        (many_rates, "exchange rates"),
+    for (content, needle, replays) in [
+        (many_approvers, "approvers", true),
+        (many_rates, "exchange rates", false),
     ] {
         let w = world();
         refused(&sourcing(&w.hub, "mario", content.clone()), needle);
@@ -922,8 +923,15 @@ fn a_policy_with_too_many_approvers_or_rates_is_refused_when_planned_and_on_repl
                 },
             }],
         );
-        let error = TenantState::replay(&events).unwrap_err();
-        assert!(error.to_string().contains(needle), "{error}");
+        let replayed = TenantState::replay(&events);
+        if replays {
+            assert!(replayed.unwrap().products.sourcing.policy.is_some());
+        } else {
+            // Only a few currencies can be converted, so this many rates name
+            // one that cannot: what a rate means is still checked on replay.
+            let error = replayed.unwrap_err().to_string();
+            assert!(error.contains("is not a currency"), "{error}");
+        }
     }
 }
 

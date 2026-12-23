@@ -153,13 +153,13 @@ struct JobPage: View {
                     version = declaration.versions.last?.id == picked ? nil : picked
                     chosenResult = nil
                 })) {
-                    ForEach(Array(declaration.versions.enumerated().reversed()), id: \.element.id) { index, row in
-                        Text("Version \(index + 1) · \(Format.short(row.id))\(row.latest ? " · latest" : "")").tag(row.id)
+                    ForEach(declaration.versions.reversed()) { row in
+                        Text("Version \(row.number) · \(Format.short(row.id))\(row.latest ? " · latest" : "")").tag(row.id)
                     }
                 }
                 .fixedSize()
             } else {
-                MonoLabel("Version 1 · \(Format.short(declaration.version))")
+                MonoLabel("Version \(declaration.versions.first?.number ?? 1) · \(Format.short(declaration.version))")
             }
             if results.count > 1, let resultID {
                 Picker("Result", selection: Binding(get: { resultID }, set: { chosenResult = $0 })) {
@@ -660,7 +660,7 @@ private struct JobHistoryTab: View {
                                    Column(title: "Machine", width: 90), Column(title: "Library tools", width: 100, alignment: .trailing),
                                    Column(title: "Imported", width: 170, alignment: .trailing)],
                          rows: declaration.versions) { version in
-                    let number = (declaration.versions.firstIndex { $0.id == version.id } ?? 0) + 1
+                    let number = version.number
                     Text("\(number)").foregroundStyle(Palette.secondary).frame(width: 28, alignment: .leading)
                     HStack(spacing: 6) {
                         DigestLabel(digest: version.id, length: 12)

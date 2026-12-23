@@ -1451,7 +1451,8 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
       "requirements": [
         "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
         "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"
-      ]
+      ],
+      "rules": 1
     },
     "held": false,
     "level": "concept",
@@ -1500,6 +1501,7 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
         "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
         "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"
       ],
+      "rules": 1,
       "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
     },
     "held": false,
@@ -1580,6 +1582,7 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
         "48823ddfcce143de6b425f4ac8f13876830a98b4a589bc3a93f7c45f2e3ce179",
         "aeae3bd83417651d0c379ecc7c7b2a271fbada2661c065ece97a30bc5e1687e6"
       ],
+      "rules": 1,
       "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
     },
     "held": false,
@@ -1671,7 +1674,8 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
       "requirements": [
         "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
         "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"
-      ]
+      ],
+      "rules": 1
     },
     "held": false,
     "level": "concept",
@@ -1716,6 +1720,7 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
         "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
         "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"
       ],
+      "rules": 1,
       "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
     },
     "held": false,
@@ -1781,6 +1786,7 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
         "1207c175bd7797b048109cde16ac1668bc19559d988dfcf15b44e3e5f59ccb67",
         "3b9eef3ad90a99bf0a304ec8e1a12f2a4bd8bbc918b50380a10927536a14c6c9"
       ],
+      "rules": 1,
       "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
     },
     "held": false,
@@ -1860,7 +1866,9 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
     "ranked": false,
     "study": "cost"
   },
-  "next_actions": [],
+  "next_actions": [
+    "Once that is put right, such as a price recorded, these lines can be judged again: record them as a new revision with product.revise, naming the latest revision as its parent, and add that."
+  ],
   "ok": true,
   "recovery_hint": null,
   "summary": "Added candidate 2caa4d6d8c2b to study cost: it is kept on record and not ranked."

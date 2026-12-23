@@ -1,5 +1,8 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod controller;
+pub mod rng;
+
 use std::collections::BTreeMap;
 
 use harness_core::ids::{ActorId, Digest, TenantId};
@@ -13,9 +16,9 @@ use harness_cam::{
     AutonomyLevel, AutonomyPolicy, ClearanceHeights, ControllerDialect, DataSourceKind,
     DeclaredBodyFrame, DialectFamily, FixtureDeclaration, GeometryCheckEvidence, JobManifest,
     MaterialCuttingDeclaration, OperationCuttingParams, OperationDeclaration, QualificationRecord,
-    ReleaseApproval, RevisionClearanceEvidence, ShopInventoryRecords, SpindleLimits,
-    StockBlankShape, StockDeclaration, Strategy3Axis, TargetDeclaration, TargetRefinementSpec,
-    ToolDeclaration,
+    RapidMotion, ReleaseApproval, RevisionClearanceEvidence, SectionsFrom, ShopInventoryRecords,
+    SpindleLimits, StockBlankShape, StockDeclaration, Strategy3Axis, TargetDeclaration,
+    TargetRefinementSpec, ToolDeclaration,
 };
 
 pub fn digest_tag(tag: &[u8]) -> Digest {
@@ -106,6 +109,7 @@ pub fn flat_endmill(record_id: &str, tool_number: u32, diameter_mm: f64) -> Tool
         spindle_nose: seg(50.0, 24.0, 70.0, 24.0),
         settings: ToolSettings::default(),
         cutter_radial_tolerance_mm: [0.0, 0.0],
+        centre_cutting: Some(true),
         structural_sections: vec![
             MaterialToolSection {
                 length_mm: 16.0,
@@ -120,7 +124,46 @@ pub fn flat_endmill(record_id: &str, tool_number: u32, diameter_mm: f64) -> Tool
                 poissons_ratio: 0.22,
             },
         ],
+        structural_sections_from: Some(SectionsFrom::Tip),
     }
+}
+
+/// Gives a tool of [`flat_endmill`]'s shape another gauge length: the shank is
+/// longer or shorter, and the holder and spindle nose move with it.
+pub fn set_gauge(tool: &mut ToolDeclaration, gauge_length_mm: f64) {
+    let by = gauge_length_mm - tool.gauge_length_mm;
+    tool.gauge_length_mm = gauge_length_mm;
+    if let Some(end) = tool.shank.profile.last_mut() {
+        end.z_mm += by;
+    }
+    for segment in [&mut tool.holder, &mut tool.spindle_nose] {
+        for point in &mut segment.profile {
+            point.z_mm += by;
+        }
+    }
+}
+
+/// What the operator sets for the sample machine, by hand: each axis reads
+/// 0 with the gauge line at machine Z 90, and X, Y and Z words move the tool
+/// toward +X, +Y and +Z. With the gauge line on the part zero the axes read
+/// the work offset less the gauge line point. With no length offsets the one
+/// tool's length is in the Z register instead.
+pub fn registers(manifest: &JobManifest) -> controller::Registers {
+    let origin = manifest.work_offset.origin_mm;
+    let nose = manifest.machine_profile.spindle_nose_mm;
+    let mut work = [origin.0 - nose.0, origin.1 - nose.1, origin.2 - nose.2];
+    let mut length = BTreeMap::new();
+    for tool in &manifest.tools {
+        let gauge = tool
+            .settings
+            .measured_gauge_mm
+            .unwrap_or(tool.gauge_length_mm);
+        length.insert(tool.tool_number, gauge);
+        if !manifest.dialect.use_tool_length_comp {
+            work[2] += gauge;
+        }
+    }
+    controller::Registers { work, length }
 }
 
 /// Baseline single-operation facing manifest: faces a `40 x 30 x 12 mm` blank
@@ -144,13 +187,16 @@ pub fn sample_facing_manifest() -> JobManifest {
         dialect: ControllerDialect {
             dialect_id: "iso-rs274-g54".into(),
             family: DialectFamily::IsoRs274,
-            post_version: "0.1.0".into(),
+            post_version: harness_cam::POST_VERSION.into(),
             work_coordinate_code: "G54".into(),
             linear_decimals: 4,
             rotary_decimals: 4,
             feed_decimals: 1,
             spindle_decimals: 0,
             use_tool_length_comp: true,
+            // The top of the Z travel inside its 2 mm margin.
+            safe_retract_machine_z_mm: Some(118.0),
+            rapid_motion: RapidMotion::Independent,
         },
         work_offset: WorkOffset::identity(),
         stock: StockDeclaration {
