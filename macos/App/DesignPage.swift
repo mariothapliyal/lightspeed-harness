@@ -410,7 +410,7 @@ private struct DesignWorkspace: View {
             let opened = try await Task.detached { try client.openDesign(revision.input, worker: worker) }.value
             guard editor.session == session else { return true }
             try await editor.openAdoption(opened.text, name: revision.name,
-                                          source: opened.source ?? proposal.source())
+                                          source: opened.source ?? revision.stepCopy(opened.text) ?? proposal.source())
             store.designAgentDraft.revision = ""
         } catch {
             guard editor.session == session else { return true }
@@ -430,7 +430,7 @@ private struct DesignWorkspace: View {
             guard let client = store.client else { throw HarnessError.message(Banner.missingHarnessText) }
             let opened = try await Task.detached { try client.openDesign(revision.input, worker: worker) }.value
             text = opened.text
-            source = opened.source
+            source = opened.source ?? revision.stepCopy(opened.text)
             name = revision.name
         case .file(let file):
             text = try await Task.detached { try DesignModelImport.step(file, worker: worker) }.value

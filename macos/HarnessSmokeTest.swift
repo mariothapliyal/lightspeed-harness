@@ -381,6 +381,7 @@ struct HarnessSmokeTest {
                                             materials: ["Plate": "6061-T6"], worker: worker)
         let base = saved.metadata["outputs"]?["Plate"]?["revision"]?.string ?? ""
         try claudeDesignSetup(client: client, worker: worker, root: root, base: base)
+        try build123dEngineFlow(client: client, worker: worker, root: root, base: base)
         let baseline = try client.drainDesignChanges(afterSeq: 0)
         let empty = try client.designChanges(afterSeq: baseline.nextSeq)
         precondition(baseline.hasChanges && !empty.hasChanges && !empty.hasMore && empty.nextSeq == baseline.nextSeq)
@@ -593,6 +594,37 @@ struct HarnessSmokeTest {
         precondition(scriptReopened.source == nil && reimported["features"]?.array?.first?["step"]?.string == step,
                      "The adopted command script also opens from the verified STEP")
 
+        // The same for a script saved as a revision, with no proposal: it opens and is a live target.
+        let scriptFolder = root.appendingPathComponent("saved-script")
+        try FileManager.default.createDirectory(at: scriptFolder, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: scriptSource, to: scriptFolder.appendingPathComponent("script.json"))
+        let scriptSpec = try write(.object([
+            "entry": .string("script.json"), "outputs": .object(["Plate": .string("scripted")]),
+            "base_revisions": .object(["Plate": .null])
+        ]), name: "saved-script-spec")
+        _ = try client.command(["design", "submit"], [.value("source", scriptFolder.path),
+                                                      .value("design-worker", declaration.path)],
+                               positionals: [scriptSpec.path])
+        let savedState = try WorkspaceState(json: client.state())
+        guard let savedScript = savedState.designRevisions(events: LedgerEvent.read(from: client.designLogURL)).first,
+              savedScript.id == savedState.part("scripted")?.revisions.last else {
+            throw HarnessError.message("The saved script is missing from the picker.")
+        }
+        let savedOpened = try client.openDesign(savedScript.input, worker: worker)
+        let savedStep = try JSON.parse(Data(savedOpened.text.utf8))["features"]?.array?.first?["step"]?.string
+        precondition(savedOpened.source == nil && savedStep?.isEmpty == false,
+                     "A saved script opens from its rebuilt STEP")
+        guard let copy = savedScript.stepCopy(savedOpened.text) else {
+            throw HarnessError.message("The STEP copy of a saved script lost its part.")
+        }
+        let copySaved = try client.submitDesign(savedOpened.text, outputs: copy.outputs, baseRevisions: copy.baseRevisions,
+                                                materials: copy.materials, worker: worker)
+        let copyState = try WorkspaceState(json: client.state())
+        precondition(copySaved.ok && copyState.part("scripted")?.revisions.count == 2,
+                     "Saving the STEP copy of a script makes its part's next revision")
+        precondition(savedState.designAgentTargets(savedRevisions: [savedScript.id])
+                     == [DesignAgentTarget(part: "scripted", revision: savedScript.id)])
+
         // A feed can cross a page boundary and can advance over unrelated events without matches.
         let afterSave = try client.drainDesignChanges(afterSeq: decisions.nextSeq)
         try client.createPart("cursor", name: "Cursor coverage")
@@ -645,6 +677,89 @@ struct HarnessSmokeTest {
         }
         let preserved = try Data(contentsOf: config)
         precondition(preserved == malformed)
+    }
+
+    /// Claude's one registration offers both engines, and a build123d proposal reaches the same inbox.
+    static func build123dEngineFlow(client: HarnessClient, worker: URL, root: URL, base: String) throws {
+        let blank = try Build123dEngine(path: "  ")
+        precondition(blank == nil, "A blank setting means SolidCraft only")
+        let config = root.appendingPathComponent("claude_two_engines.json")
+        for path in ["python3", "/no/such/python"] {
+            do {
+                _ = try Build123dEngine(path: path)
+                preconditionFailure("\(path) must be refused")
+            } catch HarnessError.message(let message) {
+                precondition(message.contains("Settings → Design Agent"))
+            }
+        }
+        do {
+            try client.configureClaudeDesktop(worker: worker, build123d: Build123dEngine(path: "/usr/bin/python3"),
+                                              config: config)
+            preconditionFailure("A Python without build123d must be refused")
+        } catch HarnessError.message(let message) {
+            precondition(message.contains("does not have build123d"), message)
+        }
+        precondition(!FileManager.default.fileExists(atPath: config.path), "A refused engine must not register a server")
+
+        guard let path = ProcessInfo.processInfo.environment["LSH_BUILD123D_TEST_PYTHON"], !path.isEmpty,
+              let engine = try Build123dEngine(path: path) else {
+            print("Skipped the build123d engine: LSH_BUILD123D_TEST_PYTHON is not set")
+            return
+        }
+        try client.configureClaudeDesktop(worker: worker, build123d: engine, config: config)
+        let servers = try JSON.parse(Data(contentsOf: config))["mcpServers"]?.object ?? [:]
+        let args = servers.values.first?["args"]?.strings ?? []
+        precondition(args.filter { $0.hasPrefix("--design-worker=") }.map { URL(fileURLWithPath: $0).lastPathComponent }
+                     == ["worker.json", "build123d.json"], "SolidCraft must be declared first, as the default")
+        // Refused, so the engine Claude is connected with stays as it was.
+        let connected = try Data(contentsOf: config)
+        do {
+            try client.configureClaudeDesktop(worker: root, build123d: engine, config: config)
+            preconditionFailure("An engine whose worker cannot run must be refused")
+        } catch HarnessError.message(let message) {
+            precondition(message.contains("did not run in the design sandbox"), message)
+        }
+        let kept = args.filter { $0.hasPrefix("--design-worker=") }.last.map { String($0.dropFirst("--design-worker=".count)) }
+        let declared = try String(contentsOfFile: kept ?? "", encoding: .utf8)
+        let after = try Data(contentsOf: config)
+        precondition(after == connected && declared.contains(worker.path), "A refused engine must leave the working one in place")
+        try client.publishDesignTargets([DesignAgentTarget(part: "plate", revision: base)])
+        let script = "from build123d import Box\nOUTPUTS = {\"Plate\": Box(30, 10, 10)}\n"
+        let calls: [JSON] = [
+            .object(["jsonrpc": .string("2.0"), "id": .number(1), "method": .string("tools/call"), "params": .object([
+                "name": .string("design.context"), "arguments": .object(["part": .string("plate")])])]),
+            .object(["jsonrpc": .string("2.0"), "id": .number(2), "method": .string("tools/call"), "params": .object([
+                "name": .string("design.propose"), "arguments": .object([
+                    "part": .string("plate"), "base": .string(base), "engine": .string(Build123dEngine.name),
+                    "source": .string(script), "rationale": .string("Computed plate")])])])
+        ]
+        let input = try calls.reduce(into: Data()) { $0.append(try JSONEncoder().encode($1)); $0.append(10) }
+        let output = try Lsh.run(client.executable, args, in: root, timeoutSeconds: 180, input: input)
+        let results = try output.stdout.split(separator: 10).map { try JSON.parse(Data($0)) }
+        func metadata(_ id: Int) -> JSON? {
+            results.first(where: { $0["id"]?.int == id })?["result"]?["structuredContent"]?["metadata"]
+        }
+        precondition(metadata(1)?["design_engines"]?.array?.compactMap { $0["name"]?.string } == ["solidcraft", "build123d"],
+                     String(decoding: output.stdout, as: UTF8.self))
+        let state = try WorkspaceState(json: client.state())
+        guard let id = metadata(2)?["proposal"]?.string,
+              let proposal = state.openDesignProposals.first(where: { $0.id == id }) else {
+            throw HarnessError.message("The build123d proposal is not in the inbox. \(String(decoding: output.stdout, as: UTF8.self))")
+        }
+        let report = try client.designProposalVerification(proposal)
+        precondition(report?.engine == Build123dEngine.name && report?.sandboxed == true
+                     && report?.geometryValid == true && report?.proposed?.envelope == [30, 10, 10])
+        precondition(report?.replacesFeatureHistory == true
+                     && DesignAutoApply.check(base: base, current: base, dirty: false, report: report) == .replacesHistory,
+                     "Live auto-apply must not replace an editable design with a script")
+        // What the tab opens by itself while the base is open: the proposal's STEP, in its own preview tab.
+        let targets = state.designAgentTargets(savedRevisions: [base])
+        precondition(state.liveDesignProposal(in: targets, excluding: [])?.id == id,
+                     "A build123d proposal must be picked for the live preview")
+        let opened = try client.openDesign(proposal.input, worker: worker)
+        let step = try JSON.parse(Data(opened.text.utf8))["features"]?.array?.first?["step"]?.string
+        precondition(opened.source == nil && step?.isEmpty == false, "The live preview shows the script's rebuilt STEP")
+        _ = try client.declineDesignProposal(id, reason: "Engine check only")
     }
 
     static func designAgentFlow(client: HarnessClient, worker: URL, root: URL, original: URL, target: DesignTarget,
@@ -867,7 +982,8 @@ struct HarnessSmokeTest {
         precondition(WorkspaceState.empty.designRevisions(events: []).isEmpty)
         let log = root.appendingPathComponent("design-smoke/events.jsonl")
         let recent = afterRefusal.designRevisions(events: LedgerEvent.read(from: log))
-        precondition(recent.map(\.number) == [3, 2, 1] && recent.last?.input == .design(recipe),
+        precondition(recent.map(\.number) == [3, 2, 1]
+                     && recent.last?.input == .design(recipe, geometry: state.revisions[firstID]?.artifacts["geometry"]),
                      "Recent design revisions should be newest first and open their exact source")
 
         guard let thirdID = third.metadata["outputs"]?[output]?["revision"]?.string,
@@ -884,7 +1000,7 @@ struct HarnessSmokeTest {
         let derived = try WorkspaceState(json: client.state()).designRevisions(events: LedgerEvent.read(from: log))
         precondition(derived.prefix(2).map(\.id) == [meshID, materialID])
         for (id, entry) in zip([meshID, materialID], derived.prefix(2)) {
-            guard entry.id == id, case .design(let source) = entry.input else {
+            guard entry.id == id, case .design(let source, _) = entry.input else {
                 throw HarnessError.message("A derived design revision did not open its retained source.")
             }
             precondition(source.outputs == outputs && source.materials == [output: "6061-T6"])
@@ -927,7 +1043,7 @@ struct HarnessSmokeTest {
         let spacerID = try crossCheckRevision("Spacer", material: nil)
         let checkedState = try WorkspaceState(json: client.state())
         let multiRevisions = try checkedState.designRevisions(events: LedgerEvent.read(from: log))
-        guard let base = multiRevisions.first(where: { $0.id == baseID }), case .design(let multiSource) = base.input else {
+        guard let base = multiRevisions.first(where: { $0.id == baseID }), case .design(let multiSource, _) = base.input else {
             throw HarnessError.message("A derived multi-body revision did not open its retained source.")
         }
         precondition(multiSource.materials == ["Base": "6061-T6", "Cover": "7075-T6"],

@@ -8,6 +8,7 @@ Step D4.3 adds a live Design tab proposal inbox, separate SolidCraft tabs for pr
 Step D4.4 adds staff-only, revision-pinned design requests with optional SolidCraft geometry, a live Design tab request inbox, and stored measurements and DFM for reopened adopted revisions.
 Step D4.5 opens tenant-local design context, preflight, proposals and changes to authenticated customer agents. Gateway source rebuilds require a sandboxed SolidCraft worker (Linux bubblewrap or macOS sandbox-exec); only a named person on the hub can adopt.
 Step D4.6 adds the Design agent prompt bar, a configurable MCP client command and a copy-only fallback. The prompt files the request through MCP and gives the runner a local stdio MCP configuration scoped to one saved part, revision and request. The runner records a non-current proposal, never an editor operation, and review still happens in the proposal inbox.
+Step D4.7 adds named design engines: `--design-worker` may be repeated, the design tools take `engine`, and the Mac app can register build123d (the person's own Python) beside SolidCraft. Script proposals preview live as STEP in the Design tab; Live auto-apply never replaces an editable SolidCraft design with a script, and customer agents get only the default engine.
 
 ## Rules
 

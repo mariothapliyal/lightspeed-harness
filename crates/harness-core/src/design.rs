@@ -91,6 +91,9 @@ pub enum SourceInput {
         files: BTreeMap<String, FileBytes>,
         /// The file the worker runs.
         entry: String,
+        /// The design engine that rebuilds it. `None` is the hub's default.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
     },
     Exact {
         /// STEP files by output name.
@@ -119,6 +122,9 @@ pub struct PreflightInput {
     pub files: BTreeMap<String, FileBytes>,
     /// The entry file inside `files` that the design worker runs.
     pub entry: String,
+    /// The design engine that rebuilds it. `None` is the hub's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     /// Expected current revision of the target part. Checked before rebuilding.
     pub base: Digest,
     /// Optional parameter overrides applied by the design worker.
@@ -140,6 +146,9 @@ pub struct PreflightInput {
 pub struct ProposalSource {
     pub files: BTreeMap<String, FileBytes>,
     pub entry: String,
+    /// The design engine that rebuilds it. `None` is the hub's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -322,6 +331,10 @@ pub struct WorkerId {
 pub struct SourceTree {
     pub entry: String,
     pub files: BTreeMap<String, Digest>,
+    /// The engine that runs it. `None` for a SolidCraft design on the hub's
+    /// default engine, and for a source saved before engines were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 /// One output: the part it belongs to, the rebuilt file and the revision made from it.
@@ -534,7 +547,20 @@ pub struct RebuildInput<'a> {
     pub parameters: &'a BTreeMap<String, Parameter>,
 }
 
-/// A worker that turns design source into exact geometry.
+/// The engine that runs build123d scripts, by its worker's declared name.
+pub const BUILD123D: &str = "build123d";
+
+/// The entry file assumed when a caller names none.
+pub fn default_entry(engine: Option<&str>) -> &'static str {
+    if engine == Some(BUILD123D) {
+        "main.py"
+    } else {
+        "design.json"
+    }
+}
+
+/// A worker that turns design source into exact geometry. The name in its
+/// [`WorkerId`] is the engine a caller asks for.
 ///
 /// Given the same input and version it must give the same bytes. It runs out
 /// of process, with no network and a fixed file area.

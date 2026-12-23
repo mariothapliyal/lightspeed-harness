@@ -58,7 +58,8 @@ unzip -q "$cache/$web.zip" -d "$staging"
 unzip -q "$cache/$cli.zip" -d "$staging"
 mv "$staging/$web" "$app/Contents/Resources/DesignEditor"
 mv "$staging/$cli" "$app/Contents/Resources/DesignWorker"
-cp "$repo/python/workers/solidcraft_worker.py" "$app/Contents/Resources/DesignWorker/"
+cp "$repo/python/workers/solidcraft_worker.py" "$repo/python/workers/build123d_worker.py" \
+    "$app/Contents/Resources/DesignWorker/"
 printf '%s  %s\n' 32423c586c61f6175922da59cd50da5adc6e9e8264a887c6059d44748143ecdf \
     "$app/Contents/Resources/DesignWorker/solidcraft-cli" | shasum -a 256 -c
 

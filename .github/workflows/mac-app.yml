@@ -19,6 +19,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: bash scripts/build_mac_app.sh
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/mac-app.yml
+      # The app bundles no build123d; the smoke test connects this one as the second design engine.
+      - run: |
+          python -m venv "$RUNNER_TEMP/build123d"
+          "$RUNNER_TEMP/build123d/bin/python" -m pip install build123d==0.15.0 nanocct==8.0.2.2
+          echo "LSH_BUILD123D_TEST_PYTHON=$RUNNER_TEMP/build123d/bin/python" >> "$GITHUB_ENV"
       - run: bash scripts/test_mac_app.sh
       - name: Generate SHA-256 checksum
         run: (cd dist && shasum -a 256 Lightspeed-Harness.zip > Lightspeed-Harness.zip.sha256)

@@ -118,6 +118,7 @@ fn submit(hub: &Hub, who: &str, part: &str, text: &str) -> ToolResult {
                     FileBytes(text.as_bytes().to_vec()),
                 )]),
                 entry: format!("{part}.py"),
+                engine: None,
             },
             parameters: BTreeMap::new(),
             outputs: BTreeMap::from([(part.to_owned(), id)]),

@@ -330,6 +330,7 @@ pub fn box_fixture(hub: &Hub) -> BoxFixture {
                     FileBytes(b"plate = box(100, 60, 10)".to_vec()),
                 )]),
                 entry: "plate.py".into(),
+                engine: None,
             },
             parameters: BTreeMap::new(),
             outputs: BTreeMap::from([("plate".to_owned(), PartId::parse("plate").unwrap())]),

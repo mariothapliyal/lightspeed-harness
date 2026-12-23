@@ -238,7 +238,7 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
         }
     }
 
-    var input: DesignRevision.Input { .proposal(source(), geometry: geometry) }
+    var input: DesignRevision.Input { .design(source(), geometry: geometry) }
 
     func source(inheriting earlier: DesignSourceRecord? = nil) -> DesignSourceRecord {
         let siblings = earlier?.outputs.filter { $0.value != part } ?? [:]
@@ -285,6 +285,8 @@ struct DesignProposalVerification: Sendable, Equatable {
     let dfmPassed: Bool?
     let allOutputsPassed: Bool?
     let sandboxed: Bool?
+    let engine: String?
+    let replacesFeatureHistory: Bool
     let currentWarnings: [String]
 
     init?(_ report: JSON, output: String) {
@@ -312,6 +314,8 @@ struct DesignProposalVerification: Sendable, Equatable {
         dfmPassed = body["passed"]?.bool
         allOutputsPassed = verification["passed"]?.bool
         sandboxed = verification["worker"]?["sandboxed"]?.bool
+        engine = verification["worker"]?["name"]?.string
+        replacesFeatureHistory = verification["replaces_feature_history"]?.bool == true
     }
 
     private static func findingKey(_ finding: String) -> String {
@@ -396,7 +400,7 @@ struct DesignAgentTarget: Codable, Equatable, Sendable {
 
 struct DesignAutoApply {
     enum Check: Equatable {
-        case apply, stale, unsaved, unverified
+        case apply, stale, unsaved, unverified, replacesHistory
 
         var reason: String? {
             switch self {
@@ -404,6 +408,7 @@ struct DesignAutoApply {
             case .stale: "The proposal’s base is no longer current."
             case .unsaved: "There are unsaved edits in Design."
             case .unverified: "The proposal did not pass all hub checks, or its report is unavailable."
+            case .replacesHistory: "The proposal replaces the editable SolidCraft design. Review it in the inbox."
             }
         }
     }
@@ -428,6 +433,7 @@ struct DesignAutoApply {
         guard base == current else { return .stale }
         guard !dirty else { return .unsaved }
         guard report?.allOutputsPassed == true, report?.predictionsVerified == true else { return .unverified }
+        guard report?.replacesFeatureHistory == false else { return .replacesHistory }
         return .apply
     }
 }
@@ -675,8 +681,8 @@ struct DesignWorkspaceScope {
 
 struct DesignRevision: Identifiable, Sendable, Equatable {
     enum Input: Sendable, Equatable {
-        case design(DesignSourceRecord)
-        case proposal(DesignSourceRecord, geometry: String)
+        /// A design and its rebuilt STEP, shown when the source is a script the editor cannot open.
+        case design(DesignSourceRecord, geometry: String?)
         case step(String)
     }
 
@@ -684,6 +690,21 @@ struct DesignRevision: Identifiable, Sendable, Equatable {
     let name: String
     let number: Int
     let input: Input
+
+    /// Links the STEP copy the editor opened for a script back to this revision's part, by the name its one body
+    /// was imported under, so that saving the copy makes the part's next revision and not a new part.
+    func stepCopy(_ text: String) -> DesignSourceRecord? {
+        guard case .design(let source, _) = input,
+              let output = source.baseRevisions.first(where: { $0.value == id })?.key,
+              let part = source.outputs[output],
+              let features = (try? JSON.parse(Data(text.utf8)))?["features"]?.array else { return nil }
+        let bodies = features.flatMap { $0["body_names"]?.strings ?? [] }
+        guard bodies.count == 1, let body = bodies.first.map(DesignOutput.name(for:)) else { return nil }
+        return DesignSourceRecord(
+            tree: source.tree, outputs: [body: part], baseRevisions: [body: id],
+            materials: source.materials[output].map { [body: $0] } ?? [:], parameters: [:],
+            results: DesignResults(outputs: .object([body: .object(["revision": .string(id)])]), findings: []))
+    }
 }
 
 struct ArtifactRecord: Identifiable, Sendable, Equatable {
@@ -1023,7 +1044,7 @@ struct WorkspaceState: Sendable, Equatable {
               let revision = revisions[id], let part = part(proposal.part),
               let index = part.revisions.firstIndex(of: id), let source = designSource(for: revision) else { return nil }
         return DesignRevision(id: id, name: part.name, number: index + 1,
-                              input: .proposal(source, geometry: proposal.geometry))
+                              input: .design(source, geometry: proposal.geometry))
     }
 
     func adoptedDesignVerification(for revision: String, report: (String) -> JSON?) -> DesignProposalVerification? {
@@ -1046,15 +1067,11 @@ struct WorkspaceState: Sendable, Equatable {
             guard let id,
                   let revision = revisions[id], let number = numbers[id],
                   let part = part(revision.part) else { return nil }
+            let geometry = hasStepModel(revision) ? revision.artifacts["geometry"] : nil
             let input: DesignRevision.Input
             if let source = designSource(for: revision) {
-                if revision.artifacts["design_verification"] != nil,
-                   let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
-                    input = .proposal(source, geometry: geometry)
-                } else {
-                    input = .design(source)
-                }
-            } else if let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
+                input = .design(source, geometry: geometry)
+            } else if let geometry {
                 input = .step(geometry)
             } else {
                 return nil

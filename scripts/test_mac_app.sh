@@ -13,6 +13,7 @@ xcrun swiftc -swift-version 6 -D HARNESS_SMOKE_TEST "$repo/macos/Harness.swift" 
     -o "$scratch/test-harness"
 (
     cd "$scratch"
-    env -i PATH=/nonexistent "$scratch/test-harness" "$app" "$scratch" \
+    # Set LSH_BUILD123D_TEST_PYTHON to a Python with build123d to also run the real second engine (CI does).
+    env -i PATH=/nonexistent LSH_BUILD123D_TEST_PYTHON="${LSH_BUILD123D_TEST_PYTHON:-}" "$scratch/test-harness" "$app" "$scratch" \
         "$repo/crates/harness-geometry/tests/fixtures/block.stl" "$repo/crates/harness-cli/tests/fixtures"
 )

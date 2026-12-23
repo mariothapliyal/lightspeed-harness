@@ -480,6 +480,47 @@ enum Lsh {
     }
 }
 
+/// The optional second design engine: a Python of the person's own that has build123d installed. The app
+/// bundles only the worker script that runs it.
+struct Build123dEngine: Sendable, Equatable {
+    /// The name agents pass as `engine`.
+    static let name = "build123d"
+
+    let python: URL
+
+    /// Nil when the setting is blank.
+    init?(path: String) throws {
+        let path = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return nil }
+        guard path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: path) else {
+            throw HarnessError.message("The build123d Python in Settings → Design Agent is not a program at a full path: \(path)")
+        }
+        // Not resolved: a virtual environment is found through the link in its bin folder.
+        python = URL(fileURLWithPath: path)
+    }
+
+    func declaration(worker: URL) throws -> Data {
+        let probe = "import importlib.metadata as m, sys; print(m.version('build123d')); print(sys.base_prefix)"
+        let found = try Lsh.run(python, ["-I", "-c", probe], timeoutSeconds: 30)
+        let lines = String(decoding: found.stdout, as: UTF8.self).split(separator: "\n").map(String.init)
+        guard found.exited, found.status == 0, lines.count == 2 else {
+            throw HarnessError.message("\(python.path) does not have build123d installed. Install it there, or clear the setting in Settings → Design Agent.")
+        }
+        var declaration: [String: Any] = [
+            "name": Self.name, "version": lines[0], "sandbox": "macos", "timeout_seconds": 120,
+            "command": [python.path, worker.appendingPathComponent("build123d_worker.py").path]
+        ]
+        // The sandbox opens an install that holds settings folders, as python.org's and conda's do, only when it
+        // is listed. A shared tool folder is never listed, so the sandbox refuses it.
+        let install = URL(fileURLWithPath: lines[1])
+        if !["/usr/local", "/opt/homebrew"].contains(install.path),
+           ["etc", "var"].contains(where: { FileManager.default.fileExists(atPath: install.appendingPathComponent($0).path) }) {
+            declaration["read"] = [install.path]
+        }
+        return try JSONSerialization.data(withJSONObject: declaration, options: [.withoutEscapingSlashes])
+    }
+}
+
 /// Runs `lsh` for one tenant and actor. Every call passes its identity on the
 /// command line, so nothing depends on the caller's environment.
 struct HarnessClient: Sendable {
@@ -532,7 +573,8 @@ struct HarnessClient: Sendable {
         try JSONEncoder().encode(targets).write(to: designActiveURL, options: .atomic)
     }
 
-    func configureClaudeDesktop(worker: URL, config: URL = HarnessClient.claudeConfigURL) throws {
+    func configureClaudeDesktop(worker: URL, build123d: Build123dEngine? = nil,
+                                config: URL = HarnessClient.claudeConfigURL) throws {
         let files = FileManager.default
         guard files.fileExists(atPath: config.deletingLastPathComponent().path) else {
             throw HarnessError.message("Open Claude Desktop once, then try connecting again.")
@@ -553,59 +595,112 @@ struct HarnessClient: Sendable {
             }
             servers = dictionary
         }
-        let declaration = try writeDesignAgentWorker(worker, to: designAgentDirectory)
+        // Claude keeps this registration, so an engine that cannot run is refused here, not in Claude, and
+        // before the declaration a working connection already uses is replaced.
+        let script = try build123d?.declaration(worker: worker)
+        if let script { try checkBuild123d(script) }
+        let engines = try writeDesignAgentWorkers(worker, build123d: script, at: build123dDeclarationURL)
         let agent = with(tenant: tenant, actor: "design-agent")
-        let args = Lsh.arguments(identity: agent.identity, ["serve-mcp"], options: [
-            .flag("staff"), .value("design-worker", declaration.path), .value("design-active", designActiveURL.path)
-        ])
+        let args = Lsh.arguments(identity: agent.identity, ["serve-mcp"], options:
+            [.flag("staff")] + engines + [.value("design-active", designActiveURL.path)])
         servers[claudeServerName] = ["command": executable.path, "args": args]
         settings["mcpServers"] = servers
         try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             .write(to: config, options: .atomic)
     }
 
-    private func writeDesignAgentWorker(_ worker: URL, to directory: URL) throws -> URL {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+    private var solidCraftDeclarationURL: URL { designAgentDirectory.appendingPathComponent("worker.json") }
+    private var build123dDeclarationURL: URL { designAgentDirectory.appendingPathComponent("build123d.json") }
+
+    /// Declares the agent's design engines and gives the options that load them. SolidCraft comes first: it is
+    /// the default.
+    private func writeDesignAgentWorkers(_ worker: URL, build123d: Data?, at url: URL) throws -> [LshOption] {
+        try FileManager.default.createDirectory(at: designAgentDirectory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        let declaration = directory.appendingPathComponent("worker.json")
         let lookup = try Lsh.run(URL(fileURLWithPath: "/usr/bin/xcrun"), ["--find", "python3"], timeoutSeconds: 10)
         let python = String(decoding: lookup.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard lookup.exited, lookup.status == 0, python.hasPrefix("/"),
               FileManager.default.isExecutableFile(atPath: python) else {
             throw HarnessError.message("Could not find Python 3 for the sandboxed Design worker. Install Apple's command line tools.")
         }
-        try designWorkerDeclaration(worker, python: python, sandbox: "macos").write(to: declaration, options: .atomic)
-        return declaration
+        try designWorkerDeclaration(worker, python: python, sandbox: "macos")
+            .write(to: solidCraftDeclarationURL, options: .atomic)
+        try build123d?.write(to: url, options: .atomic)
+        return designEngineOptions(build123d: build123d == nil ? nil : url)
     }
 
-    func prepareDesignAgent(_ request: DesignAgentPrompt, worker: URL, claude: Bool = false) throws -> DesignAgentSetup {
+    private func designEngineOptions(build123d: URL?) -> [LshOption] {
+        [.value("design-worker", solidCraftDeclarationURL.path)]
+            + (build123d.map { [.value("design-worker", $0.path)] } ?? [])
+    }
+
+    /// Rebuilds a small box through the declared sandbox, in a workspace that is then removed.
+    private func checkBuild123d(_ declaration: Data) throws {
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-build123d-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let probe = HarnessClient(executable: executable, root: workspace, tenant: "check", actor: "check",
+                                  shop: nil, timeoutSeconds: 180)
+        do {
+            _ = try probe.submitSource("from build123d import Box\nOUTPUTS = {\"check\": Box(1, 1, 1)}\n", entry: "main.py",
+                                       outputs: ["check": "check"], declaration: declaration)
+        } catch {
+            throw HarnessError.message("build123d did not run in the design sandbox, so Claude was not connected. \(error.localizedDescription) Check its Python in Settings → Design Agent, or clear it to connect with SolidCraft only.")
+        }
+    }
+
+    /// Whether this workspace's Claude connection loads build123d. Refuses when there is no connection.
+    private func claudeHasBuild123d() throws -> Bool {
+        let data = try? Data(contentsOf: Self.claudeConfigURL)
+        let config = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        guard let server = (config?["mcpServers"] as? [String: Any])?[claudeServerName] as? [String: Any] else {
+            throw HarnessError.message("Connect this workspace to Claude Desktop before copying a Claude prompt.")
+        }
+        return (server["args"] as? [String])?.contains("--design-worker=\(build123dDeclarationURL.path)") == true
+    }
+
+    func prepareDesignAgent(_ request: DesignAgentPrompt, worker: URL, build123d: Build123dEngine? = nil,
+                            claude: Bool = false) throws -> DesignAgentSetup {
         let pin: [String: JSON] = ["part": .string(request.part), "revision": .string(request.revision)]
         let context = try designMCP("design.context", pin).metadata
+        // Claude keeps the engines of its last connection, whatever Settings says now.
+        let hasBuild123d = try claude ? claudeHasBuild123d() : build123d != nil
+        let isScript = context["design_source"]?["engine"]?.string == Build123dEngine.name
         guard context["is_current"]?.bool == true else {
             throw HarnessError.refused(summary: "This saved revision is no longer current.",
                                        hint: "Open the current harness revision before asking an agent.",
                                        findings: [])
         }
-        guard context["design_json"]?.object != nil else {
+        if isScript {
+            guard hasBuild123d else {
+                throw HarnessError.refused(summary: "This revision is a build123d script.",
+                                           hint: claude
+                                               ? "Set the Python that has build123d in Settings → Design Agent, then choose Connect Claude Desktop again."
+                                               : "Set the Python that has build123d in Settings → Design Agent before asking an agent to edit it.",
+                                           findings: [])
+            }
+        } else if context["design_json"]?.object == nil {
             throw HarnessError.refused(summary: "This revision has no editable SolidCraft design in the harness.",
                                        hint: "Open and save an editable SolidCraft design before asking an agent.",
                                        findings: [])
         }
         if let parameters = context["design_source"]?["parameters"]?.object, !parameters.isEmpty {
             throw HarnessError.refused(summary: "This revision has saved parameter overrides.",
-                                       hint: "Open it and save the editable SolidCraft design before asking an agent.",
+                                       hint: context["design_json"]?.object == nil
+                                           ? "Submit the script with those values written into it before asking an agent."
+                                           : "Open it and save the editable SolidCraft design before asking an agent.",
                                        findings: [])
         }
-        let declaration: URL
+        let engines: [LshOption]
         if claude {
-            let data = try? Data(contentsOf: Self.claudeConfigURL)
-            let config = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            guard (config?["mcpServers"] as? [String: Any])?[claudeServerName] != nil else {
-                throw HarnessError.message("Connect this workspace to Claude Desktop before copying a Claude prompt.")
-            }
-            declaration = designAgentDirectory.appendingPathComponent("worker.json")
+            engines = designEngineOptions(build123d: hasBuild123d ? build123dDeclarationURL : nil)
         } else {
-            declaration = try writeDesignAgentWorker(worker, to: designAgentDirectory)
+            // A build123d that has gone stops only the parts that need it.
+            var script: Data?
+            do { script = try build123d?.declaration(worker: worker) }
+            catch { if isScript { throw error } }
+            // Its own file: the one beside it belongs to the checked Claude connection.
+            engines = try writeDesignAgentWorkers(worker, build123d: script,
+                                                  at: designAgentDirectory.appendingPathComponent("runner-build123d.json"))
         }
         var args = pin
         args["goal"] = .string(request.goal)
@@ -620,9 +715,9 @@ struct HarnessClient: Sendable {
         let reply = try designMCP("design.request", args)
         guard let id = reply.metadata["request_id"]?.string else { throw incomplete }
         let agent = with(tenant: tenant, actor: "design-agent")
-        let serverArgs = Lsh.arguments(identity: agent.identity, ["serve-mcp"], options: [
-            .flag("staff"), .value("design-worker", declaration.path), .value("design-part", request.part),
-            .value("design-revision", request.revision), .value("design-request", id)
+        let serverArgs = Lsh.arguments(identity: agent.identity, ["serve-mcp"], options: [.flag("staff")] + engines + [
+            .value("design-part", request.part), .value("design-revision", request.revision),
+            .value("design-request", id)
         ])
         let config = try JSONSerialization.data(withJSONObject: [
             "mcpServers": ["lsh-design": ["command": executable.path, "args": serverArgs]]
@@ -734,11 +829,11 @@ struct HarnessClient: Sendable {
         return text
     }
 
+    /// Opens a saved design or proposal. One made by a script, such as build123d, opens as its rebuilt STEP.
     func openDesign(_ input: DesignRevision.Input, worker: URL) throws -> (text: String, source: DesignSourceRecord?) {
         switch input {
-        case .design(let source):
-            return (try designSource(source, worker: worker), source)
-        case .proposal(let source, let geometry):
+        case .design(let source, let geometry):
+            guard let geometry else { return (try designSource(source, worker: worker), source) }
             if let text = try editableDesignSource(source, worker: worker) { return (text, source) }
             return (try designModel(geometry, worker: worker), nil)
         case .step(let geometry):
@@ -841,13 +936,20 @@ struct HarnessClient: Sendable {
     func submitDesign(_ text: String, outputs: [String: String], baseRevisions: [String: String],
                       materials: [String: String],
                       parameters: [String: JSON] = [:], worker: URL) throws -> Reply {
+        try submitSource(text, entry: "design.json", outputs: outputs, baseRevisions: baseRevisions,
+                         materials: materials, parameters: parameters, declaration: designWorkerDeclaration(worker))
+    }
+
+    /// Submits one source file, rebuilt by the declared engine.
+    private func submitSource(_ text: String, entry: String, outputs: [String: String],
+                              baseRevisions: [String: String] = [:], materials: [String: String] = [:],
+                              parameters: [String: JSON] = [:], declaration: Data) throws -> Reply {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: directory) }
         let source = directory.appendingPathComponent("source")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
-        let entry = "design.json"
         try Data(text.utf8).write(to: source.appendingPathComponent(entry))
         let spec = directory.appendingPathComponent("submission.json")
         try JSONEncoder().encode([
@@ -856,10 +958,10 @@ struct HarnessClient: Sendable {
                 .merging(baseRevisions.mapValues(JSON.string)) { _, base in base }),
             "materials": .object(materials.mapValues(JSON.string)), "parameters": .object(parameters)
         ]).write(to: spec)
-        let declaration = directory.appendingPathComponent("worker.json")
-        try designWorkerDeclaration(worker).write(to: declaration)
+        let engine = directory.appendingPathComponent("worker.json")
+        try declaration.write(to: engine)
         return try command(["design", "submit"], [.value("source", source.path),
-                                                  .value("design-worker", declaration.path)],
+                                                  .value("design-worker", engine.path)],
                            positionals: [spec.path])
     }
 
