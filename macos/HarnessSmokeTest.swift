@@ -196,6 +196,8 @@ struct HarnessSmokeTest {
             preconditionFailure("An unrelated redirect must not identify a release")
         } catch MacUpdateError.invalidRelease {}
 
+        let releaseKey = Curve25519.Signing.PrivateKey()
+        let untrustedKey = Curve25519.Signing.PrivateKey()
         let fm = FileManager.default
         let stage = root.appendingPathComponent("test-update", isDirectory: true)
         let source = stage.appendingPathComponent(MacUpdate.appName, isDirectory: true)
@@ -206,21 +208,58 @@ struct HarnessSmokeTest {
         guard var properties = info as? [String: Any] else { preconditionFailure("App plist is not a dictionary") }
         properties["CFBundleShortVersionString"] = newer.description
         properties["LightspeedReleaseBuild"] = true
+        properties[MacUpdate.updatePublicKeyInfoKey] = releaseKey.publicKey.rawRepresentation.base64EncodedString()
         try PropertyListSerialization.data(fromPropertyList: properties, format: .xml, options: 0).write(to: plist)
         let signed = try MacUpdate.run("/usr/bin/codesign", ["--force", "--sign", "-", source.path])
         precondition(signed, "Signing the packaged update fixture should succeed")
         let zip = stage.appendingPathComponent(MacUpdate.archiveName)
         let zipped = try MacUpdate.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", source.path, zip.path])
         precondition(zipped, "Archiving the packaged update fixture should succeed")
+        let zipData = try Data(contentsOf: zip)
+        let signature = stage.appendingPathComponent(MacUpdate.signatureName)
+        let validSignature = try releaseKey.signature(for: zipData).base64EncodedString() + "\n"
+        let untrustedSignature = try untrustedKey.signature(for: zipData).base64EncodedString() + "\n"
+        try validSignature.write(to: signature, atomically: true, encoding: .utf8)
         let checksum = stage.appendingPathComponent(MacUpdate.archiveName + ".sha256")
         try "\(String(repeating: "0", count: 64))  \(MacUpdate.archiveName)\n".write(to: checksum, atomically: true, encoding: .utf8)
         do {
-            _ = try MacUpdate.unpack(zip, checksum: checksum, in: stage, version: newer)
+            _ = try MacUpdate.unpack(
+                zip, checksum: checksum, signature: signature, publicKey: releaseKey.publicKey, in: stage, version: newer
+            )
             preconditionFailure("A mismatched release checksum must be refused before unpacking")
         } catch MacUpdateError.checksumMismatch {}
-        let digest = SHA256.hash(data: try Data(contentsOf: zip)).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
         try "\(digest)  \(MacUpdate.archiveName)\n".write(to: checksum, atomically: true, encoding: .utf8)
-        let candidate = try MacUpdate.unpack(zip, checksum: checksum, in: stage, version: newer)
+        do {
+            _ = try MacUpdate.unpack(
+                zip, checksum: checksum, signature: nil, publicKey: releaseKey.publicKey, in: stage, version: newer
+            )
+            preconditionFailure("An ad-hoc signed bundle without a release signature must be refused")
+        } catch MacUpdateError.invalidApp {}
+        try untrustedSignature.write(to: signature, atomically: true, encoding: .utf8)
+        do {
+            _ = try MacUpdate.unpack(
+                zip, checksum: checksum, signature: signature, publicKey: releaseKey.publicKey, in: stage, version: newer
+            )
+            preconditionFailure("An update signed by an untrusted key must be refused")
+        } catch MacUpdateError.invalidApp {}
+        try "not-a-valid-signature\n".write(to: signature, atomically: true, encoding: .utf8)
+        do {
+            _ = try MacUpdate.unpack(
+                zip, checksum: checksum, signature: signature, publicKey: releaseKey.publicKey, in: stage, version: newer
+            )
+            preconditionFailure("A malformed update signature must be refused")
+        } catch MacUpdateError.invalidApp {}
+        try validSignature.write(to: signature, atomically: true, encoding: .utf8)
+        do {
+            _ = try MacUpdate.unpack(
+                zip, checksum: checksum, signature: signature, publicKey: nil, in: stage, version: newer
+            )
+            preconditionFailure("An update without a pinned release public key must be refused")
+        } catch MacUpdateError.invalidApp {}
+        let candidate = try MacUpdate.unpack(
+            zip, checksum: checksum, signature: signature, publicKey: releaseKey.publicKey, in: stage, version: newer
+        )
         let installedCopy = root.appendingPathComponent("Renamed Lightspeed.app", isDirectory: true)
         try fm.copyItem(at: app, to: installedCopy)
         let marker = installedCopy.appendingPathComponent("old-app")
@@ -235,7 +274,7 @@ struct HarnessSmokeTest {
             precondition(!fm.fileExists(atPath: marker.path), "The new bundle must be in place before relaunch")
         }
         precondition(fm.fileExists(atPath: candidate.appendingPathComponent("old-app").path))
-        print("Mac updater: validated release selection, checksum, bundle, atomic replacement and relaunch rollback.")
+        print("Mac updater: validated release selection, checksum, Ed25519 signature, bundle, atomic replacement and relaunch rollback.")
     }
 
     static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {

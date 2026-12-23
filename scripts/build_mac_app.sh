@@ -42,14 +42,24 @@ trap 'rm -rf "$staging"' EXIT
 app="$staging/Lightspeed Harness.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$repo/macos/Info.plist" "$app/Contents/Info.plist"
+update_public_key=""
+if [[ -n "${LIGHTSPEED_UPDATE_SIGNING_KEY:-}" ]]; then
+    update_public_key="$(xcrun swift "$repo/scripts/sign_mac_update.swift" public-key)"
+fi
 if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then
     if [[ ! "${GITHUB_REF_NAME:-}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
         echo "Tag a Lightspeed Mac release as vMAJOR.MINOR.PATCH." >&2
         exit 1
     fi
+    if [[ -z "$update_public_key" ]]; then
+        echo "Set LIGHTSPEED_UPDATE_SIGNING_KEY (base64 32-byte Ed25519 private key) for tagged releases." >&2
+        exit 1
+    fi
     release_version="${GITHUB_REF_NAME#v}"
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $release_version" \
-        -c "Set :CFBundleVersion $release_version" -c "Add :LightspeedReleaseBuild bool true" "$app/Contents/Info.plist"
+        -c "Set :CFBundleVersion $release_version" \
+        -c "Add :LightspeedReleaseBuild bool true" \
+        -c "Add :LightspeedUpdatePublicKey string $update_public_key" "$app/Contents/Info.plist"
 fi
 cp "$repo/target/aarch64-apple-darwin/release/lsh" "$app/Contents/MacOS/lsh"
 cp "$repo/crates/harness-geometry/tests/fixtures/plate_with_hole.step" "$app/Contents/Resources/"
@@ -66,9 +76,19 @@ xcrun swiftc -O -swift-version 6 -target arm64-apple-macosx13.0 -parse-as-librar
     "$repo/macos/Harness.swift" "$repo/macos/HarnessModels.swift" "$repo"/macos/App/*.swift \
     -o "$app/Contents/MacOS/LightspeedHarness"
 
-codesign --force --sign - "$app/Contents/MacOS/lsh"
-codesign --force --sign - "$app"
+codesign_identity="${CODESIGN_IDENTITY:--}"
+codesign --force --sign "$codesign_identity" "$app/Contents/MacOS/lsh"
+codesign --force --sign "$codesign_identity" "$app"
 codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$app" "$staging/Lightspeed-Harness.zip"
+if [[ -n "$update_public_key" ]]; then
+    xcrun swift "$repo/scripts/sign_mac_update.swift" sign \
+        "$staging/Lightspeed-Harness.zip" "$staging/Lightspeed-Harness.zip.sig"
+    xcrun swift "$repo/scripts/sign_mac_update.swift" verify \
+        "$staging/Lightspeed-Harness.zip" "$staging/Lightspeed-Harness.zip.sig" "$update_public_key"
+    mv "$staging/Lightspeed-Harness.zip.sig" "$repo/dist/Lightspeed-Harness.zip.sig"
+else
+    rm -f "$repo/dist/Lightspeed-Harness.zip.sig"
+fi
 mv "$staging/Lightspeed-Harness.zip" "$repo/dist/Lightspeed-Harness.zip"
 printf 'Built %s\n' "$repo/dist/Lightspeed-Harness.zip"
