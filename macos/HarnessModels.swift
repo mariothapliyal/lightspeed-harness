@@ -238,7 +238,7 @@ struct DesignProposal: Identifiable, Sendable, Equatable {
         }
     }
 
-    var input: DesignRevision.Input { .proposal(source(), geometry: geometry) }
+    var input: DesignRevision.Input { .design(source(), geometry: geometry) }
 
     func source(inheriting earlier: DesignSourceRecord? = nil) -> DesignSourceRecord {
         let siblings = earlier?.outputs.filter { $0.value != part } ?? [:]
@@ -681,8 +681,8 @@ struct DesignWorkspaceScope {
 
 struct DesignRevision: Identifiable, Sendable, Equatable {
     enum Input: Sendable, Equatable {
-        case design(DesignSourceRecord)
-        case proposal(DesignSourceRecord, geometry: String)
+        /// A design and its rebuilt STEP, shown when the source is a script the editor cannot open.
+        case design(DesignSourceRecord, geometry: String?)
         case step(String)
     }
 
@@ -690,8 +690,6 @@ struct DesignRevision: Identifiable, Sendable, Equatable {
     let name: String
     let number: Int
     let input: Input
-    /// The rebuilt STEP of a `.design` input, shown when its source is a script the editor cannot open.
-    var geometry: String? = nil
 }
 
 struct ArtifactRecord: Identifiable, Sendable, Equatable {
@@ -1031,7 +1029,7 @@ struct WorkspaceState: Sendable, Equatable {
               let revision = revisions[id], let part = part(proposal.part),
               let index = part.revisions.firstIndex(of: id), let source = designSource(for: revision) else { return nil }
         return DesignRevision(id: id, name: part.name, number: index + 1,
-                              input: .proposal(source, geometry: proposal.geometry))
+                              input: .design(source, geometry: proposal.geometry))
     }
 
     func adoptedDesignVerification(for revision: String, report: (String) -> JSON?) -> DesignProposalVerification? {
@@ -1054,22 +1052,16 @@ struct WorkspaceState: Sendable, Equatable {
             guard let id,
                   let revision = revisions[id], let number = numbers[id],
                   let part = part(revision.part) else { return nil }
+            let geometry = hasStepModel(revision) ? revision.artifacts["geometry"] : nil
             let input: DesignRevision.Input
-            var rebuilt: String?
             if let source = designSource(for: revision) {
-                if revision.artifacts["design_verification"] != nil,
-                   let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
-                    input = .proposal(source, geometry: geometry)
-                } else {
-                    input = .design(source)
-                    if hasStepModel(revision) { rebuilt = revision.artifacts["geometry"] }
-                }
-            } else if let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
+                input = .design(source, geometry: geometry)
+            } else if let geometry {
                 input = .step(geometry)
             } else {
                 return nil
             }
-            return DesignRevision(id: id, name: part.name, number: number, input: input, geometry: rebuilt)
+            return DesignRevision(id: id, name: part.name, number: number, input: input)
         }
     }
 

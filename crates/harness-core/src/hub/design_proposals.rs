@@ -193,6 +193,7 @@ impl Hub {
         let tree = canonical::to_bytes(&SourceTree {
             entry: rebuilt.entry,
             files,
+            engine: rebuilt.engine,
         })?;
         let source = plan.add_artifact(state, tree, "application/json", "design-source.json");
         let geometry = plan.add_artifact(

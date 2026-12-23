@@ -331,6 +331,9 @@ pub struct WorkerId {
 pub struct SourceTree {
     pub entry: String,
     pub files: BTreeMap<String, Digest>,
+    /// The engine that runs it. `None` is the hub's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 /// One output: the part it belongs to, the rebuilt file and the revision made from it.

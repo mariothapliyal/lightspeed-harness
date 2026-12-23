@@ -11,7 +11,7 @@ Choose sensible defaults from the design, requirements and shop checks. Iterate 
 
 ## Choose the engine
 
-`design.context` lists the engines you may use in `design_engines`, the default first, and the one the saved source uses in `design_source.engine`. Pass the same `engine` to `design.preflight` and `design.propose`.
+`design.context` lists the engines you may use in `design_engines`, the default first, and the one the saved source uses in `design_source.engine` (null is the default). Pass the same `engine` to `design.preflight` and `design.propose`.
 
 - **`solidcraft`** is the choice for ordinary parts and for any part that already has SolidCraft design JSON. Preserve its feature history: edit a copy of the saved design JSON, not the editor or a STEP export. A person can go on editing the result.
 - **`build123d`** is for shapes that need a program: geometry computed from an equation, or a pattern or loft too large or irregular to write as features. Use it only when it is listed. Its result is STEP geometry with no editable features, so replacing a SolidCraft design with it is a last resort; if you do, say why in the rationale.

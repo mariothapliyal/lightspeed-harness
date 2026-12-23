@@ -2602,7 +2602,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         let worker = worker::ProcessWorker::load("design worker", declaration)?;
         let id = harness_core::design::DesignWorker::id(&worker);
         unsandboxed_design |= !id.sandboxed;
-        if engines.contains(&id.name) {
+        if !engines.insert(id.name.clone()) {
             return Err(Error::invalid(
                 "design worker",
                 format!(
@@ -2611,7 +2611,6 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 ),
             ));
         }
-        engines.insert(id.name);
         hub = hub.with_design_worker(Box::new(worker));
     }
     let assembly_worker = cli

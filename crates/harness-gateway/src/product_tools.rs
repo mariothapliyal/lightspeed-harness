@@ -315,9 +315,22 @@ fn preflight_source(
     }
 }
 
-fn preflight(a: &Args<'_>) -> ArgsResult<Command> {
+fn proposal_source(a: &Args<'_>) -> ArgsResult<ProposalSource> {
     let engine = engine(a)?;
     let (files, entry) = preflight_source(a.value("source")?, engine.as_deref())?;
+    Ok(ProposalSource {
+        files,
+        entry,
+        engine,
+    })
+}
+
+fn preflight(a: &Args<'_>) -> ArgsResult<Command> {
+    let ProposalSource {
+        files,
+        entry,
+        engine,
+    } = proposal_source(a)?;
     let quantity = match a.0.get("quantity") {
         Some(val) => Some(
             val.as_u64()
@@ -976,11 +989,9 @@ pub(crate) fn tools() -> Vec<Tool> {
                 ("request_id", digest(), false),
             ],
             |a, _| {
-                let engine = engine(a)?;
-                let (files, entry) = preflight_source(a.value("source")?, engine.as_deref())?;
                 design(DesignCommand::Propose(Box::new(ProposalInput {
                     part: id(a, "part", PartId::parse)?,
-                    source: ProposalSource { files, entry, engine },
+                    source: proposal_source(a)?,
                     base: a.digest("base")?,
                     rationale: a.text("rationale")?.to_owned(),
                     predictions: maybe(a, "predictions")?.unwrap_or_default(),

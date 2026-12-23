@@ -1135,17 +1135,10 @@ impl harness_core::geometry::GeometryWorker for GatewayStandInGeometry {
     }
 }
 
-#[test]
-fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
-    let dir = tempfile::tempdir().unwrap();
-    let shop = tenant("shop");
-    let hub = Hub::open(dir.path())
-        .with_shop(shop.clone())
-        .with_geometry(Box::new(GatewayStandInGeometry))
-        .with_design_worker(Box::new(GatewaySolidCraftWorker { sandboxed: true }));
-
+/// Gives the `shop` tenant one mill and a price book.
+fn declare_design_shop(hub: &Hub) {
     let shop_staff = Context {
-        tenant: shop,
+        tenant: tenant("shop"),
         actor: ActorId::parse("mario").unwrap(),
         role: Role::Staff,
         run: None,
@@ -1189,6 +1182,17 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
         )
         .ok
     );
+}
+
+#[test]
+fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path())
+        .with_shop(tenant("shop"))
+        .with_geometry(Box::new(GatewayStandInGeometry))
+        .with_design_worker(Box::new(GatewaySolidCraftWorker { sandboxed: true }));
+
+    declare_design_shop(&hub);
 
     let server = HttpServer::bind(
         "127.0.0.1:0",
@@ -1756,29 +1760,14 @@ impl harness_core::design::DesignWorker for GatewayScriptWorker {
 
 /// A hub with both engines, and a saved SolidCraft plate for `lightspeed`.
 fn two_engines(root: &std::path::Path, script_sandboxed: bool) -> (Hub, Identity, String) {
-    let shop = tenant("shop");
     let hub = Hub::open(root)
-        .with_shop(shop.clone())
+        .with_shop(tenant("shop"))
         .with_geometry(Box::new(GatewayStandInGeometry))
         .with_design_worker(Box::new(GatewaySolidCraftWorker { sandboxed: true }))
         .with_design_worker(Box::new(GatewayScriptWorker {
             sandboxed: script_sandboxed,
         }));
-    let profile = serde_json::from_value(json!({
-        "name": "haas-vf2", "travel_mm": [762.0, 406.0, 508.0],
-        "tools": [{ "diameter_mm": 6.0, "reach_mm": 25.0 }], "materials": ["6061-T6"]
-    }))
-    .unwrap();
-    let declared = hub.execute(
-        &Context {
-            tenant: shop,
-            actor: ActorId::parse("mario").unwrap(),
-            role: Role::Staff,
-            run: None,
-        },
-        Command::DeclareMachineProfile { content: profile },
-    );
-    assert!(declared.ok, "{declared:#?}");
+    declare_design_shop(&hub);
     let staff = Identity::staff(tenant("lightspeed"), ActorId::parse("agent").unwrap());
     let saved = call(
         &hub,
@@ -1821,7 +1810,7 @@ fn an_agent_picks_the_design_engine_and_both_reach_the_same_proposal_inbox() {
     assert_eq!(engines[0]["name"], "solidcraft-gateway-test");
     assert_eq!(engines[1]["name"], "build123d");
     let source = &context.metadata["design_source"];
-    assert_eq!(source["engine"], "solidcraft-gateway-test");
+    assert_eq!(source["engine"], Value::Null, "the default is not named");
     assert_eq!(source["files"], json!({}));
 
     // With no engine named, an edit stays on the default and keeps its history.

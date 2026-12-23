@@ -610,7 +610,7 @@ struct HarnessSmokeTest {
               savedScript.id == savedState.part("scripted")?.revisions.last else {
             throw HarnessError.message("The saved script is missing from the picker.")
         }
-        let savedOpened = try client.openDesign(savedScript, worker: worker)
+        let savedOpened = try client.openDesign(savedScript.input, worker: worker)
         let savedStep = try JSON.parse(Data(savedOpened.text.utf8))["features"]?.array?.first?["step"]?.string
         precondition(savedOpened.source == nil && savedStep?.isEmpty == false,
                      "A saved script opens from its rebuilt STEP")
@@ -962,7 +962,8 @@ struct HarnessSmokeTest {
         precondition(WorkspaceState.empty.designRevisions(events: []).isEmpty)
         let log = root.appendingPathComponent("design-smoke/events.jsonl")
         let recent = afterRefusal.designRevisions(events: LedgerEvent.read(from: log))
-        precondition(recent.map(\.number) == [3, 2, 1] && recent.last?.input == .design(recipe),
+        precondition(recent.map(\.number) == [3, 2, 1]
+                     && recent.last?.input == .design(recipe, geometry: state.revisions[firstID]?.artifacts["geometry"]),
                      "Recent design revisions should be newest first and open their exact source")
 
         guard let thirdID = third.metadata["outputs"]?[output]?["revision"]?.string,
@@ -979,7 +980,7 @@ struct HarnessSmokeTest {
         let derived = try WorkspaceState(json: client.state()).designRevisions(events: LedgerEvent.read(from: log))
         precondition(derived.prefix(2).map(\.id) == [meshID, materialID])
         for (id, entry) in zip([meshID, materialID], derived.prefix(2)) {
-            guard entry.id == id, case .design(let source) = entry.input else {
+            guard entry.id == id, case .design(let source, _) = entry.input else {
                 throw HarnessError.message("A derived design revision did not open its retained source.")
             }
             precondition(source.outputs == outputs && source.materials == [output: "6061-T6"])
@@ -1022,7 +1023,7 @@ struct HarnessSmokeTest {
         let spacerID = try crossCheckRevision("Spacer", material: nil)
         let checkedState = try WorkspaceState(json: client.state())
         let multiRevisions = try checkedState.designRevisions(events: LedgerEvent.read(from: log))
-        guard let base = multiRevisions.first(where: { $0.id == baseID }), case .design(let multiSource) = base.input else {
+        guard let base = multiRevisions.first(where: { $0.id == baseID }), case .design(let multiSource, _) = base.input else {
             throw HarnessError.message("A derived multi-body revision did not open its retained source.")
         }
         precondition(multiSource.materials == ["Base": "6061-T6", "Cover": "7075-T6"],

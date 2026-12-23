@@ -407,7 +407,7 @@ private struct DesignWorkspace: View {
                 throw HarnessError.message("The adopted revision is not available in the workspace yet.")
             }
             let worker = try bundledWorker()
-            let opened = try await Task.detached { try client.openDesign(revision, worker: worker) }.value
+            let opened = try await Task.detached { try client.openDesign(revision.input, worker: worker) }.value
             guard editor.session == session else { return true }
             try await editor.openAdoption(opened.text, name: revision.name,
                                           source: opened.source ?? proposal.source())
@@ -428,7 +428,7 @@ private struct DesignWorkspace: View {
         switch replacement.action {
         case .revision(let revision):
             guard let client = store.client else { throw HarnessError.message(Banner.missingHarnessText) }
-            let opened = try await Task.detached { try client.openDesign(revision, worker: worker) }.value
+            let opened = try await Task.detached { try client.openDesign(revision.input, worker: worker) }.value
             text = opened.text
             source = opened.source
             name = revision.name

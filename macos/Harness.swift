@@ -630,42 +630,45 @@ struct HarnessClient: Sendable {
 
     /// Rebuilds a small box through the declared sandbox, in a workspace that is then removed.
     private func checkBuild123d(_ declaration: URL) throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-build123d-\(UUID())")
-        let source = directory.appendingPathComponent("source")
-        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: directory) }
-        try Data("from build123d import Box\nOUTPUTS = {\"check\": Box(1, 1, 1)}\n".utf8)
-            .write(to: source.appendingPathComponent("main.py"))
-        let spec = directory.appendingPathComponent("submission.json")
-        try JSONEncoder().encode([
-            "entry": JSON.string("main.py"), "engine": .string(Build123dEngine.name),
-            "outputs": .object(["check": .string("check")]), "base_revisions": .object(["check": .null])
-        ]).write(to: spec)
-        let probe = HarnessClient(executable: executable, root: directory.appendingPathComponent("workspace"),
-                                  tenant: "check", actor: "check", shop: nil, timeoutSeconds: 180)
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-build123d-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let probe = HarnessClient(executable: executable, root: workspace, tenant: "check", actor: "check",
+                                  shop: nil, timeoutSeconds: 180)
         do {
-            _ = try probe.command(["design", "submit"], [.value("source", source.path),
-                                                         .value("design-worker", declaration.path)],
-                                  positionals: [spec.path])
+            _ = try probe.submitSource("from build123d import Box\nOUTPUTS = {\"check\": Box(1, 1, 1)}\n", entry: "main.py",
+                                       outputs: ["check": "check"], declaration: Data(contentsOf: declaration))
         } catch {
             throw HarnessError.message("build123d did not run in the design sandbox, so Claude was not connected. \(error.localizedDescription) Check its Python in Settings → Design Agent, or clear it to connect with SolidCraft only.")
         }
+    }
+
+    /// Whether this workspace's Claude connection loads build123d. Refuses when there is no connection.
+    private func claudeHasBuild123d() throws -> Bool {
+        let data = try? Data(contentsOf: Self.claudeConfigURL)
+        let config = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        guard let server = (config?["mcpServers"] as? [String: Any])?[claudeServerName] as? [String: Any] else {
+            throw HarnessError.message("Connect this workspace to Claude Desktop before copying a Claude prompt.")
+        }
+        return (server["args"] as? [String])?.contains("--design-worker=\(build123dDeclarationURL.path)") == true
     }
 
     func prepareDesignAgent(_ request: DesignAgentPrompt, worker: URL, build123d: Build123dEngine? = nil,
                             claude: Bool = false) throws -> DesignAgentSetup {
         let pin: [String: JSON] = ["part": .string(request.part), "revision": .string(request.revision)]
         let context = try designMCP("design.context", pin).metadata
+        // Claude keeps the engines of its last connection, whatever Settings says now.
+        let hasBuild123d = try claude ? claudeHasBuild123d() : build123d != nil
         guard context["is_current"]?.bool == true else {
             throw HarnessError.refused(summary: "This saved revision is no longer current.",
                                        hint: "Open the current harness revision before asking an agent.",
                                        findings: [])
         }
         if context["design_source"]?["engine"]?.string == Build123dEngine.name {
-            guard build123d != nil else {
+            guard hasBuild123d else {
                 throw HarnessError.refused(summary: "This revision is a build123d script.",
-                                           hint: "Set the Python that has build123d in Settings → Design Agent before asking an agent to edit it.",
+                                           hint: claude
+                                               ? "Set the Python that has build123d in Settings → Design Agent, then choose Connect Claude Desktop again."
+                                               : "Set the Python that has build123d in Settings → Design Agent before asking an agent to edit it.",
                                            findings: [])
             }
         } else if context["design_json"]?.object == nil {
@@ -680,17 +683,8 @@ struct HarnessClient: Sendable {
                                            : "Open it and save the editable SolidCraft design before asking an agent.",
                                        findings: [])
         }
-        let engines: [LshOption]
-        if claude {
-            let data = try? Data(contentsOf: Self.claudeConfigURL)
-            let config = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            guard (config?["mcpServers"] as? [String: Any])?[claudeServerName] != nil else {
-                throw HarnessError.message("Connect this workspace to Claude Desktop before copying a Claude prompt.")
-            }
-            engines = designEngineOptions(build123d: build123d != nil)
-        } else {
-            engines = try writeDesignAgentWorkers(worker, build123d: build123d)
-        }
+        let engines = try claude ? designEngineOptions(build123d: hasBuild123d)
+            : writeDesignAgentWorkers(worker, build123d: build123d)
         var args = pin
         args["goal"] = .string(request.goal)
         var targetText = "No geometry target was recorded."
@@ -818,19 +812,11 @@ struct HarnessClient: Sendable {
         return text
     }
 
-    /// Opens a saved revision. One made by a script, such as build123d, opens as its rebuilt STEP.
-    func openDesign(_ revision: DesignRevision, worker: URL) throws -> (text: String, source: DesignSourceRecord?) {
-        if case .design(let source) = revision.input, let geometry = revision.geometry {
-            return try openDesign(.proposal(source, geometry: geometry), worker: worker)
-        }
-        return try openDesign(revision.input, worker: worker)
-    }
-
+    /// Opens a saved design or proposal. One made by a script, such as build123d, opens as its rebuilt STEP.
     func openDesign(_ input: DesignRevision.Input, worker: URL) throws -> (text: String, source: DesignSourceRecord?) {
         switch input {
-        case .design(let source):
-            return (try designSource(source, worker: worker), source)
-        case .proposal(let source, let geometry):
+        case .design(let source, let geometry):
+            guard let geometry else { return (try designSource(source, worker: worker), source) }
             if let text = try editableDesignSource(source, worker: worker) { return (text, source) }
             return (try designModel(geometry, worker: worker), nil)
         case .step(let geometry):
@@ -933,13 +919,20 @@ struct HarnessClient: Sendable {
     func submitDesign(_ text: String, outputs: [String: String], baseRevisions: [String: String],
                       materials: [String: String],
                       parameters: [String: JSON] = [:], worker: URL) throws -> Reply {
+        try submitSource(text, entry: "design.json", outputs: outputs, baseRevisions: baseRevisions,
+                         materials: materials, parameters: parameters, declaration: designWorkerDeclaration(worker))
+    }
+
+    /// Submits one source file, rebuilt by the declared engine.
+    private func submitSource(_ text: String, entry: String, outputs: [String: String],
+                              baseRevisions: [String: String] = [:], materials: [String: String] = [:],
+                              parameters: [String: JSON] = [:], declaration: Data) throws -> Reply {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lsh-design-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: directory) }
         let source = directory.appendingPathComponent("source")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
-        let entry = "design.json"
         try Data(text.utf8).write(to: source.appendingPathComponent(entry))
         let spec = directory.appendingPathComponent("submission.json")
         try JSONEncoder().encode([
@@ -948,10 +941,10 @@ struct HarnessClient: Sendable {
                 .merging(baseRevisions.mapValues(JSON.string)) { _, base in base }),
             "materials": .object(materials.mapValues(JSON.string)), "parameters": .object(parameters)
         ]).write(to: spec)
-        let declaration = directory.appendingPathComponent("worker.json")
-        try designWorkerDeclaration(worker).write(to: declaration)
+        let engine = directory.appendingPathComponent("worker.json")
+        try declaration.write(to: engine)
         return try command(["design", "submit"], [.value("source", source.path),
-                                                  .value("design-worker", declaration.path)],
+                                                  .value("design-worker", engine.path)],
                            positionals: [spec.path])
     }
 
