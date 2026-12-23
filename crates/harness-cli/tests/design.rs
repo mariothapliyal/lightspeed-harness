@@ -1448,3 +1448,68 @@ fn an_assembly_worker_run_as_a_process_reports_facts_the_hub_judges() {
     assert_eq!(code, 0, "{revised:#}");
     assert_eq!(run(None, &["assembly", "interface", &interface]).0, 0);
 }
+
+/// `--design-worker` may be repeated: the first is the default, a spec picks
+/// another by its declared name, and two of one name are refused.
+#[test]
+fn a_repeated_design_worker_adds_an_engine_picked_by_name() {
+    let lsh = Lsh::new();
+    let copy = format!("cp '{}' \"$1/out/plate.step\"\n", fixture().display());
+    let declare = |name: &str| {
+        let script = lsh.write(&format!("{name}.sh"), &copy);
+        lsh.write(
+            &format!("{name}.json"),
+            &json!({
+                "name": name, "version": "1", "command": ["/bin/sh", script],
+                "sandbox": "none", "timeout_seconds": 20
+            })
+            .to_string(),
+        )
+    };
+    let (first, second) = (declare("first"), declare("second"));
+    lsh.write("src/main.py", "x\n");
+    let source = lsh.path("src");
+    let submit = |engine: Value, part: &str, workers: [&str; 2]| {
+        let spec = lsh.write(
+            "engine-spec.json",
+            &json!({
+                "entry": "main.py", "engine": engine,
+                "outputs": {"plate": part}, "base_revisions": {"plate": null}
+            })
+            .to_string(),
+        );
+        let args = [
+            "--design-worker",
+            workers[0],
+            "--design-worker",
+            workers[1],
+            "design",
+            "submit",
+            &spec,
+            "--source",
+            &source,
+        ];
+        lsh.run(None, &args)
+    };
+    let (code, value) = submit(Value::Null, "a", [&first, &second]);
+    assert_eq!(code, 0, "{value:#}");
+    assert_eq!(value["metadata"]["worker"]["name"], "first");
+    let (code, value) = submit(json!("second"), "b", [&first, &second]);
+    assert_eq!(code, 0, "{value:#}");
+    assert_eq!(value["metadata"]["worker"]["name"], "second");
+    let (code, value) = submit(json!("third"), "c", [&first, &second]);
+    assert_eq!(code, 1, "{value:#}");
+    assert!(
+        value["summary"].as_str().unwrap().contains("first, second"),
+        "{value:#}"
+    );
+    let (code, value) = submit(Value::Null, "c", [&first, &first]);
+    assert_eq!(code, 1, "{value:#}");
+    assert!(
+        value["summary"]
+            .as_str()
+            .unwrap()
+            .contains("two declarations are named"),
+        "{value:#}"
+    );
+}

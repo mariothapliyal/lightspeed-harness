@@ -203,6 +203,7 @@ fn design_proposal(
         source: ProposalSource {
             files: BTreeMap::from([("design.json".into(), FileBytes(bytes))]),
             entry: "design.json".into(),
+            engine: None,
         },
         base: base.clone(),
         rationale: "Review a wider mounting plate".into(),
@@ -226,6 +227,7 @@ fn propose_bodies(hub: &Hub, base: &Digest, bodies: Value) -> ToolResult {
                     ),
                 )]),
                 entry: "design.json".into(),
+                engine: None,
             },
             base: base.clone(),
             rationale: "Review updated bodies".into(),
@@ -250,6 +252,7 @@ fn submit_plate_and_pin(hub: &Hub) -> ToolResult {
                     FileBytes(serde_json::to_vec(&source).unwrap()),
                 )]),
                 entry: "design.json".into(),
+                engine: None,
             },
             parameters: BTreeMap::new(),
             outputs: BTreeMap::from([
@@ -319,6 +322,7 @@ fn context_does_not_inherit_overrides_through_a_proposal_with_the_same_source() 
                     FileBytes(serde_json::to_vec(&source).unwrap()),
                 )]),
                 entry: "design.json".into(),
+                engine: None,
             },
             parameters: serde_json::from_value(overrides.clone()).unwrap(),
             outputs: BTreeMap::from([(output.into(), part.clone())]),
@@ -1067,6 +1071,7 @@ fn submit_solidcraft(
             source: SourceInput::Script {
                 files: BTreeMap::from([("design.json".into(), FileBytes(bytes))]),
                 entry: "design.json".into(),
+                engine: None,
             },
             parameters: BTreeMap::new(),
             outputs: BTreeMap::from([(body_name.into(), PartId::parse(part).unwrap())]),
@@ -1355,6 +1360,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
         ProductCommand::Design(DesignCommand::Preflight(Box::new(PreflightInput {
             files: BTreeMap::from([("design.json".into(), FileBytes(edited_pass))]),
             entry: "design.json".into(),
+            engine: None,
             base: rev1.clone(),
             parameters: BTreeMap::new(),
             output: None,
@@ -1398,6 +1404,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
         ProductCommand::Design(DesignCommand::Preflight(Box::new(PreflightInput {
             files: BTreeMap::from([("design.json".into(), FileBytes(edited_oversized))]),
             entry: "design.json".into(),
+            engine: None,
             base: rev1.clone(),
             parameters: BTreeMap::new(),
             output: None,
@@ -1440,6 +1447,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
         ProductCommand::Design(DesignCommand::Preflight(Box::new(PreflightInput {
             files: BTreeMap::from([("design.json".into(), FileBytes(stale_bytes))]),
             entry: "design.json".into(),
+            engine: None,
             base: rev1.clone(),
             parameters: BTreeMap::new(),
             output: None,
@@ -1487,6 +1495,7 @@ fn design_preflight_validates_base_runs_dfm_and_pricing_without_writing_events()
                     ),
                 )]),
                 entry: "design.json".into(),
+                engine: None,
                 base: rev2,
                 parameters: BTreeMap::new(),
                 output: None,
@@ -1539,6 +1548,7 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
             source: SourceInput::Script {
                 files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes.clone()))]),
                 entry: "design.json".into(),
+                engine: None,
             },
             parameters: BTreeMap::new(),
             outputs: BTreeMap::from([
@@ -1569,6 +1579,7 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
         ProductCommand::Design(DesignCommand::Preflight(Box::new(PreflightInput {
             files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes.clone()))]),
             entry: "design.json".into(),
+            engine: None,
             base: primary_rev.clone(),
             parameters: BTreeMap::new(),
             output: None,
@@ -1602,6 +1613,7 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
             source: SourceInput::Script {
                 files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes.clone()))]),
                 entry: "design.json".into(),
+                engine: None,
             },
             parameters: BTreeMap::new(),
             outputs: BTreeMap::from([
@@ -1642,6 +1654,7 @@ fn design_preflight_multi_body_uses_saved_output_mapping_sibling_materials_and_s
         ProductCommand::Design(DesignCommand::Preflight(Box::new(PreflightInput {
             files: BTreeMap::from([("design.json".into(), FileBytes(doc_bytes))]),
             entry: "design.json".into(),
+            engine: None,
             base: primary_rev2,
             parameters: BTreeMap::new(),
             output: None,

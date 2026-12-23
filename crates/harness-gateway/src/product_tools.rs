@@ -14,8 +14,8 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::AutonomyCommand;
 use harness_core::build::{BuildCommand, Status};
 use harness_core::design::{
-    DesignCommand, DesignRequestInput, FileBytes, PreflightInput, ProposalInput, ProposalSource,
-    SourceInput, SubmitInput,
+    default_entry, DesignCommand, DesignRequestInput, FileBytes, PreflightInput, ProposalInput,
+    ProposalSource, SourceInput, SubmitInput, BUILD123D,
 };
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
@@ -168,10 +168,14 @@ fn submit(a: &Args<'_>) -> ArgsResult<Command> {
                 .maybe_text("entry")?
                 .ok_or_else(|| invalid("Script source needs an \"entry\" file"))?
                 .to_owned(),
+            engine: engine(a)?,
         },
         (false, true) => {
             if a.0.contains_key("entry") {
                 return Err(invalid("\"entry\" is for script source only"));
+            }
+            if a.0.contains_key("engine") {
+                return Err(invalid("\"engine\" is for script source only"));
             }
             SourceInput::Exact {
                 outputs: files(a, "exact_outputs")?
@@ -208,12 +212,31 @@ fn submit(a: &Args<'_>) -> ArgsResult<Command> {
     })))
 }
 
-fn preflight_source(source: &Value) -> ArgsResult<(BTreeMap<String, FileBytes>, String)> {
+/// The design engine the caller names, if any.
+fn engine(a: &Args<'_>) -> ArgsResult<Option<String>> {
+    Ok(a.maybe_text("engine")?.map(str::to_owned))
+}
+
+/// The `engine` argument of the design tools. The names are the hub's own
+/// declarations, so the schema lists none as the only ones allowed.
+fn engine_schema() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "Design engine that rebuilds the source, by a name listed in design.context's design_engines. Omit for the hub's default, the first listed. solidcraft takes design JSON and keeps editable feature history; build123d runs a Python script and yields STEP geometry only."
+    })
+}
+
+fn preflight_source(
+    source: &Value,
+    engine: Option<&str>,
+) -> ArgsResult<(BTreeMap<String, FileBytes>, String)> {
+    let default = default_entry(engine);
     match source {
         Value::String(text) => {
             let mut map = BTreeMap::new();
-            map.insert("design.json".to_owned(), FileBytes(text.as_bytes().to_vec()));
-            Ok((map, "design.json".to_owned()))
+            map.insert(default.to_owned(), FileBytes(text.as_bytes().to_vec()));
+            Ok((map, default.to_owned()))
         }
         Value::Object(obj) => {
             if let Some(script_files_val) = obj.get("script_files") {
@@ -264,7 +287,7 @@ fn preflight_source(source: &Value) -> ArgsResult<(BTreeMap<String, FileBytes>, 
                         .as_str()
                         .ok_or_else(|| invalid("Argument \"source.entry\" must be a string"))?
                         .to_owned(),
-                    None if map.contains_key("design.json") => "design.json".to_owned(),
+                    None if map.contains_key(default) => default.to_owned(),
                     None if map.len() == 1 => map.keys().next().cloned().unwrap_or_default(),
                     None => {
                         return Err(invalid(
@@ -273,6 +296,11 @@ fn preflight_source(source: &Value) -> ArgsResult<(BTreeMap<String, FileBytes>, 
                     }
                 };
                 return Ok((map, entry));
+            }
+            if engine == Some(BUILD123D) {
+                return Err(invalid(
+                    "Argument \"source\" for build123d must be Python text or a {files, entry} bundle",
+                ));
             }
             // Otherwise treat the object directly as a SolidCraft design JSON document.
             let bytes = serde_json::to_vec(source)
@@ -288,7 +316,8 @@ fn preflight_source(source: &Value) -> ArgsResult<(BTreeMap<String, FileBytes>, 
 }
 
 fn preflight(a: &Args<'_>) -> ArgsResult<Command> {
-    let (files, entry) = preflight_source(a.value("source")?)?;
+    let engine = engine(a)?;
+    let (files, entry) = preflight_source(a.value("source")?, engine.as_deref())?;
     let quantity = match a.0.get("quantity") {
         Some(val) => Some(
             val.as_u64()
@@ -302,6 +331,7 @@ fn preflight(a: &Args<'_>) -> ArgsResult<Command> {
     design(DesignCommand::Preflight(Box::new(PreflightInput {
         files,
         entry,
+        engine,
         base: a.digest("base")?,
         parameters: maybe(a, "parameters")?.unwrap_or_default(),
         output: a.maybe_text("output")?.map(str::to_owned),
@@ -862,6 +892,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                 }), true),
                 ("script_files", files_schema(), false),
                 ("entry", text(), false),
+                ("engine", engine_schema(), false),
                 ("exact_outputs", files_schema(), false),
                 ("parameters", object("Parameters by name: value, unit, min, max"), false),
                 ("materials", json!({"type": "object", "additionalProperties": text()}), false),
@@ -892,7 +923,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         customer(
             "design.context",
-            "Read a part's design context: current revision, SolidCraft design JSON (when present), body names, measurements, DFM findings, open questions, current quote, simulated FieldCraft results, and outstanding requests.",
+            "Read a part's design context: current revision, SolidCraft design JSON or script text (when present), the design engines this caller may use, body names, measurements, DFM findings, open questions, current quote, simulated FieldCraft results, and outstanding requests.",
             &[
                 ("part", name(), true),
                 ("revision", digest(), false),
@@ -906,12 +937,12 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         customer(
             "design.preflight",
-            "Dry-run a SolidCraft edit in memory against a base revision: validates base (refusing stale edits), rebuilds via the design worker, inspects geometry, runs DFM, and estimates price without writing a revision to the event log.",
+            "Dry-run a design edit (SolidCraft by default, or the named engine) in memory against a base revision: validates base (refusing stale edits), rebuilds via the design worker, inspects geometry, runs DFM, and estimates price without writing a revision to the event log.",
             &[
                 (
                     "source",
                     json!({
-                        "description": "SolidCraft design JSON object, UTF-8 JSON string, or source bundle ({files, entry} or {script_files, entry} with base64).",
+                        "description": "SolidCraft design JSON object, UTF-8 string (design JSON, or Python with engine build123d), or source bundle ({files, entry} or {script_files, entry} with base64).",
                         "anyOf": [
                             {"type": "object"},
                             {"type": "string"}
@@ -919,6 +950,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                     }),
                     true,
                 ),
+                ("engine", engine_schema(), false),
                 ("base", digest(), true),
                 ("parameters", object("Parameters by name: value, unit, min, max"), false),
                 ("output", name(), false),
@@ -934,19 +966,21 @@ pub(crate) fn tools() -> Vec<Tool> {
             &[
                 ("part", name(), true),
                 ("source", json!({
-                    "description": "SolidCraft design JSON object, UTF-8 JSON string, or a design.preflight source bundle.",
+                    "description": "SolidCraft design JSON object, UTF-8 string (design JSON, or Python with engine build123d), or a design.preflight source bundle.",
                     "anyOf": [{"type": "object"}, {"type": "string"}]
                 }), true),
+                ("engine", engine_schema(), false),
                 ("base", digest(), true),
                 ("rationale", text(), true),
                 ("predictions", object("Predictions by output: volume_mm3, bbox_mm"), false),
                 ("request_id", digest(), false),
             ],
             |a, _| {
-                let (files, entry) = preflight_source(a.value("source")?)?;
+                let engine = engine(a)?;
+                let (files, entry) = preflight_source(a.value("source")?, engine.as_deref())?;
                 design(DesignCommand::Propose(Box::new(ProposalInput {
                     part: id(a, "part", PartId::parse)?,
-                    source: ProposalSource { files, entry },
+                    source: ProposalSource { files, entry, engine },
                     base: a.digest("base")?,
                     rationale: a.text("rationale")?.to_owned(),
                     predictions: maybe(a, "predictions")?.unwrap_or_default(),

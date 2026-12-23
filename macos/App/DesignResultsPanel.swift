@@ -219,6 +219,11 @@ private struct DesignProposalCard: View {
             if verified.sandboxed == false {
                 AlertRow(text: "The verification worker ran without a sandbox.", tone: .warning)
             }
+            if let engine = verified.engine { note("Rebuilt with \(engine).") }
+            if verified.replacesFeatureHistory {
+                AlertRow(text: "This replaces the editable SolidCraft design. Its feature history is not carried over, and Design opens the result as STEP geometry.",
+                         tone: .warning)
+            }
             if let passed = verified.dfmPassed {
                 note(passed ? "DFM: a capable profile was found." : "DFM: no capable profile was found.")
             }

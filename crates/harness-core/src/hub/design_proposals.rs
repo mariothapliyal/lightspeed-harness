@@ -88,11 +88,13 @@ impl Hub {
             .ok_or_else(|| Error::not_found("base revision", &base))?;
         let mut rebuilt = None;
         let check = self.plan_design_preflight(
+            context,
             state,
             shop,
             PreflightInput {
                 files: source.files,
                 entry: source.entry,
+                engine: source.engine,
                 base: base.clone(),
                 parameters: BTreeMap::new(),
                 output: None,

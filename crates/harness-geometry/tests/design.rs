@@ -141,6 +141,7 @@ fn script(entry: &str, outputs: &[(&str, &str)]) -> SubmitInput {
                 ),
             ]),
             entry: "main.py".to_owned(),
+            engine: None,
         },
         parameters: BTreeMap::new(),
         outputs: outputs
@@ -620,6 +621,7 @@ fn a_prediction_that_misses_is_a_finding_and_a_worker_that_drifts_is_caught() {
             .map(|(path, text)| ((*path).to_owned(), FileBytes(text.as_bytes().to_vec())))
             .collect(),
         entry: entry.to_owned(),
+        engine: None,
     };
     refused(
         &with(&|input| input.source = source(&[("../escape.py", "plate")], "../escape.py")),

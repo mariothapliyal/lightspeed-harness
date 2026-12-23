@@ -788,7 +788,8 @@ pub struct Hub {
     trial_tokens: trial_tokens::TrialTokens,
     clock: Box<dyn Clock>,
     geometry: Option<Box<dyn GeometryWorker>>,
-    design: Option<Box<dyn DesignWorker>>,
+    /// The design engines, by their worker's name. The first is the default.
+    design: Vec<Box<dyn DesignWorker>>,
     assembly: Option<Box<dyn AssemblyWorker>>,
     cam: Option<Box<dyn CamEngine>>,
     manifest_check: Option<Box<dyn crate::job::editor::ManifestCheck>>,
@@ -812,7 +813,7 @@ impl Hub {
             trial_tokens: trial_tokens::TrialTokens::new(root),
             clock,
             geometry: None,
-            design: None,
+            design: Vec::new(),
             assembly: None,
             cam: None,
             manifest_check: None,
@@ -829,8 +830,9 @@ impl Hub {
     }
 
     /// Gives the hub a design worker, which rebuilds submitted design source.
+    /// The first one given is the default; a caller names any other by its name.
     pub fn with_design_worker(mut self, worker: Box<dyn DesignWorker>) -> Self {
-        self.design = Some(worker);
+        self.design.push(worker);
         self
     }
 
@@ -1747,28 +1749,8 @@ impl Hub {
                                 "only a named person on the hub can adopt a design proposal with lsh",
                             ));
                         }
-                        if (via_gateway || context.role == Role::Customer)
-                            && match &design {
-                                DesignCommand::Preflight(_)
-                                | DesignCommand::Propose(_)
-                                | DesignCommand::Rebuild { .. } => true,
-                                DesignCommand::Submit(input) => {
-                                    matches!(
-                                        input.source,
-                                        crate::design::SourceInput::Script { .. }
-                                    )
-                                }
-                                _ => false,
-                            }
-                            && !self
-                                .design
-                                .as_ref()
-                                .is_some_and(|worker| worker.id().sandboxed)
-                        {
-                            return Err(Error::invalid(
-                                "design worker",
-                                "this command requires a configured sandboxed design worker",
-                            ));
+                        if via_gateway || context.role == Role::Customer {
+                            self.check_design_engine(context, state, &design)?;
                         }
                         if let DesignCommand::Submit(input) = &design {
                             // Refused before the worker runs: design autonomy D0.

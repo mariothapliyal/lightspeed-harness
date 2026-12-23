@@ -67,6 +67,7 @@ enum SettingsKey {
     static let theme = "interfaceTheme"
     static let appearance = "appearance"
     static let designAgentCommand = "designAgentCommand"
+    static let build123dPython = "build123dPython"
     /// Read once at start, never written: where the app opens (docs/22-job-editor.md, part 3).
     static let openRoute = "openRoute"
     static let openTab = "openTab"
@@ -429,17 +430,22 @@ final class WorkspaceStore: ObservableObject {
     var designAgentRunning: Bool { designAgentRun != nil }
     var designAgentCanCancel: Bool { designAgentCancel?.isCancelled == false }
 
+    private var build123dPython: String { UserDefaults.standard.string(forKey: SettingsKey.build123dPython) ?? "" }
+
     func connectClaudeDesktop(worker: URL) async -> Bool {
-        await perform("design-connect-claude", "Connecting Claude Desktop…",
-                      success: "Claude Desktop configured. Restart Claude once to load this connection.",
-                      changesState: false) {
-            try $0.configureClaudeDesktop(worker: worker)
+        let python = build123dPython
+        let engines = python.isEmpty ? "SolidCraft" : "SolidCraft and build123d"
+        return await perform("design-connect-claude", "Connecting Claude Desktop…",
+                             success: "Claude Desktop configured with \(engines). Restart Claude once to load this connection.",
+                             changesState: false) {
+            try $0.configureClaudeDesktop(worker: worker, build123d: Build123dEngine(path: python))
         } != nil
     }
 
     func submitDesignAgent(_ prompt: DesignAgentPrompt, worker: URL, runner: DesignAgentRunner?, claude: Bool) {
         guard designAgentRun == nil, let client else { return }
         let token = ProcessCancelToken()
+        let python = build123dPython
         let run = UUID()
         let seq = stateWorkspace == workspaceKey ? state.seq : 0
         designAgentRun = run
@@ -454,7 +460,8 @@ final class WorkspaceStore: ObservableObject {
             }
             do {
                 let setup = try await Task.detached {
-                    try client.prepareDesignAgent(prompt, worker: worker, claude: claude)
+                    try client.prepareDesignAgent(prompt, worker: worker, build123d: Build123dEngine(path: python),
+                                                  claude: claude)
                 }.value
                 guard designAgentRun == run else { return }
                 if let runner {

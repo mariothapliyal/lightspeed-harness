@@ -285,6 +285,8 @@ struct DesignProposalVerification: Sendable, Equatable {
     let dfmPassed: Bool?
     let allOutputsPassed: Bool?
     let sandboxed: Bool?
+    let engine: String?
+    let replacesFeatureHistory: Bool
     let currentWarnings: [String]
 
     init?(_ report: JSON, output: String) {
@@ -312,6 +314,8 @@ struct DesignProposalVerification: Sendable, Equatable {
         dfmPassed = body["passed"]?.bool
         allOutputsPassed = verification["passed"]?.bool
         sandboxed = verification["worker"]?["sandboxed"]?.bool
+        engine = verification["worker"]?["name"]?.string
+        replacesFeatureHistory = verification["replaces_feature_history"]?.bool == true
     }
 
     private static func findingKey(_ finding: String) -> String {
@@ -396,7 +400,7 @@ struct DesignAgentTarget: Codable, Equatable, Sendable {
 
 struct DesignAutoApply {
     enum Check: Equatable {
-        case apply, stale, unsaved, unverified
+        case apply, stale, unsaved, unverified, replacesHistory
 
         var reason: String? {
             switch self {
@@ -404,6 +408,7 @@ struct DesignAutoApply {
             case .stale: "The proposal’s base is no longer current."
             case .unsaved: "There are unsaved edits in Design."
             case .unverified: "The proposal did not pass all hub checks, or its report is unavailable."
+            case .replacesHistory: "The proposal replaces the editable SolidCraft design. Review it in the inbox."
             }
         }
     }
@@ -428,6 +433,7 @@ struct DesignAutoApply {
         guard base == current else { return .stale }
         guard !dirty else { return .unsaved }
         guard report?.allOutputsPassed == true, report?.predictionsVerified == true else { return .unverified }
+        guard report?.replacesFeatureHistory == false else { return .replacesHistory }
         return .apply
     }
 }
@@ -684,6 +690,8 @@ struct DesignRevision: Identifiable, Sendable, Equatable {
     let name: String
     let number: Int
     let input: Input
+    /// The rebuilt STEP of a `.design` input, shown when its source is a script the editor cannot open.
+    var geometry: String? = nil
 }
 
 struct ArtifactRecord: Identifiable, Sendable, Equatable {
@@ -1047,19 +1055,21 @@ struct WorkspaceState: Sendable, Equatable {
                   let revision = revisions[id], let number = numbers[id],
                   let part = part(revision.part) else { return nil }
             let input: DesignRevision.Input
+            var rebuilt: String?
             if let source = designSource(for: revision) {
                 if revision.artifacts["design_verification"] != nil,
                    let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
                     input = .proposal(source, geometry: geometry)
                 } else {
                     input = .design(source)
+                    if hasStepModel(revision) { rebuilt = revision.artifacts["geometry"] }
                 }
             } else if let geometry = revision.artifacts["geometry"], hasStepModel(revision) {
                 input = .step(geometry)
             } else {
                 return nil
             }
-            return DesignRevision(id: id, name: part.name, number: number, input: input)
+            return DesignRevision(id: id, name: part.name, number: number, input: input, geometry: rebuilt)
         }
     }
 

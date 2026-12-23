@@ -1,7 +1,7 @@
 ---
 title: "Design tab: SolidCraft inside the Mac app"
-status: Steps D1 through D4.6 built
-last_updated_utc: "2026-12-22"
+status: Steps D1 through D4.7 built
+last_updated_utc: "2026-12-23"
 ---
 
 # Design tab: SolidCraft inside the Mac app
@@ -97,7 +97,7 @@ Each rebuild gets a fresh private work area and no inherited environment, with h
 2. **Run agent** files a `design.request` and launches the command from **Settings → Design Agent**. Without a runner, **Copy MCP prompt & setup** files the same request and copies a prompt and registration JSON for a local stdio MCP client. Paste the setup into your client and send the prompt there. Both paths name the saved part and revision, the request ID and the recorded geometry hint.
 3. The agent reads `design.context`, dry-runs with `design.preflight`, and submits through `design.propose` with the same base and request ID. The app checks `design.changes` for the linked proposal, not the runner's exit code or text. A checked proposal appears in the **Proposal inbox** for **Safe Preview**, **Adopt** or **Decline**. If the run fails or is cancelled, its filed request remains in **Open requests**. Cancellation stops the configured command; it cannot undo a proposal already recorded.
 
-The prompt needs stored SolidCraft design JSON. For a STEP-only revision, open and save an editable design before using the prompt. If the revision has saved parameter overrides, open it and save the editable SolidCraft design first. This preserves the applied values in the design JSON; the prompt does not hand the agent the original, unapplied source.
+The prompt needs stored SolidCraft design JSON, or a build123d script when that engine is set up ([D4.7](#a-second-engine-build123d-d47)). For a STEP-only revision, open and save an editable design before using the prompt. If the revision has saved parameter overrides, open it and save the editable SolidCraft design first. This preserves the applied values in the design JSON; the prompt does not hand the agent the original, unapplied source.
 
 For Claude Desktop, choose **Connect Claude Desktop** once per workspace and restart Claude Desktop once to load the new connection. The app adds or updates just that workspace's server in Claude's settings; it does not remove other servers. With a saved design open, use **Copy Claude prompt** to file a pinned request and paste the prompt in Claude. The same connection also supports requests typed directly in Claude: `design.active` discovers the saved parts and revisions open in Design. The local server reads that scope afresh on each call, so adopting or saving a new revision requires neither a configuration edit nor a Claude restart. All edits still go through sandboxed preflight and checked proposals, and only a person can adopt them. Unsaved editor content is not exposed.
 
@@ -116,6 +116,26 @@ Use the flags your client supports or point Settings at a wrapper that reads tho
 Use the client's sign-in, Keychain or inherited environment variables for credentials; do not put tokens in the command, prompt or goal. The app stores the command template in Mac preferences and does not retain the runner's stdout or stderr. A configured command runs with your Mac user's permissions; use a runner and model you trust with the saved design data.
 
 The generated registration runs the bundled `lsh serve-mcp --staff --design-part … --design-revision … --design-request …` against the current workspace, using the bundled design worker in the macOS sandbox for rebuilds. The app files the request through `design.request` as `design-prompt`, and the runner proposes as `design-agent`. These service identities must not be named approvers; the app's person-controlled decisions still use the workspace actor. Scoped stdio only exposes `design.context`, `design.preflight`, `design.propose` and `design.changes` to the runner. It checks their applicable pins and does not allow the runner to file requests, save, adopt or decline. The prompt flow never sends a document change command to the editor. The configured agent runner itself is not sandboxed.
+
+### A second engine: build123d (D4.7)
+
+**Decision (Mario, 2026-12-23):** an agent picks the engine for each part, SolidCraft for ordinary editable CAD and build123d for shapes that need a program, and both go into the same proposal inbox. build123d results must be viewable live in the Design tab.
+
+- **Engines.** `lsh --design-worker <file>` may be repeated. An engine is known by the `name` in its declaration; the first is the default, and two of one name are refused. `design.preflight`, `design.propose` and script `design.submit` take an optional `engine` (`--engine`, or `engine` in a submission spec). Left out, the default runs, so existing callers are unchanged. An unknown name is refused with the names the hub has. `design.rebuild` always uses the engine that first built the submission.
+- **What the agent sees.** `design.context` lists `design_engines`, the default first. `design_source` gives the `engine` that rebuilt the saved source and, for a script, its text in `files`, so an agent can edit it again. The [autonomous design skill](../.claude/skills/design-autonomous/SKILL.md) says when to pick each one.
+- **Lost feature history is stated.** A script that replaces a SolidCraft design JSON sets `replaces_feature_history` and adds a finding, in preflight and in the stored proposal report. The proposal card shows the engine and a warning.
+- **Live view.** A build123d proposal opens by itself in a preview tab while its base revision is open, as a SolidCraft one does. The tab shows the STEP the hub rebuilt, because the editor cannot run Python. A revision made by a script, adopted or submitted, opens from **Harness revision** the same way. What appears is each checked proposal, not the agent's preflight attempts; this is the same for both engines.
+- **Live auto-apply** previews a proposal that would replace an editable SolidCraft design, but leaves adopting it to a person. Once a part is a script, later script proposals apply like any other.
+- **Setup.** The app bundles only `build123d_worker.py`. In **Settings → Design Agent**, give the full path of a Python that has build123d, then choose **Connect Claude Desktop** again and restart Claude once. Connecting first rebuilds a small box through the macOS sandbox, and changes nothing in Claude's settings if that fails. Configured runners and copied setups get the same engines.
+- **Safety.** Every gateway call needs the engine it names to be sandboxed; the default's sandbox does not cover another. A build123d script is a program, so customer agents may use only the default engine (this limit is pending Mario's approval).
+
+To make the Python environment, in a folder that is not directly under the home folder:
+
+```bash
+python3.12 -m venv ~/Lightspeed/build123d && ~/Lightspeed/build123d/bin/python -m pip install build123d==0.15.0 nanocct==8.0.2.2
+```
+
+On Linux the sandbox shows a worker only `/usr/lib`, `/lib` and the files its command names, so the environment must sit under `/usr/lib` and be made with `python3 -m venv --copies`.
 
 ## What stays out
 
@@ -141,12 +161,15 @@ SolidCraft's code is MIT or Apache-2.0. Its name, logo, app icon and some interf
 | D4.4 | Revision-pinned design requests with optional selected geometry, a live Mac request inbox and checked results for reopened adoptions | `macos/`, `harness-core`, `harness-gateway`, `harness-cli`, tests | Built |
 | D4.5 | Sandboxed SolidCraft rebuilds and tenant-scoped gateway tools for customer proposals | `harness-cli`, `harness-core`, `harness-gateway`, SolidCraft worker | Built |
 | D4.6 | Model-agnostic prompt bar, local scoped MCP runner and copy setup | `macos/`, `harness-cli`, `harness-gateway`, tests | Built |
+| D4.7 | Named design engines: build123d beside SolidCraft, picked per call, in the same inbox and live preview | `harness-core`, `harness-gateway`, `harness-cli`, `macos/`, tests | Built |
 
 D1 needs no Mac. D2 and D3 are built and checked on a Mac, in Studio light and dark, with `bash scripts/build_mac_app.sh` then `bash scripts/test_mac_app.sh`.
 
 ## Limits
 
 - **Web view check.** The pinned editor rendered in the in-app WKWebView on an Apple silicon VM running macOS 26.6.2. Its 260 MB WebAssembly module started, and the bundled dedicated compute worker answered with its ready frame.
+- **build123d is not editable in the tab.** Its result opens as STEP geometry. Saving that copy records a SolidCraft design holding the imported shape, not a change to the script; ask an agent to change the script.
+- **An agent on the Claude connection works on open parts.** It proposes changes to a saved revision that is open in Design, with either engine; it cannot start a new part there.
 - **Source files.** Save submits one design JSON file. Linked files are not embedded by the browser export API and are not copied by the tab.
 - **App size.** The web build is 260 MB of WebAssembly and the macOS `solidcraft-cli` is about 360 MB, so the app grows by about 620 MB before compression.
 - **The worker needs Python 3.** The design worker is a Python script. On a Mac that means `/usr/bin/python3`, which needs Apple's command line tools.

@@ -1722,6 +1722,252 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
     });
 }
 
+/// A second engine. Its script is one line, `<output> <x> <y> <z>`, not JSON.
+struct GatewayScriptWorker {
+    sandboxed: bool,
+}
+
+impl harness_core::design::DesignWorker for GatewayScriptWorker {
+    fn id(&self) -> harness_core::design::WorkerId {
+        harness_core::design::WorkerId {
+            name: "build123d".into(),
+            version: "1".into(),
+            sandboxed: self.sandboxed,
+        }
+    }
+
+    fn rebuild(
+        &self,
+        input: &harness_core::design::RebuildInput<'_>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, harness_core::Error> {
+        assert_eq!(input.entry, "main.py", "a script defaults to main.py");
+        let text = String::from_utf8(input.files[input.entry].clone()).unwrap();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let size: Vec<f64> = words[1..]
+            .iter()
+            .map(|word| word.parse().unwrap())
+            .collect();
+        Ok(std::collections::BTreeMap::from([(
+            words[0].to_owned(),
+            serde_json::to_vec(&json!({ "size": size })).unwrap(),
+        )]))
+    }
+}
+
+/// A hub with both engines, and a saved SolidCraft plate for `lightspeed`.
+fn two_engines(root: &std::path::Path, script_sandboxed: bool) -> (Hub, Identity, String) {
+    let shop = tenant("shop");
+    let hub = Hub::open(root)
+        .with_shop(shop.clone())
+        .with_geometry(Box::new(GatewayStandInGeometry))
+        .with_design_worker(Box::new(GatewaySolidCraftWorker { sandboxed: true }))
+        .with_design_worker(Box::new(GatewayScriptWorker {
+            sandboxed: script_sandboxed,
+        }));
+    let profile = serde_json::from_value(json!({
+        "name": "haas-vf2", "travel_mm": [762.0, 406.0, 508.0],
+        "tools": [{ "diameter_mm": 6.0, "reach_mm": 25.0 }], "materials": ["6061-T6"]
+    }))
+    .unwrap();
+    let declared = hub.execute(
+        &Context {
+            tenant: shop,
+            actor: ActorId::parse("mario").unwrap(),
+            role: Role::Staff,
+            run: None,
+        },
+        Command::DeclareMachineProfile { content: profile },
+    );
+    assert!(declared.ok, "{declared:#?}");
+    let staff = Identity::staff(tenant("lightspeed"), ActorId::parse("agent").unwrap());
+    let saved = call(
+        &hub,
+        &staff,
+        "design.submit",
+        &json!({
+            "script_files": {"design.json": STANDARD.encode(solidcraft_plate("100").to_string())},
+            "entry": "design.json", "outputs": {"Plate": "plate"},
+            "base_revisions": {"Plate": null}, "materials": {"Plate": "6061-T6"}
+        }),
+    )
+    .unwrap();
+    assert!(saved.ok, "{saved:#?}");
+    let base = saved.metadata["outputs"]["Plate"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (hub, staff, base)
+}
+
+fn solidcraft_plate(length: &str) -> Value {
+    json!({"format": "solidcraft/1", "features": [{
+        "body_names": ["Plate"], "length": length, "width": "60", "height": "10"
+    }]})
+}
+
+#[test]
+fn an_agent_picks_the_design_engine_and_both_reach_the_same_proposal_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, staff, base) = two_engines(dir.path(), true);
+    let run = |name: &str, args: Value| {
+        let result = call(&hub, &staff, name, &args).unwrap();
+        assert!(result.ok, "{name}: {result:#?}");
+        result
+    };
+
+    // The context names the engines, the default first, and the one in use.
+    let context = run("design.context", json!({"part": "plate"}));
+    let engines = context.metadata["design_engines"].as_array().unwrap();
+    assert_eq!(engines[0]["name"], "solidcraft-gateway-test");
+    assert_eq!(engines[1]["name"], "build123d");
+    let source = &context.metadata["design_source"];
+    assert_eq!(source["engine"], "solidcraft-gateway-test");
+    assert_eq!(source["files"], json!({}));
+
+    // With no engine named, an edit stays on the default and keeps its history.
+    let kept = run(
+        "design.propose",
+        json!({"part": "plate", "base": base, "source": solidcraft_plate("110"), "rationale": "Longer"}),
+    );
+    assert_eq!(kept.metadata["worker"]["name"], "solidcraft-gateway-test");
+    assert_eq!(kept.metadata["replaces_feature_history"], false);
+
+    // The named engine rebuilds a script, and the lost history is a finding.
+    let script = json!({"base": base, "engine": "build123d", "source": "Plate 120 60 10"});
+    let checked = run("design.preflight", script.clone());
+    assert_eq!(checked.metadata["worker"]["name"], "build123d");
+    assert_eq!(checked.metadata["replaces_feature_history"], true);
+    assert!(checked
+        .findings
+        .iter()
+        .any(|finding| finding.contains("feature history is not carried over")));
+    let mut script = script;
+    script["part"] = json!("plate");
+    script["rationale"] = json!("Computed pattern");
+    let proposed = run("design.propose", script);
+    let proposal = proposed.metadata["proposal"].as_str().unwrap().to_owned();
+    let state = hub.state(&tenant("lightspeed")).unwrap();
+    assert_eq!(state.design_proposals.len(), 2);
+    assert_eq!(
+        state.parts[&harness_core::PartId::parse("plate").unwrap()]
+            .revisions
+            .last()
+            .unwrap()
+            .as_str(),
+        base
+    );
+
+    // Once adopted, the script and its engine can be read back and edited.
+    declare_policy(&hub);
+    let adopted = hub.execute(
+        &Context {
+            tenant: tenant("lightspeed"),
+            actor: ActorId::parse("mario").unwrap(),
+            role: Role::Staff,
+            run: None,
+        },
+        Command::Product(harness_core::product::ProductCommand::Design(
+            harness_core::design::DesignCommand::Adopt {
+                proposal: harness_core::Digest::parse(&proposal).unwrap(),
+            },
+        )),
+    );
+    assert!(adopted.ok, "{adopted:#?}");
+    let context = run("design.context", json!({"part": "plate"}));
+    assert_eq!(context.metadata["current_revision"], proposal);
+    assert_eq!(context.metadata["design_json"], Value::Null);
+    let source = &context.metadata["design_source"];
+    assert_eq!(source["engine"], "build123d");
+    assert_eq!(source["files"], json!({"main.py": "Plate 120 60 10"}));
+    let again = run(
+        "design.preflight",
+        json!({"base": proposal, "engine": "build123d", "source": {"files": {"main.py": "Plate 130 60 10"}}}),
+    );
+    assert_eq!(again.metadata["replaces_feature_history"], false);
+}
+
+#[test]
+fn a_submission_is_rebuilt_by_the_engine_that_first_built_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, staff, _) = two_engines(dir.path(), true);
+    let submitted = call(
+        &hub,
+        &staff,
+        "design.submit",
+        &json!({
+            "script_files": {"main.py": STANDARD.encode("Gear 30 30 5")}, "entry": "main.py",
+            "engine": "build123d", "outputs": {"Gear": "gear"}, "base_revisions": {"Gear": null}
+        }),
+    )
+    .unwrap();
+    assert!(submitted.ok, "{submitted:#?}");
+    let submission = json!({"submission": submitted.metadata["submission"]});
+    let rebuilt = call(&hub, &staff, "design.rebuild", &submission).unwrap();
+    assert_eq!(rebuilt.metadata["passed"], true, "{rebuilt:#?}");
+    assert_eq!(rebuilt.metadata["worker"]["name"], "build123d");
+
+    // A hub without that engine says so; it does not try the source on another.
+    let other = Hub::open(dir.path())
+        .with_design_worker(Box::new(GatewaySolidCraftWorker { sandboxed: true }));
+    let refused = call(&other, &staff, "design.rebuild", &submission).unwrap();
+    assert!(!refused.ok);
+    assert!(
+        refused.summary.contains("\"build123d\" is not configured"),
+        "{refused:#?}"
+    );
+}
+
+#[test]
+fn an_engine_is_refused_when_unknown_unsandboxed_or_not_open_to_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, staff, base) = two_engines(dir.path(), false);
+    let seq = hub.state(&tenant("lightspeed")).unwrap().seq;
+    let preflight = |who: &Identity, engine: &str| {
+        let args = json!({"base": base, "engine": engine, "source": "Plate 120 60 10"});
+        call(&hub, who, "design.preflight", &args).unwrap()
+    };
+    let unknown = preflight(&staff, "openscad");
+    assert!(
+        unknown
+            .summary
+            .contains("which has solidcraft-gateway-test, build123d"),
+        "{unknown:#?}"
+    );
+    // The default's sandbox does not cover the engine that would run.
+    let open = preflight(&staff, "build123d");
+    assert!(
+        open.summary
+            .contains("requires a configured sandboxed design worker"),
+        "{open:#?}"
+    );
+    let kept = call(
+        &hub,
+        &staff,
+        "design.preflight",
+        &json!({"base": base, "source": solidcraft_plate("110")}),
+    )
+    .unwrap();
+    assert!(kept.ok, "{kept:#?}");
+
+    // A customer's agent gets the default engine only, sandboxed or not.
+    let sandboxed = tempfile::tempdir().unwrap();
+    let (hub, _, base) = two_engines(sandboxed.path(), true);
+    let customer = Identity::new(tenant("lightspeed"), ActorId::parse("buyer").unwrap());
+    let args = json!({"base": base, "engine": "build123d", "source": "Plate 120 60 10"});
+    let refused = call(&hub, &customer, "design.preflight", &args).unwrap();
+    assert!(!refused.ok);
+    assert!(
+        refused.summary.contains("only this hub's default engine"),
+        "{refused:#?}"
+    );
+    let context = call(&hub, &customer, "design.context", &json!({"part": "plate"})).unwrap();
+    assert_eq!(
+        context.metadata["design_engines"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(hub.state(&tenant("lightspeed")).unwrap().seq, seq);
+}
+
 #[test]
 fn a_customer_cannot_run_a_worker_declared_without_a_sandbox() {
     let dir = tempfile::tempdir().unwrap();

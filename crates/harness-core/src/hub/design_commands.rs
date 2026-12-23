@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::json;
 
 use super::shop_commands::{profile_required, quote_status, shop_required, StepPreflightOutcome};
-use super::{Context, Hub, InspectionReport, Plan, INSPECT_CHECK, STEP_MEDIA_TYPE};
+use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK, STEP_MEDIA_TYPE};
 
 pub(super) type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 use crate::canonical;
@@ -76,13 +76,158 @@ fn compare(name: &str, prediction: &Prediction, measured: &Measured) -> Vec<Stri
 }
 
 impl Hub {
-    fn design_worker(&self) -> Result<&dyn crate::design::DesignWorker> {
-        self.design.as_deref().ok_or_else(|| {
+    /// The worker for the named engine, or the default one.
+    fn design_worker(&self, engine: Option<&str>) -> Result<&dyn crate::design::DesignWorker> {
+        let default = self.design.first().ok_or_else(|| {
             Error::invalid(
                 "hub",
                 "it has no design worker, so it cannot rebuild a script; configure one, or submit exact geometry",
             )
-        })
+        })?;
+        let Some(engine) = engine else {
+            return Ok(default.as_ref());
+        };
+        self.design
+            .iter()
+            .find(|worker| worker.id().name == engine)
+            .map(AsRef::as_ref)
+            .ok_or_else(|| {
+                let names: Vec<_> = self.design.iter().map(|worker| worker.id().name).collect();
+                Error::invalid(
+                    "design engine",
+                    format!(
+                        "{engine:?} is not configured on this hub, which has {}",
+                        names.join(", ")
+                    ),
+                )
+            })
+    }
+
+    /// Refuses a gateway or customer call that would run source on an engine
+    /// without a sandbox, or a customer's call to any but the default engine:
+    /// an engine added beside the default runs programs, not design data.
+    pub(super) fn check_design_engine(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        command: &DesignCommand,
+    ) -> Result<()> {
+        let engine = match command {
+            DesignCommand::Preflight(input) => input.engine.as_deref(),
+            DesignCommand::Propose(input) => input.source.engine.as_deref(),
+            DesignCommand::Submit(input) => match &input.source {
+                SourceInput::Script { engine, .. } => engine.as_deref(),
+                SourceInput::Exact { .. } => return Ok(()),
+            },
+            DesignCommand::Rebuild { submission } => state
+                .products
+                .designs
+                .submissions
+                .get(submission)
+                .and_then(|record| record.content.worker.as_ref())
+                .map(|worker| worker.name.as_str()),
+            _ => return Ok(()),
+        };
+        let unsandboxed = || {
+            Error::invalid(
+                "design worker",
+                "this command requires a configured sandboxed design worker",
+            )
+        };
+        let default = self.design.first().ok_or_else(unsandboxed)?.id();
+        if context.role == Role::Customer && engine.is_some_and(|engine| engine != default.name) {
+            return Err(Error::invalid(
+                "design engine",
+                format!(
+                    "customer agents may use only this hub's default engine, {}",
+                    default.name
+                ),
+            ));
+        }
+        if self.design_worker(engine)?.id().sandboxed {
+            Ok(())
+        } else {
+            Err(unsandboxed())
+        }
+    }
+
+    /// The engines this caller may name, the default first.
+    fn design_engines(&self, context: &Context) -> Vec<WorkerId> {
+        let open = if context.role == Role::Customer {
+            1
+        } else {
+            self.design.len()
+        };
+        self.design
+            .iter()
+            .take(open)
+            .map(|worker| worker.id())
+            .collect()
+    }
+
+    /// The stored source tree and its entry file's bytes, if it holds one.
+    fn stored_entry(&self, context: &Context, tree: &Digest) -> Result<(SourceTree, Vec<u8>)> {
+        let manifest: SourceTree =
+            serde_json::from_slice(&self.artifacts.get(&context.tenant, tree)?)?;
+        let entry = match manifest.files.get(&manifest.entry) {
+            Some(digest) => self.artifacts.get(&context.tenant, digest)?,
+            None => Vec::new(),
+        };
+        Ok((manifest, entry))
+    }
+
+    /// The engine that rebuilt a revision's design source: the worker named by
+    /// the proposal or submission that recorded this source for the part.
+    fn source_engine<'a>(
+        &self,
+        context: &Context,
+        state: &'a TenantState,
+        mut id: &'a Digest,
+        mut content: &'a RevisionContent,
+    ) -> Result<Option<String>> {
+        let tree = content.artifacts.get("design_source");
+        let part = &content.part;
+        while tree.is_some()
+            && &content.part == part
+            && content.artifacts.get("design_source") == tree
+        {
+            if state.design_proposals.contains_key(id) {
+                let report = content
+                    .artifacts
+                    .get("design_verification")
+                    .ok_or_else(|| {
+                        Error::invalid("design proposal", "missing verification artifact")
+                    })?;
+                let report: serde_json::Value =
+                    serde_json::from_slice(&self.stored_report(context, state, report)?)?;
+                return Ok(report["verification"]["worker"]["name"]
+                    .as_str()
+                    .map(str::to_owned));
+            }
+            if let Some(worker) = state
+                .products
+                .designs
+                .submissions
+                .values()
+                .filter(|record| {
+                    let outputs = &record.content.outputs;
+                    outputs.values().any(|output| &output.revision == id)
+                })
+                .max_by_key(|record| record.at_ms)
+                .and_then(|record| record.content.worker.as_ref())
+            {
+                return Ok(Some(worker.name.clone()));
+            }
+            let Some(parent) = content
+                .parent
+                .as_ref()
+                .and_then(|parent| state.revisions.get_key_value(parent))
+            else {
+                break;
+            };
+            (id, content) = parent;
+        }
+        Ok(None)
     }
 
     pub(super) fn plan_design(
@@ -113,7 +258,7 @@ impl Hub {
                 self.plan_design_context(context, state, shop, &part, revision.as_ref(), now_ms)
             }
             DesignCommand::Preflight(input) => {
-                self.plan_design_preflight(state, shop, *input, now_ms, None)
+                self.plan_design_preflight(context, state, shop, *input, now_ms, None)
             }
             DesignCommand::Propose(input) => {
                 self.plan_design_propose(context, state, shop, *input, now_ms)
@@ -222,8 +367,12 @@ impl Hub {
         let mut plan = Plan::new(ToolResult::success(""));
         let (kind, tree, worker, built): (_, _, Option<WorkerId>, BTreeMap<String, Vec<u8>>) =
             match source {
-                SourceInput::Script { files, entry } => {
-                    let worker = self.design_worker()?;
+                SourceInput::Script {
+                    files,
+                    entry,
+                    engine,
+                } => {
+                    let worker = self.design_worker(engine.as_deref())?;
                     check_source(&files, &entry)?;
                     let files: BTreeMap<String, Vec<u8>> = files
                         .into_iter()
@@ -530,7 +679,9 @@ impl Hub {
                 "exact geometry has no recipe to rebuild",
             )
         })?;
-        let worker = self.design_worker()?;
+        // Source runs only on the engine it was written for.
+        let recorded = record.content.worker.as_ref();
+        let worker = self.design_worker(recorded.map(|worker| worker.name.as_str()))?;
         let manifest: SourceTree =
             serde_json::from_slice(&self.artifacts.get(&context.tenant, tree)?)?;
         // The stored tree is checked again before any file reaches the worker.
@@ -742,21 +893,24 @@ impl Hub {
                     json!({ "record": record, "report": report, "verification": verification });
             }
             if let Some(tree_digest) = rev_content.artifacts.get("design_source") {
-                let manifest: SourceTree =
-                    serde_json::from_slice(&self.artifacts.get(&context.tenant, tree_digest)?)?;
-                let is_solidcraft = if let Some(entry_digest) = manifest.files.get(&manifest.entry)
-                {
-                    let bytes = self.artifacts.get(&context.tenant, entry_digest)?;
-                    match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        Ok(value) if is_solidcraft_design_json(&value) => {
-                            design_json = value;
-                            true
-                        }
-                        _ => false,
+                let (manifest, entry) = self.stored_entry(context, tree_digest)?;
+                let is_solidcraft = match solidcraft_design(&entry) {
+                    Some(value) => {
+                        design_json = value;
+                        true
                     }
-                } else {
-                    false
+                    None => false,
                 };
+                // A script is edited as text, so an agent needs the text itself.
+                let mut files = serde_json::Map::new();
+                if !is_solidcraft {
+                    for (path, digest) in &manifest.files {
+                        let bytes = self.artifacts.get(&context.tenant, digest)?;
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            files.insert(path.clone(), json!(text));
+                        }
+                    }
+                }
                 design_source = json!({
                     "tree": tree_digest.as_str(),
                     "entry": manifest.entry,
@@ -765,6 +919,8 @@ impl Hub {
                         .filter(|submission| !submission.through_proposal)
                         .map(|submission| &submission.record.content.parameters),
                     "is_solidcraft_json": is_solidcraft,
+                    "engine": self.source_engine(context, state, rev_id, rev_content)?,
+                    "files": files,
                 });
             }
 
@@ -982,6 +1138,7 @@ impl Hub {
             .meta("quantity", json!(quantity))
             .meta("design_json", design_json.clone())
             .meta("design_source", design_source)
+            .meta("design_engines", json!(self.design_engines(context)))
             .meta("body_names", json!(body_names))
             .meta("output_name", json!(output_name))
             .meta(
@@ -1009,6 +1166,7 @@ impl Hub {
 
     pub(super) fn plan_design_preflight(
         &self,
+        context: &Context,
         state: &TenantState,
         shop: ShopRef<'_>,
         input: PreflightInput,
@@ -1018,6 +1176,7 @@ impl Hub {
         let PreflightInput {
             files,
             entry,
+            engine,
             base,
             parameters,
             output: requested_output,
@@ -1091,7 +1250,7 @@ impl Hub {
         let effective_material = material_override.or_else(|| base_rev.material.clone());
         let effective_quantity = quantity_override.or(base_rev.quantity).unwrap_or(1);
 
-        let worker = self.design_worker()?;
+        let worker = self.design_worker(engine.as_deref())?;
         let raw_files: BTreeMap<String, Vec<u8>> = files
             .into_iter()
             .map(|(path, file)| (path, file.0))
@@ -1282,6 +1441,9 @@ impl Hub {
             outputs_json.insert(name.clone(), entry_json);
         }
 
+        let feature_history = raw_files
+            .get(&entry)
+            .is_some_and(|bytes| solidcraft_design(bytes).is_some());
         if let Some(rebuilt) = rebuilt {
             let geometry = built
                 .remove(&primary_name)
@@ -1293,6 +1455,12 @@ impl Hub {
                 geometry,
             });
         }
+
+        let replaces_feature_history = !feature_history
+            && match base_rev.artifacts.get("design_source") {
+                Some(tree) => solidcraft_design(&self.stored_entry(context, tree)?.1).is_some(),
+                None => false,
+            };
 
         let summary = if all_passed {
             if let Some(std_est) = primary_json["estimates"].get("standard") {
@@ -1342,6 +1510,7 @@ impl Hub {
             .meta("material", json!(effective_material))
             .meta("quantity", effective_quantity)
             .meta("worker", json!(worker.id()))
+            .meta("replaces_feature_history", replaces_feature_history)
             .meta("geometry_valid", primary_json["geometry_valid"].clone())
             .meta("measurements", primary_json["measurements"].clone())
             .meta("features", primary_json["features"].clone())
@@ -1356,8 +1525,20 @@ impl Hub {
                     .to_owned(),
             );
         }
+        if replaces_feature_history {
+            result.findings.push(format!(
+                "This {} source replaces the part's editable SolidCraft design: its feature history is not carried over, and the Design tab opens the result as STEP geometry.",
+                worker.id().name
+            ));
+        }
         result.findings.extend(all_findings);
-        result = if all_passed {
+        result = if !feature_history {
+            result.next(if all_passed {
+                "Call design.propose with this source, its engine and the current base for a named person to review."
+            } else {
+                "Edit the source to resolve each blocking finding and call design.preflight again with the same engine."
+            })
+        } else if all_passed {
             result.next(
                 "Call design.submit with the edited SolidCraft source and base_revisions to record a new revision while preserving CAD feature history.",
             )
@@ -1368,6 +1549,13 @@ impl Hub {
         };
         Ok(Plan::new(result))
     }
+}
+
+/// The entry file as a SolidCraft design document, if it is one.
+fn solidcraft_design(entry: &[u8]) -> Option<serde_json::Value> {
+    serde_json::from_slice(entry)
+        .ok()
+        .filter(is_solidcraft_design_json)
 }
 
 /// Returns true when `value` is a SolidCraft design JSON document (`{"format": "solidcraft/N", ...}`).
@@ -1528,6 +1716,7 @@ mod tests {
             source: SourceInput::Script {
                 files: BTreeMap::from([("design.json".into(), crate::design::FileBytes(vec![]))]),
                 entry: "design.json".into(),
+                engine: None,
             },
             parameters: BTreeMap::new(),
             outputs: BTreeMap::from([("plate".into(), PartId::parse("plate").unwrap())]),

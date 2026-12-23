@@ -8,7 +8,7 @@ mod run_ledger;
 mod tooling;
 mod worker;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,8 +21,9 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::{AutonomyCommand, ClassContent, DesignLevel, Versions};
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::design::{
-    DesignCommand, DesignRequestInput, FileBytes, Parameter, Prediction, PreflightInput,
-    ProposalInput, ProposalSource, SourceInput, SubmitInput, MAX_SOURCE_BYTES, MAX_SOURCE_FILES,
+    default_entry, DesignCommand, DesignRequestInput, FileBytes, Parameter, Prediction,
+    PreflightInput, ProposalInput, ProposalSource, SourceInput, SubmitInput, MAX_SOURCE_BYTES,
+    MAX_SOURCE_FILES,
 };
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
@@ -62,9 +63,10 @@ struct Cli {
     /// Tenant holding the shop's declared machine profiles and price book.
     #[arg(long, env = "LSH_SHOP", global = true)]
     shop: Option<String>,
-    /// The design worker's declaration file, for rebuilding submitted design source.
+    /// A design worker's declaration file, for rebuilding submitted design source. Repeat it to
+    /// offer several engines by their declared names; the first is the default.
     #[arg(long, env = "LSH_DESIGN_WORKER", global = true)]
-    design_worker: Option<PathBuf>,
+    design_worker: Vec<PathBuf>,
     /// The assembly worker's declaration file, for reading exact geometry.
     #[arg(long, env = "LSH_ASSEMBLY_WORKER", global = true)]
     assembly_worker: Option<PathBuf>,
@@ -959,15 +961,18 @@ enum Design {
         #[arg(long)]
         revision: Option<String>,
     },
-    /// Dry-run a SolidCraft edit in memory against a base revision without committing any event.
+    /// Dry-run a design edit in memory against a base revision without committing any event.
     Preflight {
-        /// A SolidCraft design JSON file or a folder of source files.
+        /// A design source file or a folder of source files.
         #[arg(long)]
         source: PathBuf,
+        /// Design engine by its worker's declared name (defaults to the first worker).
+        #[arg(long)]
+        engine: Option<String>,
         /// Expected current part revision digest; fails cleanly on stale base.
         #[arg(long)]
         base: String,
-        /// Entry file when --source is a folder (defaults to design.json).
+        /// Entry file when --source is a folder (defaults to design.json, or main.py for build123d).
         #[arg(long)]
         entry: Option<String>,
         /// Primary output name when multi-body.
@@ -988,11 +993,14 @@ enum Design {
         part: String,
         #[arg(long)]
         source: PathBuf,
+        /// Design engine by its worker's declared name (defaults to the first worker).
+        #[arg(long)]
+        engine: Option<String>,
         #[arg(long)]
         base: String,
         #[arg(long)]
         rationale: String,
-        /// Entry file when --source is a folder (defaults to design.json).
+        /// Entry file when --source is a folder (defaults to design.json, or main.py for build123d).
         #[arg(long)]
         entry: Option<String>,
         /// Optional JSON file of predictions by output name.
@@ -1047,11 +1055,16 @@ enum Design {
     },
 }
 
-fn proposal_source(source: &Path, entry: Option<String>) -> Result<ProposalSource, Error> {
+fn proposal_source(
+    source: &Path,
+    entry: Option<String>,
+    engine: Option<String>,
+) -> Result<ProposalSource, Error> {
     if source.is_dir() {
         return Ok(ProposalSource {
             files: source_files(source)?,
-            entry: entry.unwrap_or_else(|| "design.json".to_owned()),
+            entry: entry.unwrap_or_else(|| default_entry(engine.as_deref()).to_owned()),
+            engine,
         });
     }
     let entry = entry.unwrap_or_else(|| {
@@ -1065,6 +1078,7 @@ fn proposal_source(source: &Path, entry: Option<String>) -> Result<ProposalSourc
     Ok(ProposalSource {
         files: BTreeMap::from([(entry.clone(), FileBytes(bytes))]),
         entry,
+        engine,
     })
 }
 
@@ -1075,6 +1089,9 @@ struct DesignSpec {
     /// The file the worker runs, for script source.
     #[serde(default)]
     entry: Option<String>,
+    /// The design engine for script source; the first worker when left out.
+    #[serde(default)]
+    engine: Option<String>,
     #[serde(default)]
     parameters: BTreeMap<String, Parameter>,
     /// Each output name and the part it is a revision of.
@@ -1177,10 +1194,10 @@ fn design(action: Design) -> Result<Request, Error> {
                 }
                 Ok(files)
             };
-            if source.is_none() && spec.entry.is_some() {
+            if source.is_none() && (spec.entry.is_some() || spec.engine.is_some()) {
                 return Err(Error::invalid(
                     "design",
-                    "the JSON names an entry file, which is for script source; leave it out with --exact",
+                    "the JSON names an entry file or an engine, which is for script source; leave it out with --exact",
                 ));
             }
             let source = match source {
@@ -1189,6 +1206,7 @@ fn design(action: Design) -> Result<Request, Error> {
                     entry: spec
                         .entry
                         .ok_or_else(|| Error::invalid("design", "script source needs an entry file in the JSON"))?,
+                    engine: spec.engine,
                 },
                 None if exact.is_empty() => {
                     return Err(Error::invalid(
@@ -1233,6 +1251,7 @@ fn design(action: Design) -> Result<Request, Error> {
         },
         Design::Preflight {
             source,
+            engine,
             base,
             entry,
             output,
@@ -1244,10 +1263,15 @@ fn design(action: Design) -> Result<Request, Error> {
                 Some(path) => spec_file(&path)?,
                 None => BTreeMap::new(),
             };
-            let ProposalSource { files, entry } = proposal_source(&source, entry)?;
+            let ProposalSource {
+                files,
+                entry,
+                engine,
+            } = proposal_source(&source, entry, engine)?;
             DesignCommand::Preflight(Box::new(PreflightInput {
                 files,
                 entry,
+                engine,
                 base: Digest::parse(&base)?,
                 parameters,
                 output,
@@ -1259,6 +1283,7 @@ fn design(action: Design) -> Result<Request, Error> {
         Design::Propose {
             part,
             source,
+            engine,
             base,
             rationale,
             entry,
@@ -1266,7 +1291,7 @@ fn design(action: Design) -> Result<Request, Error> {
             request_id,
         } => DesignCommand::Propose(Box::new(ProposalInput {
             part: PartId::parse(&part)?,
-            source: proposal_source(&source, entry)?,
+            source: proposal_source(&source, entry, engine)?,
             base: Digest::parse(&base)?,
             rationale,
             predictions: predictions
@@ -2570,19 +2595,25 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             cli.action,
             Action::Assembly(Assembly::Check { .. }) | Action::Assembly(Assembly::Import { .. })
         );
-    let design_worker = cli
-        .design_worker
-        .as_ref()
-        .filter(|_| uses_design_worker)
-        .map(|declaration| worker::ProcessWorker::load("design worker", declaration))
-        .transpose()?;
-    let unsandboxed_design = design_worker
-        .as_ref()
-        .is_some_and(|worker| !harness_core::design::DesignWorker::id(worker).sandboxed);
-    let hub = match design_worker {
-        Some(worker) => hub.with_design_worker(Box::new(worker)),
-        None => hub,
-    };
+    let mut hub = hub;
+    let mut unsandboxed_design = false;
+    let mut engines = BTreeSet::new();
+    for declaration in cli.design_worker.iter().filter(|_| uses_design_worker) {
+        let worker = worker::ProcessWorker::load("design worker", declaration)?;
+        let id = harness_core::design::DesignWorker::id(&worker);
+        unsandboxed_design |= !id.sandboxed;
+        if engines.contains(&id.name) {
+            return Err(Error::invalid(
+                "design worker",
+                format!(
+                    "two declarations are named {:?}; a caller picks an engine by its name",
+                    id.name
+                ),
+            ));
+        }
+        engines.insert(id.name);
+        hub = hub.with_design_worker(Box::new(worker));
+    }
     let assembly_worker = cli
         .assembly_worker
         .as_ref()
