@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 
+use super::design_proposals::DesignChangeIndex;
 use super::shop_commands::{profile_required, quote_status, shop_required, StepPreflightOutcome};
 use super::{Context, Hub, InspectionReport, Plan, INSPECT_CHECK, STEP_MEDIA_TYPE};
 
@@ -89,6 +90,7 @@ impl Hub {
         &self,
         context: &Context,
         state: &TenantState,
+        design_changes: &DesignChangeIndex,
         shop: ShopRef<'_>,
         command: DesignCommand,
         now_ms: u64,
@@ -123,11 +125,15 @@ impl Hub {
                 self.plan_design_decline(state, proposal, reason)
             }
             DesignCommand::Changes { part, after_seq } => {
-                self.plan_design_changes(context, state, part.as_ref(), after_seq)
+                self.plan_design_changes(state, design_changes, part.as_ref(), after_seq)
             }
-            DesignCommand::ChangesCursor { part, cursor } => {
-                self.plan_design_changes_cursor(context, state, part.as_ref(), cursor.as_deref())
-            }
+            DesignCommand::ChangesCursor { part, cursor } => self.plan_design_changes_cursor(
+                context,
+                state,
+                design_changes,
+                part.as_ref(),
+                cursor.as_deref(),
+            ),
             DesignCommand::Request(content) => self.plan_design_request(context, state, content),
             DesignCommand::Requests { part, status } => {
                 self.plan_design_requests(state, part.as_ref(), status)

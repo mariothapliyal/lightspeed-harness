@@ -19,7 +19,7 @@ use crate::build::BuildCommand;
 use crate::canonical;
 use crate::design::{DesignCommand, DesignWorker};
 use crate::error::{Error, Result};
-use crate::event::{EventKind, FsEventLog, RunLink, TailRead, TenantLock};
+use crate::event::{Event, EventKind, FsEventLog, RunLink, TailRead, TenantLock};
 use crate::evidence::EvidenceContent;
 use crate::gate::GateCommand;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
@@ -56,6 +56,8 @@ mod job_setup;
 mod order_commands;
 mod shop_commands;
 mod trial_tokens;
+
+use design_proposals::{DesignChangeIndex, StagedDesignChanges};
 
 /// The media type the hub stores STEP geometry under.
 const STEP_MEDIA_TYPE: &str = "model/step";
@@ -778,8 +780,19 @@ impl Clock for SystemClock {
 
 struct CachedTenant {
     state: TenantState,
+    design_changes: DesignChangeIndex,
     committed_len: u64,
     head_digest: Digest,
+}
+
+fn replay_with_design_changes(events: &[Event]) -> Result<(TenantState, DesignChangeIndex)> {
+    let mut state = TenantState::default();
+    let mut design_changes = DesignChangeIndex::default();
+    for event in events {
+        state.apply(event)?;
+        design_changes.record(&state, event);
+    }
+    Ok((state, design_changes))
 }
 
 pub struct Hub {
@@ -976,7 +989,7 @@ impl Hub {
         let slot = self.slot(tenant)?;
         let mut cached = Self::lock(&slot)?;
         let (events, committed_len, head_digest) = self.log.read_committed_with_offset(tenant)?;
-        let rebuilt = TenantState::replay(&events)?;
+        let (rebuilt, design_changes) = replay_with_design_changes(&events)?;
         for (digest, info) in &rebuilt.artifacts {
             let size = self.artifacts.verify(tenant, digest)?;
             if size != info.size {
@@ -996,6 +1009,7 @@ impl Hub {
         }
         *cached = Some(CachedTenant {
             state: rebuilt.clone(),
+            design_changes,
             committed_len,
             head_digest,
         });
@@ -1019,6 +1033,14 @@ impl Hub {
         cached: &'a mut Option<CachedTenant>,
         tenant: &TenantId,
     ) -> Result<&'a mut TenantState> {
+        Ok(&mut self.loaded_entry(cached, tenant)?.state)
+    }
+
+    fn loaded_entry<'a>(
+        &self,
+        cached: &'a mut Option<CachedTenant>,
+        tenant: &TenantId,
+    ) -> Result<&'a mut CachedTenant> {
         // Another process may have committed since this state was read; tail only
         // the newly appended bytes when the hash chain continues cleanly.
         match cached {
@@ -1039,6 +1061,7 @@ impl Hub {
                             *cached = None;
                             return Err(error);
                         }
+                        entry.design_changes.record(&entry.state, event);
                     }
                     entry.committed_len = committed_len;
                     entry.head_digest = head_digest;
@@ -1048,9 +1071,10 @@ impl Hub {
                     committed_len,
                     head_digest,
                 } => {
-                    let state = TenantState::replay(&events)?;
+                    let (state, design_changes) = replay_with_design_changes(&events)?;
                     *entry = CachedTenant {
                         state,
+                        design_changes,
                         committed_len,
                         head_digest,
                     };
@@ -1059,9 +1083,10 @@ impl Hub {
             None => {
                 let (events, committed_len, head_digest) =
                     self.log.read_committed_with_offset(tenant)?;
-                let state = TenantState::replay(&events)?;
+                let (state, design_changes) = replay_with_design_changes(&events)?;
                 *cached = Some(CachedTenant {
                     state,
+                    design_changes,
                     committed_len,
                     head_digest,
                 });
@@ -1069,7 +1094,6 @@ impl Hub {
         }
         cached
             .as_mut()
-            .map(|entry| &mut entry.state)
             .ok_or_else(|| Error::not_found("tenant", tenant))
     }
 
@@ -1120,12 +1144,12 @@ impl Hub {
         {
             let slot = self.slot(&context.tenant)?;
             let mut cached = Self::lock(&slot)?;
-            let state = self.loaded(&mut cached, &context.tenant)?;
-            if state.quote_submissions.contains_key(idempotency_key) {
+            let entry = self.loaded_entry(&mut cached, &context.tenant)?;
+            if entry.state.quote_submissions.contains_key(idempotency_key) {
                 return Ok(self
                     .plan(
                         context,
-                        state,
+                        entry,
                         None,
                         command,
                         self.clock.now_ms(),
@@ -1155,10 +1179,10 @@ impl Hub {
         if command.is_read_only() {
             let slot = self.slot(&context.tenant)?;
             let mut cached = Self::lock(&slot)?;
-            let state = self.loaded(&mut cached, &context.tenant)?;
-            let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
+            let entry = self.loaded_entry(&mut cached, &context.tenant)?;
+            let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(&entry.state)));
             let at_ms = self.clock.now_ms();
-            let plan = self.plan(context, state, shop, command.clone(), at_ms, via_gateway)?;
+            let plan = self.plan(context, entry, shop, command.clone(), at_ms, via_gateway)?;
             if plan.kinds.is_empty() && plan.store.is_empty() {
                 return Ok(plan.result);
             }
@@ -1177,9 +1201,9 @@ impl Hub {
         };
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
-        let state = self.loaded(&mut cached, &context.tenant)?;
-        let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
-        let plan = self.plan(context, state, shop, command, at_ms, via_gateway)?;
+        let entry = self.loaded_entry(&mut cached, &context.tenant)?;
+        let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(&entry.state)));
+        let plan = self.plan(context, entry, shop, command, at_ms, via_gateway)?;
         if plan.kinds.is_empty() {
             return Ok(plan.result);
         }
@@ -1207,16 +1231,16 @@ impl Hub {
             let at_ms = self.clock.now_ms();
             let (base_seq, plan) = {
                 let mut cached = Self::lock(&customer_slot)?;
-                let state = self.loaded(&mut cached, &context.tenant)?;
+                let entry = self.loaded_entry(&mut cached, &context.tenant)?;
                 let plan = self.plan(
                     context,
-                    state,
+                    entry,
                     Some((shop, &shop_snapshot)),
                     command.clone(),
                     at_ms,
                     via_gateway,
                 )?;
-                (state.seq, plan)
+                (entry.state.seq, plan)
             };
             if !plan.result.ok {
                 return Ok(plan.result);
@@ -1346,6 +1370,7 @@ impl Hub {
         // Every event must pass against the state the earlier ones leave
         // behind, before anything is written.
         let mut trial = entry.state.clone();
+        let mut staged_design_changes = StagedDesignChanges::default();
         for kind in &plan.kinds {
             TenantState::check_limits(kind)?;
             trial.apply_entry(
@@ -1355,6 +1380,15 @@ impl Hub {
                 context.run.as_ref(),
                 trial.seq + 1,
             )?;
+            entry.design_changes.stage_entry(
+                &trial,
+                &context.tenant,
+                &context.actor,
+                at_ms,
+                trial.seq,
+                kind,
+                &mut staged_design_changes,
+            );
         }
         let mut just_stored = HashSet::with_capacity(plan.store.len());
         for bytes in &plan.store {
@@ -1442,6 +1476,7 @@ impl Hub {
             entry.committed_len = committed_len;
         }
         entry.state = trial;
+        entry.design_changes.commit_staged(staged_design_changes);
         for event in events {
             entry.state.record_submission_event(&event);
             result = result
@@ -1454,12 +1489,13 @@ impl Hub {
     fn plan(
         &self,
         context: &Context,
-        state: &TenantState,
+        cached: &CachedTenant,
         shop: Option<(&TenantId, &TenantState)>,
         command: Command,
         now_ms: u64,
         via_gateway: bool,
     ) -> Result<Plan> {
+        let state = &cached.state;
         // Judged on the state planned on: the commit refuses if it changed.
         if via_gateway
             && context.role == Role::Staff
@@ -1778,7 +1814,14 @@ impl Hub {
                                 state,
                             )?;
                         }
-                        return self.plan_design(context, state, shop, design, now_ms);
+                        return self.plan_design(
+                            context,
+                            state,
+                            &cached.design_changes,
+                            shop,
+                            design,
+                            now_ms,
+                        );
                     }
                     ProductCommand::Autonomy(AutonomyCommand::RecordSuiteRun { report }) => {
                         // The hub reads the stored report itself; the caller states nothing.
