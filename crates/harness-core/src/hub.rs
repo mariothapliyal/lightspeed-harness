@@ -777,7 +777,7 @@ impl Clock for SystemClock {
 }
 
 struct CachedTenant {
-    state: TenantState,
+    state: Arc<TenantState>,
     committed_len: u64,
     head_digest: Digest,
 }
@@ -797,6 +797,8 @@ pub struct Hub {
     states: Mutex<HashMap<TenantId, Arc<Mutex<Option<CachedTenant>>>>>,
     /// Parsed job-file cache keyed by immutable `(tenant, version_digest)`.
     job_versions: Mutex<HashMap<(TenantId, Digest), Arc<StoredVersion>>>,
+    /// Incremental shop-queue projection checkpoint and dirty-tenant index per shop.
+    shop_queue_index: Mutex<HashMap<TenantId, order_commands::ShopQueueIndex>>,
 }
 
 impl Hub {
@@ -819,6 +821,7 @@ impl Hub {
             shop: None,
             states: Mutex::new(HashMap::new()),
             job_versions: Mutex::new(HashMap::new()),
+            shop_queue_index: Mutex::new(HashMap::new()),
         }
     }
 
@@ -868,13 +871,17 @@ impl Hub {
     }
 
     /// Read the effective shop state without publishing any queue updates.
-    pub fn shop_queue_snapshot(&self) -> Result<Option<TenantState>> {
+    pub fn shop_queue_snapshot(&self) -> Result<Option<Arc<TenantState>>> {
         let Some(shop) = self.shop() else {
             return Ok(None);
         };
-        let _lock = self.log.lock_tenant(shop)?;
-        self.reconcile_shop_queue(shop, None, None)
-            .map(|queue| Some(queue.state))
+        self.shop_queue_state(shop).map(|queue| Some(queue.state))
+    }
+
+    /// Number of full-tenant directory scans performed by `FsEventLog::tenants`.
+    #[doc(hidden)]
+    pub fn tenant_scan_count(&self) -> u64 {
+        self.log.tenant_scan_count()
     }
 
     /// Current clock timestamp in milliseconds since Unix epoch.
@@ -995,7 +1002,7 @@ impl Hub {
             self.rederive_job_release(tenant, &rebuilt, release)?;
         }
         *cached = Some(CachedTenant {
-            state: rebuilt.clone(),
+            state: Arc::new(rebuilt.clone()),
             committed_len,
             head_digest,
         });
@@ -1014,11 +1021,11 @@ impl Hub {
         Ok(Arc::clone(states.entry(tenant.clone()).or_default()))
     }
 
-    fn loaded<'a>(
+    fn loaded_entry<'a>(
         &self,
         cached: &'a mut Option<CachedTenant>,
         tenant: &TenantId,
-    ) -> Result<&'a mut TenantState> {
+    ) -> Result<&'a CachedTenant> {
         // Another process may have committed since this state was read; tail only
         // the newly appended bytes when the hash chain continues cleanly.
         match cached {
@@ -1034,8 +1041,9 @@ impl Hub {
                     committed_len,
                     head_digest,
                 } => {
+                    let state = Arc::make_mut(&mut entry.state);
                     for event in &events {
-                        if let Err(error) = entry.state.apply(event) {
+                        if let Err(error) = state.apply(event) {
                             *cached = None;
                             return Err(error);
                         }
@@ -1050,7 +1058,7 @@ impl Hub {
                 } => {
                     let state = TenantState::replay(&events)?;
                     *entry = CachedTenant {
-                        state,
+                        state: Arc::new(state),
                         committed_len,
                         head_digest,
                     };
@@ -1061,16 +1069,38 @@ impl Hub {
                     self.log.read_committed_with_offset(tenant)?;
                 let state = TenantState::replay(&events)?;
                 *cached = Some(CachedTenant {
-                    state,
+                    state: Arc::new(state),
                     committed_len,
                     head_digest,
                 });
             }
         }
         cached
-            .as_mut()
-            .map(|entry| &mut entry.state)
+            .as_ref()
             .ok_or_else(|| Error::not_found("tenant", tenant))
+    }
+
+    fn loaded<'a>(
+        &self,
+        cached: &'a mut Option<CachedTenant>,
+        tenant: &TenantId,
+    ) -> Result<&'a TenantState> {
+        Ok(self.loaded_entry(cached, tenant)?.state.as_ref())
+    }
+
+    fn loaded_arc(
+        &self,
+        cached: &mut Option<CachedTenant>,
+        tenant: &TenantId,
+    ) -> Result<(Arc<TenantState>, Digest)> {
+        let entry = self.loaded_entry(cached, tenant)?;
+        Ok((Arc::clone(&entry.state), entry.head_digest.clone()))
+    }
+
+    pub(super) fn state_arc(&self, tenant: &TenantId) -> Result<(Arc<TenantState>, Digest)> {
+        let slot = self.slot(tenant)?;
+        let mut cached = Self::lock(&slot)?;
+        self.loaded_arc(&mut cached, tenant)
     }
 
     fn run(&self, context: &Context, command: Command, via_gateway: bool) -> Result<ToolResult> {
@@ -1140,25 +1170,39 @@ impl Hub {
             }
         }
         let shop = self.shop.as_ref().filter(|_| command.reads_shop());
-        let shop_snapshot = if let Some(shop) = shop.filter(|_| command.reads_queue()) {
-            if shop == &context.tenant && !command.is_read_only() {
-                None
+        let shop_snapshot: Option<Arc<TenantState>> =
+            if let Some(shop) = shop.filter(|_| command.reads_queue()) {
+                if shop == &context.tenant && !command.is_read_only() {
+                    None
+                } else {
+                    Some(self.shop_queue_state(shop)?.state)
+                }
             } else {
-                let _lock = self.log.lock_tenant(shop)?;
-                Some(self.reconcile_shop_queue(shop, None, None)?.state)
-            }
-        } else {
-            shop.filter(|shop| *shop != &context.tenant)
-                .map(|shop| self.state(shop))
-                .transpose()?
-        };
+                shop.filter(|shop| *shop != &context.tenant)
+                    .map(|shop| self.state_arc(shop).map(|(state, _)| state))
+                    .transpose()?
+            };
         if command.is_read_only() {
-            let slot = self.slot(&context.tenant)?;
-            let mut cached = Self::lock(&slot)?;
-            let state = self.loaded(&mut cached, &context.tenant)?;
-            let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
             let at_ms = self.clock.now_ms();
-            let plan = self.plan(context, state, shop, command.clone(), at_ms, via_gateway)?;
+            let plan = if let Some((shop_id, snapshot)) = shop
+                .filter(|shop_id| *shop_id == &context.tenant)
+                .zip(shop_snapshot.as_deref())
+            {
+                self.plan(
+                    context,
+                    snapshot,
+                    Some((shop_id, snapshot)),
+                    command.clone(),
+                    at_ms,
+                    via_gateway,
+                )?
+            } else {
+                let slot = self.slot(&context.tenant)?;
+                let mut cached = Self::lock(&slot)?;
+                let state = self.loaded(&mut cached, &context.tenant)?;
+                let shop = shop.map(|shop| (shop, shop_snapshot.as_deref().unwrap_or(state)));
+                self.plan(context, state, shop, command.clone(), at_ms, via_gateway)?
+            };
             if plan.kinds.is_empty() && plan.store.is_empty() {
                 return Ok(plan.result);
             }
@@ -1169,7 +1213,7 @@ impl Hub {
         let at_ms = self.clock.now_ms();
         let shop_snapshot = if shop == Some(&context.tenant) && command.reads_queue() {
             Some(
-                self.reconcile_shop_queue(&context.tenant, None, None)?
+                self.reconcile_shop_queue_locked(&context.tenant, None, None)?
                     .state,
             )
         } else {
@@ -1178,7 +1222,7 @@ impl Hub {
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state = self.loaded(&mut cached, &context.tenant)?;
-        let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
+        let shop = shop.map(|shop| (shop, shop_snapshot.as_deref().unwrap_or(state)));
         let plan = self.plan(context, state, shop, command, at_ms, via_gateway)?;
         if plan.kinds.is_empty() {
             return Ok(plan.result);
@@ -1194,14 +1238,15 @@ impl Hub {
         via_gateway: bool,
     ) -> Result<ToolResult> {
         let customer_slot = self.slot(&context.tenant)?;
-        let shop_slot = self.slot(shop)?;
         for _ in 0..2 {
-            let shop_snapshot = if command.reads_queue() {
-                let _lock = self.log.lock_tenant(shop)?;
-                self.reconcile_shop_queue(shop, None, None)?.state
+            let shop_queue = if command.reads_queue() {
+                Some(self.shop_queue_state(shop)?)
             } else {
-                let mut cached = Self::lock(&shop_slot)?;
-                self.loaded(&mut cached, shop)?.clone()
+                None
+            };
+            let shop_snapshot = match &shop_queue {
+                Some(queue) => Arc::clone(&queue.state),
+                None => self.state_arc(shop)?.0,
             };
             // One clock read: planning decides at the time the commit records.
             let at_ms = self.clock.now_ms();
@@ -1211,7 +1256,7 @@ impl Hub {
                 let plan = self.plan(
                     context,
                     state,
-                    Some((shop, &shop_snapshot)),
+                    Some((shop, shop_snapshot.as_ref())),
                     command.clone(),
                     at_ms,
                     via_gateway,
@@ -1227,15 +1272,21 @@ impl Hub {
 
             // Keep the shop locked through the append.
             let (writer, _shop_reader) = self.lock_pair(&context.tenant, shop)?;
-            let shop_changed = {
-                let current = if command.reads_queue() {
-                    self.reconcile_shop_queue(shop, None, None)?.state
+            let shop_changed = if let Some(queue) = &shop_queue {
+                if self.shop_queue_unchanged_fast(shop, queue, writer.created_dir)? {
+                    false
                 } else {
-                    self.state(shop)?
-                };
-                current.price_book != shop_snapshot.price_book
-                    || current.machine_profiles != shop_snapshot.machine_profiles
-                    || current.orders.shop_queue != shop_snapshot.orders.shop_queue
+                    let current = self.reconcile_shop_queue_locked(shop, None, None)?.state;
+                    current.price_book != shop_snapshot.price_book
+                        || current.machine_profiles != shop_snapshot.machine_profiles
+                        || current.orders.shop_queue != shop_snapshot.orders.shop_queue
+                }
+            } else {
+                let (current, _) = self.state_arc(shop)?;
+                !Arc::ptr_eq(&current, &shop_snapshot)
+                    && (current.price_book != shop_snapshot.price_book
+                        || current.machine_profiles != shop_snapshot.machine_profiles
+                        || current.orders.shop_queue != shop_snapshot.orders.shop_queue)
             };
             if shop_changed {
                 continue;
@@ -1345,7 +1396,7 @@ impl Hub {
             .ok_or_else(|| Error::not_found("tenant", &context.tenant))?;
         // Every event must pass against the state the earlier ones leave
         // behind, before anything is written.
-        let mut trial = entry.state.clone();
+        let mut trial = (*entry.state).clone();
         for kind in &plan.kinds {
             TenantState::check_limits(kind)?;
             trial.apply_entry(
@@ -1441,13 +1492,13 @@ impl Hub {
             entry.head_digest = last.digest.clone();
             entry.committed_len = committed_len;
         }
-        entry.state = trial;
         for event in events {
-            entry.state.record_submission_event(&event);
+            trial.record_submission_event(&event);
             result = result
                 .meta("event_seq", event.body.seq)
                 .meta("event_digest", event.digest.as_str());
         }
+        entry.state = Arc::new(trial);
         Ok(result)
     }
 

@@ -1,7 +1,14 @@
-use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
 use std::ops::Bound;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::shop_commands::quote_status;
@@ -23,9 +30,100 @@ use crate::state::{statement, TenantState};
 
 type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 
+const DIRTY_TENANTS_DIR: &str = "shop-queue-dirty";
+const CHECKPOINT_FILE: &str = "shop-queue.checkpoint.json";
+const CHECKPOINT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RootDirSnapshot {
+    modified_secs: Option<u64>,
+    modified_nanos: Option<u32>,
+    #[cfg(unix)]
+    nlink: u64,
+}
+
+impl RootDirSnapshot {
+    fn capture(root: &Path) -> Result<Option<Self>> {
+        let meta = match fs::metadata(root) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let (modified_secs, modified_nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or((None, None), |duration| {
+                (Some(duration.as_secs()), Some(duration.subsec_nanos()))
+            });
+        Ok(Some(Self {
+            modified_secs,
+            modified_nanos,
+            #[cfg(unix)]
+            nlink: meta.nlink(),
+        }))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ShopQueueCheckpoint {
+    version: u32,
+    root: RootDirSnapshot,
+}
+
+fn load_checkpoint(path: &Path) -> Option<ShopQueueCheckpoint> {
+    let bytes = fs::read(path).ok()?;
+    let checkpoint: ShopQueueCheckpoint = serde_json::from_slice(&bytes).ok()?;
+    (checkpoint.version == CHECKPOINT_VERSION).then_some(checkpoint)
+}
+
+fn write_checkpoint(path: &Path, root: &RootDirSnapshot) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let checkpoint = ShopQueueCheckpoint {
+        version: CHECKPOINT_VERSION,
+        root: root.clone(),
+    };
+    let bytes = serde_json::to_vec(&checkpoint)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    let temp = path.with_extension("json.tmp");
+    let mut file = fs::File::create(&temp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    fs::rename(&temp, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct ShopQueueIndex {
+    initialized: bool,
+    shop_head_digest: Digest,
+    root_snapshot: Option<RootDirSnapshot>,
+    dirty: BTreeSet<TenantId>,
+}
+
+impl Default for ShopQueueIndex {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            shop_head_digest: Digest::zero(),
+            root_snapshot: None,
+            dirty: BTreeSet::new(),
+        }
+    }
+}
+
 pub(super) struct ReconciledShopQueue {
-    pub(super) state: TenantState,
+    pub(super) state: Arc<TenantState>,
+    pub(super) head_digest: Digest,
     complete: bool,
+    pub(super) had_unprojected: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -421,7 +519,7 @@ impl Hub {
         } else {
             QueueCamImport::Open
         };
-        let mut shop_snapshot = self.reconcile_shop_queue(
+        let mut shop_snapshot = self.reconcile_shop_queue_locked(
             shop,
             None,
             local_shop_read.then_some((shop_writer, at_ms, cam_import)),
@@ -438,7 +536,7 @@ impl Hub {
                             .parts
                             .contains_key(&shop_part_id(&entry.customer, &brief.revision)?)
                     {
-                        shop_snapshot = self.reconcile_shop_queue(
+                        shop_snapshot = self.reconcile_shop_queue_locked(
                             shop,
                             Some((&entry.customer, order)),
                             Some((shop_writer, at_ms, QueueCamImport::Requested)),
@@ -465,7 +563,7 @@ impl Hub {
                 let plan = self.plan(
                     context,
                     state,
-                    Some((shop, &shop_snapshot.state)),
+                    Some((shop, shop_snapshot.state.as_ref())),
                     super::Command::Order(command),
                     at_ms,
                     via_gateway,
@@ -488,7 +586,7 @@ impl Hub {
             let (plan, queue_sync) = self.plan_order_with_sync(
                 context,
                 state,
-                Some((shop, &shop_snapshot.state)),
+                Some((shop, shop_snapshot.state.as_ref())),
                 command,
                 at_ms,
                 via_gateway,
@@ -505,11 +603,14 @@ impl Hub {
                     // Only the later shop projection makes it a recorded artifact.
                     self.artifacts.put(shop, &bytes)?;
                 }
+                if sync_order.is_some() {
+                    self.mark_customer_dirty(shop, &context.tenant)?;
+                }
                 self.commit_plan(&mut cached, context, &customer_lock, at_ms, plan)?
             }
         };
         if let Some(order) = sync_order.as_ref().filter(|_| result.ok) {
-            self.reconcile_shop_queue(
+            self.reconcile_shop_queue_locked(
                 shop,
                 Some((&context.tenant, order)),
                 Some((shop_writer, at_ms, QueueCamImport::Open)),
@@ -519,22 +620,306 @@ impl Hub {
         Ok(result)
     }
 
+    fn dirty_tenants_dir(&self, shop: &TenantId) -> PathBuf {
+        self.log.root().join(shop.as_str()).join(DIRTY_TENANTS_DIR)
+    }
+
+    fn checkpoint_path(&self, shop: &TenantId) -> PathBuf {
+        self.log.root().join(shop.as_str()).join(CHECKPOINT_FILE)
+    }
+
+    fn mark_customer_dirty(&self, shop: &TenantId, customer: &TenantId) -> Result<()> {
+        let dir = self.dirty_tenants_dir(shop);
+        fs::create_dir_all(&dir)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(customer.as_str()))?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        if let Ok(dir_file) = fs::File::open(&dir) {
+            let _ = dir_file.sync_all();
+        }
+        let mut indexes = Self::lock(&self.shop_queue_index)?;
+        indexes
+            .entry(shop.clone())
+            .or_default()
+            .dirty
+            .insert(customer.clone());
+        Ok(())
+    }
+
+    fn clear_customer_dirty(&self, shop: &TenantId, customer: &TenantId) -> Result<()> {
+        let path = self.dirty_tenants_dir(shop).join(customer.as_str());
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        #[cfg(unix)]
+        if let Ok(dir_file) = fs::File::open(self.dirty_tenants_dir(shop)) {
+            let _ = dir_file.sync_all();
+        }
+        let mut indexes = Self::lock(&self.shop_queue_index)?;
+        if let Some(index) = indexes.get_mut(shop) {
+            index.dirty.remove(customer);
+        }
+        Ok(())
+    }
+
+    fn read_dirty_markers(&self, shop: &TenantId) -> Result<BTreeSet<TenantId>> {
+        let dir = self.dirty_tenants_dir(shop);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut dirty = BTreeSet::new();
+        for entry in entries {
+            let entry = entry?;
+            if let Some(tenant) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| TenantId::parse(name).ok())
+            {
+                dirty.insert(tenant);
+            }
+        }
+        Ok(dirty)
+    }
+
+    fn customer_has_unprojected_orders(
+        shop: &TenantId,
+        shop_state: &TenantState,
+        customer: &TenantId,
+        customer_state: &TenantState,
+    ) -> bool {
+        customer_state.orders.orders.values().any(|record| {
+            record.confirmation.is_some()
+                && &record.content.shop == shop
+                && match shop_state.orders.queue_entry(customer, &record.order) {
+                    None => true,
+                    Some(entry) => {
+                        entry.status != record.status || entry.updated_at_ms != record.updated_at_ms
+                    }
+                }
+        })
+    }
+
+    /// Fast O(1) check under `lock_pair` verifying whether the shop's declarations
+    /// and queue projection could have changed since `prior` was read.
+    pub(super) fn shop_queue_unchanged_fast(
+        &self,
+        shop: &TenantId,
+        prior: &ReconciledShopQueue,
+        ignore_root_change: bool,
+    ) -> Result<bool> {
+        if prior.had_unprojected || !prior.complete {
+            return Ok(false);
+        }
+        let Some(current_head) = self.log.head_digest(shop)? else {
+            return Ok(false);
+        };
+        if current_head != prior.head_digest {
+            return Ok(false);
+        }
+        if !self.read_dirty_markers(shop)?.is_empty() {
+            return Ok(false);
+        }
+        let root_snapshot = if ignore_root_change {
+            None
+        } else {
+            Some(RootDirSnapshot::capture(self.log.root())?)
+        };
+        let indexes = Self::lock(&self.shop_queue_index)?;
+        let Some(index) = indexes.get(shop) else {
+            return Ok(false);
+        };
+        if !index.initialized || !index.dirty.is_empty() {
+            return Ok(false);
+        }
+        if let Some(root_snapshot) = root_snapshot {
+            if index.root_snapshot != root_snapshot {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Read the effective shop queue state in O(1) when clean, acquiring the
+    /// shop file lock and reconciling only when dirty or uninitialized.
+    pub(super) fn shop_queue_state(&self, shop: &TenantId) -> Result<ReconciledShopQueue> {
+        let root_snapshot = RootDirSnapshot::capture(self.log.root())?;
+        let disk_dirty = self.read_dirty_markers(shop)?;
+        let needs_reconcile = {
+            let mut indexes = Self::lock(&self.shop_queue_index)?;
+            let index = indexes.entry(shop.clone()).or_default();
+            if !index.initialized {
+                if let Some(checkpoint) = load_checkpoint(&self.checkpoint_path(shop)) {
+                    if root_snapshot.as_ref() == Some(&checkpoint.root) {
+                        index.initialized = true;
+                        index.root_snapshot = root_snapshot.clone();
+                    }
+                }
+            }
+            !index.initialized
+                || index.root_snapshot != root_snapshot
+                || !index.dirty.is_empty()
+                || !disk_dirty.is_empty()
+        };
+        if !needs_reconcile {
+            let (state, head_digest) = self.state_arc(shop)?;
+            let mut indexes = Self::lock(&self.shop_queue_index)?;
+            let index = indexes.entry(shop.clone()).or_default();
+            index.shop_head_digest = head_digest.clone();
+            return Ok(ReconciledShopQueue {
+                state,
+                head_digest,
+                complete: true,
+                had_unprojected: false,
+            });
+        }
+        let _lock = self.log.lock_tenant(shop)?;
+        self.reconcile_shop_queue_locked(shop, None, None)
+    }
+
     /// Project the latest customer order states while holding the shop lock,
     /// which also serializes customer order changes against this shop.
-    pub(super) fn reconcile_shop_queue(
+    pub(super) fn reconcile_shop_queue_locked(
         &self,
         shop: &TenantId,
         target: Option<(&TenantId, &Digest)>,
         publish: Option<(&TenantLock, u64, QueueCamImport)>,
     ) -> Result<ReconciledShopQueue> {
-        let mut state = self.state(shop)?;
+        if let Some((tenant, _)) = target {
+            let (reconciled, failed_tenants, _) = self.reconcile_shop_queue_for_tenants(
+                shop,
+                std::slice::from_ref(tenant),
+                target,
+                publish,
+            )?;
+            if publish.is_some() && !failed_tenants.contains(tenant) {
+                let (customer_state, _) = self.state_arc(tenant)?;
+                if !Self::customer_has_unprojected_orders(
+                    shop,
+                    &reconciled.state,
+                    tenant,
+                    &customer_state,
+                ) {
+                    self.clear_customer_dirty(shop, tenant)?;
+                }
+                let mut indexes = Self::lock(&self.shop_queue_index)?;
+                indexes.entry(shop.clone()).or_default().shop_head_digest =
+                    reconciled.head_digest.clone();
+            }
+            return Ok(reconciled);
+        }
+
+        let root_snapshot = RootDirSnapshot::capture(self.log.root())?;
+        let disk_dirty = self.read_dirty_markers(shop)?;
+        let (needs_full_scan, dirty_tenants) = {
+            let mut indexes = Self::lock(&self.shop_queue_index)?;
+            let index = indexes.entry(shop.clone()).or_default();
+            if !index.initialized {
+                if let Some(checkpoint) = load_checkpoint(&self.checkpoint_path(shop)) {
+                    if root_snapshot.as_ref() == Some(&checkpoint.root) {
+                        index.initialized = true;
+                        index.root_snapshot = root_snapshot.clone();
+                    }
+                }
+            }
+            let needs_full = !index.initialized || index.root_snapshot != root_snapshot;
+            let mut dirty = index.dirty.clone();
+            dirty.extend(disk_dirty.iter().cloned());
+            (needs_full, dirty)
+        };
+
+        if !needs_full_scan && dirty_tenants.is_empty() {
+            let (state, head_digest) = self.state_arc(shop)?;
+            let mut indexes = Self::lock(&self.shop_queue_index)?;
+            indexes.entry(shop.clone()).or_default().shop_head_digest = head_digest.clone();
+            return Ok(ReconciledShopQueue {
+                state,
+                head_digest,
+                complete: true,
+                had_unprojected: false,
+            });
+        }
+
+        let customers: Vec<TenantId> = if needs_full_scan {
+            self.log.tenants()?
+        } else {
+            dirty_tenants.into_iter().collect()
+        };
+        let (reconciled, failed_tenants, unprojected_tenants) =
+            self.reconcile_shop_queue_for_tenants(shop, &customers, None, publish)?;
+
+        if publish.is_some() {
+            for tenant in &customers {
+                if !failed_tenants.contains(tenant) {
+                    self.clear_customer_dirty(shop, tenant)?;
+                }
+            }
+            let mut indexes = Self::lock(&self.shop_queue_index)?;
+            let index = indexes.entry(shop.clone()).or_default();
+            index.initialized = true;
+            index.root_snapshot = root_snapshot.clone();
+            index.shop_head_digest = reconciled.head_digest.clone();
+            for tenant in &failed_tenants {
+                index.dirty.insert(tenant.clone());
+            }
+            drop(indexes);
+            if failed_tenants.is_empty() {
+                if let Some(root) = &root_snapshot {
+                    let _ = write_checkpoint(&self.checkpoint_path(shop), root);
+                }
+            }
+        } else {
+            let mut indexes = Self::lock(&self.shop_queue_index)?;
+            let index = indexes.entry(shop.clone()).or_default();
+            index.initialized = true;
+            index.root_snapshot = root_snapshot.clone();
+            index.shop_head_digest = reconciled.head_digest.clone();
+            for tenant in &customers {
+                if !failed_tenants.contains(tenant)
+                    && !unprojected_tenants.contains(tenant)
+                    && !disk_dirty.contains(tenant)
+                {
+                    index.dirty.remove(tenant);
+                }
+            }
+            for tenant in failed_tenants.iter().chain(unprojected_tenants.iter()) {
+                index.dirty.insert(tenant.clone());
+            }
+            drop(indexes);
+            if needs_full_scan
+                && failed_tenants.is_empty()
+                && unprojected_tenants.is_empty()
+                && disk_dirty.is_empty()
+            {
+                if let Some(root) = &root_snapshot {
+                    let _ = write_checkpoint(&self.checkpoint_path(shop), root);
+                }
+            }
+        }
+
+        Ok(reconciled)
+    }
+
+    fn reconcile_shop_queue_for_tenants(
+        &self,
+        shop: &TenantId,
+        customers: &[TenantId],
+        target: Option<(&TenantId, &Digest)>,
+        publish: Option<(&TenantLock, u64, QueueCamImport)>,
+    ) -> Result<(ReconciledShopQueue, BTreeSet<TenantId>, BTreeSet<TenantId>)> {
+        let (shop_arc, shop_head_digest) = self.state_arc(shop)?;
         let mut complete = true;
+        let mut failed_tenants = BTreeSet::new();
+        let mut unprojected_tenants = BTreeSet::new();
         let mut plan = Plan::new(ToolResult::success(""));
         let actor = ActorId::parse("shop-queue-reconciler")?;
-        let customers = match target {
-            Some((tenant, _)) => vec![tenant.clone()],
-            None => self.log.tenants()?,
-        };
         for tenant in customers {
             let context = Context {
                 tenant: tenant.clone(),
@@ -542,11 +927,11 @@ impl Hub {
                 role: Role::Staff,
                 run: None,
             };
-            let slot = self.slot(&tenant)?;
+            let slot = self.slot(tenant)?;
             let mut cached = Self::lock(&slot)?;
-            let customer = match self.loaded(&mut cached, &tenant) {
+            let customer = match self.loaded(&mut cached, tenant) {
                 Ok(state) => state,
-                Err(error) if target.is_none() && &tenant != shop => {
+                Err(error) if target.is_none() && tenant != shop => {
                     let detail = match error {
                         Error::Io(error) => format!("storage failed: {}", error.kind()),
                         Error::DamagedLog { seq, .. } => {
@@ -566,11 +951,13 @@ impl Hub {
                         })
                     );
                     complete = false;
+                    failed_tenants.insert(tenant.clone());
                     continue;
                 }
                 Err(error) => return Err(error),
             };
             let bound = target.map_or(Bound::Unbounded, |(_, order)| Bound::Included(order));
+            let kinds_before = plan.kinds.len();
             for (_, record) in customer.orders.orders.range::<Digest, _>((bound, bound)) {
                 let Some(confirmation) = record
                     .confirmation
@@ -579,8 +966,8 @@ impl Hub {
                 else {
                     continue;
                 };
-                if let Some(entry) = state.orders.queue_entry(&tenant, &record.order) {
-                    if &tenant != shop
+                if let Some(entry) = shop_arc.orders.queue_entry(tenant, &record.order) {
+                    if tenant != shop
                         && publish.is_some_and(|(_, _, import)| import.includes(record.status))
                         && entry
                             .job_brief
@@ -588,9 +975,9 @@ impl Hub {
                             .is_some_and(|brief| brief.draft_artifact.is_some())
                     {
                         self.plan_order_cam_import(
-                            &state,
+                            &shop_arc,
                             &mut plan,
-                            &tenant,
+                            tenant,
                             &record.content.revision,
                             customer,
                         )?;
@@ -620,7 +1007,7 @@ impl Hub {
                                     let (_, draft) = self.build_order_job_draft(
                                         &context,
                                         customer,
-                                        Some((shop, &state)),
+                                        Some((shop, shop_arc.as_ref())),
                                         &record.order,
                                         record,
                                     )?;
@@ -632,7 +1019,7 @@ impl Hub {
                             };
                             if let Some(bytes) = bytes {
                                 plan.add_artifact(
-                                    &state,
+                                    &shop_arc,
                                     bytes,
                                     "application/json",
                                     &format!("{}.draft.json", brief.suggested_job_id),
@@ -660,7 +1047,7 @@ impl Hub {
                         self.build_order_job_draft(
                             &context,
                             customer,
-                            Some((shop, &state)),
+                            Some((shop, shop_arc.as_ref())),
                             &record.order,
                             record,
                         )?
@@ -668,10 +1055,10 @@ impl Hub {
                         (None, None)
                     };
                     if let Some((name, bytes)) = draft {
-                        plan.add_artifact(&state, bytes, "application/json", &name);
+                        plan.add_artifact(&shop_arc, bytes, "application/json", &name);
                     }
                     Self::queue_entry(
-                        &tenant,
+                        tenant,
                         record,
                         confirmation.confirmed_at_ms,
                         confirmation.committed_ship_at_ms,
@@ -680,7 +1067,7 @@ impl Hub {
                 };
                 entry.status = record.status;
                 entry.updated_at_ms = record.updated_at_ms;
-                if &tenant != shop
+                if tenant != shop
                     && publish.is_some_and(|(_, _, import)| import.includes(record.status))
                     && entry
                         .job_brief
@@ -688,9 +1075,9 @@ impl Hub {
                         .is_some_and(|brief| brief.draft_artifact.is_some())
                 {
                     self.plan_order_cam_import(
-                        &state,
+                        &shop_arc,
                         &mut plan,
-                        &tenant,
+                        tenant,
                         &record.content.revision,
                         customer,
                     )?;
@@ -699,17 +1086,39 @@ impl Hub {
                     record: OrderEvent::ShopQueueAdded { entry },
                 });
             }
+            if plan.kinds.len() > kinds_before {
+                unprojected_tenants.insert(tenant.clone());
+            }
         }
         if plan.kinds.is_empty() {
-            return Ok(ReconciledShopQueue { state, complete });
+            return Ok((
+                ReconciledShopQueue {
+                    state: shop_arc,
+                    head_digest: shop_head_digest,
+                    complete,
+                    had_unprojected: false,
+                },
+                failed_tenants,
+                unprojected_tenants,
+            ));
         }
         let Some((writer, at_ms, _)) = publish else {
+            let mut overlay = (*shop_arc).clone();
             for kind in &plan.kinds {
                 if let EventKind::Order { record } = kind {
-                    state.orders.apply(record, &actor, 0, state.seq)?;
+                    overlay.orders.apply(record, &actor, 0, overlay.seq)?;
                 }
             }
-            return Ok(ReconciledShopQueue { state, complete });
+            return Ok((
+                ReconciledShopQueue {
+                    state: Arc::new(overlay),
+                    head_digest: shop_head_digest,
+                    complete,
+                    had_unprojected: true,
+                },
+                failed_tenants,
+                unprojected_tenants,
+            ));
         };
         let slot = self.slot(shop)?;
         let mut cached = Self::lock(&slot)?;
@@ -720,10 +1129,17 @@ impl Hub {
             run: None,
         };
         self.commit_plan(&mut cached, &context, writer, at_ms, plan)?;
-        Ok(ReconciledShopQueue {
-            state: self.loaded(&mut cached, shop)?.clone(),
-            complete,
-        })
+        let (state, head_digest) = self.loaded_arc(&mut cached, shop)?;
+        Ok((
+            ReconciledShopQueue {
+                state,
+                head_digest,
+                complete,
+                had_unprojected: false,
+            },
+            failed_tenants,
+            BTreeSet::new(),
+        ))
     }
 
     fn queue_entry(
