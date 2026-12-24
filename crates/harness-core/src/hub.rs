@@ -928,11 +928,21 @@ impl Hub {
         )
     }
 
-    /// The tenant's current state.
-    pub fn state(&self, tenant: &TenantId) -> Result<TenantState> {
+    /// Borrows the tenant's current state under the tenant slot lock without cloning it.
+    pub fn with_state<T>(
+        &self,
+        tenant: &TenantId,
+        read: impl FnOnce(&TenantState) -> Result<T>,
+    ) -> Result<T> {
         let slot = self.slot(tenant)?;
         let mut cached = Self::lock(&slot)?;
-        Ok(self.loaded(&mut cached, tenant)?.clone())
+        let state = self.loaded(&mut cached, tenant)?;
+        read(state)
+    }
+
+    /// The tenant's current state.
+    pub fn state(&self, tenant: &TenantId) -> Result<TenantState> {
+        self.with_state(tenant, |state| Ok(state.clone()))
     }
 
     /// Whether `actor` is a declared approver in the tenant's sourcing policy now.

@@ -9,7 +9,7 @@ mod tooling;
 mod worker;
 
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -33,8 +33,10 @@ use harness_core::requirement::{
 };
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
+use harness_core::revision::RevisionContent;
 use harness_core::shop::ServiceTier;
 use harness_core::sourcing::SourcingCommand;
+use harness_core::state::{QuestionRecord, RequirementRecord};
 use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
@@ -305,10 +307,21 @@ enum Action {
         #[arg(long, default_value_t = 24)]
         trial_ttl_hours: u64,
     },
+    /// Serve newline-delimited JSON CLI requests over stdio, keeping one warm hub in memory.
+    ServeSession,
+    /// Read part revision context.
+    #[command(subcommand)]
+    Revision(Revision),
     /// Show the tenant's current state.
     State,
     /// Rebuild the state from the log and check every stored artifact.
     Verify,
+}
+
+#[derive(Subcommand)]
+enum Revision {
+    /// Show one part revision with its part's requirements and questions, or null when missing.
+    PmiContext { revision: String },
 }
 
 #[derive(Subcommand)]
@@ -373,6 +386,8 @@ enum Research {
         #[arg(long = "condition")]
         conditions: Vec<String>,
     },
+    /// Show one experiment, or null when it does not exist.
+    Show { experiment: String },
 }
 
 #[derive(Subcommand)]
@@ -455,6 +470,8 @@ enum Product {
         #[arg(long, group = "target")]
         artifact: Option<String>,
     },
+    /// Show the tenant's declared sourcing policy, or null when none is set.
+    SourcingPolicy,
 }
 
 /// Why a new revision of a baselined product is made, and what it closes.
@@ -1381,6 +1398,9 @@ enum Query {
         subject: Option<Subject>,
         conditions: BTreeMap<String, String>,
     },
+    ResearchShow(ExperimentId),
+    SourcingPolicy,
+    RevisionPmiContext(Digest),
 }
 
 enum Request {
@@ -1511,6 +1531,11 @@ fn research(action: Research) -> Result<Request, Error> {
                     .transpose()?,
                 conditions: wanted,
             }));
+        }
+        Research::Show { experiment } => {
+            return Ok(Request::Query(Query::ResearchShow(ExperimentId::parse(
+                &experiment,
+            )?)));
         }
     };
     Ok(Request::Command(Box::new(Command::Research(command))))
@@ -2117,6 +2142,7 @@ fn product(action: Product) -> Result<Request, Error> {
             };
             ProductCommand::WhereUsed { target }
         }
+        Product::SourcingPolicy => return Ok(Request::Query(Query::SourcingPolicy)),
     };
     product_request(command)
 }
@@ -2357,11 +2383,16 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         },
         Action::Order(action) => return order::request(action),
         Action::Auth(action) => auth::to_command(action)?,
-        Action::ServeMcp { .. } | Action::ServeHttp { .. } => {
+        Action::ServeMcp { .. } | Action::ServeHttp { .. } | Action::ServeSession => {
             return Err(Error::invalid(
                 "command",
                 "server actions are handled at startup",
             ));
+        }
+        Action::Revision(Revision::PmiContext { revision }) => {
+            return Ok(Request::Query(Query::RevisionPmiContext(Digest::parse(
+                &revision,
+            )?)));
         }
         Action::Research(action) => return research(action),
         Action::Tooling(action) => return tooling::request(action),
@@ -2530,7 +2561,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     if link.is_some()
         && matches!(
             cli.action,
-            Action::ServeMcp { .. } | Action::ServeHttp { .. }
+            Action::ServeMcp { .. } | Action::ServeHttp { .. } | Action::ServeSession
         )
     {
         return Err(Error::invalid("run link", "cannot be set for a server"));
@@ -2553,7 +2584,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     // does not stop `state`, `verify` or any other command.
     let serves = matches!(
         cli.action,
-        Action::ServeMcp { .. } | Action::ServeHttp { .. }
+        Action::ServeMcp { .. } | Action::ServeHttp { .. } | Action::ServeSession
     );
     let uses_design_worker = serves
         || matches!(
@@ -2753,15 +2784,64 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         }
         return Ok(None);
     }
+    if matches!(cli.action, Action::ServeSession) {
+        serve_session(
+            &hub,
+            &tenant,
+            &actor,
+            io::stdin().lock(),
+            io::stdout().lock(),
+        )?;
+        return Ok(None);
+    }
     let context = Context {
         tenant,
         actor,
         role: Role::Staff,
         run: link,
     };
-    match request(cli.action, &context.actor).map_err(bad_input)? {
+    execute_action(&hub, &context, cli.action).map(Some)
+}
+
+#[derive(serde::Serialize)]
+struct RevisionPmiContext<'a> {
+    revision: &'a RevisionContent,
+    requirements: BTreeMap<&'a Digest, &'a RequirementRecord>,
+    questions: BTreeMap<&'a Digest, &'a QuestionRecord>,
+}
+
+fn execute_action(
+    hub: &Hub,
+    context: &Context,
+    action: Action,
+) -> Result<(serde_json::Value, u8), Error> {
+    if let Action::Auth(auth::Action::Issue {
+        for_tenant,
+        for_actor,
+        role,
+        client_name,
+        ttl_hours,
+    }) = action
+    {
+        if hub.shop() != Some(&context.tenant) {
+            return Err(Error::invalid(
+                "tenant",
+                "lsh auth issue must run against the configured --shop tenant",
+            ));
+        }
+        return auth::run_issue(
+            hub,
+            context.actor.clone(),
+            &for_tenant,
+            &for_actor,
+            &role,
+            client_name,
+            ttl_hours,
+        );
+    }
+    match request(action, &context.actor).map_err(bad_input)? {
         Request::Command(command) => {
-            let result = hub.execute(&context, *command);
+            let result = hub.execute(context, *command);
             let code = if !result.ok {
                 REFUSED
             } else if result.metadata.get("passed") == Some(&serde_json::Value::Bool(false)) {
@@ -2782,10 +2862,16 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 .truncate(false)
                 .open(&out)
                 .map_err(|error| {
-                    Error::invalid("--out", format!("{} cannot be written: {error}", out.display()))
+                    Error::invalid(
+                        "--out",
+                        format!("{} cannot be written: {error}", out.display()),
+                    )
                 })?;
-            let is_job_export = matches!(*command, Command::Job(harness_core::job::JobCommand::Export { .. }));
-            let mut result = hub.execute(&context, *command);
+            let is_job_export = matches!(
+                *command,
+                Command::Job(harness_core::job::JobCommand::Export { .. })
+            );
+            let mut result = hub.execute(context, *command);
             let mut code = if result.ok { 0 } else { REFUSED };
             if !result.ok && !existed {
                 let _ = std::fs::remove_file(&out);
@@ -2806,11 +2892,11 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                         if !good {
                             code = REFUSED;
                         }
-                        return Ok(Some((serde_json::to_value(written)?, code)));
+                        return Ok((serde_json::to_value(written)?, code));
                     }
                     // Only a regular file is emptied first.
-                    let written = empty_if_regular(&mut file)
-                        .and_then(|()| file.write_all(text.as_bytes()));
+                    let written =
+                        empty_if_regular(&mut file).and_then(|()| file.write_all(text.as_bytes()));
                     result = match written {
                         Ok(()) => result.meta("written_to", out.to_string_lossy().into_owned()),
                         // The hub has applied the command: say so, and keep the text.
@@ -2829,17 +2915,17 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             Ok((serde_json::to_value(result)?, code))
         }
         Request::RecordDraft(command) => {
-            let result = record_draft(&hub, &context, *command);
+            let result = record_draft(hub, context, *command);
             let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
         Request::DeclareSetup(command) => {
-            let result = declare_setup(&hub, &context, *command);
+            let result = declare_setup(hub, context, *command);
             let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
         Request::DeclareMaterialForces(command) => {
-            let result = declare_material_forces(&hub, &context, *command);
+            let result = declare_material_forces(hub, context, *command);
             let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
@@ -2848,26 +2934,30 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             arm,
             input,
         } => {
-            let result = record_stock_trial(&hub, &context, experiment, arm, &input)?;
+            let result = record_stock_trial(hub, context, experiment, arm, &input)?;
             let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
-        Request::Query(_) if context.run.is_some() => {
-            return Err(Error::invalid(
-                "run link",
-                "cannot be set on read-only queries",
-            ));
-        }
+        Request::Query(_) if context.run.is_some() => Err(Error::invalid(
+            "run link",
+            "cannot be set on read-only queries",
+        )),
         Request::Query(Query::Verify) => {
             Ok((serde_json::to_value(hub.verify(&context.tenant)?)?, 0))
         }
-        Request::Query(Query::State) => Ok((serde_json::to_value(hub.state(&context.tenant)?)?, 0)),
+        Request::Query(Query::State) => {
+            let value =
+                hub.with_state(&context.tenant, |state| Ok(serde_json::to_value(state)?))?;
+            Ok((value, 0))
+        }
         Request::Query(Query::GetArtifact { artifact, out }) => {
-            let state = hub.state(&context.tenant)?;
-            let info = state
-                .artifacts
-                .get(&artifact)
-                .ok_or_else(|| Error::not_found("artifact", &artifact))?;
+            let info = hub.with_state(&context.tenant, |state| {
+                state
+                    .artifacts
+                    .get(&artifact)
+                    .cloned()
+                    .ok_or_else(|| Error::not_found("artifact", &artifact))
+            })?;
             let bytes = hub.artifact(&context.tenant, &artifact)?;
             let value = if let Some(path) = out {
                 std::fs::write(&path, &bytes)?;
@@ -2889,20 +2979,195 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             };
             Ok((value, 0))
         }
-        Request::Query(Query::Run(query)) => Ok((query.execute(&hub, &context)?, 0)),
+        Request::Query(Query::Run(query)) => Ok((query.execute(hub, context)?, 0)),
         Request::Query(Query::Practices {
             subject,
             conditions,
         }) => {
-            let state = hub.state(&context.tenant)?;
-            let found: BTreeMap<_, _> = state
-                .research
-                .active_practices(subject, &conditions)
-                .collect();
-            Ok((serde_json::to_value(found)?, 0))
+            let value = hub.with_state(&context.tenant, |state| {
+                let found: BTreeMap<_, _> = state
+                    .research
+                    .active_practices(subject, &conditions)
+                    .collect();
+                Ok(serde_json::to_value(found)?)
+            })?;
+            Ok((value, 0))
+        }
+        Request::Query(Query::ResearchShow(experiment)) => {
+            let value = hub.with_state(&context.tenant, |state| {
+                Ok(serde_json::to_value(
+                    state.research.experiments.get(&experiment),
+                )?)
+            })?;
+            Ok((value, 0))
+        }
+        Request::Query(Query::SourcingPolicy) => {
+            let value = hub.with_state(&context.tenant, |state| {
+                Ok(serde_json::to_value(&state.products.sourcing.policy)?)
+            })?;
+            Ok((value, 0))
+        }
+        Request::Query(Query::RevisionPmiContext(revision)) => {
+            let value = hub.with_state(&context.tenant, |state| {
+                let Some(content) = state.revisions.get(&revision) else {
+                    return Ok(serde_json::Value::Null);
+                };
+                let requirements: BTreeMap<_, _> = state
+                    .requirements
+                    .iter()
+                    .filter(|(_, record)| record.content.part == content.part)
+                    .collect();
+                let questions: BTreeMap<_, _> = state
+                    .questions
+                    .iter()
+                    .filter(|(_, record)| record.content.part == content.part)
+                    .collect();
+                Ok(serde_json::to_value(RevisionPmiContext {
+                    revision: content,
+                    requirements,
+                    questions,
+                })?)
+            })?;
+            Ok((value, 0))
         }
     }
-    .map(Some)
+}
+
+/// Largest newline-delimited session request line accepted.
+const MAX_SESSION_REQUEST_BYTES: u64 = 1024 * 1024;
+/// Exit code for CLI usage or session protocol parse errors.
+const USAGE_ERROR: u8 = 2;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionRequest {
+    args: Vec<String>,
+    #[serde(default)]
+    link: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct SessionResponse {
+    exit_code: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl SessionResponse {
+    fn ok(exit_code: u8, result: serde_json::Value) -> Self {
+        Self {
+            exit_code,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    fn err(exit_code: u8, message: String) -> Self {
+        Self {
+            exit_code,
+            result: None,
+            error: Some(message),
+        }
+    }
+}
+
+#[derive(Parser)]
+#[command(name = "lsh")]
+struct SessionAction {
+    #[command(subcommand)]
+    action: Action,
+}
+
+fn serve_session(
+    hub: &Hub,
+    tenant: &TenantId,
+    actor: &ActorId,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut input)
+            .take(MAX_SESSION_REQUEST_BYTES + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            return Ok(());
+        }
+        if line.len() as u64 > MAX_SESSION_REQUEST_BYTES {
+            if !line.ends_with(b"\n") {
+                drain_to_newline(&mut input)?;
+            }
+            write_session_line(
+                &mut output,
+                &SessionResponse::err(USAGE_ERROR, "Session request is too large".to_owned()),
+            )?;
+            continue;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let response = match serde_json::from_slice::<SessionRequest>(&line) {
+            Ok(req) => handle_session_request(hub, tenant, actor, req),
+            Err(error) => {
+                SessionResponse::err(USAGE_ERROR, format!("invalid session request: {error}"))
+            }
+        };
+        write_session_line(&mut output, &response)?;
+    }
+}
+
+fn handle_session_request(
+    hub: &Hub,
+    tenant: &TenantId,
+    actor: &ActorId,
+    req: SessionRequest,
+) -> SessionResponse {
+    let parsed = SessionAction::try_parse_from(
+        std::iter::once("lsh").chain(req.args.iter().map(String::as_str)),
+    );
+    let action = match parsed {
+        Ok(parsed) => parsed.action,
+        Err(error) => return SessionResponse::err(USAGE_ERROR, error.to_string()),
+    };
+    let link = match req.link.as_deref().map(run_ledger::parse_link).transpose() {
+        Ok(link) => link,
+        Err(error) => return SessionResponse::ok(REFUSED, refused(&error)),
+    };
+    let context = Context {
+        tenant: tenant.clone(),
+        actor: actor.clone(),
+        role: Role::Staff,
+        run: link,
+    };
+    match execute_action(hub, &context, action) {
+        Ok((value, code)) => SessionResponse::ok(code, value),
+        Err(error) => SessionResponse::ok(REFUSED, refused(&error)),
+    }
+}
+
+fn write_session_line(output: &mut impl Write, response: &SessionResponse) -> io::Result<()> {
+    serde_json::to_writer(&mut *output, response).map_err(io::Error::other)?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+
+fn drain_to_newline(input: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let buf = input.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            input.consume(pos + 1);
+            return Ok(());
+        }
+        let len = buf.len();
+        input.consume(len);
+    }
 }
 
 /// Nothing has reached the hub while a command is being read, so a file that
@@ -2928,12 +3193,18 @@ fn main() -> ExitCode {
         cli.action,
         Action::ServeMcp { .. } | Action::ServeHttp { .. }
     );
+    let session = matches!(cli.action, Action::ServeSession);
     let (value, code) = match run(cli) {
         Ok(Some(output)) => output,
         Ok(None) => return ExitCode::SUCCESS,
         Err(error) if serving => {
             let _ = writeln!(io::stderr().lock(), "Refused: {error}.");
             return ExitCode::FAILURE;
+        }
+        Err(error) if session => {
+            let response = SessionResponse::ok(REFUSED, refused(&error));
+            let _ = write_session_line(&mut io::stdout().lock(), &response);
+            return ExitCode::from(REFUSED);
         }
         Err(error) => (refused(&error), REFUSED),
     };

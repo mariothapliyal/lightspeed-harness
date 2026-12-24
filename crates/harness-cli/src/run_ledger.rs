@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use harness_core::ledger::{LedgerCommand, Provenance, Run, RunFilter};
+use harness_core::ledger::{LedgerCommand, ProcedureContent, Provenance, Run, RunFilter};
 use harness_core::{Command, Context, Digest, Error, Hub, RunId, RunLink, StepId};
 use serde::Serialize;
 use serde_json::Value;
@@ -71,6 +72,8 @@ pub(super) enum Action {
     Find(Find),
     /// Read run outcomes and approval timestamps for ledger measures.
     MeasureEvents,
+    /// Read run finished flags and registered procedures for ledger startup.
+    LedgerSnapshot,
 }
 
 #[derive(Parser)]
@@ -204,6 +207,9 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
         Action::MeasureEvents => {
             return Ok(Request::Query(super::Query::Run(Query::MeasureEvents)))
         }
+        Action::LedgerSnapshot => {
+            return Ok(Request::Query(super::Query::Run(Query::LedgerSnapshot)))
+        }
     };
     Ok(Request::Command(Box::new(Command::Ledger(command))))
 }
@@ -237,6 +243,18 @@ pub(super) enum Query {
     Find(RunFilter),
     ActionDigest(Vec<OsString>),
     MeasureEvents,
+    LedgerSnapshot,
+}
+
+#[derive(Serialize)]
+struct LedgerRunSummary {
+    finished: bool,
+}
+
+#[derive(Serialize)]
+struct LedgerSnapshot<'a> {
+    runs: BTreeMap<&'a RunId, LedgerRunSummary>,
+    procedures: &'a BTreeMap<Digest, ProcedureContent>,
 }
 
 #[derive(Serialize)]
@@ -259,33 +277,56 @@ impl Query {
             Self::MeasureEvents => Ok(serde_json::to_value(
                 hub.run_measure_events(&context.tenant)?,
             )?),
-            Self::Show(id) => {
-                let state = hub.state(&context.tenant)?;
-                let run = state
+            Self::LedgerSnapshot => hub.with_state(&context.tenant, |state| {
+                let runs = state
                     .ledger
                     .runs
-                    .get(&id)
-                    .ok_or_else(|| Error::not_found("run", &id))?;
-                if let Some(receipt) = &run.receipt {
-                    Ok(serde_json::from_slice(
-                        &hub.artifact(&context.tenant, receipt)?,
-                    )?)
-                } else {
-                    Ok(serde_json::to_value(OpenRun {
-                        status: "open",
-                        run: &id,
-                        state: run,
-                    })?)
+                    .iter()
+                    .map(|(id, run)| {
+                        (
+                            id,
+                            LedgerRunSummary {
+                                finished: run.finished,
+                            },
+                        )
+                    })
+                    .collect();
+                Ok(serde_json::to_value(LedgerSnapshot {
+                    runs,
+                    procedures: &state.ledger.procedures,
+                })?)
+            }),
+            Self::Show(id) => {
+                let outcome = hub.with_state(&context.tenant, |state| {
+                    let run = state
+                        .ledger
+                        .runs
+                        .get(&id)
+                        .ok_or_else(|| Error::not_found("run", &id))?;
+                    if let Some(receipt) = &run.receipt {
+                        Ok(Ok(receipt.clone()))
+                    } else {
+                        Ok(Err(serde_json::to_value(OpenRun {
+                            status: "open",
+                            run: &id,
+                            state: run,
+                        })?))
+                    }
+                })?;
+                match outcome {
+                    Ok(receipt) => Ok(serde_json::from_slice(
+                        &hub.artifact(&context.tenant, &receipt)?,
+                    )?),
+                    Err(open_run) => Ok(open_run),
                 }
             }
-            Self::Find(filter) => {
-                let state = hub.state(&context.tenant)?;
+            Self::Find(filter) => hub.with_state(&context.tenant, |state| {
                 Ok(serde_json::to_value(FoundRuns {
                     runs: state.ledger.find_runs(&filter).collect(),
                     provenance: matches!(filter, RunFilter::Model(_) | RunFilter::Tool(_))
                         .then_some(Provenance::Reported),
                 })?)
-            }
+            }),
             Self::ActionDigest(args) => {
                 let proposed = ProposedAction::try_parse_from(
                     std::iter::once(OsString::from("lsh")).chain(args),

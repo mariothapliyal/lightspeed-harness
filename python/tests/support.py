@@ -50,6 +50,7 @@ class HubCase(unittest.TestCase):
         self.folder = Path(folder.name)
         self.root = self.folder / "data"
         self.hub = Hub(self.root, "acme", "agent-1", lsh=lsh_path())
+        self.addCleanup(self.hub.close)
         self.files = 0
 
     def evidence(self, text=None) -> Evidence:

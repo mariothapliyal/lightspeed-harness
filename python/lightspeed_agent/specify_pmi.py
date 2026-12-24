@@ -745,10 +745,10 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
            timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
     """Records the PMI the revision's STEP file states as unconfirmed requirements quoting it, and what it
     leaves out, and any hole the reader disagrees on, as open questions. Running it again adds nothing."""
-    state = hub.state()
-    content = state.get("revisions", {}).get(revision)
-    if content is None:
+    context = hub.pmi_context(revision)
+    if context is None:
         raise SpecifyPmiError(f"revision {revision} is not in this tenant")
+    content = context["revision"]
     part, digest = content["part"], content.get("artifacts", {}).get("geometry")
     data = read_bounded(step, MAX_STEP_BYTES, "the STEP file")
     if hashlib.sha256(data).hexdigest() != digest:
@@ -756,19 +756,21 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
     result = analyse(binary, step, sha256=sha256, timeout_s=timeout_s, scratch=hub.scratch())
     check = cross_check(result["holes"], reader_features(hub, part, step))
     step_index = StepIndex(data)
+    requirements = context.get("requirements", {})
+    questions = context.get("questions", {})
     known = {
         (
             r["content"]["part"],
             json.dumps(r["content"]["requirement"], sort_keys=True),
             json.dumps(r["content"]["source"], sort_keys=True),
         )
-        for r in state.get("requirements", {}).values()
+        for r in requirements.values()
     }
     held = {(slot(r["content"]["requirement"]), json.dumps(r["content"]["requirement"], sort_keys=True))
-            for r in state.get("requirements", {}).values()
+            for r in requirements.values()
             if r["content"]["part"] == part and part_wide(r)
             and slot(r["content"]["requirement"])}
-    asked = {(q["content"]["part"], q["content"]["text"]) for q in state.get("questions", {}).values()}
+    asked = {(q["content"]["part"], q["content"]["text"]) for q in questions.values()}
     done: dict[str, list] = {"requirements": [], "questions": [], "already_recorded": []}
 
     def ask(text: str, said: str) -> None:
