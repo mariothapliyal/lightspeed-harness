@@ -10,8 +10,12 @@ from __future__ import annotations
 import json
 import math
 import os
+import select
 import subprocess
 import tempfile
+import threading
+import time
+import weakref
 from copy import copy
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -21,6 +25,196 @@ from typing import Any, Mapping, Sequence
 RESULT_KEYS = frozenset(
     ("ok", "summary", "artifacts", "findings", "next_actions", "recovery_hint", "metadata")
 )
+_GLOBAL_FLAGS = frozenset(
+    ("--root", "--tenant", "--actor", "--shop", "--design-worker", "--assembly-worker")
+)
+
+
+def _has_global_override(args: Sequence[str]) -> bool:
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in _GLOBAL_FLAGS or any(arg.startswith(f"{flag}=") for flag in _GLOBAL_FLAGS):
+            return True
+    return False
+
+
+def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+
+class _Session:
+    """Manages one lazy persistent `lsh serve-session` child process."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._config: tuple[str, str, str, str] | None = None
+        self._buf = bytearray()
+        self._finalizer: weakref.finalize | None = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        finalizer = self._finalizer
+        self._finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
+        proc = self._proc
+        self._proc = None
+        self._config = None
+        self._buf.clear()
+        if proc is not None:
+            _terminate_process(proc)
+
+    def _start_locked(self, config: tuple[str, str, str, str]) -> subprocess.Popen[bytes]:
+        lsh, root, tenant, actor = config
+        argv = [
+            lsh,
+            f"--root={root}",
+            f"--tenant={tenant}",
+            f"--actor={actor}",
+            "serve-session",
+        ]
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+        except OSError as error:
+            raise HubError(f"could not run {lsh}: {error}") from error
+        self._proc = proc
+        self._config = config
+        self._buf.clear()
+        self._finalizer = weakref.finalize(self, _terminate_process, proc)
+        return proc
+
+    def _readline_locked(
+        self, proc: subprocess.Popen[bytes], deadline: float, lsh: str, timeout_s: float
+    ) -> bytes:
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        while True:
+            newline = self._buf.find(b"\n")
+            if newline != -1:
+                line = bytes(self._buf[: newline + 1])
+                del self._buf[: newline + 1]
+                return line
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._close_locked()
+                raise HubError(f"could not run {lsh}: timed out after {timeout_s}s")
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                self._close_locked()
+                raise HubError(f"could not run {lsh}: timed out after {timeout_s}s")
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                line = bytes(self._buf)
+                self._buf.clear()
+                return line
+            self._buf.extend(chunk)
+
+    def ask(
+        self,
+        lsh: str,
+        root: Path,
+        tenant: str,
+        actor: str,
+        args: Sequence[str],
+        *,
+        link: str | None,
+        timeout_s: float,
+    ) -> Any:
+        config = (lsh, str(root), tenant, actor)
+        payload = (
+            json.dumps({"args": list(args), "link": link}, allow_nan=False).encode("utf-8")
+            + b"\n"
+        )
+        with self._lock:
+            reused = (
+                self._proc is not None
+                and self._config == config
+                and self._proc.poll() is None
+            )
+            if not reused:
+                self._close_locked()
+            while True:
+                proc = self._proc
+                if proc is None:
+                    proc = self._start_locked(config)
+                assert proc.stdin is not None
+                try:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                except OSError:
+                    # The child may have written a startup refusal to stdout before exiting.
+                    pass
+                deadline = time.monotonic() + timeout_s
+                line = self._readline_locked(proc, deadline, lsh, timeout_s)
+                if not line:
+                    detail = ""
+                    if proc.stderr is not None:
+                        try:
+                            detail = proc.stderr.read().decode("utf-8", "replace").strip()
+                        except OSError:
+                            detail = ""
+                    returncode = proc.poll()
+                    self._close_locked()
+                    if reused:
+                        reused = False
+                        continue
+                    raise HubError(
+                        f"{lsh} exited {returncode} without a JSON answer: {detail}"
+                    )
+                try:
+                    envelope = json.loads(line)
+                except ValueError as error:
+                    self._close_locked()
+                    raise HubError(
+                        f"{lsh} returned a non-JSON session answer: {error}"
+                    ) from error
+                if not isinstance(envelope, dict):
+                    self._close_locked()
+                    raise HubError(f"{lsh} returned a malformed session answer")
+                if "result" in envelope:
+                    if proc.poll() is not None:
+                        self._close_locked()
+                    return envelope["result"]
+                if "error" in envelope:
+                    code = envelope.get("exit_code", 2)
+                    raise HubError(
+                        f"{lsh} exited {code} without a JSON answer: {envelope['error']}"
+                    )
+                self._close_locked()
+                raise HubError(f"{lsh} returned a malformed session answer")
 
 
 class HubError(Exception):
@@ -119,13 +313,24 @@ class Hub:
         self.lsh = str(lsh) if lsh is not None else find_lsh()
         self.timeout_s = timeout_s
         self._link: str | None = None
+        self._session = _Session()
+
+    def close(self) -> None:
+        """Closes the persistent `lsh` session process, if one is running."""
+        self._session.close()
+
+    def __enter__(self) -> "Hub":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def linked(self, run: str, step: str, attempt: int) -> "Hub":
         linked = copy(self)
         linked._link = f"{run}/{step}/{attempt}"
         return linked
 
-    def _ask(self, args: Sequence[str], *, linked: bool = True) -> Any:
+    def _ask_oneshot(self, args: Sequence[str], *, linked: bool = True) -> Any:
         argv = [
             self.lsh,
             f"--root={self.root}",
@@ -151,6 +356,20 @@ class Hub:
             raise HubError(
                 f"{self.lsh} exited {done.returncode} without a JSON answer: {detail}"
             ) from error
+
+    def _ask(self, args: Sequence[str], *, linked: bool = True) -> Any:
+        if _has_global_override(args):
+            return self._ask_oneshot(args, linked=linked)
+        link = self._link if linked else None
+        return self._session.ask(
+            self.lsh,
+            self.root,
+            self.tenant,
+            self.actor,
+            args,
+            link=link,
+            timeout_s=self.timeout_s,
+        )
 
     def _command(self, args: Sequence[str]) -> ToolResult:
         return ToolResult.from_json(self._ask(args))
@@ -352,7 +571,16 @@ class Hub:
         return self._query(["verify"])
 
     def experiment(self, experiment: str) -> dict[str, Any] | None:
-        return self.state().get("research", {}).get("experiments", {}).get(experiment)
+        return self._query(["research", "show", "--", experiment])
+
+    def ledger_snapshot(self) -> dict[str, Any]:
+        return self._query(["run", "ledger-snapshot"])
+
+    def sourcing_policy(self) -> dict[str, Any] | None:
+        return self._query(["product", "sourcing-policy"])
+
+    def pmi_context(self, revision: str) -> dict[str, Any] | None:
+        return self._query(["revision", "pmi-context", "--", revision])
 
 
 def _temporary_candidates() -> list[str]:
