@@ -10,8 +10,8 @@ use crate::design::{
     ProposalRecord, SourceTree,
 };
 use crate::error::{Error, Result};
-use crate::event::EventKind;
-use crate::ids::{Digest, PartId};
+use crate::event::{Event, EventKind};
+use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::order::{HandoffContent, OrderEvent};
 use crate::product::{Item, ProductEvent};
 use crate::result::ToolResult;
@@ -339,6 +339,7 @@ impl Hub {
         &self,
         context: &Context,
         state: &TenantState,
+        design_changes: &DesignChangeIndex,
         part: Option<&PartId>,
         cursor: Option<&str>,
     ) -> Result<Plan> {
@@ -357,7 +358,7 @@ impl Hub {
                     "it does not match this tenant and part filter; use the returned next_cursor with the same filter, or start at after_seq 0",
                 ))?,
         };
-        let mut page = self.plan_design_changes(context, state, part, after_seq)?;
+        let mut page = self.plan_design_changes(state, design_changes, part, after_seq)?;
         if let Some(seq) = page.result.metadata.get("next_seq").and_then(Value::as_u64) {
             page.result = page.result.meta("next_cursor", format!("{prefix}{seq}"));
         }
@@ -366,8 +367,8 @@ impl Hub {
 
     pub(super) fn plan_design_changes(
         &self,
-        context: &Context,
         state: &TenantState,
+        design_changes: &DesignChangeIndex,
         part: Option<&PartId>,
         after_seq: u64,
     ) -> Result<Plan> {
@@ -377,41 +378,12 @@ impl Hub {
                 "it is ahead of the tenant log",
             ));
         }
-        let mut cursor = after_seq;
-        let mut changes = Vec::new();
-        if after_seq < state.seq {
-            let mut at_event = TenantState::default();
-            let mut parts = RevisionParts::default();
-            for event in self.log.read(&context.tenant)? {
-                let seq = event.body.seq;
-                if seq > state.seq {
-                    break;
-                }
-                at_event.apply(&event)?;
-                if seq <= after_seq {
-                    continue;
-                }
-                cursor = seq;
-                if let Some(kind) = design_change(&at_event, part, &event.body.kind, &mut parts) {
-                    changes.push(json!({
-                        "seq": seq,
-                        "at_ms": event.body.at_ms,
-                        "tenant": event.body.tenant,
-                        "actor": event.body.actor,
-                        "kind": kind,
-                        "event": event.body.kind,
-                    }));
-                    if changes.len() == PAGE_SIZE {
-                        break;
-                    }
-                }
-            }
-        }
+        let (changes, next_seq, has_more) = design_changes.page(state.seq, part, after_seq);
         Ok(Plan::new(
             ToolResult::success(format!("Read {} design change(s).", changes.len()))
                 .meta("changes", json!(changes))
-                .meta("next_seq", cursor)
-                .meta("has_more", cursor < state.seq),
+                .meta("next_seq", next_seq)
+                .meta("has_more", has_more),
         ))
     }
 }
@@ -442,6 +414,326 @@ fn close_linked_request(
     plan
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct DesignChangeEntry {
+    seq: u64,
+    at_ms: u64,
+    tenant: TenantId,
+    actor: ActorId,
+    kind: &'static str,
+    event: EventKind,
+}
+
+impl DesignChangeEntry {
+    fn to_json(&self) -> Value {
+        json!({
+            "seq": self.seq,
+            "at_ms": self.at_ms,
+            "tenant": self.tenant,
+            "actor": self.actor,
+            "kind": self.kind,
+            "event": self.event,
+        })
+    }
+}
+
+/// Incremental in-memory index of design-relevant events in ascending `seq` order.
+#[derive(Default)]
+pub(super) struct DesignChangeIndex {
+    entries: Vec<DesignChangeEntry>,
+    by_part: BTreeMap<PartId, Vec<usize>>,
+    parts: RevisionParts,
+}
+
+/// Pending design change entries staged during `Hub::commit_plan` before
+/// `append_all_locked` succeeds.
+#[derive(Default)]
+pub(super) struct StagedDesignChanges {
+    entries: Vec<(DesignChangeEntry, BTreeSet<PartId>)>,
+    parts: BTreeMap<Digest, BTreeSet<PartId>>,
+}
+
+impl DesignChangeIndex {
+    /// Classifies `event` against the point-in-time `state` right after `state.apply(event)`
+    /// and appends it to the index if design-relevant.
+    pub(super) fn record(&mut self, state: &TenantState, event: &Event) {
+        let mut lookup = PartsLookup::Mutable(&mut self.parts);
+        if let Some((kind, affected_parts)) =
+            classify_design_change(state, &event.body.kind, &mut lookup)
+        {
+            let entry = DesignChangeEntry {
+                seq: event.body.seq,
+                at_ms: event.body.at_ms,
+                tenant: event.body.tenant.clone(),
+                actor: event.body.actor.clone(),
+                kind,
+                event: event.body.kind.clone(),
+            };
+            self.push_entry(entry, affected_parts);
+        }
+    }
+
+    /// Classifies a trial event against `state` right after `trial.apply_entry` without
+    /// mutating `self`, staging any resulting entry and cached revision parts for commit.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stage_entry(
+        &self,
+        state: &TenantState,
+        tenant: &TenantId,
+        actor: &ActorId,
+        at_ms: u64,
+        seq: u64,
+        event_kind: &EventKind,
+        staged: &mut StagedDesignChanges,
+    ) {
+        let mut lookup = PartsLookup::Staged {
+            base: &self.parts,
+            pending: &mut staged.parts,
+        };
+        if let Some((kind, affected_parts)) = classify_design_change(state, event_kind, &mut lookup)
+        {
+            let entry = DesignChangeEntry {
+                seq,
+                at_ms,
+                tenant: tenant.clone(),
+                actor: actor.clone(),
+                kind,
+                event: event_kind.clone(),
+            };
+            staged.entries.push((entry, affected_parts));
+        }
+    }
+
+    /// Appends previously staged entries after the log write succeeds.
+    pub(super) fn commit_staged(&mut self, staged: StagedDesignChanges) {
+        self.parts.0.extend(staged.parts);
+        for (entry, affected_parts) in staged.entries {
+            self.push_entry(entry, affected_parts);
+        }
+    }
+
+    fn push_entry(&mut self, entry: DesignChangeEntry, affected_parts: BTreeSet<PartId>) {
+        let idx = self.entries.len();
+        self.entries.push(entry);
+        for part in affected_parts {
+            self.by_part.entry(part).or_default().push(idx);
+        }
+    }
+
+    pub(super) fn page(
+        &self,
+        state_seq: u64,
+        part: Option<&PartId>,
+        after_seq: u64,
+    ) -> (Vec<Value>, u64, bool) {
+        if after_seq >= state_seq {
+            return (Vec::new(), after_seq, false);
+        }
+        let mut changes = Vec::new();
+        let mut last_seq = after_seq;
+        match part {
+            None => {
+                let start = self.entries.partition_point(|e| e.seq <= after_seq);
+                for entry in self.entries.get(start..).into_iter().flatten() {
+                    if entry.seq > state_seq {
+                        break;
+                    }
+                    last_seq = entry.seq;
+                    changes.push(entry.to_json());
+                    if changes.len() == PAGE_SIZE {
+                        break;
+                    }
+                }
+            }
+            Some(part) => {
+                if let Some(indices) = self.by_part.get(part) {
+                    let start = indices.partition_point(|&idx| {
+                        self.entries.get(idx).is_some_and(|e| e.seq <= after_seq)
+                    });
+                    for &idx in indices.get(start..).into_iter().flatten() {
+                        let Some(entry) = self.entries.get(idx) else {
+                            continue;
+                        };
+                        if entry.seq > state_seq {
+                            break;
+                        }
+                        last_seq = entry.seq;
+                        changes.push(entry.to_json());
+                        if changes.len() == PAGE_SIZE {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let next_seq = if changes.len() == PAGE_SIZE {
+            last_seq
+        } else {
+            state_seq
+        };
+        (changes, next_seq, next_seq < state_seq)
+    }
+}
+
+fn classify_design_change(
+    state: &TenantState,
+    event: &EventKind,
+    parts: &mut PartsLookup<'_>,
+) -> Option<(&'static str, BTreeSet<PartId>)> {
+    match event {
+        EventKind::RevisionCreated { content, .. } => {
+            Some(("revision", BTreeSet::from([content.part.clone()])))
+        }
+        EventKind::DesignProposed { content, .. } => {
+            Some(("proposal", BTreeSet::from([content.revision.part.clone()])))
+        }
+        EventKind::DesignRequestCreated { content, .. } => {
+            Some(("design_request", BTreeSet::from([content.part.clone()])))
+        }
+        EventKind::DesignRequestClosed { request_id, .. } => {
+            state.design_requests.get(request_id).map(|request| {
+                (
+                    "design_request_resolved",
+                    BTreeSet::from([request.content.part.clone()]),
+                )
+            })
+        }
+        EventKind::DesignAdopted { proposal } | EventKind::DesignDeclined { proposal, .. } => {
+            state.design_proposals.get(proposal).map(|p| {
+                let kind = if matches!(event, EventKind::DesignAdopted { .. }) {
+                    "adoption"
+                } else {
+                    "decline"
+                };
+                (kind, BTreeSet::from([p.content.revision.part.clone()]))
+            })
+        }
+        EventKind::Order {
+            record: OrderEvent::HandoffRequested { content, .. },
+        } => Some(("design_request", handoff_parts(state, content))),
+        EventKind::Order {
+            record: OrderEvent::HandoffResolved { handoff, .. },
+        } => state
+            .orders
+            .handoffs
+            .get(handoff)
+            .map(|h| ("design_request_resolved", handoff_parts(state, &h.content))),
+        EventKind::Product {
+            record: ProductEvent::RevisionCreated { revision, .. },
+        } => {
+            let affected = inherited_request_parts(state, revision, parts);
+            (!affected.is_empty()).then_some(("design_request", affected))
+        }
+        EventKind::Product {
+            record:
+                ProductEvent::Verification {
+                    record:
+                        VerificationEvent::AssumptionRestedOn {
+                            assumption,
+                            revision,
+                        },
+                },
+        } => Some((
+            "design_request",
+            assumption_parts(state, assumption, Some(revision), parts),
+        )),
+        EventKind::Product {
+            record: ProductEvent::Verification { record },
+        } => {
+            let (assumption, kind) = match record {
+                VerificationEvent::AssumptionRecorded { assumption, .. } => {
+                    (assumption, "design_request")
+                }
+                VerificationEvent::AssumptionAnswered { assumption, .. } => {
+                    (assumption, "design_request_resolved")
+                }
+                _ => return None,
+            };
+            Some((kind, assumption_parts(state, assumption, None, parts)))
+        }
+        _ => None,
+    }
+}
+
+fn handoff_parts(state: &TenantState, content: &HandoffContent) -> BTreeSet<PartId> {
+    let mut parts = BTreeSet::new();
+    if let Some(part) = &content.part {
+        parts.insert(part.clone());
+    }
+    if let Some(revision) = content
+        .revision
+        .as_ref()
+        .and_then(|rev| state.revisions.get(rev))
+    {
+        parts.insert(revision.part.clone());
+    }
+    if let Some(revision) = content
+        .quote
+        .as_ref()
+        .and_then(|quote| state.quotes.get(quote))
+        .and_then(|quote| state.revisions.get(&quote.revision))
+    {
+        parts.insert(revision.part.clone());
+    }
+    if let Some(order) = content
+        .order
+        .as_ref()
+        .and_then(|order| state.orders.orders.get(order))
+    {
+        parts.insert(order.content.part.clone());
+    }
+    parts
+}
+
+fn inherited_request_parts(
+    state: &TenantState,
+    revision: &Digest,
+    parts: &mut PartsLookup<'_>,
+) -> BTreeSet<PartId> {
+    let open: Vec<_> = state
+        .products
+        .assumptions_under(revision)
+        .into_iter()
+        .filter(|(_, assumption)| assumption.is_open())
+        .map(|(id, _)| id)
+        .collect();
+    if open.is_empty() {
+        return BTreeSet::new();
+    }
+    let relevant = parts.for_revision(state, revision).clone();
+    if relevant.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut affected = BTreeSet::new();
+    for id in open {
+        let mut newly_affected = relevant.clone();
+        for previous in assumption_revisions(state, id, None, Some(revision)) {
+            for covered in parts.for_revision(state, previous) {
+                newly_affected.remove(covered);
+            }
+            if newly_affected.is_empty() {
+                break;
+            }
+        }
+        affected.extend(newly_affected);
+    }
+    affected
+}
+
+fn assumption_parts(
+    state: &TenantState,
+    assumption: &Digest,
+    linked_revision: Option<&Digest>,
+    parts: &mut PartsLookup<'_>,
+) -> BTreeSet<PartId> {
+    let mut affected = BTreeSet::new();
+    for id in assumption_revisions(state, assumption, linked_revision, None) {
+        affected.extend(parts.for_revision(state, id).iter().cloned());
+    }
+    affected
+}
+
+#[cfg(test)]
 fn design_change(
     state: &TenantState,
     part: Option<&PartId>,
@@ -532,6 +824,7 @@ fn design_change(
     }
 }
 
+#[cfg(test)]
 fn handoff_for_part(state: &TenantState, content: &HandoffContent, part: &PartId) -> bool {
     let revision_for_part = |revision: &Digest| {
         state
@@ -553,6 +846,7 @@ fn handoff_for_part(state: &TenantState, content: &HandoffContent, part: &PartId
             .is_some_and(|order| &order.content.part == part)
 }
 
+#[cfg(test)]
 fn revision_adds_inherited_request(
     state: &TenantState,
     revision: &Digest,
@@ -593,6 +887,7 @@ fn revision_adds_inherited_request(
     })
 }
 
+#[cfg(test)]
 fn assumption_affects_part(
     state: &TenantState,
     assumption: &Digest,
@@ -645,6 +940,30 @@ impl RevisionParts {
         self.0
             .entry(revision.clone())
             .or_insert_with(|| product_revision_parts(state, revision))
+    }
+}
+
+enum PartsLookup<'a> {
+    Mutable(&'a mut RevisionParts),
+    Staged {
+        base: &'a RevisionParts,
+        pending: &'a mut BTreeMap<Digest, BTreeSet<PartId>>,
+    },
+}
+
+impl PartsLookup<'_> {
+    fn for_revision(&mut self, state: &TenantState, revision: &Digest) -> &BTreeSet<PartId> {
+        match self {
+            Self::Mutable(parts) => parts.for_revision(state, revision),
+            Self::Staged { base, pending } => {
+                if let Some(cached) = base.0.get(revision) {
+                    return cached;
+                }
+                pending
+                    .entry(revision.clone())
+                    .or_insert_with(|| product_revision_parts(state, revision))
+            }
+        }
     }
 }
 
@@ -772,5 +1091,630 @@ mod tests {
                 "standard": {"currency": "NZD", "ex_gst_cents": -100, "incl_gst_cents": -115}
             })
         );
+    }
+
+    fn full_log_replay_changes(
+        hub: &Hub,
+        tenant: &TenantId,
+        state_seq: u64,
+        part: Option<&PartId>,
+        after_seq: u64,
+    ) -> (Vec<Value>, u64, bool) {
+        let mut cursor = after_seq;
+        let mut changes = Vec::new();
+        if after_seq < state_seq {
+            let mut at_event = TenantState::default();
+            let mut parts = RevisionParts::default();
+            for event in hub.log.read(tenant).unwrap() {
+                let seq = event.body.seq;
+                if seq > state_seq {
+                    break;
+                }
+                at_event.apply(&event).unwrap();
+                if seq <= after_seq {
+                    continue;
+                }
+                cursor = seq;
+                if let Some(kind) = design_change(&at_event, part, &event.body.kind, &mut parts) {
+                    changes.push(json!({
+                        "seq": seq,
+                        "at_ms": event.body.at_ms,
+                        "tenant": event.body.tenant,
+                        "actor": event.body.actor,
+                        "kind": kind,
+                        "event": event.body.kind,
+                    }));
+                    if changes.len() == PAGE_SIZE {
+                        break;
+                    }
+                }
+            }
+        }
+        (changes, cursor, cursor < state_seq)
+    }
+
+    fn test_context(tenant: &str, actor: &str) -> Context {
+        Context {
+            tenant: TenantId::parse(tenant).unwrap(),
+            actor: ActorId::parse(actor).unwrap(),
+            role: crate::hub::Role::Staff,
+            run: None,
+        }
+    }
+
+    fn exec_ok(hub: &Hub, ctx: &Context, command: crate::hub::Command) -> ToolResult {
+        let res = hub.execute(ctx, command);
+        assert!(res.ok, "command failed: {}", res.summary);
+        res
+    }
+
+    fn assert_all_pages_match_replay(
+        hub: &Hub,
+        ctx: &Context,
+        part: Option<&PartId>,
+    ) -> Vec<Value> {
+        let state_seq = hub.state(&ctx.tenant).unwrap().seq;
+        let mut collected = Vec::new();
+        let mut after_seq = 0;
+        let mut cursor: Option<String> = None;
+        loop {
+            let by_seq = exec_ok(
+                hub,
+                ctx,
+                crate::hub::Command::Product(crate::product::ProductCommand::Design(
+                    crate::design::DesignCommand::Changes {
+                        part: part.cloned(),
+                        after_seq,
+                    },
+                )),
+            );
+            let by_cursor = exec_ok(
+                hub,
+                ctx,
+                crate::hub::Command::Product(crate::product::ProductCommand::Design(
+                    crate::design::DesignCommand::ChangesCursor {
+                        part: part.cloned(),
+                        cursor: cursor.clone(),
+                    },
+                )),
+            );
+            let (expected_changes, expected_next_seq, expected_has_more) =
+                full_log_replay_changes(hub, &ctx.tenant, state_seq, part, after_seq);
+
+            assert_eq!(by_seq.metadata["changes"], json!(expected_changes));
+            assert_eq!(by_seq.metadata["next_seq"], json!(expected_next_seq));
+            assert_eq!(by_seq.metadata["has_more"], json!(expected_has_more));
+
+            assert_eq!(by_cursor.metadata["changes"], json!(expected_changes));
+            assert_eq!(by_cursor.metadata["next_seq"], json!(expected_next_seq));
+            assert_eq!(by_cursor.metadata["has_more"], json!(expected_has_more));
+
+            collected.extend(expected_changes);
+            if !expected_has_more {
+                break;
+            }
+            assert!(expected_next_seq > after_seq);
+            after_seq = expected_next_seq;
+            cursor = by_cursor.metadata["next_cursor"]
+                .as_str()
+                .map(ToOwned::to_owned);
+        }
+        collected
+    }
+
+    #[test]
+    fn index_matches_full_log_replay_for_unfiltered_per_part_pagination_and_assumptions() {
+        use crate::design::{DesignCommand, DesignRequestDecision, DesignRequestInput};
+        use crate::hub::Command;
+        use crate::ids::ProductId;
+        use crate::order::OrderCommand;
+        use crate::product::{Line, ProductCommand};
+        use crate::verification::{AssumptionContent, VerificationCommand};
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let ctx = test_context("acme", "mario");
+        let plate = PartId::parse("plate").unwrap();
+        let bracket = PartId::parse("bracket").unwrap();
+        let unused = PartId::parse("unused").unwrap();
+
+        for (part, name) in [
+            (&plate, "Plate"),
+            (&bracket, "Bracket"),
+            (&unused, "Unused"),
+        ] {
+            exec_ok(
+                &hub,
+                &ctx,
+                Command::CreatePart {
+                    part: part.clone(),
+                    name: name.to_owned(),
+                },
+            );
+        }
+        let art = exec_ok(
+            &hub,
+            &ctx,
+            Command::AddArtifact {
+                bytes: b"ISO-10303-21;END-ISO-10303-21;".to_vec(),
+                media_type: STEP_MEDIA_TYPE.to_owned(),
+                name: Some("part.step".to_owned()),
+            },
+        );
+        let art_digest = Digest::parse(art.artifacts[0].as_str()).unwrap();
+        let make_rev = |part: &PartId, parent: Option<Digest>, qty: u32| -> Digest {
+            let res = exec_ok(
+                &hub,
+                &ctx,
+                Command::CreateRevision {
+                    part: part.clone(),
+                    parent,
+                    artifacts: BTreeMap::from([("geometry".to_owned(), art_digest.clone())]),
+                    material: Some("6061-T6".to_owned()),
+                    quantity: Some(qty),
+                    units: BTreeMap::new(),
+                },
+            );
+            Digest::parse(res.metadata["revision"].as_str().unwrap()).unwrap()
+        };
+
+        let mut plate_rev = make_rev(&plate, None, 1);
+        let mut bracket_rev = make_rev(&bracket, None, 1);
+
+        // Design request created and closed on plate.
+        let req = exec_ok(
+            &hub,
+            &ctx,
+            Command::Product(ProductCommand::Design(DesignCommand::Request(Box::new(
+                DesignRequestInput {
+                    part: plate.clone(),
+                    revision: plate_rev.clone(),
+                    goal: "Add 1mm chamfer on top edges".to_owned(),
+                    target: None,
+                },
+            )))),
+        );
+        let req_id = Digest::parse(req.metadata["request_id"].as_str().unwrap()).unwrap();
+        exec_ok(
+            &hub,
+            &ctx,
+            Command::Product(ProductCommand::Design(DesignCommand::ResolveRequest {
+                request_id: req_id,
+                status: DesignRequestDecision::Resolved,
+                note: Some("Done".to_owned()),
+                proposal: None,
+            })),
+        );
+
+        // Scoped handoff (plate) and unscoped zero-part handoff (matches unfiltered only).
+        let h_scoped = exec_ok(
+            &hub,
+            &ctx,
+            Command::Order(OrderCommand::RequestHandoff {
+                content: HandoffContent {
+                    topic: "design_change".to_owned(),
+                    summary: "Check plate tolerance".to_owned(),
+                    part: Some(plate.clone()),
+                    revision: None,
+                    quote: None,
+                    order: None,
+                },
+            }),
+        );
+        let h_scoped_id = Digest::parse(h_scoped.metadata["handoff"].as_str().unwrap()).unwrap();
+        exec_ok(
+            &hub,
+            &ctx,
+            Command::Order(OrderCommand::ResolveHandoff {
+                handoff: h_scoped_id,
+                resolution: "Checked".to_owned(),
+            }),
+        );
+        let h_unscoped = exec_ok(
+            &hub,
+            &ctx,
+            Command::Order(OrderCommand::RequestHandoff {
+                content: HandoffContent {
+                    topic: "other".to_owned(),
+                    summary: "General design question".to_owned(),
+                    part: None,
+                    revision: None,
+                    quote: None,
+                    order: None,
+                },
+            }),
+        );
+        let h_unscoped_id =
+            Digest::parse(h_unscoped.metadata["handoff"].as_str().unwrap()).unwrap();
+        exec_ok(
+            &hub,
+            &ctx,
+            Command::Order(OrderCommand::ResolveHandoff {
+                handoff: h_unscoped_id,
+                resolution: "Answered".to_owned(),
+            }),
+        );
+
+        // Product revisions + open assumption + inherited assumption request + zero-part rest + answer.
+        let product = ProductId::parse("assembly").unwrap();
+        exec_ok(
+            &hub,
+            &ctx,
+            Command::Product(ProductCommand::Create {
+                product: product.clone(),
+                name: "Assembly".to_owned(),
+            }),
+        );
+        let make_line = |des: &str, rev: &Digest| -> Line {
+            serde_json::from_value(json!({
+                "designator": des,
+                "item": {"part_revision": rev},
+                "quantity": {"value": 1, "unit": "each"},
+                "route": "make"
+            }))
+            .unwrap()
+        };
+        let prod_rev1 = exec_ok(
+            &hub,
+            &ctx,
+            Command::Product(ProductCommand::Revise {
+                product: product.clone(),
+                parent: None,
+                lines: vec![make_line("P1", &plate_rev)],
+                change: None,
+            }),
+        );
+        let prod_rev1_id =
+            Digest::parse(prod_rev1.metadata["product_revision"].as_str().unwrap()).unwrap();
+
+        let assumption = exec_ok(
+            &hub,
+            &ctx,
+            Command::Product(ProductCommand::Verify(
+                VerificationCommand::RecordAssumption {
+                    content: AssumptionContent {
+                        product: product.clone(),
+                        question: "Does bracket clear plate?".to_owned(),
+                        assumed: "Yes".to_owned(),
+                    },
+                    revisions: vec![prod_rev1_id.clone()],
+                },
+            )),
+        );
+        let assumption_id =
+            Digest::parse(assumption.metadata["assumption"].as_str().unwrap()).unwrap();
+
+        // Inherited assumption: prod_rev2 inherits open assumption from prod_rev1 and introduces bracket.
+        let prod_rev2 = exec_ok(
+            &hub,
+            &ctx,
+            Command::Product(ProductCommand::Revise {
+                product: product.clone(),
+                parent: Some(prod_rev1_id),
+                lines: vec![make_line("P1", &plate_rev), make_line("B1", &bracket_rev)],
+                change: None,
+            }),
+        );
+        let prod_rev2_id =
+            Digest::parse(prod_rev2.metadata["product_revision"].as_str().unwrap()).unwrap();
+
+        // Product revision with an external file line (zero part revisions); resting assumption on it affects zero parts.
+        let ext_line: Line = serde_json::from_value(json!({
+            "designator": "E1",
+            "item": {"external": art_digest},
+            "quantity": {"value": 1, "unit": "each"},
+            "route": "buy"
+        }))
+        .unwrap();
+        let prod_rev3 = exec_ok(
+            &hub,
+            &ctx,
+            Command::Product(ProductCommand::Revise {
+                product: product.clone(),
+                parent: Some(prod_rev2_id),
+                lines: vec![ext_line],
+                change: None,
+            }),
+        );
+        let prod_rev3_id =
+            Digest::parse(prod_rev3.metadata["product_revision"].as_str().unwrap()).unwrap();
+        exec_ok(
+            &hub,
+            &ctx,
+            Command::Product(ProductCommand::Verify(VerificationCommand::RestOn {
+                assumption: assumption_id.clone(),
+                revision: prod_rev3_id,
+            })),
+        );
+        // Answering the assumption later must not change earlier point-in-time classification.
+        exec_ok(
+            &hub,
+            &ctx,
+            Command::Product(ProductCommand::Sourcing(
+                crate::sourcing::SourcingCommand::DeclarePolicy {
+                    content: serde_json::from_value(json!({
+                        "offer_validity_days": 30,
+                        "gst_basis_points": 1500,
+                        "approvers": ["mario"],
+                        "fx": {}
+                    }))
+                    .unwrap(),
+                },
+            )),
+        );
+        exec_ok(
+            &hub,
+            &ctx,
+            Command::Product(ProductCommand::Verify(
+                VerificationCommand::AnswerAssumption {
+                    assumption: assumption_id,
+                    answer: Some("Confirmed".to_owned()),
+                },
+            )),
+        );
+
+        // Push past PAGE_SIZE (100) to exercise multi-page boundaries for unfiltered and per-part.
+        for qty in 2..=105 {
+            plate_rev = make_rev(&plate, Some(plate_rev), qty);
+            if qty % 3 == 0 {
+                bracket_rev = make_rev(&bracket, Some(bracket_rev), qty);
+            }
+        }
+        // Trailing non-design event to test has_more / next_seq at the tail.
+        exec_ok(
+            &hub,
+            &ctx,
+            Command::AddArtifact {
+                bytes: b"trailing non-design artifact".to_vec(),
+                media_type: "text/plain".to_owned(),
+                name: Some("note.txt".to_owned()),
+            },
+        );
+
+        let all = assert_all_pages_match_replay(&hub, &ctx, None);
+        let plate_changes = assert_all_pages_match_replay(&hub, &ctx, Some(&plate));
+        let bracket_changes = assert_all_pages_match_replay(&hub, &ctx, Some(&bracket));
+        let unused_changes = assert_all_pages_match_replay(&hub, &ctx, Some(&unused));
+
+        assert!(all.len() > PAGE_SIZE);
+        assert!(plate_changes.len() > PAGE_SIZE);
+        assert!(bracket_changes.len() > 30);
+        assert!(unused_changes.is_empty());
+        // Unscoped handoff + zero-part RestOn appear in unfiltered feed but not in per-part feeds.
+        assert!(all.len() > plate_changes.len() + bracket_changes.len());
+    }
+
+    #[test]
+    fn index_stays_in_sync_across_delta_tail_reads_and_full_rebuilds() {
+        use crate::hub::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub_a = Hub::open(dir.path());
+        let hub_b = Hub::open(dir.path());
+        let ctx = test_context("acme", "mario");
+        let plate = PartId::parse("plate").unwrap();
+        let bracket = PartId::parse("bracket").unwrap();
+
+        exec_ok(
+            &hub_a,
+            &ctx,
+            Command::CreatePart {
+                part: plate.clone(),
+                name: "Plate".to_owned(),
+            },
+        );
+        exec_ok(
+            &hub_a,
+            &ctx,
+            Command::CreatePart {
+                part: bracket.clone(),
+                name: "Bracket".to_owned(),
+            },
+        );
+        let art = exec_ok(
+            &hub_a,
+            &ctx,
+            Command::AddArtifact {
+                bytes: b"ISO-10303-21;END-ISO-10303-21;".to_vec(),
+                media_type: STEP_MEDIA_TYPE.to_owned(),
+                name: Some("part.step".to_owned()),
+            },
+        );
+        let art_digest = Digest::parse(art.artifacts[0].as_str()).unwrap();
+        let rev1 = exec_ok(
+            &hub_a,
+            &ctx,
+            Command::CreateRevision {
+                part: plate.clone(),
+                parent: None,
+                artifacts: BTreeMap::from([("geometry".to_owned(), art_digest.clone())]),
+                material: None,
+                quantity: Some(1),
+                units: BTreeMap::new(),
+            },
+        );
+        let rev1_id = Digest::parse(rev1.metadata["revision"].as_str().unwrap()).unwrap();
+
+        // Populate hub_a cache.
+        assert_all_pages_match_replay(&hub_a, &ctx, None);
+        assert_all_pages_match_replay(&hub_a, &ctx, Some(&plate));
+
+        // Cross-process write via hub_b -> hub_a must pick up changes via TailRead::Delta.
+        let rev2 = exec_ok(
+            &hub_b,
+            &ctx,
+            Command::CreateRevision {
+                part: plate.clone(),
+                parent: Some(rev1_id),
+                artifacts: BTreeMap::from([("geometry".to_owned(), art_digest.clone())]),
+                material: None,
+                quantity: Some(2),
+                units: BTreeMap::new(),
+            },
+        );
+        let _rev2_id = Digest::parse(rev2.metadata["revision"].as_str().unwrap()).unwrap();
+        exec_ok(
+            &hub_b,
+            &ctx,
+            Command::CreateRevision {
+                part: bracket.clone(),
+                parent: None,
+                artifacts: BTreeMap::from([("geometry".to_owned(), art_digest)]),
+                material: None,
+                quantity: Some(1),
+                units: BTreeMap::new(),
+            },
+        );
+
+        let delta_all = assert_all_pages_match_replay(&hub_a, &ctx, None);
+        assert_eq!(delta_all.len(), 3);
+        assert_eq!(
+            assert_all_pages_match_replay(&hub_a, &ctx, Some(&plate)).len(),
+            2
+        );
+        assert_eq!(
+            assert_all_pages_match_replay(&hub_a, &ctx, Some(&bracket)).len(),
+            1
+        );
+
+        // Force TailRead::Full fallback by perturbing committed_len past EOF, then appending via hub_b.
+        {
+            let slot = hub_a.slot(&ctx.tenant).unwrap();
+            let mut cached = slot.lock().unwrap();
+            let entry = cached.as_mut().unwrap();
+            entry.committed_len = u64::MAX;
+        }
+        exec_ok(
+            &hub_b,
+            &ctx,
+            Command::AddArtifact {
+                bytes: b"trigger-full-fallback".to_vec(),
+                media_type: "text/plain".to_owned(),
+                name: Some("trigger.txt".to_owned()),
+            },
+        );
+        let full_all = assert_all_pages_match_replay(&hub_a, &ctx, None);
+        assert_eq!(full_all.len(), 3);
+        assert_eq!(
+            assert_all_pages_match_replay(&hub_a, &ctx, Some(&plate)).len(),
+            2
+        );
+
+        // Hub::verify also rebuilds DesignChangeIndex cleanly.
+        hub_a.verify(&ctx.tenant).unwrap();
+        assert_eq!(assert_all_pages_match_replay(&hub_a, &ctx, None).len(), 3);
+        assert_eq!(
+            assert_all_pages_match_replay(&hub_a, &ctx, Some(&bracket)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn benchmark_incremental_design_changes_vs_full_log_replay() {
+        use std::time::Instant;
+
+        use crate::design::DesignCommand;
+        use crate::hub::Command;
+        use crate::product::ProductCommand;
+
+        for target_events in [100_usize, 500, 1500] {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = Hub::open(dir.path());
+            let ctx = test_context("bench", "mario");
+            let plate = PartId::parse("plate").unwrap();
+
+            exec_ok(
+                &hub,
+                &ctx,
+                Command::CreatePart {
+                    part: plate.clone(),
+                    name: "Plate".to_owned(),
+                },
+            );
+            let art = exec_ok(
+                &hub,
+                &ctx,
+                Command::AddArtifact {
+                    bytes: b"ISO-10303-21;END-ISO-10303-21;".to_vec(),
+                    media_type: STEP_MEDIA_TYPE.to_owned(),
+                    name: Some("plate.step".to_owned()),
+                },
+            );
+            let art_digest = Digest::parse(art.artifacts[0].as_str()).unwrap();
+            let mut parent = None;
+            for qty in 1..=(target_events.saturating_sub(2) as u32) {
+                let res = exec_ok(
+                    &hub,
+                    &ctx,
+                    Command::CreateRevision {
+                        part: plate.clone(),
+                        parent,
+                        artifacts: BTreeMap::from([("geometry".to_owned(), art_digest.clone())]),
+                        material: Some("6061-T6".to_owned()),
+                        quantity: Some(qty),
+                        units: BTreeMap::new(),
+                    },
+                );
+                parent = Some(Digest::parse(res.metadata["revision"].as_str().unwrap()).unwrap());
+            }
+
+            let before_seq = hub.state(&ctx.tenant).unwrap().seq;
+            assert_eq!(before_seq as usize, target_events);
+
+            // Append one new event to make after_seq < state.seq.
+            exec_ok(
+                &hub,
+                &ctx,
+                Command::CreateRevision {
+                    part: plate.clone(),
+                    parent,
+                    artifacts: BTreeMap::from([("geometry".to_owned(), art_digest)]),
+                    material: Some("6061-T6".to_owned()),
+                    quantity: Some(target_events as u32),
+                    units: BTreeMap::new(),
+                },
+            );
+            let after_seq = before_seq;
+            let state_seq = hub.state(&ctx.tenant).unwrap().seq;
+            let cursor = format!("design-v1:bench:plate:{after_seq}");
+
+            // Measure full-log replay (baseline before).
+            let replay_start = Instant::now();
+            let (expected_changes, expected_next_seq, expected_has_more) =
+                full_log_replay_changes(&hub, &ctx.tenant, state_seq, Some(&plate), after_seq);
+            let replay_elapsed = replay_start.elapsed();
+
+            // Measure incremental indexed poll (after), averaged over 20 runs.
+            let iterations = 20_u32;
+            let index_start = Instant::now();
+            let mut last_res = None;
+            for _ in 0..iterations {
+                last_res = Some(exec_ok(
+                    &hub,
+                    &ctx,
+                    Command::Product(ProductCommand::Design(DesignCommand::ChangesCursor {
+                        part: Some(plate.clone()),
+                        cursor: Some(cursor.clone()),
+                    })),
+                ));
+            }
+            let index_avg = index_start.elapsed() / iterations;
+
+            let res = last_res.unwrap();
+            assert_eq!(res.metadata["changes"], json!(expected_changes));
+            assert_eq!(res.metadata["next_seq"], json!(expected_next_seq));
+            assert_eq!(res.metadata["has_more"], json!(expected_has_more));
+
+            eprintln!(
+                "design.changes @ {target_events} events: full_replay={:?}, indexed_poll_avg={:?}",
+                replay_elapsed, index_avg
+            );
+            if target_events >= 500 {
+                assert!(
+                    index_avg * 5 < replay_elapsed,
+                    "expected indexed poll ({index_avg:?}) to be >5x faster than full replay ({replay_elapsed:?}) at {target_events} events"
+                );
+            }
+        }
     }
 }

@@ -450,7 +450,8 @@ impl Hub {
         let customer_slot = self.slot(&context.tenant)?;
         let result = {
             let mut cached = Self::lock(&customer_slot)?;
-            let state = self.loaded(&mut cached, &context.tenant)?;
+            let entry = self.loaded_entry(&mut cached, &context.tenant)?;
+            let state = &entry.state;
             if !shop_snapshot.complete
                 && matches!(&command, OrderCommand::Confirm { order }
                     if state.orders.orders.get(order).is_some_and(|record|
@@ -464,7 +465,7 @@ impl Hub {
             if shop == &context.tenant {
                 let plan = self.plan(
                     context,
-                    state,
+                    entry,
                     Some((shop, &shop_snapshot.state)),
                     super::Command::Order(command),
                     at_ms,
