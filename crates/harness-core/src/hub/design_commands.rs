@@ -46,6 +46,27 @@ struct ApplyOutput {
     infer_output: bool,
 }
 
+fn unused_design_part(state: &TenantState, name: &str) -> Result<PartId> {
+    let label = slug(name, 64);
+    let label = if label.is_empty() { "design" } else { &label };
+    let part = PartId::parse(label)?;
+    if !state.parts.contains_key(&part) {
+        return Ok(part);
+    }
+    for number in 2..=state.parts.len().saturating_add(1) {
+        let suffix = format!("-{number}");
+        let stem = label
+            .get(..label.len().min(64 - suffix.len()))
+            .unwrap_or(label)
+            .trim_end_matches('-');
+        let candidate = PartId::parse(&format!("{stem}{suffix}"))?;
+        if !state.parts.contains_key(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::invalid("design part", "no unused part ID"))
+}
+
 fn decimal(value: f64) -> Option<Decimal> {
     // `abs` turns -0.0 (which passes `>= 0.0`) into 0, which formats without
     // the sign `Decimal::parse` refuses.
@@ -174,10 +195,7 @@ impl Hub {
             .unwrap_or_else(|| "Design".to_owned());
         let part = match part {
             Some(part) => part,
-            None => {
-                let label = slug(&name, 64);
-                PartId::parse(if label.is_empty() { "design" } else { &label })?
-            }
+            None => unused_design_part(state, &name)?,
         };
         state
             .products
@@ -482,38 +500,45 @@ impl Hub {
                 .parts
                 .get(&part)
                 .and_then(|record| record.revisions.last());
-            let unchanged = latest
-                .and_then(|id| state.revisions.get(id).map(|content| (id, content)))
-                .is_some_and(|(id, content)| {
-                    if content.material.as_ref() != materials.get(&name) {
-                        return false;
+            let latest_record =
+                latest.and_then(|id| state.revisions.get(id).map(|content| (id, content)));
+            let apply_base = latest_record
+                .filter(|_| apply.is_some())
+                .map(|(_, content)| content);
+            let material = materials
+                .get(&name)
+                .or_else(|| apply_base.and_then(|content| content.material.as_ref()));
+            let quantity = apply_base.and_then(|content| content.quantity);
+            let unchanged = latest_record.is_some_and(|(id, content)| {
+                if content.material.as_ref() != material {
+                    return false;
+                }
+                if tree.is_none() {
+                    return content.artifacts == artifacts;
+                }
+                let retains_design = |candidate: &RevisionContent| {
+                    candidate.part == part
+                        && candidate
+                            .artifacts
+                            .iter()
+                            .filter(|(role, _)| *role != "mesh")
+                            .eq(artifacts.iter())
+                };
+                let mut ancestor = (id, content);
+                while retains_design(ancestor.1) {
+                    if let Some(matches) = recipe_matches.get(ancestor.0) {
+                        return *matches;
                     }
-                    if tree.is_none() {
-                        return content.artifacts == artifacts;
-                    }
-                    let retains_design = |candidate: &RevisionContent| {
-                        candidate.part == part
-                            && candidate
-                                .artifacts
-                                .iter()
-                                .filter(|(role, _)| *role != "mesh")
-                                .eq(artifacts.iter())
+                    let Some(parent) = ancestor.1.parent.as_ref() else {
+                        break;
                     };
-                    let mut ancestor = (id, content);
-                    while retains_design(ancestor.1) {
-                        if let Some(matches) = recipe_matches.get(ancestor.0) {
-                            return *matches;
-                        }
-                        let Some(parent) = ancestor.1.parent.as_ref() else {
-                            break;
-                        };
-                        let Some(revision) = state.revisions.get(parent) else {
-                            break;
-                        };
-                        ancestor = (parent, revision);
-                    }
-                    false
-                });
+                    let Some(revision) = state.revisions.get(parent) else {
+                        break;
+                    };
+                    ancestor = (parent, revision);
+                }
+                false
+            });
             let revision = match (latest, unchanged) {
                 (Some(latest), true) => latest.clone(),
                 _ => {
@@ -529,8 +554,8 @@ impl Hub {
                         part: part.clone(),
                         parent: latest.cloned(),
                         artifacts,
-                        material: materials.get(&name).cloned(),
-                        quantity: None,
+                        material: material.cloned(),
+                        quantity,
                         units: BTreeMap::new(),
                     };
                     let revision = content.id()?;

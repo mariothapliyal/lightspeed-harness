@@ -9,7 +9,7 @@ description: Create and edit a SolidCraft design live through the Design workspa
 
 Call `design.active` to see which saved parts are open in the Design tab. If none is open, create SolidCraft design JSON from the goal and call `design.apply` with `source` and an optional `name`. No pre-saved part or approval is needed. Use the returned part and revision for your next edit.
 
-To edit an existing part live, call `design.context` for its source, preserve the SolidCraft feature history, and call `design.apply` with the edited JSON as `source`, the `part`, and the `base` revision you edited. The new revision becomes current immediately. Build one output body per apply. If the base is stale, read the current source and reconcile your edit before retrying.
+To edit an existing part live, call `design.context` for its source, preserve the SolidCraft feature history, and call `design.apply` with the edited JSON as `source`, the `part`, and the `base` revision you edited. If context reports overrides in `design_source.parameters`, pass them as `parameters` or apply their values directly to the JSON before submitting. The new revision becomes current immediately. Build one output body per apply. If the base is stale, read the current source and reconcile your edit before retrying.
 
 ## Proposal sessions
 

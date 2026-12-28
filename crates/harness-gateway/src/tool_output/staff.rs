@@ -640,7 +640,7 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         }
         "design.apply" => {
             json!({"submission": digest(), "kind": design_kind(), "worker": nullable(worker()),
-            "outputs": design_outputs(), "predictions_hold": flag(), "output": name(), "part": name(),
+            "outputs": design_outputs(), "predictions_hold": flag(), "output": text(), "part": name(),
             "revision": digest(), "current_revision": nullable(digest())})
         }
         "design.submit" => {

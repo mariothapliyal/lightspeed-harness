@@ -1223,6 +1223,55 @@ fn workspace_design_apply_creates_and_updates_current_revisions_without_a_propos
         latest
     );
     assert_eq!(hub.state(&tenant("lightspeed")).unwrap().seq, seq);
+
+    for expected in ["test-plate-2", "test-plate-3"] {
+        let created = tool(
+            "design.apply",
+            json!({"name": "Test Plate", "source": body("14")}),
+        );
+        assert_eq!(created["result"]["isError"], false, "{created}");
+        assert_eq!(
+            created["result"]["structuredContent"]["metadata"]["part"],
+            expected
+        );
+    }
+    let part = harness_core::PartId::parse("test-plate").unwrap();
+    let latest = Digest::parse(latest).unwrap();
+    let state = hub.state(&tenant("lightspeed")).unwrap();
+    assert_eq!(state.parts[&part].revisions.last(), Some(&latest));
+    let with_metadata = as_person(
+        &hub,
+        "mario",
+        Command::CreateRevision {
+            part: part.clone(),
+            artifacts: state.revisions[&latest].artifacts.clone(),
+            parent: Some(latest),
+            material: Some("6061-T6".into()),
+            quantity: Some(24),
+            units: Default::default(),
+        },
+    );
+    let mut parent = with_metadata["metadata"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (length, materials, expected_material) in [
+        ("16", json!({}), "6061-T6"),
+        ("18", json!({"Plate": "7075-T6"}), "7075-T6"),
+    ] {
+        let edited = tool(
+            "design.apply",
+            json!({"part": "test-plate", "source": body(length), "materials": materials}),
+        );
+        assert_eq!(edited["result"]["isError"], false, "{edited}");
+        let state = hub.state(&tenant("lightspeed")).unwrap();
+        let head = state.parts[&part].revisions.last().unwrap();
+        let revision = &state.revisions[head];
+        assert_eq!(revision.parent.as_ref().unwrap().as_str(), parent);
+        assert_eq!(revision.material.as_deref(), Some(expected_material));
+        assert_eq!(revision.quantity, Some(24));
+        parent = head.to_string();
+    }
 }
 
 #[test]

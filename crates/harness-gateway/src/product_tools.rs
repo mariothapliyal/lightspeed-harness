@@ -862,7 +862,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                 ("name", text(), false),
                 ("base", json!({"type": "string", "pattern": "^[0-9a-f]{64}$",
                     "description": "Expected current revision. Omit to use the current head, or to create the first revision of a part."}), false),
-                ("output", name(), false),
+                ("output", text(), false),
                 ("parameters", object("Parameters by name: value, unit, min, max"), false),
                 ("materials", json!({"type": "object", "additionalProperties": text()}), false),
                 ("predictions", object("Predictions by output: volume_mm3, bbox_mm"), false),
