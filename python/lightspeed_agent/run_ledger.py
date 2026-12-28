@@ -58,7 +58,7 @@ class LedgerRunner(ExperimentRunner):
     @contextmanager
     def recording(self, *, max_attempts_per_arm: int | None = None):
         hub = self.hub
-        ledger = hub.state().get("ledger", {})
+        ledger = hub.ledger_snapshot()
         runs = ledger.get("runs", {})
         if self.run_id in runs:
             if runs[self.run_id]["finished"]:

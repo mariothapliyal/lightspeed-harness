@@ -546,7 +546,7 @@ class SuiteRunner:
         loaded, value = self._gst_cached
         if loaded:
             return value
-        policy = self.person.state().get("products", {}).get("sourcing", {}).get("policy")
+        policy = self.person.sourcing_policy()
         rate = policy["gst_basis_points"] if isinstance(policy, dict) else None
         self._gst_cached = (True, rate)
         return rate

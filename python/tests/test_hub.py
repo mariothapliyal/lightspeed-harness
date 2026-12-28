@@ -121,6 +121,129 @@ class HubCommands(HubCase):
         with self.assertRaises(Refused):
             self.hub.practices(subject="colour")
 
+    def test_experiment_uses_scoped_query_without_calling_state(self):
+        from unittest import mock
+
+        self.hub.open_experiment("e1", spec()).require()
+        expected = self.hub.state()["research"]["experiments"]["e1"]
+
+        with mock.patch.object(self.hub, "state", side_effect=AssertionError("state() must not be called")):
+            self.assertEqual(self.hub.experiment("e1"), expected)
+            self.assertIsNone(self.hub.experiment("missing-exp"))
+
+    def test_session_recovers_after_child_exit_and_fails_if_retry_fails(self):
+        self.hub.open_experiment("e1", spec()).require()
+        first_proc = self.hub._session._proc
+        self.assertIsNotNone(first_proc)
+        first_pid = first_proc.pid
+
+        # Terminate the warm lsh child process between calls.
+        first_proc.terminate()
+        first_proc.wait(timeout=5)
+
+        found = self.hub.experiment("e1")
+        self.assertIsNotNone(found)
+        self.assertEqual(found["spec"]["title"], spec()["title"])
+        second_proc = self.hub._session._proc
+        self.assertIsNotNone(second_proc)
+        self.assertNotEqual(second_proc.pid, first_pid)
+
+        # If the retry itself cannot start, HubError is raised.
+        second_proc.terminate()
+        second_proc.wait(timeout=5)
+        self.hub.lsh = "/no/such/lsh"
+        with self.assertRaises(HubError):
+            self.hub.experiment("e1")
+
+    def test_linked_hub_shares_one_child_process_and_context_manager_closes_it(self):
+        with Hub(self.root, "acme", "agent-1", lsh=lsh_path()) as hub:
+            hub.open_experiment("e1", spec()).require()
+            parent_proc = hub._session._proc
+            self.assertIsNotNone(parent_proc)
+            linked = hub.linked("r1", "open", 1)
+            self.assertIs(linked._session, hub._session)
+            # Read-only query on linked hub uses linked=False, still reusing the same child.
+            self.assertIsNotNone(linked.experiment("e1"))
+            self.assertIs(hub._session._proc, parent_proc)
+        self.assertIsNone(hub._session._proc)
+        self.assertIsNotNone(parent_proc.poll())
+
+    def test_twenty_rounds_over_2000_prior_events_uses_one_lsh_process_and_zero_state_calls(self):
+        import subprocess
+        from unittest import mock
+
+        from lightspeed_agent import ExperimentRunner
+
+        # Seed 2,000 prior events in the tenant log (part creations).
+        for idx in range(2000):
+            self.hub.create_part(f"seed-{idx}", f"Seed Part {idx}").require()
+
+        # Start a fresh Hub to measure the 20-round experiment run cleanly.
+        with Hub(self.root, "acme", "agent-1", lsh=lsh_path()) as hub:
+            spawns = 0
+            real_popen = subprocess.Popen
+
+            def counting_popen(*args, **kwargs):
+                nonlocal spawns
+                spawns += 1
+                return real_popen(*args, **kwargs)
+
+            seen_args: list[list[str]] = []
+            real_ask = hub._ask
+
+            def recording_ask(args, *, linked=True):
+                seen_args.append(list(args))
+                return real_ask(args, linked=linked)
+
+            with (
+                mock.patch.object(subprocess, "Popen", side_effect=counting_popen),
+                mock.patch.object(hub, "_ask", side_effect=recording_ask),
+            ):
+                runner = ExperimentRunner(hub, "e-20", spec(min_trials=20))
+                report = runner.run(self.source({"offset": [100.0], "adaptive": [80.0]}))
+
+            self.assertEqual(spawns, 1)
+            self.assertFalse(any(args == ["state"] for args in seen_args))
+            self.assertEqual(len(report.recorded), 40)
+            self.assertIsNotNone(report.conclusion)
+
+    def test_scoped_queries_for_ledger_sourcing_policy_and_pmi_context(self):
+        from unittest import mock
+
+        from lightspeed_agent.product_suite import SuiteRunner
+        from lightspeed_agent.run_ledger import LedgerRunner
+        from lightspeed_agent import specify_pmi
+
+        # 1. LedgerRunner.recording() uses ledger_snapshot() and never state().
+        with mock.patch.object(self.hub, "state", side_effect=AssertionError("state() must not be called")):
+            runner = LedgerRunner(self.hub, "e-ledger", spec(), {"id": "run-1"})
+            with runner.recording():
+                runner.run(self.source({"offset": [100.0], "adaptive": [80.0]}))
+            snapshot = self.hub.ledger_snapshot()
+            self.assertTrue(snapshot["runs"]["run-1"]["finished"])
+            self.assertGreaterEqual(len(snapshot["procedures"]), 1)
+
+        # 2. product_suite._gst_basis_points() uses sourcing_policy() and never state().
+        with mock.patch.object(self.hub, "state", side_effect=AssertionError("state() must not be called")):
+            self.assertIsNone(self.hub.sourcing_policy())
+            suite = SuiteRunner(self.hub, "agent-2", versions={"agent": "test"}, seed=1)
+            self.assertIsNone(suite._gst_basis_points())
+            suite.agent_hub.close()
+
+        # 3. specify_pmi.record() uses pmi_context() and never state().
+        self.hub.create_part("p1", "Plate").require()
+        step_path = self.folder / "plate.step"
+        step_path.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+        digest = self.hub.add_artifact(step_path, "model/step").require().artifacts[0]
+        rev = self.hub.create_revision("p1", artifacts={"geometry": digest}).require().metadata["revision"]
+        with mock.patch.object(self.hub, "state", side_effect=AssertionError("state() must not be called")):
+            ctx = self.hub.pmi_context(rev)
+            self.assertIsNotNone(ctx)
+            self.assertEqual(ctx["revision"]["part"], "p1")
+            self.assertIsNone(self.hub.pmi_context("0" * 64))
+            with self.assertRaises(specify_pmi.SpecifyPmiError):
+                specify_pmi.record(self.hub, step_path, "0" * 64, step_path)
+
 
 if __name__ == "__main__":
     unittest.main()
