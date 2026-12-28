@@ -10,6 +10,7 @@ publish.workspace = true
 # Without simd-unsafe the crate is forbid(unsafe_code), as 0.22 was; STANDARD never used the SIMD engines.
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 harness-core = { path = "../harness-core" }
+mio = { version = "1", features = ["os-poll", "net"] }
 serde = "1"
 serde_json = "1"
 httparse = "=1.10.1"

@@ -42,7 +42,8 @@ use harness_core::{
     Hub, Length, LengthUnit, PartId, PracticeId, ProductId, Role, StudyId, TenantId,
 };
 use harness_gateway::http::{
-    Credentials, HttpConfig, HttpServer, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_WORKERS,
+    Credentials, HttpConfig, HttpServer, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MAX_WORKERS,
 };
 use harness_gateway::{mcp, Identity};
 use harness_geometry::LocalGeometryWorker;
@@ -285,6 +286,9 @@ enum Action {
         /// Maximum concurrent HTTP worker threads.
         #[arg(long, default_value_t = DEFAULT_MAX_WORKERS)]
         max_workers: usize,
+        /// Maximum total concurrent HTTP connections (active + idle keep-alive).
+        #[arg(long, default_value_t = DEFAULT_MAX_CONNECTIONS)]
+        max_connections: usize,
         /// Optional per-token rate limit (requests per minute; omit for unlimited).
         #[arg(long)]
         rate_limit_per_minute: Option<u32>,
@@ -2601,6 +2605,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         credentials,
         max_body_bytes,
         max_workers,
+        max_connections,
         rate_limit_per_minute,
         public_url,
         access_log,
@@ -2654,6 +2659,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         let config = HttpConfig {
             max_body_bytes: *max_body_bytes,
             max_workers: *max_workers,
+            max_connections: *max_connections,
             rate_limit_per_minute: *rate_limit_per_minute,
             public_url: public_url.clone(),
             access_log: *access_log,
@@ -2661,6 +2667,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             trial_registrations_per_minute: *trial_registrations_per_minute,
             trial_ttl_ms,
             allow_hub_tokens,
+            ..HttpConfig::default()
         };
         let server = HttpServer::bind_with_config(bind, &hub, credentials, config)?;
         let address = server.local_addr()?;

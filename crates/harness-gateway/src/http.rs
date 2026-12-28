@@ -4,13 +4,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_core::auth::{AuthRole, DEFAULT_TRIAL_TTL_MS};
 use harness_core::{ActorId, Digest, Error, Hub, TenantId, ToolResult};
+use mio::net::TcpStream as MioTcpStream;
+use mio::{Events, Interest, Poll, Token, Waker};
 use serde_json::{json, Value};
 
 use crate::discovery;
@@ -19,11 +21,14 @@ use crate::{call, has_tool, tools_for, CallError, Identity, MAX_REQUEST_BYTES};
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = MAX_REQUEST_BYTES;
 pub const DEFAULT_MAX_WORKERS: usize = 64;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 #[cfg(test)]
 const MAX_WORKERS: usize = 16;
 const MAX_HEAD_BYTES: u64 = 16 * 1024;
 const MAX_KEEPALIVE_REQUESTS: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_KEEPALIVE_IDLE_TIMEOUT: Duration = IO_TIMEOUT;
+const WAKER_TOKEN: Token = Token(0);
 /// After answering, how long and how much of an unread request the server
 /// still takes in before it closes the connection.
 const LINGER: Duration = Duration::from_millis(250);
@@ -49,6 +54,10 @@ fn mcp_origin_authority<'a>(scheme: &str, authority: &'a str) -> Option<&'a str>
 pub struct HttpConfig {
     pub max_body_bytes: u64,
     pub max_workers: usize,
+    /// Maximum total tracked TCP connections (active + parked idle keep-alive).
+    pub max_connections: usize,
+    /// How long an idle keep-alive socket remains parked before being closed.
+    pub keepalive_idle_timeout: Duration,
     /// Optional per-token rate limit in requests per minute (None = unlimited).
     pub rate_limit_per_minute: Option<u32>,
     /// Public base URL (e.g. `https://api.lightspeed.nz`) advertised in discovery
@@ -74,6 +83,8 @@ impl Default for HttpConfig {
         Self {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_workers: DEFAULT_MAX_WORKERS,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            keepalive_idle_timeout: DEFAULT_KEEPALIVE_IDLE_TIMEOUT,
             rate_limit_per_minute: None,
             public_url: None,
             access_log: false,
@@ -286,6 +297,12 @@ impl<'a> HttpServer<'a> {
                 "invalid HTTP worker limit",
             ));
         }
+        if config.max_connections == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP connection limit",
+            ));
+        }
         if let Some(shop) = hub.shop() {
             if credentials.has_tenant(shop) {
                 return Err(io::Error::new(
@@ -351,7 +368,181 @@ impl<'a> HttpServer<'a> {
         limit: usize,
     ) -> io::Result<()> {
         let active = AtomicUsize::new(0);
+        let tracked = AtomicUsize::new(0);
+        let accept_done = AtomicBool::new(false);
+        let abort = AtomicBool::new(false);
+        let max_connections = self.config.max_connections;
+        let idle_timeout = self.config.keepalive_idle_timeout;
+
+        let mut poll = Poll::new()?;
+        let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN)?);
+        let (job_tx, job_rx) = mpsc::channel::<WorkerJob<'_>>();
+        let job_rx = Mutex::new(job_rx);
+        let (return_tx, return_rx) = mpsc::channel::<(ConnectionState, ConnectionSlot<'_>)>();
+
         thread::scope(|scope| {
+            // Fixed pool of `limit` scoped worker threads.
+            for _ in 0..limit {
+                let job_rx = &job_rx;
+                let return_tx = return_tx.clone();
+                let waker = Arc::clone(&waker);
+                thread::Builder::new().spawn_scoped(scope, move || loop {
+                    let job = {
+                        let Ok(rx) = job_rx.lock() else {
+                            break;
+                        };
+                        match rx.recv() {
+                            Ok(job) => job,
+                            Err(_) => break,
+                        }
+                    };
+                    let WorkerJob {
+                        mut conn,
+                        _slot,
+                        conn_slot,
+                    } = job;
+                    if matches!(
+                        self.respond_connection(&mut conn),
+                        ConnectionCycle::KeepAlive
+                    ) && return_tx.send((conn, conn_slot)).is_ok()
+                    {
+                        let _ = waker.wake();
+                    }
+                    // `_slot` drops here, immediately freeing this worker slot.
+                })?;
+            }
+            drop(return_tx);
+
+            // Readiness poller thread: parks idle keep-alive sockets without
+            // holding a worker thread or active Slot.
+            let poller_job_tx = job_tx.clone();
+            let active_ref = &active;
+            let tracked_ref = &tracked;
+            let accept_done_ref = &accept_done;
+            let abort_ref = &abort;
+            thread::Builder::new().spawn_scoped(scope, move || {
+                let mut parked: HashMap<Token, ParkedConnection<'_>> = HashMap::new();
+                let mut next_token: usize = 1;
+                let mut events = Events::with_capacity(128);
+
+                loop {
+                    if abort_ref.load(Ordering::SeqCst) {
+                        for (_, mut entry) in parked.drain() {
+                            let _ = poll.registry().deregister(&mut entry.mio_stream);
+                        }
+                        break;
+                    }
+
+                    // Drain newly returned keep-alive connections from workers.
+                    while let Ok((conn, conn_slot)) = return_rx.try_recv() {
+                        park_or_dispatch(
+                            conn,
+                            conn_slot,
+                            Instant::now() + idle_timeout,
+                            &poll,
+                            &mut parked,
+                            &mut next_token,
+                            active_ref,
+                            limit,
+                            &poller_job_tx,
+                        );
+                    }
+
+                    // Close any parked sockets whose idle deadline has expired.
+                    let now = Instant::now();
+                    let expired_tokens: Vec<Token> = parked
+                        .iter()
+                        .filter_map(|(&token, entry)| (now >= entry.idle_deadline).then_some(token))
+                        .collect();
+                    for token in expired_tokens {
+                        if let Some(mut entry) = parked.remove(&token) {
+                            let _ = poll.registry().deregister(&mut entry.mio_stream);
+                        }
+                    }
+
+                    if accept_done_ref.load(Ordering::SeqCst)
+                        && parked.is_empty()
+                        && tracked_ref.load(Ordering::SeqCst) == 0
+                    {
+                        break;
+                    }
+
+                    let timeout = parked
+                        .values()
+                        .map(|entry| entry.idle_deadline.saturating_duration_since(now))
+                        .min();
+
+                    match poll.poll(&mut events, timeout) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+
+                    for event in &events {
+                        let token = event.token();
+                        if token == WAKER_TOKEN {
+                            continue;
+                        }
+                        let Some(mut entry) = parked.remove(&token) else {
+                            continue;
+                        };
+                        let _ = poll.registry().deregister(&mut entry.mio_stream);
+                        drop(entry.mio_stream);
+
+                        if event.is_error() {
+                            continue;
+                        }
+
+                        let mut probe = [0_u8; 1];
+                        match entry.conn.reader.get_ref().stream.peek(&mut probe) {
+                            Ok(0) => {
+                                // Clean EOF on idle keep-alive socket: close directly
+                                // without consuming a worker slot.
+                            }
+                            Ok(_) => {
+                                if entry
+                                    .conn
+                                    .reader
+                                    .get_ref()
+                                    .stream
+                                    .set_nonblocking(false)
+                                    .is_ok()
+                                {
+                                    dispatch_resumed(
+                                        entry.conn,
+                                        entry.conn_slot,
+                                        active_ref,
+                                        limit,
+                                        &poller_job_tx,
+                                    );
+                                }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                if !event.is_read_closed() {
+                                    park_or_dispatch(
+                                        entry.conn,
+                                        entry.conn_slot,
+                                        entry.idle_deadline,
+                                        &poll,
+                                        &mut parked,
+                                        &mut next_token,
+                                        active_ref,
+                                        limit,
+                                        &poller_job_tx,
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                // Socket error: drop directly without consuming a worker slot.
+                            }
+                        }
+                    }
+                }
+                drop(poller_job_tx);
+            })?;
+
+            // Accept loop on the calling thread.
+            let mut accept_err = None;
             for connection in connections {
                 let stream = match connection {
                     Ok(stream) => stream,
@@ -359,17 +550,43 @@ impl<'a> HttpServer<'a> {
                         thread::sleep(Duration::from_millis(10));
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        accept_err = Some(error);
+                        break;
+                    }
                 };
-                dispatch(stream, &active, limit, |stream, slot| {
-                    thread::Builder::new().spawn_scoped(scope, move || {
-                        let _slot = slot;
-                        self.respond(stream);
-                    })?;
-                    Ok(())
+                let Some(conn_slot) = ConnectionSlot::acquire(
+                    &tracked,
+                    max_connections,
+                    &accept_done,
+                    Arc::clone(&waker),
+                ) else {
+                    let mut stream = stream;
+                    send_service_unavailable(&mut stream);
+                    continue;
+                };
+                dispatch(stream, &active, limit, |worker_stream, slot| {
+                    job_tx
+                        .send(WorkerJob {
+                            conn: ConnectionState::new(worker_stream, true),
+                            _slot: slot,
+                            conn_slot,
+                        })
+                        .map_err(|_| io::Error::other("worker pool closed"))
                 });
             }
-            Ok(())
+
+            drop(job_tx);
+            if accept_err.is_some() {
+                abort.store(true, Ordering::SeqCst);
+            }
+            accept_done.store(true, Ordering::SeqCst);
+            let _ = waker.wake();
+
+            match accept_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         })
     }
 
@@ -400,8 +617,13 @@ impl<'a> HttpServer<'a> {
         }
     }
 
+    #[cfg(test)]
     fn respond(&self, stream: TcpStream) {
-        self.respond_connection(stream, true);
+        let mut conn = ConnectionState::new(stream, true);
+        while matches!(
+            self.respond_connection(&mut conn),
+            ConnectionCycle::KeepAlive
+        ) {}
     }
 
     fn respond_before(&self, stream: TcpStream, deadline: Instant) {
@@ -433,7 +655,13 @@ impl<'a> HttpServer<'a> {
                     "Send the complete HTTP request within the timeout.",
                 );
                 let resp = HttpResponse::new(status, body);
-                let _ = write_http_response(stream, &resp, None, elapsed_ms);
+                let _ = write_http_response(
+                    stream,
+                    &resp,
+                    None,
+                    elapsed_ms,
+                    self.config.keepalive_idle_timeout,
+                );
             }
         } else if let Some(handled) = outcome {
             let _ = write_http_response(
@@ -441,6 +669,7 @@ impl<'a> HttpServer<'a> {
                 &handled.response,
                 Some(&handled.request_id),
                 elapsed_ms,
+                self.config.keepalive_idle_timeout,
             );
             self.maybe_log(&handled, elapsed_ms);
         }
@@ -453,30 +682,28 @@ impl<'a> HttpServer<'a> {
         }
     }
 
-    fn respond_connection(&self, stream: TcpStream, allow_keep_alive: bool) {
-        let _ = stream.set_nodelay(true);
-        if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
-            return;
+    fn respond_connection(&self, conn: &mut ConnectionState) -> ConnectionCycle {
+        let _ = conn.reader.get_ref().stream.set_nodelay(true);
+        if conn
+            .reader
+            .get_ref()
+            .stream
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .is_err()
+        {
+            return ConnectionCycle::Closed;
         }
-        let mut reader = BufReader::new(RequestReader {
-            stream,
-            deadline: Instant::now() + IO_TIMEOUT,
-            expired: false,
-        });
-        let mut served = 0_usize;
-        let mut last_expired = false;
-        while served < MAX_KEEPALIVE_REQUESTS {
-            reader.get_mut().deadline = Instant::now() + IO_TIMEOUT;
-            reader.get_mut().expired = false;
+        while conn.served < MAX_KEEPALIVE_REQUESTS {
+            conn.reader.get_mut().deadline = Instant::now() + IO_TIMEOUT;
+            conn.reader.get_mut().expired = false;
             let started = Instant::now();
-            let can_keep_alive = allow_keep_alive && served + 1 < MAX_KEEPALIVE_REQUESTS;
-            let outcome = self.read_request(&mut reader, can_keep_alive, served > 0);
-            let expired = reader.get_ref().expired;
-            last_expired = expired;
+            let can_keep_alive = conn.allow_keep_alive && conn.served + 1 < MAX_KEEPALIVE_REQUESTS;
+            let outcome = self.read_request(&mut conn.reader, can_keep_alive, conn.served > 0);
+            let expired = conn.reader.get_ref().expired;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             if expired {
-                if served == 0 {
-                    let stream = &mut reader.get_mut().stream;
+                if conn.served == 0 {
+                    let stream = &mut conn.reader.get_mut().stream;
                     if stream
                         .set_write_timeout(Some(Duration::from_millis(100)))
                         .is_ok()
@@ -487,38 +714,58 @@ impl<'a> HttpServer<'a> {
                             "Send the complete HTTP request within the timeout.",
                         );
                         let resp = HttpResponse::new(status, body);
-                        let _ = write_http_response(stream, &resp, None, elapsed_ms);
+                        let _ = write_http_response(
+                            stream,
+                            &resp,
+                            None,
+                            elapsed_ms,
+                            self.config.keepalive_idle_timeout,
+                        );
                     }
                 }
-                break;
+                let stream = &mut conn.reader.get_mut().stream;
+                let _ = stream.shutdown(Shutdown::Write);
+                return ConnectionCycle::Closed;
             }
             let Some(handled) = outcome else {
                 // Clean EOF on idle keep-alive socket.
-                break;
+                let stream = &mut conn.reader.get_mut().stream;
+                let _ = stream.shutdown(Shutdown::Write);
+                discard_unread(stream);
+                return ConnectionCycle::Closed;
             };
             let keep_alive = handled.response.keep_alive;
-            let stream = &mut reader.get_mut().stream;
+            let stream = &mut conn.reader.get_mut().stream;
             if write_http_response(
                 stream,
                 &handled.response,
                 Some(&handled.request_id),
                 elapsed_ms,
+                self.config.keepalive_idle_timeout,
             )
             .is_err()
             {
-                break;
+                let _ = stream.shutdown(Shutdown::Write);
+                return ConnectionCycle::Closed;
             }
             self.maybe_log(&handled, elapsed_ms);
-            served += 1;
-            if !keep_alive {
-                break;
+            conn.served += 1;
+            if !keep_alive || conn.served >= MAX_KEEPALIVE_REQUESTS {
+                let stream = &mut conn.reader.get_mut().stream;
+                let _ = stream.shutdown(Shutdown::Write);
+                discard_unread(stream);
+                return ConnectionCycle::Closed;
+            }
+            // Preserve any already-buffered bytes in BufReader so pipelined
+            // requests run immediately before parking the socket.
+            if conn.reader.buffer().is_empty() {
+                return ConnectionCycle::KeepAlive;
             }
         }
-        let stream = &mut reader.get_mut().stream;
+        let stream = &mut conn.reader.get_mut().stream;
         let _ = stream.shutdown(Shutdown::Write);
-        if !last_expired {
-            discard_unread(stream);
-        }
+        discard_unread(stream);
+        ConnectionCycle::Closed
     }
 
     fn next_request_id(&self, headers: &[httparse::Header<'_>]) -> String {
@@ -1411,6 +1658,191 @@ impl Read for RequestReader {
     }
 }
 
+struct ConnectionState {
+    reader: BufReader<RequestReader>,
+    served: usize,
+    allow_keep_alive: bool,
+}
+
+impl ConnectionState {
+    fn new(stream: TcpStream, allow_keep_alive: bool) -> Self {
+        Self {
+            reader: BufReader::new(RequestReader {
+                stream,
+                deadline: Instant::now() + IO_TIMEOUT,
+                expired: false,
+            }),
+            served: 0,
+            allow_keep_alive,
+        }
+    }
+}
+
+enum ConnectionCycle {
+    KeepAlive,
+    Closed,
+}
+
+struct WorkerJob<'a> {
+    conn: ConnectionState,
+    _slot: Slot<'a>,
+    conn_slot: ConnectionSlot<'a>,
+}
+
+struct ParkedConnection<'a> {
+    conn: ConnectionState,
+    mio_stream: MioTcpStream,
+    conn_slot: ConnectionSlot<'a>,
+    idle_deadline: Instant,
+}
+
+struct ConnectionSlot<'a> {
+    tracked: &'a AtomicUsize,
+    accept_done: &'a AtomicBool,
+    waker: Arc<Waker>,
+}
+
+impl<'a> ConnectionSlot<'a> {
+    fn acquire(
+        tracked: &'a AtomicUsize,
+        limit: usize,
+        accept_done: &'a AtomicBool,
+        waker: Arc<Waker>,
+    ) -> Option<Self> {
+        let mut count = tracked.load(Ordering::Relaxed);
+        while count < limit {
+            match tracked.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        tracked,
+                        accept_done,
+                        waker,
+                    });
+                }
+                Err(actual) => count = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ConnectionSlot<'_> {
+    fn drop(&mut self) {
+        let prev = self.tracked.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.accept_done.load(Ordering::SeqCst) {
+            let _ = self.waker.wake();
+        }
+    }
+}
+
+fn next_poll_token(next_token: &mut usize, parked: &HashMap<Token, ParkedConnection<'_>>) -> Token {
+    loop {
+        let raw = *next_token;
+        *next_token = raw.wrapping_add(1).max(1);
+        let token = Token(raw);
+        if token != WAKER_TOKEN && !parked.contains_key(&token) {
+            return token;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn park_or_dispatch<'a>(
+    conn: ConnectionState,
+    conn_slot: ConnectionSlot<'a>,
+    idle_deadline: Instant,
+    poll: &Poll,
+    parked: &mut HashMap<Token, ParkedConnection<'a>>,
+    next_token: &mut usize,
+    active: &'a AtomicUsize,
+    limit: usize,
+    job_tx: &mpsc::Sender<WorkerJob<'a>>,
+) {
+    if Instant::now() >= idle_deadline {
+        return;
+    }
+    if conn.reader.get_ref().stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut probe = [0_u8; 1];
+    match conn.reader.get_ref().stream.peek(&mut probe) {
+        Ok(0) => {
+            // Peer already sent clean EOF.
+            return;
+        }
+        Ok(_) => {
+            // Next request bytes are already readable; dispatch immediately.
+            if conn.reader.get_ref().stream.set_nonblocking(false).is_ok() {
+                dispatch_resumed(conn, conn_slot, active, limit, job_tx);
+            }
+            return;
+        }
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+        Err(_) => return,
+    }
+    let Ok(cloned) = conn.reader.get_ref().stream.try_clone() else {
+        return;
+    };
+    let mut mio_stream = MioTcpStream::from_std(cloned);
+    let token = next_poll_token(next_token, parked);
+    if poll
+        .registry()
+        .register(&mut mio_stream, token, Interest::READABLE)
+        .is_err()
+    {
+        return;
+    }
+    parked.insert(
+        token,
+        ParkedConnection {
+            conn,
+            mio_stream,
+            conn_slot,
+            idle_deadline,
+        },
+    );
+}
+
+fn dispatch_resumed<'a>(
+    mut conn: ConnectionState,
+    conn_slot: ConnectionSlot<'a>,
+    active: &'a AtomicUsize,
+    limit: usize,
+    job_tx: &mpsc::Sender<WorkerJob<'a>>,
+) {
+    if let Some(slot) = Slot::acquire(active, limit) {
+        match job_tx.send(WorkerJob {
+            conn,
+            _slot: slot,
+            conn_slot,
+        }) {
+            Ok(()) => return,
+            Err(err) => {
+                let mut job = err.0;
+                send_service_unavailable(&mut job.conn.reader.get_mut().stream);
+                return;
+            }
+        }
+    }
+    send_service_unavailable(&mut conn.reader.get_mut().stream);
+}
+
+fn send_service_unavailable(stream: &mut TcpStream) {
+    let (status, body) = refusal(503, "HTTP service is busy.", "Retry the request later.");
+    if stream
+        .set_write_timeout(Some(Duration::from_millis(100)))
+        .is_ok()
+    {
+        let _ = write_response(stream, status, None, &body);
+        let _ = stream.shutdown(Shutdown::Write);
+    }
+}
+
 struct Slot<'a>(&'a AtomicUsize);
 
 impl<'a> Slot<'a> {
@@ -1452,14 +1884,7 @@ fn dispatch<'a>(
             return;
         }
     }
-    let (status, body) = refusal(503, "HTTP service is busy.", "Retry the request later.");
-    if stream
-        .set_write_timeout(Some(Duration::from_millis(100)))
-        .is_ok()
-    {
-        let _ = write_response(&mut stream, status, None, &body);
-        let _ = stream.shutdown(Shutdown::Write);
-    }
+    send_service_unavailable(&mut stream);
 }
 
 fn header<'a>(headers: &[httparse::Header<'a>], name: &str) -> Result<Option<&'a str>, ()> {
@@ -1603,6 +2028,7 @@ fn write_http_response(
     response: &HttpResponse,
     request_id: Option<&str>,
     elapsed_ms: f64,
+    keepalive_idle_timeout: Duration,
 ) -> io::Result<()> {
     let status = response.status;
     let reason = status_reason(status);
@@ -1628,9 +2054,12 @@ fn write_http_response(
         .map(|id| format!("X-Request-Id: {id}\r\n"))
         .unwrap_or_default();
     let connection = if response.keep_alive {
-        "Connection: keep-alive\r\nKeep-Alive: timeout=10, max=64\r\n"
+        format!(
+            "Connection: keep-alive\r\nKeep-Alive: timeout={}, max={MAX_KEEPALIVE_REQUESTS}\r\n",
+            keepalive_idle_timeout.as_secs()
+        )
     } else {
-        "Connection: close\r\n"
+        "Connection: close\r\n".to_owned()
     };
     let (content_type, body_bytes): (Option<&str>, Vec<u8>) = match &response.body {
         ResponseBody::Json(value) => (
@@ -1666,7 +2095,7 @@ fn write_response(
         "POST" => "POST",
         _ => "",
     });
-    write_http_response(stream, &resp, None, 0.0)
+    write_http_response(stream, &resp, None, 0.0, DEFAULT_KEEPALIVE_IDLE_TIMEOUT)
 }
 
 fn bad_request() -> (u16, Value) {
@@ -2455,6 +2884,279 @@ mod tests {
             assert_eq!(st3, 200);
             assert_eq!(conn3, "close");
             assert!(body3.contains("2025-06-18"));
+        });
+    }
+
+    fn read_http_resp(reader: &mut BufReader<TcpStream>) -> (u16, HashMap<String, String>, String) {
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut headers = HashMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut body = vec![0_u8; len];
+        reader.read_exact(&mut body).unwrap();
+        (code, headers, String::from_utf8(body).unwrap())
+    }
+
+    #[test]
+    fn idle_keep_alive_sockets_beyond_max_workers_do_not_cause_503_and_remain_reusable() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let credentials =
+            Credentials::from_json(br#"{"token":{"tenant":"buyer","actor":"agent"}}"#).unwrap();
+        let config = HttpConfig {
+            max_workers: 8,
+            max_connections: 64,
+            ..HttpConfig::default()
+        };
+        let server =
+            HttpServer::bind_with_config("127.0.0.1:0", &hub, credentials, config).unwrap();
+        let address = server.local_addr().unwrap();
+        let idle_count = 32_usize;
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(
+                        server.listener.incoming().take(idle_count + 1),
+                        server.config.max_workers,
+                    )
+                    .unwrap();
+            });
+
+            let mut idle_sockets = Vec::with_capacity(idle_count);
+            for _ in 0..idle_count {
+                let mut socket = TcpStream::connect(address).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                write!(
+                    socket,
+                    "GET /healthz HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\n\r\n"
+                )
+                .unwrap();
+                let mut reader = BufReader::new(socket);
+                let (code, headers, body) = read_http_resp(&mut reader);
+                assert_eq!(code, 200);
+                assert_eq!(
+                    headers.get("connection").map(String::as_str),
+                    Some("keep-alive")
+                );
+                assert_eq!(
+                    headers.get("keep-alive").map(String::as_str),
+                    Some("timeout=10, max=64")
+                );
+                assert!(body.contains("\"ok\""));
+                idle_sockets.push(reader);
+            }
+
+            // All 32 idle sockets remain open (> max_workers=8); a new client must still get 200 OK.
+            assert_eq!(status(&mut send(address, "GET /v1/tools", "\r\n")), 200);
+
+            // Each idle socket can send another request on the same TCP connection.
+            for reader in &mut idle_sockets {
+                write!(
+                    reader.get_mut(),
+                    "GET /v1/tools HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer token\r\n\r\n"
+                )
+                .unwrap();
+                let (code, headers, body) = read_http_resp(reader);
+                assert_eq!(code, 200);
+                assert_eq!(headers.get("connection").map(String::as_str), Some("close"));
+                assert!(body.contains("\"tools\""));
+            }
+        });
+    }
+
+    #[test]
+    fn parked_idle_keep_alive_sockets_close_after_idle_timeout_without_blocking_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let credentials =
+            Credentials::from_json(br#"{"token":{"tenant":"buyer","actor":"agent"}}"#).unwrap();
+        let config = HttpConfig {
+            max_workers: 2,
+            max_connections: 32,
+            keepalive_idle_timeout: Duration::from_millis(150),
+            ..HttpConfig::default()
+        };
+        let server =
+            HttpServer::bind_with_config("127.0.0.1:0", &hub, credentials, config).unwrap();
+        let address = server.local_addr().unwrap();
+        let idle_count = 8_usize;
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(
+                        server.listener.incoming().take(idle_count + 1),
+                        server.config.max_workers,
+                    )
+                    .unwrap();
+            });
+
+            let mut idle_sockets = Vec::with_capacity(idle_count);
+            for _ in 0..idle_count {
+                let mut socket = TcpStream::connect(address).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                write!(
+                    socket,
+                    "GET /healthz HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\n\r\n"
+                )
+                .unwrap();
+                let mut reader = BufReader::new(socket);
+                let (code, _, _) = read_http_resp(&mut reader);
+                assert_eq!(code, 200);
+                idle_sockets.push(reader);
+            }
+
+            // Workers are not blocked by the 8 parked sockets.
+            assert_eq!(status(&mut send(address, "GET /v1/tools", "\r\n")), 200);
+
+            // Wait for the poller to close all parked idle sockets after keepalive_idle_timeout.
+            for reader in &mut idle_sockets {
+                let mut buf = [0_u8; 16];
+                let res = reader.read(&mut buf);
+                assert!(
+                    matches!(res, Ok(0))
+                        || matches!(&res, Err(e) if e.kind() == io::ErrorKind::ConnectionReset),
+                    "expected idle socket to close after timeout, got {res:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn max_connections_limit_rejects_excess_connections_with_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let credentials =
+            Credentials::from_json(br#"{"token":{"tenant":"buyer","actor":"agent"}}"#).unwrap();
+        let config = HttpConfig {
+            max_workers: 2,
+            max_connections: 4,
+            ..HttpConfig::default()
+        };
+        let server =
+            HttpServer::bind_with_config("127.0.0.1:0", &hub, credentials, config).unwrap();
+        let address = server.local_addr().unwrap();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(
+                        server.listener.incoming().take(5),
+                        server.config.max_workers,
+                    )
+                    .unwrap();
+            });
+
+            let mut idle_sockets = Vec::new();
+            for _ in 0..4 {
+                let mut socket = TcpStream::connect(address).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                write!(
+                    socket,
+                    "GET /healthz HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\n\r\n"
+                )
+                .unwrap();
+                let mut reader = BufReader::new(socket);
+                let (code, _, _) = read_http_resp(&mut reader);
+                assert_eq!(code, 200);
+                idle_sockets.push(reader);
+            }
+
+            // 5th connection exceeds max_connections = 4 and must receive 503.
+            let rejected = send_raw(
+                address,
+                &format!(
+                    "GET /v1/tools HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer token\r\n\r\n"
+                ),
+            );
+            assert!(
+                rejected.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "expected 503, got {rejected:?}"
+            );
+
+            // Drop idle sockets so the poller sees clean EOF and exits cleanly.
+            drop(idle_sockets);
+        });
+    }
+
+    #[test]
+    fn pipelined_keep_alive_requests_and_custom_timeout_header_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let credentials =
+            Credentials::from_json(br#"{"token":{"tenant":"buyer","actor":"agent"}}"#).unwrap();
+        let config = HttpConfig {
+            max_workers: 2,
+            max_connections: 16,
+            keepalive_idle_timeout: Duration::from_secs(25),
+            ..HttpConfig::default()
+        };
+        let server =
+            HttpServer::bind_with_config("127.0.0.1:0", &hub, credentials, config).unwrap();
+        let address = server.local_addr().unwrap();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(
+                        server.listener.incoming().take(1),
+                        server.config.max_workers,
+                    )
+                    .unwrap();
+            });
+
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            // Send two requests back-to-back in a single write so the second is
+            // already buffered in BufReader when the first finishes.
+            let pipelined = format!(
+                "GET /healthz HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\n\r\n\
+                 GET /healthz HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(pipelined.as_bytes()).unwrap();
+            let mut reader = BufReader::new(socket);
+
+            let (code1, headers1, _) = read_http_resp(&mut reader);
+            assert_eq!(code1, 200);
+            assert_eq!(
+                headers1.get("keep-alive").map(String::as_str),
+                Some("timeout=25, max=64")
+            );
+
+            let (code2, headers2, _) = read_http_resp(&mut reader);
+            assert_eq!(code2, 200);
+            assert_eq!(
+                headers2.get("connection").map(String::as_str),
+                Some("close")
+            );
         });
     }
 }
