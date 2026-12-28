@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -183,6 +184,8 @@ pub(crate) struct TenantLock {
     tenant: TenantId,
     /// The tenant folder the lock was taken in, so it cannot stand in for another log's lock.
     dir: PathBuf,
+    /// True if acquiring this lock created a previously absent tenant directory.
+    pub(crate) created_dir: bool,
     _file: fs::File,
 }
 
@@ -230,6 +233,7 @@ pub struct FsEventLog {
     max_line_bytes: usize,
     max_log_bytes: u64,
     heads: Mutex<HashMap<TenantId, TenantHeadSlot>>,
+    tenant_scan_count: AtomicU64,
     #[cfg(test)]
     fail_dir_sync: std::sync::atomic::AtomicBool,
 }
@@ -249,9 +253,18 @@ impl FsEventLog {
             max_line_bytes,
             max_log_bytes,
             heads: Mutex::new(HashMap::new()),
+            tenant_scan_count: AtomicU64::new(0),
             #[cfg(test)]
             fail_dir_sync: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn tenant_scan_count(&self) -> u64 {
+        self.tenant_scan_count.load(Ordering::Relaxed)
     }
 
     fn head_slot(&self, tenant: &TenantId) -> Result<TenantHeadSlot> {
@@ -271,6 +284,7 @@ impl FsEventLog {
     }
 
     pub(crate) fn tenants(&self) -> Result<Vec<TenantId>> {
+        self.tenant_scan_count.fetch_add(1, Ordering::Relaxed);
         let mut tenants = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -293,6 +307,7 @@ impl FsEventLog {
     /// entries are committed, so two processes never plan against the same history.
     pub(crate) fn lock_tenant(&self, tenant: &TenantId) -> Result<TenantLock> {
         let dir = self.root.join(tenant.as_str());
+        let created_dir = !dir.exists();
         fs::create_dir_all(&dir)?;
         let file = OpenOptions::new()
             .create(true)
@@ -303,6 +318,7 @@ impl FsEventLog {
         Ok(TenantLock {
             tenant: tenant.clone(),
             dir,
+            created_dir,
             _file: file,
         })
     }
@@ -411,6 +427,19 @@ impl FsEventLog {
             return Ok(None);
         };
         Ok(Some(Self::parse_head_bytes(&bytes, 1)?.seq))
+    }
+
+    /// The newest committed entry's digest, `Ok(Some(Digest::zero()))` when neither
+    /// head nor log exists, `Ok(None)` when the log exists without a head record
+    /// (requiring a full verified read), or `Err(DamagedLog)` when the head is damaged.
+    pub(crate) fn head_digest(&self, tenant: &TenantId) -> Result<Option<Digest>> {
+        let Some(bytes) = self.head_bytes(tenant)? else {
+            if self.path(tenant).exists() {
+                return Ok(None);
+            }
+            return Ok(Some(Digest::zero()));
+        };
+        Ok(Some(Self::parse_head_bytes(&bytes, 1)?.digest))
     }
 
     /// Reads and verifies the whole log for a tenant.
