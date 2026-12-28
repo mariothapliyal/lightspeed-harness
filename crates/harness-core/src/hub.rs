@@ -328,6 +328,7 @@ impl Command {
         Self::Product(ProductCommand::Verify(VerificationCommand::ListAssumptions { .. })) => "assumption.list",
         Self::Product(ProductCommand::Verify(VerificationCommand::RecordStructural { .. })) => "verification.record_structural",
         Self::Product(ProductCommand::Design(DesignCommand::Submit(_))) => "design.submit",
+        Self::Product(ProductCommand::Design(DesignCommand::Apply(_))) => "design.apply",
         Self::Product(ProductCommand::Design(DesignCommand::Rebuild { .. })) => "design.rebuild",
         Self::Product(ProductCommand::Design(DesignCommand::Show { .. })) => "design.show",
         Self::Product(ProductCommand::Design(DesignCommand::Context { .. })) => "design.context",
@@ -498,151 +499,6 @@ impl Command {
             || matches!(self, Self::Product(command) if command.reads_quotes())
             || matches!(self, Self::Job(command) if command.reads_shop())
             || matches!(self, Self::Order(command) if command.reads_shop())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use super::{bounded_list, Command, MAX_FINDING_BYTES};
-
-    #[test]
-    fn a_bounded_list_is_cut_on_a_character_boundary_and_counts_the_rest() {
-        let short = vec!["A1".to_owned(), "A2".to_owned()];
-        assert_eq!(bounded_list(&short, ", ", "line(s)"), "A1, A2");
-        let many: Vec<String> = (0..1000).map(|n| format!("A{n:04}")).collect();
-        let text = bounded_list(&many, ", ", "line(s)");
-        assert!(text.len() < MAX_FINDING_BYTES + 32, "{}", text.len());
-        assert!(text.starts_with("A0000, A0001"));
-        assert!(text.ends_with(" more line(s)"), "{text}");
-        // One item longer than the limit, of two-byte characters, cut at an odd byte.
-        let wide = vec![
-            format!("x{}", "é".repeat(MAX_FINDING_BYTES)),
-            "A1".to_owned(),
-        ];
-        let text = bounded_list(&wide, "; ", "pair(s)");
-        assert!(text.ends_with("…; and 1 more pair(s)"), "{text}");
-    }
-
-    #[test]
-    fn every_implemented_command_kind_is_known_and_unique() {
-        let mut seen = BTreeSet::new();
-        for &kind in Command::IMPLEMENTED_KINDS
-            .iter()
-            .chain(crate::tooling::COMMAND_KINDS)
-            .chain(crate::job::COMMAND_KINDS)
-            .chain(crate::order::COMMAND_KINDS)
-        {
-            assert!(Command::is_known_kind(kind));
-            assert!(seen.insert(kind), "duplicate command kind {kind}");
-        }
-    }
-
-    #[test]
-    fn the_job_reads_that_write_nothing_do_not_wait_on_the_tenant_lock() {
-        use crate::ids::Digest;
-        use crate::job::JobCommand;
-
-        let result = Digest::of(b"r");
-        for command in [
-            JobCommand::ShowResult {
-                result: result.clone(),
-            },
-            JobCommand::SetupSheet {
-                result: result.clone(),
-            },
-            JobCommand::Toolpath {
-                result: result.clone(),
-            },
-            JobCommand::Gate { result },
-        ] {
-            let kind = command.kind();
-            assert!(Command::Job(command).is_read_only(), "{kind}");
-        }
-    }
-
-    #[test]
-    fn apply_kind_advances_seq_and_hub_tails_incrementally_across_instances() {
-        use crate::event::EventKind;
-        use crate::ids::{ActorId, PartId, TenantId};
-        use crate::state::TenantState;
-
-        let mut state = TenantState::default();
-        let actor = ActorId::parse("tester").unwrap();
-        let kind = EventKind::PartCreated {
-            part: PartId::parse("p1").unwrap(),
-            name: "Part 1".to_owned(),
-        };
-        state.apply_kind(&kind, &actor, 100).unwrap();
-        assert_eq!(state.seq, 1);
-        state
-            .apply_kind(
-                &EventKind::PartCreated {
-                    part: PartId::parse("p2").unwrap(),
-                    name: "Part 2".to_owned(),
-                },
-                &actor,
-                200,
-            )
-            .unwrap();
-        assert_eq!(state.seq, 2);
-
-        let dir = tempfile::tempdir().unwrap();
-        let hub_a = super::Hub::open(dir.path());
-        let hub_b = super::Hub::open(dir.path());
-        let tenant = TenantId::parse("acme").unwrap();
-        let ctx = super::Context {
-            tenant: tenant.clone(),
-            actor,
-            role: super::Role::Staff,
-            run: None,
-        };
-        assert!(
-            hub_a
-                .execute(
-                    &ctx,
-                    Command::CreatePart {
-                        part: PartId::parse("p1").unwrap(),
-                        name: "One".to_owned(),
-                    }
-                )
-                .ok
-        );
-        assert_eq!(hub_b.state(&tenant).unwrap().seq, 1);
-
-        let add = hub_a.execute(
-            &ctx,
-            Command::AddArtifact {
-                bytes: b"hello".to_vec(),
-                media_type: "text/plain".to_owned(),
-                name: Some("a.txt".to_owned()),
-            },
-        );
-        assert!(add.ok);
-        let digest = add.artifacts[0].clone();
-        // hub_b catches up incrementally via TailRead::Delta and reads artifact without cloning state.
-        assert_eq!(hub_b.artifact(&tenant, &digest).unwrap(), b"hello");
-        assert_eq!(hub_b.state(&tenant).unwrap().seq, 2);
-    }
-
-    #[test]
-    fn gate_pass_and_verification_check_record_shop_bindings() {
-        use crate::gate::{GateCommand, Level};
-        use crate::ids::Digest;
-        use crate::product::ProductCommand;
-        use crate::verification::VerificationCommand;
-
-        let pass = Command::Product(ProductCommand::Gate(GateCommand::Pass {
-            revision: Digest::zero(),
-            level: Level::Concept,
-        }));
-        assert!(pass.records_shop_bindings());
-
-        let check = Command::Product(ProductCommand::Verify(VerificationCommand::RunChecks {
-            revision: Digest::zero(),
-        }));
-        assert!(check.records_shop_bindings());
     }
 }
 
@@ -1750,6 +1606,7 @@ impl Hub {
                         if (via_gateway || context.role == Role::Customer)
                             && match &design {
                                 DesignCommand::Preflight(_)
+                                | DesignCommand::Apply(_)
                                 | DesignCommand::Propose(_)
                                 | DesignCommand::Rebuild { .. } => true,
                                 DesignCommand::Submit(input) => {
@@ -2534,4 +2391,149 @@ pub fn refusal(error: &Error) -> ToolResult {
         }
     };
     ToolResult::refusal(format!("Refused: {error}."), hint)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{bounded_list, Command, MAX_FINDING_BYTES};
+
+    #[test]
+    fn a_bounded_list_is_cut_on_a_character_boundary_and_counts_the_rest() {
+        let short = vec!["A1".to_owned(), "A2".to_owned()];
+        assert_eq!(bounded_list(&short, ", ", "line(s)"), "A1, A2");
+        let many: Vec<String> = (0..1000).map(|n| format!("A{n:04}")).collect();
+        let text = bounded_list(&many, ", ", "line(s)");
+        assert!(text.len() < MAX_FINDING_BYTES + 32, "{}", text.len());
+        assert!(text.starts_with("A0000, A0001"));
+        assert!(text.ends_with(" more line(s)"), "{text}");
+        // One item longer than the limit, of two-byte characters, cut at an odd byte.
+        let wide = vec![
+            format!("x{}", "é".repeat(MAX_FINDING_BYTES)),
+            "A1".to_owned(),
+        ];
+        let text = bounded_list(&wide, "; ", "pair(s)");
+        assert!(text.ends_with("…; and 1 more pair(s)"), "{text}");
+    }
+
+    #[test]
+    fn every_implemented_command_kind_is_known_and_unique() {
+        let mut seen = BTreeSet::new();
+        for &kind in Command::IMPLEMENTED_KINDS
+            .iter()
+            .chain(crate::tooling::COMMAND_KINDS)
+            .chain(crate::job::COMMAND_KINDS)
+            .chain(crate::order::COMMAND_KINDS)
+        {
+            assert!(Command::is_known_kind(kind));
+            assert!(seen.insert(kind), "duplicate command kind {kind}");
+        }
+    }
+
+    #[test]
+    fn the_job_reads_that_write_nothing_do_not_wait_on_the_tenant_lock() {
+        use crate::ids::Digest;
+        use crate::job::JobCommand;
+
+        let result = Digest::of(b"r");
+        for command in [
+            JobCommand::ShowResult {
+                result: result.clone(),
+            },
+            JobCommand::SetupSheet {
+                result: result.clone(),
+            },
+            JobCommand::Toolpath {
+                result: result.clone(),
+            },
+            JobCommand::Gate { result },
+        ] {
+            let kind = command.kind();
+            assert!(Command::Job(command).is_read_only(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn apply_kind_advances_seq_and_hub_tails_incrementally_across_instances() {
+        use crate::event::EventKind;
+        use crate::ids::{ActorId, PartId, TenantId};
+        use crate::state::TenantState;
+
+        let mut state = TenantState::default();
+        let actor = ActorId::parse("tester").unwrap();
+        let kind = EventKind::PartCreated {
+            part: PartId::parse("p1").unwrap(),
+            name: "Part 1".to_owned(),
+        };
+        state.apply_kind(&kind, &actor, 100).unwrap();
+        assert_eq!(state.seq, 1);
+        state
+            .apply_kind(
+                &EventKind::PartCreated {
+                    part: PartId::parse("p2").unwrap(),
+                    name: "Part 2".to_owned(),
+                },
+                &actor,
+                200,
+            )
+            .unwrap();
+        assert_eq!(state.seq, 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub_a = super::Hub::open(dir.path());
+        let hub_b = super::Hub::open(dir.path());
+        let tenant = TenantId::parse("acme").unwrap();
+        let ctx = super::Context {
+            tenant: tenant.clone(),
+            actor,
+            role: super::Role::Staff,
+            run: None,
+        };
+        assert!(
+            hub_a
+                .execute(
+                    &ctx,
+                    Command::CreatePart {
+                        part: PartId::parse("p1").unwrap(),
+                        name: "One".to_owned(),
+                    }
+                )
+                .ok
+        );
+        assert_eq!(hub_b.state(&tenant).unwrap().seq, 1);
+
+        let add = hub_a.execute(
+            &ctx,
+            Command::AddArtifact {
+                bytes: b"hello".to_vec(),
+                media_type: "text/plain".to_owned(),
+                name: Some("a.txt".to_owned()),
+            },
+        );
+        assert!(add.ok);
+        let digest = add.artifacts[0].clone();
+        // hub_b catches up incrementally via TailRead::Delta and reads artifact without cloning state.
+        assert_eq!(hub_b.artifact(&tenant, &digest).unwrap(), b"hello");
+        assert_eq!(hub_b.state(&tenant).unwrap().seq, 2);
+    }
+
+    #[test]
+    fn gate_pass_and_verification_check_record_shop_bindings() {
+        use crate::gate::{GateCommand, Level};
+        use crate::ids::Digest;
+        use crate::product::ProductCommand;
+        use crate::verification::VerificationCommand;
+
+        let pass = Command::Product(ProductCommand::Gate(GateCommand::Pass {
+            revision: Digest::zero(),
+            level: Level::Concept,
+        }));
+        assert!(pass.records_shop_bindings());
+
+        let check = Command::Product(ProductCommand::Verify(VerificationCommand::RunChecks {
+            revision: Digest::zero(),
+        }));
+        assert!(check.records_shop_bindings());
+    }
 }

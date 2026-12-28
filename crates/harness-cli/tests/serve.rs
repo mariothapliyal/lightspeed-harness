@@ -207,6 +207,11 @@ fn scoped_design_mcp_lists_only_design_tools_and_rejects_out_of_scope_calls() {
             "tools/call",
             json!({"name": "design.changes", "arguments": {"part": "plate", "after_seq": 0}}),
         );
+        send(
+            15,
+            "tools/call",
+            json!({"name": "design.apply", "arguments": {"source": {}}}),
+        );
     }
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -239,6 +244,10 @@ fn scoped_design_mcp_lists_only_design_tools_and_rejects_out_of_scope_calls() {
         );
     }
     assert_eq!(responses[13]["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        responses[14]["error"]["message"],
+        "Tool or arguments are outside the pinned Design request"
+    );
 }
 
 #[test]
@@ -282,6 +291,7 @@ fn workspace_design_mcp_follows_open_revisions_without_restarting() {
     assert_eq!(init["result"]["instructions"], instructions);
     assert!(instructions.contains("Never ask the user clarifying questions."));
     assert!(instructions.contains("the assumptions you made and the choices left open"));
+    assert!(instructions.contains("No pre-saved part or approval is needed."));
     assert_eq!(
         request("prompts/get", json!({"name": "fix_dfm_blockers"}))["error"]["code"],
         -32602
@@ -295,6 +305,7 @@ fn workspace_design_mcp_follows_open_revisions_without_restarting() {
         .collect();
     for name in [
         "design.active",
+        "design.apply",
         "design.context",
         "design.preflight",
         "design.propose",
@@ -302,7 +313,7 @@ fn workspace_design_mcp_follows_open_revisions_without_restarting() {
     ] {
         assert!(names.contains(&name));
     }
-    assert_eq!(names.len(), 5);
+    assert_eq!(names.len(), 6);
     assert_eq!(
         request("tools/call", call("design.active", json!({})))["result"]["structuredContent"]
             ["targets"],
@@ -347,8 +358,11 @@ fn workspace_design_mcp_follows_open_revisions_without_restarting() {
         call("design.changes", json!({"part": "plate", "after_seq": 1})),
     );
     assert_eq!(continued["error"]["code"], -32602);
+    assert_eq!(
+        request("tools/call", context(&old))["result"]["isError"],
+        true
+    );
     for restricted in [
-        context(&old),
         call("design.submit", json!({})),
         call("design.adopt", json!({"proposal": new})),
         call("design.decline", json!({"proposal": new})),
@@ -391,8 +405,8 @@ fn workspace_design_mcp_follows_open_revisions_without_restarting() {
     );
     std::fs::write(&active, "not JSON").unwrap();
     assert_eq!(
-        request("tools/call", context(&new))["error"]["code"],
-        -32602
+        request("tools/call", context(&new))["result"]["isError"],
+        true
     );
     drop(input);
     assert!(child.wait().unwrap().success());

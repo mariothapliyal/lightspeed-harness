@@ -14,8 +14,8 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::AutonomyCommand;
 use harness_core::build::{BuildCommand, Status};
 use harness_core::design::{
-    DesignCommand, DesignRequestInput, FileBytes, PreflightInput, ProposalInput, ProposalSource,
-    SourceInput, SubmitInput,
+    ApplyInput, DesignCommand, DesignRequestInput, FileBytes, PreflightInput, ProposalInput,
+    ProposalSource, SourceInput, SubmitInput,
 };
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
@@ -850,6 +850,38 @@ pub(crate) fn tools() -> Vec<Tool> {
             },
         ),
         // Design and assembly
+        staff(
+            "design.apply",
+            "Rebuild a SolidCraft design and make its body the current revision of a part, creating the part if needed. No proposal or adoption is required.",
+            &[
+                ("source", json!({
+                    "description": "SolidCraft design JSON object, UTF-8 JSON string, or a design.preflight source bundle.",
+                    "anyOf": [{"type": "object"}, {"type": "string"}]
+                }), true),
+                ("part", name(), false),
+                ("name", text(), false),
+                ("base", json!({"type": "string", "pattern": "^[0-9a-f]{64}$",
+                    "description": "Expected current revision. Omit to use the current head, or to create the first revision of a part."}), false),
+                ("output", text(), false),
+                ("parameters", object("Parameters by name: value, unit, min, max"), false),
+                ("materials", json!({"type": "object", "additionalProperties": text()}), false),
+                ("predictions", object("Predictions by output: volume_mm3, bbox_mm"), false),
+            ],
+            |a, _| {
+                let (files, entry) = preflight_source(a.value("source")?)?;
+                design(DesignCommand::Apply(Box::new(ApplyInput {
+                    files,
+                    entry,
+                    part: maybe(a, "part")?,
+                    name: a.maybe_text("name")?.map(str::to_owned),
+                    base: maybe_digest(a, "base")?,
+                    output: a.maybe_text("output")?.map(str::to_owned),
+                    parameters: maybe(a, "parameters")?.unwrap_or_default(),
+                    materials: maybe(a, "materials")?.unwrap_or_default(),
+                    predictions: maybe(a, "predictions")?.unwrap_or_default(),
+                })))
+            },
+        ),
         staff(
             "design.submit",
             "Submit a design for the hub to rebuild and check: script_files with entry, or exact_outputs, as base64.",

@@ -66,7 +66,6 @@ enum SettingsKey {
     static let shop = "shopTenant"
     static let theme = "interfaceTheme"
     static let appearance = "appearance"
-    static let designAgentCommand = "designAgentCommand"
     /// Read once at start, never written: where the app opens (docs/22-job-editor.md, part 3).
     static let openRoute = "openRoute"
     static let openTab = "openTab"
@@ -145,17 +144,17 @@ final class WorkspaceStore: ObservableObject {
     private var designCursor = 0
     private var designLogInode: UInt64?
     @Published private(set) var designSyncError: String?
-    @Published var designAgentDraft = DesignAgentDraft()
-    @Published private var designAgentRunStatus: DesignAgentStatus?
-    @Published private var designAgentRun: UUID?
-    private var designAgentCancel: ProcessCancelToken?
-    @Published private var designAutoApplyByWorkspace: [String: DesignAutoApply] = [:]
-    @Published private var designAutoApplyNotes: [String: String] = [:]
-    @Published private var designAutoApplyStarting: Set<String> = []
+    @Published private(set) var pendingDesignRevisions: [String] = []
+    private var designVisit = UUID()
+    @Published private var designAIWorkspace: String?
     @Published var route: Route = .overview {
         didSet {
             if route != .design, designFullScreen { designFullScreen = false }
-            if oldValue == .design, route != .design { try? client?.publishDesignTargets([]) }
+            if oldValue != route, oldValue == .design || route == .design { designVisit = UUID() }
+            if oldValue == .design, route != .design {
+                pendingDesignRevisions = []
+                try? client?.publishDesignTargets([])
+            }
         }
     }
     @Published private(set) var designFullScreen = false
@@ -363,11 +362,7 @@ final class WorkspaceStore: ObservableObject {
         keptAnswers.removeAll()
         keptQuantities.removeAll()
         if designScope.changed(to: workspaceKey) {
-            designAgentCancel?.cancel()
-            designAgentRun = nil
-            designAgentCancel = nil
-            designAgentRunStatus = nil
-            designAgentDraft = DesignAgentDraft()
+            designAIWorkspace = nil
             designEditor.reset()
             stopDesignWatch()
         }
@@ -388,117 +383,34 @@ final class WorkspaceStore: ObservableObject {
 
     var designProposals: [DesignProposal] { stateWorkspace == workspaceKey ? state.openDesignProposals : [] }
 
-    private var designAutoApplyKey: String { workspaceKey + "\n" + actor }
-    var designAutoApply: DesignAutoApply? { designAutoApplyByWorkspace[designAutoApplyKey] }
-    var designAutoApplyNote: String? { designAutoApplyNotes[designAutoApplyKey] }
-    var isStartingDesignAutoApply: Bool { designAutoApplyStarting.contains(designAutoApplyKey) }
-    var canEnableDesignAutoApply: Bool { stateWorkspace == workspaceKey && readError == nil }
+    var designAIConnected: Bool { designAIWorkspace == workspaceKey }
 
-    func setDesignAutoApply(_ enabled: Bool) {
-        let key = designAutoApplyKey
-        guard enabled else {
-            designAutoApplyByWorkspace[key] = nil
-            designAutoApplyNotes[key] = nil
-            return
-        }
-        guard canEnableDesignAutoApply, designAutoApply == nil, !isStartingDesignAutoApply, let client else { return }
-        designAutoApplyStarting.insert(key)
-        designAutoApplyNotes[key] = nil
-        Task {
-            defer { designAutoApplyStarting.remove(key) }
-            let result = await Task.detached { Result { try client.designAutoApplyStart() } }.value
-            guard key == designAutoApplyKey else { return }
-            switch result {
-            case .success(let mode):
-                designAutoApplyByWorkspace[key] = mode
-            case .failure:
-                designAutoApplyNotes[key] = "Could not read the latest proposal sequence from the hub. Try enabling it again."
+    func refreshDesignConnection() {
+        designAIWorkspace = client?.claudeDesignConfigured() == true ? workspaceKey : nil
+    }
+
+    func connectClaudeDesktop(worker: URL, targets: [DesignAgentTarget]) async {
+        let workspace = workspaceKey
+        guard let connection = await perform("design-connect-claude", "Connecting AI…", changesState: false, {
+            try $0.configureClaudeDesktop(worker: worker, targets: targets)
+        }), workspace == workspaceKey else { return }
+        if route != .design { try? client?.publishDesignTargets([]) }
+        refreshDesignConnection()
+        switch connection {
+        case .configured:
+            banner = Banner(kind: .success, title: "AI connected",
+                            detail: "Restart Claude Desktop to load the connection, then ask it to create or edit a design.")
+        case .copyConfiguration(let setup):
+            let clipboard = NSPasteboard.general
+            clipboard.clearContents()
+            if clipboard.setString(setup, forType: .string) {
+                banner = Banner(kind: .info, title: "MCP setup copied",
+                                detail: "Paste it into your MCP client’s configuration. For automatic setup, open Claude Desktop once and click Connect AI again.")
+            } else {
+                banner = Banner(kind: .info, title: "Could not copy MCP setup",
+                                detail: "Open Claude Desktop once and click Connect AI again.")
             }
         }
-    }
-
-    func markDesignAutoApplyReviewed(_ id: String) {
-        designAutoApplyByWorkspace[designAutoApplyKey]?.markReviewed(id)
-    }
-
-    func noteDesignAutoApplyPause(_ note: String?) {
-        designAutoApplyNotes[designAutoApplyKey] = note
-    }
-
-    var designAgentStatus: DesignAgentStatus? { designAgentRunStatus?.visible(in: designProposals) }
-    var designAgentRunning: Bool { designAgentRun != nil }
-    var designAgentCanCancel: Bool { designAgentCancel?.isCancelled == false }
-
-    func connectClaudeDesktop(worker: URL) async -> Bool {
-        await perform("design-connect-claude", "Connecting Claude Desktop…",
-                      success: "Claude Desktop configured. Restart Claude once to load this connection.",
-                      changesState: false) {
-            try $0.configureClaudeDesktop(worker: worker)
-        } != nil
-    }
-
-    func submitDesignAgent(_ prompt: DesignAgentPrompt, worker: URL, runner: DesignAgentRunner?, claude: Bool) {
-        guard designAgentRun == nil, let client else { return }
-        let token = ProcessCancelToken()
-        let run = UUID()
-        let seq = stateWorkspace == workspaceKey ? state.seq : 0
-        designAgentRun = run
-        designAgentCancel = runner == nil ? nil : token
-        designAgentRunStatus = .running(runner == nil ? "Preparing MCP prompt…" : "Filing design request…")
-        Task {
-            defer {
-                if designAgentRun == run {
-                    designAgentRun = nil
-                    designAgentCancel = nil
-                }
-            }
-            do {
-                let setup = try await Task.detached {
-                    try client.prepareDesignAgent(prompt, worker: worker, claude: claude)
-                }.value
-                guard designAgentRun == run else { return }
-                if let runner {
-                    if !token.isCancelled { designAgentRunStatus = .running("Agent running…") }
-                    let result = await Task.detached {
-                        Result { try client.runDesignAgent(runner, setup: setup, cancelToken: token) }
-                    }.value
-                    guard designAgentRun == run else { return }
-                    let proposal = try await Task.detached {
-                        try client.designAgentProposal(part: prompt.part, requestID: setup.requestID, afterSeq: seq)
-                    }.value
-                    guard designAgentRun == run else { return }
-                    if let proposal {
-                        designAgentRunStatus = .proposalReady(proposal)
-                    } else if token.isCancelled {
-                        designAgentRunStatus = .finished("Cancelled. The filed request remains open.")
-                    } else {
-                        let code = try result.get()
-                        designAgentRunStatus = .failed(code == 0
-                            ? "The agent finished without a checked proposal. The request remains open."
-                            : "The agent exited with status \(code). Check its MCP configuration and sign-in. The request remains open.")
-                    }
-                } else {
-                    let clipboard = NSPasteboard.general
-                    clipboard.clearContents()
-                    guard clipboard.setString(claude ? setup.prompt : setup.copyText, forType: .string) else {
-                        throw HarnessError.message("The request was filed, but the MCP prompt could not be copied.")
-                    }
-                    designAgentRunStatus = .finished(claude ? "Request filed. Paste the prompt in Claude Desktop."
-                                                     : "Request filed. MCP prompt and setup copied.")
-                }
-            } catch {
-                guard designAgentRun == run else { return }
-                let hint = (error as? HarnessError)?.recoveryHint
-                designAgentRunStatus = .failed([error.localizedDescription, hint].compactMap { $0 }.joined(separator: " "))
-            }
-            if designAgentRun == run { await refresh() }
-        }
-    }
-
-    func cancelDesignAgent() {
-        guard let designAgentCancel else { return }
-        designAgentCancel.cancel()
-        designAgentRunStatus = .running("Stopping agent…")
     }
 
     var designRequests: [DesignRequestRecord] {
@@ -529,6 +441,14 @@ final class WorkspaceStore: ObservableObject {
         designSyncAgain = false
         designLogInode = nil
         designSyncError = nil
+        pendingDesignRevisions = []
+    }
+
+    @discardableResult
+    func consumeDesignRevision(_ id: String) -> Bool {
+        guard let index = pendingDesignRevisions.firstIndex(of: id) else { return false }
+        pendingDesignRevisions.removeFirst(index + 1)
+        return true
     }
 
     private func armDesignWatch(_ client: HarnessClient, id: UUID) {
@@ -560,13 +480,15 @@ final class WorkspaceStore: ObservableObject {
         let inode = DesignLogWatch.inode(at: client.designLogURL)
         let logReplaced = designLogInode != inode
         let cursor = logReplaced ? 0 : designCursor
+        let visit = route == .design ? designVisit : nil
+        let hadLog = designLogInode != nil
         let result = await Task.detached {
             Result {
                 do { return try client.drainDesignChanges(afterSeq: cursor) }
                 catch {
                     guard let seq = try? client.state()["seq"]?.int, seq < cursor else { throw error }
                     let reset = try client.drainDesignChanges(afterSeq: 0)
-                    return (nextSeq: reset.nextSeq, hasChanges: true)
+                    return (nextSeq: reset.nextSeq, hasChanges: true, revisions: [String]())
                 }
             }
         }.value
@@ -582,6 +504,13 @@ final class WorkspaceStore: ObservableObject {
                 designCursor = page.nextSeq
                 designLogInode = inode
                 designSyncError = nil
+                if route == .design, visit == designVisit, !logReplaced || !hadLog {
+                    let candidates = (pendingDesignRevisions + page.revisions).filter {
+                        !designEditor.presentedRevisions.contains($0) && state.liveDesignRevision($0) != nil
+                    }
+                    var seen: Set<String> = []
+                    pendingDesignRevisions = candidates.filter { seen.insert($0).inserted }
+                }
             }
         case .failure(let error):
             designSyncError = error.localizedDescription

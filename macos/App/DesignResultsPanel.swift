@@ -7,9 +7,6 @@ struct DesignResultsPanel: View {
     let preview: (DesignProposal) -> Void
     let adopt: (DesignProposal) -> Void
     let decline: (DesignProposal) -> Void
-    let agentPins: [DesignRequestDraft.Pin]
-    let sendPrompt: (DesignAgentDraft, DesignAgentRunner?, Bool) -> Void
-    let connectClaude: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -19,27 +16,26 @@ struct DesignResultsPanel: View {
             }
             .padding(14)
             Divider()
-            DesignAgentPromptBar(pins: agentPins, actionsDisabled: actionsDisabled, send: sendPrompt,
-                                 connectClaude: connectClaude)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Proposal inbox").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
-                        if let error = store.designSyncError {
-                            AlertRow(text: "Live design updates could not sync: \(error)", tone: .warning)
+                    if !store.designProposals.isEmpty || store.designSyncError != nil {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Proposal inbox").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
+                            if let error = store.designSyncError {
+                                AlertRow(text: "Live design updates could not sync: \(error)", tone: .warning)
+                            }
+                            ForEach(store.designProposals) { proposal in
+                                DesignProposalCard(proposal: proposal, actionsDisabled: actionsDisabled,
+                                                   preview: { preview(proposal) }, adopt: { adopt(proposal) },
+                                                   decline: { decline(proposal) })
+                            }
                         }
-                        if store.designProposals.isEmpty {
-                            Text("No open proposals.").font(Typeface.caption).foregroundStyle(Palette.secondary)
-                        }
-                        ForEach(store.designProposals) { proposal in
-                            DesignProposalCard(proposal: proposal, actionsDisabled: actionsDisabled,
-                                               preview: { preview(proposal) }, adopt: { adopt(proposal) },
-                                               decline: { decline(proposal) })
-                        }
+                        Divided()
                     }
-                    Divided()
-                    openRequests
-                    Divided()
+                    if !store.designRequests.isEmpty {
+                        openRequests
+                        Divided()
+                    }
                     if let results, !results.bodies.isEmpty {
                         if !results.findings.isEmpty {
                             Panel("Submission findings") {
@@ -64,9 +60,6 @@ struct DesignResultsPanel: View {
     private var openRequests: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Open requests").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
-            if store.designRequests.isEmpty {
-                Text("No open requests.").font(Typeface.caption).foregroundStyle(Palette.secondary)
-            }
             ForEach(store.designRequests) { request in
                 let part = store.state.part(request.part)
                 let number = part?.revisions.firstIndex(of: request.revision).map { $0 + 1 }
@@ -93,83 +86,6 @@ struct DesignResultsPanel: View {
                 }
             }
         }
-    }
-}
-
-private struct DesignAgentPromptBar: View {
-    @EnvironmentObject private var store: WorkspaceStore
-    @AppStorage(SettingsKey.designAgentCommand) private var command = ""
-    let pins: [DesignRequestDraft.Pin]
-    let actionsDisabled: Bool
-    let send: (DesignAgentDraft, DesignAgentRunner?, Bool) -> Void
-    let connectClaude: () -> Void
-
-    var body: some View {
-        let draft = store.designAgentDraft
-        let revisionAvailable = draft.revision.isEmpty || pins.contains { $0.id == draft.revision }
-        VStack(alignment: .leading, spacing: 7) {
-            if let pin = pins.first {
-                Text("Ask a design agent").font(Typeface.ui(12, .semibold)).foregroundStyle(Palette.text)
-                if pins.count > 1 || !revisionAvailable {
-                    Picker("Saved part", selection: $store.designAgentDraft.revision) {
-                        if !revisionAvailable {
-                            Text("Previously selected revision is unavailable").tag(draft.revision)
-                        }
-                        Text("Selected body, or \(pin.name)").tag("")
-                        ForEach(pins) { pin in
-                            Text("\(pin.name) · Rev \(pin.number)").tag(pin.id)
-                        }
-                    }
-                    .controlSize(.small)
-                } else {
-                    Text("\(pin.name) · Saved rev \(pin.number) · \(Format.short(pin.id))")
-                        .font(Typeface.caption).foregroundStyle(Palette.secondary)
-                }
-                TextField("Describe what should change", text: $store.designAgentDraft.goal, axis: .vertical)
-                    .lineLimit(1...3).textFieldStyle(.plain).fieldStyle()
-                    .accessibilityLabel("Design agent goal")
-                Toggle("Attach selection from saved geometry", isOn: $store.designAgentDraft.includeTarget)
-                    .font(Typeface.caption).controlSize(.small)
-                Button("Connect Claude Desktop", action: connectClaude)
-                    .buttonStyle(.bordered).controlSize(.small)
-                    .disabled(actionsDisabled || store.designAgentRunning)
-                    .help("Configure this workspace once. Restart Claude Desktop only to load the connection.")
-                HStack(spacing: 8) {
-                    Button("Copy Claude prompt") { send(draft, nil, true) }
-                    if let runner = try? DesignAgentRunner(command) {
-                        Button("Run agent") { send(draft, runner, false) }
-                            .buttonStyle(.borderedProminent)
-                    }
-                    Menu("More") {
-                        Button("Copy MCP prompt & setup") { send(draft, nil, false) }
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(actionsDisabled || store.designAgentRunning || draft.goalText.isEmpty || !revisionAvailable)
-            }
-            if let status = store.designAgentStatus {
-                switch status {
-                case .running(let message):
-                    HStack(spacing: 7) {
-                        ProgressView().controlSize(.small)
-                        Text(message).font(Typeface.caption).foregroundStyle(Palette.secondary)
-                        Spacer()
-                        if store.designAgentCanCancel {
-                            Button("Cancel", action: store.cancelDesignAgent).buttonStyle(.bordered).controlSize(.small)
-                        }
-                    }
-                case .finished(let message):
-                    Text(message).font(Typeface.caption).foregroundStyle(Palette.secondary)
-                case .proposalReady(let id):
-                    Text("Proposal ready · \(Format.short(id)). Review it in the inbox.")
-                        .font(Typeface.caption).foregroundStyle(Palette.secondary)
-                case .failed(let message):
-                    AlertRow(text: message, tone: .warning)
-                }
-            }
-        }
-        .padding(pins.isEmpty && store.designAgentStatus == nil ? 0 : 12)
     }
 }
 

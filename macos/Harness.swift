@@ -532,10 +532,33 @@ struct HarnessClient: Sendable {
         try JSONEncoder().encode(targets).write(to: designActiveURL, options: .atomic)
     }
 
-    func configureClaudeDesktop(worker: URL, config: URL = HarnessClient.claudeConfigURL) throws {
+    enum ClaudeDesignConnection: Sendable, Equatable {
+        case configured
+        case copyConfiguration(String)
+    }
+
+    func claudeDesignConfigured(config: URL = HarnessClient.claudeConfigURL) -> Bool {
+        guard let bytes = try? Data(contentsOf: config),
+              let json = try? JSON.parse(bytes) else { return false }
+        return json["mcpServers"]?[claudeServerName]?["command"]?.string == executable.path
+    }
+
+    @discardableResult
+    func configureClaudeDesktop(worker: URL, config: URL = HarnessClient.claudeConfigURL,
+                                targets: [DesignAgentTarget] = []) throws -> ClaudeDesignConnection {
         let files = FileManager.default
+        let declaration = try writeDesignAgentWorker(worker, to: designAgentDirectory)
+        try publishDesignTargets(targets)
+        let agent = with(tenant: tenant, actor: "design-agent")
+        let args = Lsh.arguments(identity: agent.identity, ["serve-mcp"], options: [
+            .flag("staff"), .value("design-worker", declaration.path), .value("design-active", designActiveURL.path)
+        ])
+        let server: [String: Any] = ["command": executable.path, "args": args]
+        let formatting: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         guard files.fileExists(atPath: config.deletingLastPathComponent().path) else {
-            throw HarnessError.message("Open Claude Desktop once, then try connecting again.")
+            let bytes = try JSONSerialization.data(withJSONObject: ["mcpServers": [claudeServerName: server]],
+                                                   options: formatting)
+            return .copyConfiguration(String(decoding: bytes, as: UTF8.self))
         }
         var settings: [String: Any] = [:]
         do {
@@ -553,15 +576,11 @@ struct HarnessClient: Sendable {
             }
             servers = dictionary
         }
-        let declaration = try writeDesignAgentWorker(worker, to: designAgentDirectory)
-        let agent = with(tenant: tenant, actor: "design-agent")
-        let args = Lsh.arguments(identity: agent.identity, ["serve-mcp"], options: [
-            .flag("staff"), .value("design-worker", declaration.path), .value("design-active", designActiveURL.path)
-        ])
-        servers[claudeServerName] = ["command": executable.path, "args": args]
+        servers[claudeServerName] = server
         settings["mcpServers"] = servers
-        try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        try JSONSerialization.data(withJSONObject: settings, options: formatting)
             .write(to: config, options: .atomic)
+        return .configured
     }
 
     private func writeDesignAgentWorker(_ worker: URL, to directory: URL) throws -> URL {
@@ -746,7 +765,7 @@ struct HarnessClient: Sendable {
         }
     }
 
-    private func editableDesignSource(_ source: DesignSourceRecord, worker: URL) throws -> String? {
+    func editableDesignSource(_ source: DesignSourceRecord, worker: URL) throws -> String? {
         let tree = try JSON.parse(artifactBytes(source.tree))
         guard let entry = tree["entry"]?.string, let digest = tree["files"]?[entry]?.string else {
             throw incomplete
@@ -781,19 +800,16 @@ struct HarnessClient: Sendable {
         return page
     }
 
-    func designAutoApplyStart() throws -> DesignAutoApply {
-        guard let seq = try state()["seq"]?.int, seq >= 0 else { throw incomplete }
-        return DesignAutoApply(afterSeq: seq)
-    }
-
-    func drainDesignChanges(afterSeq: Int) throws -> (nextSeq: Int, hasChanges: Bool) {
+    func drainDesignChanges(afterSeq: Int) throws -> (nextSeq: Int, hasChanges: Bool, revisions: [String]) {
         var cursor = afterSeq
         var changed = false
+        var revisions: [String] = []
         while true {
             let page = try designChanges(afterSeq: cursor)
             cursor = page.nextSeq
             changed = changed || page.hasChanges
-            if !page.hasMore { return (cursor, changed) }
+            revisions.append(contentsOf: page.revisions)
+            if !page.hasMore { return (cursor, changed, revisions) }
         }
     }
 
