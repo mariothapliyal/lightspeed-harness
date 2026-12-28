@@ -43,7 +43,20 @@ struct MacUpdate {
     static let releases = repository.appendingPathComponent("releases")
     static let latest = releases.appendingPathComponent("latest")
     static let archiveName = "Lightspeed-Harness.zip"
+    static let signatureName = archiveName + ".sig"
     static let appName = "Lightspeed Harness.app"
+    static let updatePublicKeyInfoKey = "LightspeedUpdatePublicKey"
+
+    static func pinnedPublicKey(of bundle: Bundle = .main) -> Curve25519.Signing.PublicKey? {
+        guard let encoded = bundle.object(forInfoDictionaryKey: updatePublicKeyInfoKey) as? String else {
+            return nil
+        }
+        let trimmed = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw = Data(base64Encoded: trimmed), raw.count == 32 else {
+            return nil
+        }
+        return try? Curve25519.Signing.PublicKey(rawRepresentation: raw)
+    }
 
     static func release(at url: URL, newerThan installed: MacReleaseVersion) throws -> MacReleaseVersion? {
         if url == releases { return nil }
@@ -57,6 +70,7 @@ struct MacUpdate {
 
     static func installedVersion(of bundle: Bundle) -> MacReleaseVersion? {
         guard bundle.object(forInfoDictionaryKey: "LightspeedReleaseBuild") as? Bool == true,
+              pinnedPublicKey(of: bundle) != nil,
               let installed = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
             return nil
         }
@@ -75,7 +89,14 @@ struct MacUpdate {
         return try release(at: url, newerThan: installed)
     }
 
-    static func prepare(_ version: MacReleaseVersion, replacing app: URL) async throws -> URL {
+    static func prepare(
+        _ version: MacReleaseVersion,
+        replacing app: URL,
+        publicKey: Curve25519.Signing.PublicKey? = nil
+    ) async throws -> URL {
+        guard let key = publicKey ?? pinnedPublicKey(of: .main) else {
+            throw MacUpdateError.invalidApp
+        }
         let fm = FileManager.default
         let parent = app.deletingLastPathComponent()
         guard app.pathExtension == "app", fm.isWritableFile(atPath: parent.path) else {
@@ -91,7 +112,8 @@ struct MacUpdate {
             let release = releases.appendingPathComponent("download/v\(version)")
             let zip = try await download(release.appendingPathComponent(archiveName), to: stage)
             let checksum = try await download(release.appendingPathComponent(archiveName + ".sha256"), to: stage)
-            return try unpack(zip, checksum: checksum, in: stage, version: version)
+            let signature = try await download(release.appendingPathComponent(signatureName), to: stage)
+            return try unpack(zip, checksum: checksum, signature: signature, publicKey: key, in: stage, version: version)
         } catch {
             try? fm.removeItem(at: stage)
             throw error
@@ -111,8 +133,19 @@ struct MacUpdate {
         return copy
     }
 
-    static func unpack(_ zip: URL, checksum: URL, in stage: URL, version: MacReleaseVersion) throws -> URL {
+    static func unpack(
+        _ zip: URL,
+        checksum: URL,
+        signature: URL?,
+        publicKey: Curve25519.Signing.PublicKey? = nil,
+        in stage: URL,
+        version: MacReleaseVersion
+    ) throws -> URL {
         try verifyChecksum(of: zip, against: checksum)
+        guard let key = publicKey ?? pinnedPublicKey(of: .main) else {
+            throw MacUpdateError.invalidApp
+        }
+        try verifySignature(of: zip, against: signature, publicKey: key)
         let extracted = stage.appendingPathComponent("unpacked", isDirectory: true)
         try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: false)
         guard try run("/usr/bin/ditto", ["-x", "-k", zip.path, extracted.path]) else {
@@ -129,6 +162,35 @@ struct MacUpdate {
             throw MacUpdateError.invalidApp
         }
         return candidate
+    }
+
+    static func verifySignature(
+        of zip: URL,
+        against signature: URL?,
+        publicKey: Curve25519.Signing.PublicKey
+    ) throws {
+        guard let signature,
+              let sigFile = try? FileHandle(forReadingFrom: signature) else {
+            throw MacUpdateError.invalidApp
+        }
+        defer { try? sigFile.close() }
+        let rawData: Data?
+        do {
+            rawData = try sigFile.read(upToCount: 512)
+        } catch {
+            throw MacUpdateError.invalidApp
+        }
+        guard let raw = rawData, raw.count < 512,
+              let text = String(data: raw, encoding: .utf8)?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              let sigData = Data(base64Encoded: text),
+              sigData.count == 64 else {
+            throw MacUpdateError.invalidApp
+        }
+        let archiveData = try Data(contentsOf: zip, options: .mappedIfSafe)
+        guard publicKey.isValidSignature(sigData, for: archiveData) else {
+            throw MacUpdateError.invalidApp
+        }
     }
 
     static func verifyChecksum(of zip: URL, against checksum: URL) throws {
