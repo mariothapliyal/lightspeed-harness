@@ -328,6 +328,7 @@ impl Command {
         Self::Product(ProductCommand::Verify(VerificationCommand::ListAssumptions { .. })) => "assumption.list",
         Self::Product(ProductCommand::Verify(VerificationCommand::RecordStructural { .. })) => "verification.record_structural",
         Self::Product(ProductCommand::Design(DesignCommand::Submit(_))) => "design.submit",
+        Self::Product(ProductCommand::Design(DesignCommand::Apply(_))) => "design.apply",
         Self::Product(ProductCommand::Design(DesignCommand::Rebuild { .. })) => "design.rebuild",
         Self::Product(ProductCommand::Design(DesignCommand::Show { .. })) => "design.show",
         Self::Product(ProductCommand::Design(DesignCommand::Context { .. })) => "design.context",
@@ -1750,6 +1751,7 @@ impl Hub {
                         if (via_gateway || context.role == Role::Customer)
                             && match &design {
                                 DesignCommand::Preflight(_)
+                                | DesignCommand::Apply(_)
                                 | DesignCommand::Propose(_)
                                 | DesignCommand::Rebuild { .. } => true,
                                 DesignCommand::Submit(input) => {

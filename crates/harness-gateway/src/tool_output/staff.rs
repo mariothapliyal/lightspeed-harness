@@ -638,6 +638,11 @@ pub(super) fn metadata(tool: &str) -> Option<Value> {
         "assumption.list" => {
             json!({"product": name(), "assumptions": rows(json!({"assumption": digest(), "record": assumption()}))})
         }
+        "design.apply" => {
+            json!({"submission": digest(), "kind": design_kind(), "worker": nullable(worker()),
+            "outputs": design_outputs(), "predictions_hold": flag(), "output": name(), "part": name(),
+            "revision": digest(), "current_revision": nullable(digest())})
+        }
         "design.submit" => {
             json!({"submission": digest(), "kind": design_kind(), "worker": nullable(worker()),
             "outputs": design_outputs(), "predictions_hold": flag(), "output": name(), "part": name(), "current_revision": nullable(digest())})

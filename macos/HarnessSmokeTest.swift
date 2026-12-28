@@ -23,7 +23,7 @@ struct HarnessSmokeTest {
                      "A typed amount that cannot be held is refused")
 
         solidCraftRecordRules()
-        designAgentDraftRules()
+        designFullScreenRules()
 
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()
@@ -163,21 +163,18 @@ struct HarnessSmokeTest {
         try structuralPartNames()
         try designFlow(app: app, root: root, stlFixture: stlFixture)
         try designProposalFlow(app: app, root: root, fixtures: jobFixtures)
+        try liveDesignMCP(app: app, root: root)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox, design request and Design agent MCP smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data, launch option, design, proposal inbox, design request and live Design MCP smoke tests.")
     }
 
-    @MainActor static func designAgentDraftRules() {
+    @MainActor static func designFullScreenRules() {
         let store = WorkspaceStore()
         store.route = .design
-        precondition(store.designAutoApply == nil, "Automatic adoption must be off unless a person opts in")
-        let draft = DesignAgentDraft(goal: "Thicken this wall to 2 mm", revision: "chosen-revision", includeTarget: false)
-        store.designAgentDraft = draft
         store.toggleDesignFullScreen()
-        precondition(store.designFullScreen && store.designAgentDraft == draft)
+        precondition(store.designFullScreen)
         store.toggleDesignFullScreen()
-        precondition(!store.designFullScreen && store.designAgentDraft == draft,
-                     "Leaving Design Full Screen must restore the unsent prompt, part and selection choice")
+        precondition(!store.designFullScreen)
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
@@ -274,6 +271,7 @@ struct HarnessSmokeTest {
         let start = documents(["sample", "new-design"], active: "new-design", start: true)
         precondition(start.startPage && start.activeID == "new-design",
                      "SolidCraft reports Start separately from the active design")
+        precondition(!start.canReplaceActiveDesign)
         var records = SolidCraftRecords<String>()
         records.update(start)
         records["sample"] = "part-one"
@@ -315,6 +313,12 @@ struct HarnessSmokeTest {
                                  .object(["document_id": .string("preview"), "dirty": .bool(false)])])
         ]))
         precondition(dirty?.dirtyIDs == ["draft"], "A clean active preview must not hide a draft's unsaved edits")
+        precondition(dirty?.canReplaceActiveDesign == true)
+        let activeDraft = SolidCraftDocuments(.object([
+            "active_document_id": .string("draft"), "start_page": .bool(false),
+            "documents": .array([.object(["document_id": .string("draft"), "dirty": .bool(true)])])
+        ]))
+        precondition(activeDraft?.canReplaceActiveDesign == false, "A live edit must open separately from an active draft")
     }
 
     static func designDownloadRules(root: URL) throws {
@@ -430,31 +434,15 @@ struct HarnessSmokeTest {
         precondition(changed.wait(timeout: .now() + 5) == .success, "A proposal from another client must wake the log watcher")
         let proposedCursor = try client.drainDesignChanges(afterSeq: requestChanges.nextSeq)
         precondition(proposedCursor.hasChanges && proposedCursor.nextSeq > requestChanges.nextSeq)
-        let optIn = try client.designAutoApplyStart()
         let (declined, _) = try propose("shorter", length: 15)
         let pending = try WorkspaceState(json: client.state())
         precondition(Set(pending.openDesignProposals.map(\.id)) == Set([id, declined]))
-        let adoptionStatus = DesignAgentStatus.proposalReady(id)
-        let declineStatus = DesignAgentStatus.proposalReady(declined)
-        precondition(adoptionStatus.visible(in: pending.openDesignProposals) != nil
-                     && declineStatus.visible(in: pending.openDesignProposals) != nil)
         precondition(pending.part("plate")?.revisions == [base] && pending.designSources[id] == nil)
         guard let proposal = pending.openDesignProposals.first(where: { $0.id == id }) else {
             throw HarnessError.message("The proposal is missing from the inbox.")
         }
         precondition(proposal.author == "review-agent" && proposal.rationale == "Review longer" && proposal.base == base)
         let liveTarget = DesignAgentTarget(part: proposal.part, revision: base)
-        let ledger = LedgerEvent.read(from: client.designLogURL)
-        precondition(optIn.afterSeq == proposedCursor.nextSeq && optIn.afterSeq > requestChanges.nextSeq)
-        precondition(optIn.next(in: pending.openDesignProposals, events: ledger, openRevisions: [base])?.id == declined,
-                     "A proposal already on the hub at opt-in must stay manual even if the inbox has not refreshed")
-        var autoApply = DesignAutoApply(afterSeq: requestChanges.nextSeq)
-        precondition(autoApply.next(in: pending.openDesignProposals, events: ledger, openRevisions: [base])?.id == id)
-        precondition(autoApply.next(in: pending.openDesignProposals, events: ledger, openRevisions: []) == nil)
-        autoApply.markReviewed(id)
-        precondition(autoApply.next(in: pending.openDesignProposals, events: ledger, openRevisions: [base])?.id == declined)
-        let afterBoth = DesignAutoApply(afterSeq: pending.seq)
-        precondition(afterBoth.next(in: pending.openDesignProposals, events: ledger, openRevisions: [base]) == nil)
         let savedIDs = saved.metadata["outputs"]?.object?.values.compactMap { $0["revision"]?.string } ?? []
         let allTargets = pending.designAgentTargets(savedRevisions: savedIDs + [base])
         precondition(allTargets.map(\.part).sorted() == ["mate", "plate"] && allTargets.contains(liveTarget))
@@ -500,9 +488,7 @@ struct HarnessSmokeTest {
         _ = try refusalInFull("An unnamed actor cannot adopt") { try agent.adoptDesignProposal(id) }
         _ = try client.declineDesignProposal(declined, reason: "Keep the longer plate")
         let afterDecline = try WorkspaceState(json: client.state())
-        precondition(declineStatus.visible(in: afterDecline.openDesignProposals) == nil
-                     && adoptionStatus.visible(in: afterDecline.openDesignProposals) != nil,
-                     "Declining clears only the ready status for the declined proposal")
+        precondition(afterDecline.openDesignProposals.map(\.id) == [id])
         guard let mateID = saved.metadata["outputs"]?["Mate"]?["revision"]?.string,
               let mate = pending.revisions[mateID] else { throw HarnessError.message("The mate revision is missing.") }
         let materialID = try client.createRevision(part: mate.part, artifacts: mate.artifacts, parent: mate.id,
@@ -511,8 +497,6 @@ struct HarnessSmokeTest {
         let decisions = try client.drainDesignChanges(afterSeq: proposedCursor.nextSeq)
         let decided = try WorkspaceState(json: client.state())
         precondition(decisions.hasChanges && decisions.nextSeq == decided.seq && decided.openDesignProposals.isEmpty)
-        precondition(adoptionStatus.visible(in: decided.openDesignProposals) == nil,
-                     "Adopting clears the ready status for the adopted proposal")
         precondition(decided.designRequests[ignoredID]?.status == .dismissed
                      && decided.designRequests[ignoredID]?.resolutionNote == "Already checked"
                      && decided.designRequests[faceID]?.status == .resolved
@@ -538,16 +522,9 @@ struct HarnessSmokeTest {
         let blockedReport = try JSON.parse(Data(#"{"verification":{"outputs":{"Plate":{"passed":false,"findings":["No capable profile"]}}}}"#.utf8))
         let blocked = decided.adoptedDesignVerification(for: revision.id) { _ in blockedReport }
         precondition(blocked?.dfmPassed == false && blocked?.currentWarnings == ["No capable profile"])
-        precondition(DesignAutoApply.check(base: base, current: base, dirty: false, report: verified) == .apply)
-        precondition(DesignAutoApply.check(base: base, current: id, dirty: false, report: verified) == .stale)
-        precondition(DesignAutoApply.check(base: base, current: base, dirty: true, report: verified) == .unsaved)
-        precondition(DesignAutoApply.check(base: base, current: base, dirty: false, report: blocked) == .unverified)
         let siblingFailure = try JSON.parse(Data(#"{"verification":{"passed":false,"predictions_verified":true,"outputs":{"Plate":{"geometry_valid":true,"passed":true},"Mate":{"geometry_valid":true,"passed":false}}}}"#.utf8))
         let targetPassed = DesignProposalVerification(siblingFailure, output: "Plate")
         precondition(targetPassed?.dfmPassed == true)
-        precondition(DesignAutoApply.check(base: base, current: base, dirty: false, report: targetPassed) == .unverified,
-                     "A passing target body must not hide a sibling's failed DFM")
-        precondition(DesignAutoApply.check(base: base, current: base, dirty: false, report: nil) == .unverified)
         precondition(decided.adoptedDesignVerification(for: declined) { _ in report } == nil
                      && decided.adoptedDesignVerification(for: revision.id) { _ in nil } == nil)
         let opened = try client.openDesign(revision.input, worker: worker)
@@ -617,7 +594,8 @@ struct HarnessSmokeTest {
         let config = root.appendingPathComponent("claude_desktop_config.json")
         let original = Data(#"{"mcpServers":{"other":{"command":"/bin/true"}},"preferences":{"theme":"dark"}}"#.utf8)
         try original.write(to: config)
-        try client.configureClaudeDesktop(worker: worker, config: config)
+        let connection = try client.configureClaudeDesktop(worker: worker, config: config)
+        precondition(connection == .configured && client.claudeDesignConfigured(config: config))
         let configured = try JSON.parse(Data(contentsOf: config))
         precondition(configured["preferences"]?["theme"]?.string == "dark")
         let servers = configured["mcpServers"]?.object ?? [:]
@@ -635,6 +613,9 @@ struct HarnessSmokeTest {
         try client.configureClaudeDesktop(worker: worker, config: config)
         let repeated = try JSON.parse(Data(contentsOf: config))
         precondition(repeated == configured, "Connecting again updates the same server without affecting other settings")
+        let cleared = try JSONDecoder().decode([DesignAgentTarget].self,
+                                               from: Data(contentsOf: URL(fileURLWithPath: String(path))))
+        precondition(cleared.isEmpty, "Connecting with no open part must write an empty target list")
         let malformed = Data(#"{"mcpServers":[]}"#.utf8)
         try malformed.write(to: config)
         do {
@@ -645,6 +626,79 @@ struct HarnessSmokeTest {
         }
         let preserved = try Data(contentsOf: config)
         precondition(preserved == malformed)
+    }
+
+    static func liveDesignMCP(app: URL, root: URL) throws {
+        let client = HarnessClient(executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+                                   root: root.appendingPathComponent("Live Design workspace"),
+                                   tenant: "live", actor: "tester", shop: "live-shop")
+        let worker = app.appendingPathComponent("Contents/Resources/DesignWorker")
+        let config = root.appendingPathComponent("Missing Claude folder/claude_desktop_config.json")
+        guard case .copyConfiguration(let setup) = try client.configureClaudeDesktop(worker: worker, config: config),
+              let server = try JSON.parse(Data(setup.utf8))["mcpServers"]?.object?.values.first,
+              let args = server["args"]?.strings,
+              let active = args.first(where: { $0.hasPrefix("--design-active=") })?.dropFirst("--design-active=".count),
+              let declaration = args.first(where: { $0.hasPrefix("--design-worker=") })?.dropFirst("--design-worker=".count)
+        else { throw HarnessError.message("Connect AI did not provide a local MCP fallback.") }
+        precondition(!FileManager.default.fileExists(atPath: config.path))
+        precondition(!client.claudeDesignConfigured(config: config))
+        precondition(FileManager.default.fileExists(atPath: String(declaration)))
+        let targets = try JSONDecoder().decode([DesignAgentTarget].self,
+                                               from: Data(contentsOf: URL(fileURLWithPath: String(active))))
+        precondition(targets.isEmpty)
+
+        func call(_ name: String, _ arguments: [String: JSON] = [:]) throws -> JSON {
+            let request = JSON.object(["jsonrpc": .string("2.0"), "id": .number(1), "method": .string("tools/call"),
+                                       "params": .object(["name": .string(name), "arguments": .object(arguments)])])
+            var input = try JSONEncoder().encode(request)
+            input.append(10)
+            let output = try Lsh.run(client.executable, args, in: root, timeoutSeconds: 130, input: input)
+            guard output.status == 0,
+                  let response = try JSON.parse(output.stdout)["result"]?["structuredContent"] else {
+                throw HarnessError.message("Live MCP call failed: \(name). \(output.stderr)")
+            }
+            return response
+        }
+
+        func source(length: Int) throws -> JSON {
+            let commands = root.appendingPathComponent("live-design-\(length)-commands.json")
+            let file = root.appendingPathComponent("live-design-\(length)-source.json")
+            let script = JSON.object(["commands": .array([.object([
+                "command": .string("solid.box"),
+                "params": .object(["length": .number(Double(length)), "width": .number(10), "height": .number(2),
+                                   "body_name": .string("Body")])
+            ])])])
+            try JSONEncoder().encode(script).write(to: commands)
+            let result = try Lsh.run(worker.appendingPathComponent("solidcraft-cli"),
+                                     ["run", commands.path, "--save", file.path, "--quiet"], in: root)
+            guard result.status == 0 else { throw HarnessError.message(result.stderr) }
+            return try JSON.parse(Data(contentsOf: file))
+        }
+
+        let activeBefore = try call("design.active")
+        precondition(activeBefore["targets"]?.array?.isEmpty == true)
+        let first = try call("design.apply", ["name": .string("Live design"), "source": source(length: 12)])
+        guard first["ok"]?.bool == true, let base = first["metadata"]?["revision"]?.string else {
+            throw HarnessError.message(first["summary"]?.string ?? "The first live revision was not saved.")
+        }
+        let initial = try client.drainDesignChanges(afterSeq: 0)
+        precondition(initial.revisions == [base])
+        let initialState = try WorkspaceState(json: client.state())
+        precondition(initialState.liveDesignRevision(base)?.name == "Live design")
+        let updated = try call("design.apply", ["part": .string("live-design"), "base": .string(base),
+                                                "source": source(length: 18)])
+        guard updated["ok"]?.bool == true, let id = updated["metadata"]?["revision"]?.string else {
+            throw HarnessError.message(updated["summary"]?.string ?? "The live edit was not saved.")
+        }
+        let feed = try client.drainDesignChanges(afterSeq: initial.nextSeq)
+        let state = try WorkspaceState(json: client.state())
+        precondition(feed.revisions == [id] && state.part("live-design")?.revisions == [base, id])
+        precondition(state.liveDesignRevision(base) == nil && state.openDesignProposals.isEmpty)
+        guard let revision = state.liveDesignRevision(id), case .design(let source) = revision.input else {
+            throw HarnessError.message("The current revision was not available for the live editor.")
+        }
+        let editable = try client.editableDesignSource(source, worker: worker)
+        precondition(editable != nil && source.results.bodies.map(\.revision) == [id])
     }
 
     static func designAgentFlow(client: HarnessClient, worker: URL, root: URL, original: URL, target: DesignTarget,

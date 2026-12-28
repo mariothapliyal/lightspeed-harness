@@ -11,15 +11,16 @@ use super::{Context, Hub, InspectionReport, Plan, INSPECT_CHECK, STEP_MEDIA_TYPE
 pub(super) type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 use crate::canonical;
 use crate::design::{
-    check_output_name, check_parameters, check_source, check_source_path, DesignCommand,
-    DesignEvent, Measured, Output, Prediction, PreflightInput, RebuildInput, SourceInput,
-    SourceKind, SourceTree, SubmissionContent, SubmissionRecord, SubmitInput, WorkerId,
-    MAX_OUTPUTS, MAX_SOURCE_BYTES, MAX_SOURCE_FILES, PREDICTION_ABSOLUTE_MM, PREDICTION_RELATIVE,
+    check_output_name, check_parameters, check_source, check_source_path, ApplyInput,
+    DesignCommand, DesignEvent, Measured, Output, Prediction, PreflightInput, RebuildInput,
+    SourceInput, SourceKind, SourceTree, SubmissionContent, SubmissionRecord, SubmitInput,
+    WorkerId, MAX_OUTPUTS, MAX_SOURCE_BYTES, MAX_SOURCE_FILES, PREDICTION_ABSOLUTE_MM,
+    PREDICTION_RELATIVE,
 };
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::geometry::GeometryInput;
-use crate::ids::{Digest, PartId, TenantId};
+use crate::ids::{slug, Digest, PartId, TenantId};
 use crate::product::{Decimal, Item, ProductEvent};
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
@@ -38,6 +39,11 @@ struct MatchedSubmission<'a> {
     id: &'a Digest,
     record: &'a SubmissionRecord,
     through_proposal: bool,
+}
+
+struct ApplyOutput {
+    name: String,
+    infer_output: bool,
 }
 
 fn decimal(value: f64) -> Option<Decimal> {
@@ -95,6 +101,7 @@ impl Hub {
     ) -> Result<Plan> {
         match command {
             DesignCommand::Submit(input) => self.plan_design_submit(state, *input),
+            DesignCommand::Apply(input) => self.plan_design_apply(context, state, *input),
             DesignCommand::Rebuild { submission } => {
                 self.plan_design_rebuild(context, state, &submission)
             }
@@ -142,10 +149,73 @@ impl Hub {
     }
 
     fn plan_design_submit(&self, state: &TenantState, input: SubmitInput) -> Result<Plan> {
+        self.plan_design_submission(state, input, None)
+    }
+
+    fn plan_design_apply(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        input: ApplyInput,
+    ) -> Result<Plan> {
+        let ApplyInput {
+            files,
+            entry,
+            part,
+            name,
+            base,
+            output,
+            parameters,
+            materials,
+            predictions,
+        } = input;
+        let name = name
+            .or_else(|| part.as_ref().map(ToString::to_string))
+            .unwrap_or_else(|| "Design".to_owned());
+        let part = match part {
+            Some(part) => part,
+            None => {
+                let label = slug(&name, 64);
+                PartId::parse(if label.is_empty() { "design" } else { &label })?
+            }
+        };
+        state
+            .products
+            .agent_may_submit(&context.actor, [&part], state)?;
+        let base = base.or_else(|| {
+            state
+                .parts
+                .get(&part)
+                .and_then(|record| record.revisions.last())
+                .cloned()
+        });
+        let infer_output = output.is_none();
+        let output = output.unwrap_or_else(|| "Body".to_owned());
+        self.plan_design_submission(
+            state,
+            SubmitInput {
+                source: SourceInput::Script { files, entry },
+                parameters,
+                outputs: BTreeMap::from([(output.clone(), part)]),
+                base_revisions: BTreeMap::from([(output, base)]),
+                materials,
+                predictions,
+                claimed: BTreeMap::new(),
+            },
+            Some(ApplyOutput { name, infer_output }),
+        )
+    }
+
+    fn plan_design_submission(
+        &self,
+        state: &TenantState,
+        input: SubmitInput,
+        apply: Option<ApplyOutput>,
+    ) -> Result<Plan> {
         let SubmitInput {
             source,
             parameters,
-            outputs: declared,
+            outputs: mut declared,
             base_revisions,
             materials,
             predictions,
@@ -206,17 +276,24 @@ impl Hub {
             }
         }
         check_parameters(&parameters)?;
-        for name in predictions
-            .keys()
-            .chain(claimed.keys())
-            .chain(materials.keys())
-        {
-            if !declared.contains_key(name) {
-                return Err(Error::invalid(
-                    "design submission",
-                    format!("{name} is given a prediction, a claim or a material but is not a declared output"),
-                ));
+        let check_output_arguments = |declared: &BTreeMap<String, PartId>| {
+            for name in predictions
+                .keys()
+                .chain(claimed.keys())
+                .chain(materials.keys())
+            {
+                if !declared.contains_key(name) {
+                    return Err(Error::invalid(
+                        "design submission",
+                        format!("{name} is given a prediction, a claim or a material but is not a declared output"),
+                    ));
+                }
             }
+            Ok(())
+        };
+        let infer_output = apply.as_ref().is_some_and(|target| target.infer_output);
+        if !infer_output {
+            check_output_arguments(&declared)?;
         }
 
         let mut plan = Plan::new(ToolResult::success(""));
@@ -267,6 +344,16 @@ impl Hub {
                     (SourceKind::Exact, None, None, built)
                 }
             };
+
+        if infer_output && built.len() == 1 {
+            if let (Some((_, part)), Some(output)) = (declared.pop_first(), built.keys().next()) {
+                check_output_name(output)?;
+                declared.insert(output.clone(), part);
+            }
+        }
+        if infer_output {
+            check_output_arguments(&declared)?;
+        }
 
         // The rebuild must produce exactly what was declared: no more, no less.
         let produced: BTreeSet<&String> = built.keys().collect();
@@ -433,7 +520,9 @@ impl Hub {
                     if !state.parts.contains_key(&part) {
                         plan.kinds.push(EventKind::PartCreated {
                             part: part.clone(),
-                            name: name.clone(),
+                            name: apply
+                                .as_ref()
+                                .map_or_else(|| name.clone(), |target| target.name.clone()),
                         });
                     }
                     let content = RevisionContent {
@@ -489,6 +578,12 @@ impl Hub {
         .meta("outputs", json!(content.outputs))
         .meta("predictions_hold", findings.is_empty())
         .next("Use the part revisions as lines with product.revise or product.update.");
+        if let (Some(_), Some((name, output))) = (&apply, content.outputs.first_key_value()) {
+            result = result
+                .meta("part", output.part.as_str())
+                .meta("revision", output.revision.as_str())
+                .meta("output", name.as_str());
+        }
         if kind == SourceKind::Exact {
             result.findings.push(
                 "Exact geometry has no recipe: it cannot be rebuilt or re-parameterised."

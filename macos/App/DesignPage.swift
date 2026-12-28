@@ -19,7 +19,6 @@ private struct DesignWorkspace: View {
     @State private var draftToSave: String?
     @State private var declining: DesignProposal?
     @State private var declineReason = ""
-    @State private var requestDraft: DesignRequestDraft?
 
     var body: some View {
         let content = AnyView(workspaceContent)
@@ -34,8 +33,13 @@ private struct DesignWorkspace: View {
                 try? await Task.sleep(for: .milliseconds(400))
             }
         }
+        .task(id: store.workspaceKey) { store.refreshDesignConnection() }
         .task(id: DesignTargetPublication(workspace: store.workspaceKey, targets: agentTargets)) {
             await publishAgentTargets()
+        }
+        .task(id: incomingRevision?.id) {
+            guard !Task.isCancelled, let revision = incomingRevision else { return }
+            openIncomingRevision(revision)
         }
         .task(id: automaticProposal?.id) {
             considerAutomaticProposal()
@@ -82,14 +86,10 @@ private struct DesignWorkspace: View {
         } message: { _ in
             Text("Declining closes the proposal without changing the current revision.")
         }
-        .sheet(item: $requestDraft) { draft in
-            DesignRequestSheet(draft: draft)
-        }
         .onChange(of: editor.session) { _ in
             replacement = nil
             draftToSave = nil
             declining = nil
-            requestDraft = nil
         }
     }
 
@@ -99,10 +99,6 @@ private struct DesignWorkspace: View {
             if let failure = editor.failure {
                 Text(failure).foregroundStyle(Palette.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-            }
-            if let note = store.designAutoApplyNote {
-                AlertRow(text: "Live auto-apply paused: \(note)", tone: .warning)
-                    .padding(.horizontal, 16).padding(.vertical, 6)
             }
             Divider()
             editorPane
@@ -125,26 +121,14 @@ private struct DesignWorkspace: View {
             }
             .disabled(actionsDisabled)
             Spacer()
-            Toggle("Live auto-apply", isOn: Binding(
-                get: { store.designAutoApply != nil },
-                set: { store.setDesignAutoApply($0) }
-            ))
-            .toggleStyle(.switch).controlSize(.small)
-            .tint(Palette.accent)
-            .disabled(store.designAutoApply == nil &&
-                      (actionsDisabled || !store.canEnableDesignAutoApply || store.isStartingDesignAutoApply))
-            .help("Adopt new checked proposals as \(store.actor) while Design is open and has no unsaved edits.")
-            if editor.busy || store.isStartingDesignAutoApply { ProgressView().controlSize(.small) }
+            connectAIButton
+            if editor.busy || store.busy["design-connect-claude"] != nil { ProgressView().controlSize(.small) }
             if !editor.ready, editor.failure == nil {
                 Text("Starting editor…").foregroundStyle(Palette.secondary)
             }
             if editor.isPreview {
                 Text("Proposal preview").font(Typeface.caption).foregroundStyle(Palette.secondary)
             } else if editor.documentVisible {
-                Button("Request agent fix", action: startRequest)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(actionsDisabled || requestPins.isEmpty)
                 Button("Save to harness") { run { _ in try await save() } }
                     .buttonStyle(.borderedProminent)
                     .disabled(actionsDisabled)
@@ -181,11 +165,6 @@ private struct DesignWorkspace: View {
         guard !Task.isCancelled, let proposal = automaticProposal else { return }
         editor.markAutoPreviewed(proposal.id)
         run { session in
-            if let mode = store.designAutoApply,
-               mode.next(in: store.designProposals, events: store.events,
-                         openRevisions: editor.openSavedRevisions)?.id == proposal.id {
-                if await autoApply(proposal, session: session, mode: mode.id) { return }
-            }
             try await openPreview(proposal, session: session, automatically: true)
         }
     }
@@ -203,25 +182,9 @@ private struct DesignWorkspace: View {
                                    preview: { preview($0) }, adopt: adopt, decline: { proposal in
                                        declineReason = ""
                                        declining = proposal
-                                   }, agentPins: requestPins, sendPrompt: sendPrompt, connectClaude: connectClaude)
+                                   })
                     .frame(width: 328)
             }
-        }
-    }
-
-    private var requestPins: [DesignRequestDraft.Pin] {
-        guard editor.documentVisible, !editor.isPreview else { return [] }
-        return (editor.results?.bodies ?? []).compactMap { body in
-            guard let revision = store.state.revisions[body.revision],
-                  let part = store.state.part(revision.part),
-                  let index = part.revisions.firstIndex(of: body.revision) else { return nil }
-            return .init(id: body.revision, part: part.id, name: part.name, body: body.name, number: index + 1)
-        }
-    }
-
-    private func startRequest() {
-        run { session in
-            requestDraft = try await captureRequest(session: session)
         }
     }
 
@@ -229,63 +192,53 @@ private struct DesignWorkspace: View {
         store.state.designAgentTargets(savedRevisions: editor.openSavedRevisions)
     }
 
+    private var incomingRevision: DesignRevision? {
+        guard store.route == .design, editor.ready, !editor.busy,
+              replacement == nil, draftToSave == nil, declining == nil else { return nil }
+        return store.pendingDesignRevisions.lazy
+            .filter { !editor.presentedRevisions.contains($0) }
+            .compactMap { store.state.liveDesignRevision($0) }.first
+    }
+
+    private func openIncomingRevision(_ revision: DesignRevision) {
+        guard case .design(let source) = revision.input else { return }
+        run { session in
+            guard store.route == .design, let client = store.client else { return }
+            let worker = try bundledWorker()
+            let text: String?
+            do {
+                text = try await Task.detached { try client.editableDesignSource(source, worker: worker) }.value
+            } catch {
+                if editor.session == session { store.consumeDesignRevision(revision.id) }
+                throw error
+            }
+            guard editor.session == session, store.route == .design else { return }
+            guard store.consumeDesignRevision(revision.id), let text,
+                  store.state.liveDesignRevision(revision.id) != nil else { return }
+            try await editor.openLiveRevision(text, name: revision.name, source: source)
+        }
+    }
+
     private var automaticProposal: DesignProposal? {
         guard store.route == .design, editor.ready, !editor.busy,
-              replacement == nil, draftToSave == nil, declining == nil, requestDraft == nil else { return nil }
-        if let proposal = store.designAutoApply?.next(in: store.designProposals, events: store.events,
-                                                     openRevisions: editor.openSavedRevisions) {
-            return proposal
-        }
+              replacement == nil, draftToSave == nil, declining == nil, incomingRevision == nil else { return nil }
         return store.state.liveDesignProposal(in: agentTargets, excluding: editor.autoPreviewed)
     }
 
-    private func connectClaude() {
-        run { session in
-            let worker = try bundledWorker()
-            guard await store.connectClaudeDesktop(worker: worker), editor.session == session else { return }
-            try store.client?.publishDesignTargets(agentTargets)
-        }
-    }
-
-    private func sendPrompt(_ draft: DesignAgentDraft, _ runner: DesignAgentRunner?, _ claude: Bool) {
-        run { session in
-            guard let captured = try await captureRequest(session: session, includeTarget: draft.includeTarget),
-                  let pin = captured.pins.first(where: { $0.id == (draft.revision.isEmpty ? captured.preferred : draft.revision) }) else {
-                throw HarnessError.message("The active design changed. Open or save the design and choose its revision again.")
-            }
-            let target = pin.id == captured.preferred ? captured.target : nil
-            store.submitDesignAgent(.init(part: pin.part, revision: pin.id, goal: draft.goalText, target: target),
-                                    worker: try bundledWorker(), runner: runner, claude: claude)
-        }
-    }
-
-    private func captureRequest(session: UUID, includeTarget: Bool = true) async throws -> DesignRequestDraft? {
-        try await editor.refreshDocument()
-        let pins = requestPins
-        guard let document = editor.active?.activeID, let first = pins.first,
-              let record = editor.record(for: document), editor.session == session else { return nil }
-        var pin = first
-        var target: DesignTarget?
-        if let before = try? await editor.request("document.revision"),
-           before["document_id"]?.string == document, before["revision"]?.int == record.editorRevision,
-           let selection = try? await editor.request("engine.execute", ["command": "selection.get"]),
-           let picked = selection["items"]?.array?.lazy.compactMap({ SolidCraftTarget($0) }).first,
-           let after = try? await editor.request("document.revision"), after == before {
-            if let body = picked.body {
-                if let matched = pins.first(where: { DesignOutput.name(for: $0.body) == DesignOutput.name(for: body) }) {
-                    pin = matched
-                    if includeTarget { target = picked.target }
-                }
-            } else if includeTarget {
-                target = picked.target
+    private var connectAIButton: some View {
+        let connected = store.designAIConnected
+        let button = Button(connected ? "AI Connected" : "Connect AI") {
+            Task {
+                do { await store.connectClaudeDesktop(worker: try bundledWorker(), targets: agentTargets) }
+                catch { store.banner = Banner(error: error) }
             }
         }
-        guard editor.session == session else { return nil }
-        let after = try await editor.request("document.revision")
-        guard editor.session == session, after["document_id"]?.string == document,
-              editor.record(for: document)?.editorRevision == record.editorRevision else { return nil }
-        if after["revision"]?.int != record.editorRevision { target = nil }
-        return .init(pins: pins, preferred: pin.id, target: target)
+        .disabled(store.client == nil || store.busy["design-connect-claude"] != nil)
+        .help("Connect Claude Desktop to live editing in this workspace.")
+        return Group {
+            if connected { button.buttonStyle(.bordered) }
+            else { button.buttonStyle(.borderedProminent) }
+        }
     }
 
     private func chooseModel() {
@@ -349,37 +302,6 @@ private struct DesignWorkspace: View {
         try await editor.preview(opened.text, name: "Proposal preview · \(name)", proposal: proposal.id)
     }
 
-    private func autoApply(_ proposal: DesignProposal, session: UUID, mode: UUID) async -> Bool {
-        guard let client = store.client else { return false }
-        let verification = await Task.detached { try? client.designProposalVerification(proposal) }.value
-        guard editor.session == session, store.route == .design, store.actor == client.actor,
-              store.designAutoApply?.id == mode else { return false }
-        store.markDesignAutoApplyReviewed(proposal.id)
-        let documents: SolidCraftDocuments
-        do { documents = try await editor.documents() }
-        catch {
-            if editor.session == session, store.actor == client.actor, store.designAutoApply?.id == mode {
-                store.noteDesignAutoApplyPause("The editor could not check for unsaved edits.")
-            }
-            return false
-        }
-        guard editor.session == session, store.route == .design, store.actor == client.actor,
-              store.designAutoApply?.id == mode, store.canEnableDesignAutoApply,
-              store.designProposals.contains(where: { $0.id == proposal.id }),
-              editor.openSavedRevisions.contains(proposal.base) else { return false }
-        let check = DesignAutoApply.check(base: proposal.base, current: store.state.part(proposal.part)?.revisions.last,
-                                          dirty: !documents.dirtyIDs.isEmpty, report: verification)
-        if let reason = check.reason {
-            store.noteDesignAutoApplyPause(reason)
-            return false
-        }
-        let applied = await recordAdoption(proposal, session: session, client: client)
-        if editor.session == session, store.actor == client.actor, store.designAutoApply?.id == mode {
-            store.noteDesignAutoApplyPause(applied ? nil : "The hub refused adoption. Review the proposal in the inbox.")
-        }
-        return applied
-    }
-
     private func adopt(_ proposal: DesignProposal) {
         run { session in
             let documents = try await editor.documents()
@@ -411,7 +333,6 @@ private struct DesignWorkspace: View {
             guard editor.session == session else { return true }
             try await editor.openAdoption(opened.text, name: revision.name,
                                           source: opened.source ?? proposal.source())
-            store.designAgentDraft.revision = ""
         } catch {
             guard editor.session == session else { return true }
             store.banner = Banner(kind: .info, title: "Proposal adopted",
@@ -536,73 +457,6 @@ private struct DesignTargetPublication: Equatable {
     let targets: [DesignAgentTarget]
 }
 
-struct DesignRequestDraft: Identifiable {
-    struct Pin: Identifiable {
-        let id: String
-        let part: String
-        let name: String
-        let body: String
-        let number: Int
-    }
-
-    let id = UUID()
-    let pins: [Pin]
-    let preferred: String
-    let target: DesignTarget?
-}
-
-private struct DesignRequestSheet: View {
-    @EnvironmentObject private var store: WorkspaceStore
-    let draft: DesignRequestDraft
-    @State private var revision: String
-    @State private var includeTarget = true
-    @State private var goal = ""
-
-    init(draft: DesignRequestDraft) {
-        self.draft = draft
-        _revision = State(initialValue: draft.preferred)
-    }
-
-    var body: some View {
-        let pin = draft.pins.first { $0.id == revision }
-        let goalText = goal.trimmingCharacters(in: .whitespacesAndNewlines)
-        ToolSheetFrame(title: "Request agent fix",
-                       message: "File a goal for a staff agent to review. This does not edit the design.", width: 460) {
-            if draft.pins.count > 1 {
-                Picker("Part", selection: $revision) {
-                    ForEach(draft.pins) { pin in
-                        Text("\(pin.name) · \(pin.body)").tag(pin.id)
-                    }
-                }
-            }
-            if let pin {
-                KeyValueRow(key: "Pinned revision", value: "\(pin.name) · Rev \(pin.number) · \(Format.short(pin.id))", mono: false)
-            }
-            if let target = draft.target, revision == draft.preferred {
-                Toggle(isOn: $includeTarget) {
-                    Text("Attach \(target.summary)").fixedSize(horizontal: false, vertical: true)
-                }
-                .font(Typeface.caption).foregroundStyle(Palette.text)
-            } else {
-                Text("No geometry attached. To attach a selection, choose geometry on the saved design.")
-                    .font(Typeface.caption).foregroundStyle(Palette.secondary)
-            }
-            LabeledField(label: "Goal") {
-                TextField("Describe what should change", text: $goal, axis: .vertical)
-                    .lineLimit(2...5).textFieldStyle(.plain).fieldStyle()
-            }
-            SheetActions(title: "File request", systemImage: "plus", enabled: pin != nil && !goalText.isEmpty) {
-                guard let pin else { return false }
-                let part = pin.part, revision = pin.id
-                let target = includeTarget && revision == draft.preferred ? draft.target : nil
-                return await store.perform("design-request", "Filing design request…", success: "Design request filed") {
-                    try $0.createDesignRequest(part: part, revision: revision, goal: goalText, target: target)
-                } != nil
-            }
-        }
-    }
-}
-
 private enum DesignStartAction {
     case revision(DesignRevision)
     case file(URL)
@@ -635,6 +489,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     @Published private(set) var session = UUID()
     @Published var busy = false
     @Published private(set) var active: SolidCraftDocuments?
+    @Published private(set) var presentedRevisions: Set<String> = []
     @Published private var records = SolidCraftRecords<Record>()
     @Published private var previews: [String: String] = [:]
     private(set) var autoPreviewed: Set<String> = []
@@ -661,6 +516,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     func record(for document: String) -> Record? { records[document] }
     func record(_ record: Record, for document: String) {
         records[document] = record
+        presentedRevisions.formUnion(record.results.bodies.map(\.revision))
     }
     func forgetDocument(_ document: String) { records[document] = nil }
 
@@ -708,12 +564,42 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
     func openAdoption(_ text: String, name: String, source: DesignSourceRecord) async throws {
         let session = self.session
         guard let imported = try await importInSeparateTab(text, name: name), session == self.session else { return }
+        try await recordImportedDesign(imported, source: source, session: session)
+    }
+
+    func openLiveRevision(_ text: String, name: String, source: DesignSourceRecord) async throws {
+        let session = self.session
+        let state = try await documents()
+        guard session == self.session else { return }
+        let document = state.activeID
+        guard state.canReplaceActiveDesign, !isPreview(document),
+              record(for: document)?.outputs == source.outputs else {
+            try await openAdoption(text, name: name, source: source)
+            return
+        }
+        let imported = try await request("document.import", ["text": text, "name": name])
+        guard session == self.session else { return }
+        if let errors = imported["errors"]?.int, errors > 0 {
+            throw HarnessError.message("SolidCraft opened the design with \(errors) rebuild error(s).")
+        }
+        let current = try await request("document.revision")
+        guard session == self.session else { return }
+        guard let id = current["document_id"]?.string, let revision = imported["revision"]?.int,
+              current["revision"]?.int == revision else {
+            throw HarnessError.message("The active design changed while opening the live revision.")
+        }
+        if document != id { forgetDocument(document) }
+        try await recordImportedDesign((id, revision), source: source, session: session)
+    }
+
+    private func recordImportedDesign(_ imported: (id: String, revision: Int), source: DesignSourceRecord,
+                                      session: UUID) async throws {
         _ = try await request("document.saved", ["revision": imported.revision])
+        try await refreshDocument()
         guard session == self.session else { return }
         record(.init(outputs: source.outputs, baseRevisions: source.baseRevisions,
                      materials: source.materials, results: source.results, editorRevision: imported.revision),
                for: imported.id)
-        try await refreshDocument()
     }
 
     private func importInSeparateTab(_ text: String, name: String) async throws -> (id: String, revision: Int)? {
@@ -773,6 +659,7 @@ final class DesignEditor: NSObject, ObservableObject, WKNavigationDelegate, WKSc
         active = nil
         records = .init()
         previews = [:]
+        presentedRevisions = []
         autoPreviewed = []
         busy = false
         session = UUID()

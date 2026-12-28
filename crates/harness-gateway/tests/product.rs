@@ -95,6 +95,7 @@ const STAFF_TOOLS: &[&str] = &[
     "assumption.record",
     "assumption.rest_on",
     "assumption.list",
+    "design.apply",
     "design.submit",
     "design.rebuild",
     "design.show",
@@ -1136,6 +1137,95 @@ impl harness_core::geometry::GeometryWorker for GatewayStandInGeometry {
 }
 
 #[test]
+fn workspace_design_apply_creates_and_updates_current_revisions_without_a_proposal() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("active.json");
+    std::fs::write(&active, "[]").unwrap();
+    let hub = Hub::open(dir.path())
+        .with_geometry(Box::new(GatewayStandInGeometry))
+        .with_design_worker(Box::new(GatewaySolidCraftWorker { sandboxed: true }));
+    let identity = Identity::staff(tenant("lightspeed"), ActorId::parse("agent-1").unwrap());
+    let tool = |name, arguments| {
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        });
+        let mut reply = Vec::new();
+        mcp::serve_design_workspace(
+            &hub,
+            &identity,
+            &active,
+            request.to_string().as_bytes(),
+            &mut reply,
+        )
+        .unwrap();
+        serde_json::from_slice::<Value>(&reply).unwrap()
+    };
+    let body = |length| {
+        json!({"format": "solidcraft/1", "features": [{
+            "body_names": ["Plate"], "length": length, "width": "10", "height": "2"
+        }]})
+    };
+    assert_eq!(
+        tool("design.active", json!({}))["result"]["structuredContent"]["targets"],
+        json!([])
+    );
+    let invalid = tool("design.apply", json!({"source": {"features": []}}));
+    assert_eq!(invalid["result"]["isError"], true, "{invalid}");
+    assert_eq!(hub.state(&tenant("lightspeed")).unwrap().seq, 0);
+
+    let first = tool(
+        "design.apply",
+        json!({"name": "Test Plate", "source": body("10")}),
+    );
+    assert_eq!(first["result"]["isError"], false, "{first}");
+    let first = &first["result"]["structuredContent"]["metadata"];
+    assert_eq!(first["part"], "test-plate");
+    let base = first["revision"].as_str().unwrap();
+    assert_eq!(first["outputs"]["Plate"]["revision"], base);
+    let state = hub.state(&tenant("lightspeed")).unwrap();
+    assert_eq!(
+        state.parts[&harness_core::PartId::parse("test-plate").unwrap()].name,
+        "Test Plate"
+    );
+
+    let updated = tool(
+        "design.apply",
+        json!({
+            "part": "test-plate", "source": {"files": {"plate.json": body("12")}}, "output": "Plate"
+        }),
+    );
+    assert_eq!(updated["result"]["isError"], false, "{updated}");
+    let latest = updated["result"]["structuredContent"]["metadata"]["revision"]
+        .as_str()
+        .unwrap();
+    assert_ne!(latest, base);
+    let context = tool("design.context", json!({"part": "test-plate"}));
+    let context = &context["result"]["structuredContent"]["metadata"];
+    assert_eq!(context["current_revision"], latest);
+    assert_eq!(context["design_json"]["features"][0]["length"], "12");
+    let feed = tool("design.changes", json!({"part": "test-plate"}));
+    let changes = feed["result"]["structuredContent"]["metadata"]["changes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0]["kind"], "revision");
+    assert_eq!(changes[1]["event"]["revision"], latest);
+
+    let seq = hub.state(&tenant("lightspeed")).unwrap().seq;
+    let stale = tool(
+        "design.apply",
+        json!({"part": "test-plate", "base": base, "source": body("14")}),
+    );
+    assert_eq!(stale["result"]["isError"], true, "{stale}");
+    assert_eq!(
+        stale["result"]["structuredContent"]["metadata"]["current_revision"],
+        latest
+    );
+    assert_eq!(hub.state(&tenant("lightspeed")).unwrap().seq, seq);
+}
+
+#[test]
 fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
     let dir = tempfile::tempdir().unwrap();
     let shop = tenant("shop");
@@ -1686,7 +1776,12 @@ fn design_edits_and_changes_are_tenant_scoped_over_rest_and_mcp() {
             let errors: Vec<_> = schema.iter_errors(result).collect();
             assert!(errors.is_empty(), "{name}: {errors:#?}");
         }
-        for tool_name in ["design.adopt", "design.decline", "design.submit"] {
+        for tool_name in [
+            "design.adopt",
+            "design.decline",
+            "design.submit",
+            "design.apply",
+        ] {
             assert!(!cust_names.contains(&tool_name));
             let (status, _) = request(
                 address,
@@ -1762,6 +1857,14 @@ fn a_staff_gateway_caller_cannot_rebuild_without_a_sandbox() {
         &json!({"submission": harness_core::Digest::of(b"submission")}),
     )
     .unwrap();
+    assert!(!refused.ok);
+    assert!(
+        refused
+            .summary
+            .contains("requires a configured sandboxed design worker"),
+        "{refused:#?}"
+    );
+    let refused = call(&hub, &staff, "design.apply", &json!({"source": {}})).unwrap();
     assert!(!refused.ok);
     assert!(
         refused

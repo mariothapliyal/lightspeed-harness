@@ -381,55 +381,9 @@ struct DesignAgentRunner: Sendable {
     }
 }
 
-struct DesignAgentDraft: Equatable {
-    var goal = ""
-    var revision = ""
-    var includeTarget = true
-
-    var goalText: String { goal.trimmingCharacters(in: .whitespacesAndNewlines) }
-}
-
 struct DesignAgentTarget: Codable, Equatable, Sendable {
     let part: String
     let revision: String
-}
-
-struct DesignAutoApply {
-    enum Check: Equatable {
-        case apply, stale, unsaved, unverified
-
-        var reason: String? {
-            switch self {
-            case .apply: nil
-            case .stale: "The proposal’s base is no longer current."
-            case .unsaved: "There are unsaved edits in Design."
-            case .unverified: "The proposal did not pass all hub checks, or its report is unavailable."
-            }
-        }
-    }
-
-    let afterSeq: Int
-    let id = UUID()
-    private(set) var reviewed: Set<String> = []
-
-    mutating func markReviewed(_ id: String) { reviewed.insert(id) }
-
-    func next(in proposals: [DesignProposal], events: [LedgerEvent], openRevisions: [String]) -> DesignProposal? {
-        let pending = Dictionary(uniqueKeysWithValues: proposals.map { ($0.id, $0) })
-        let open = Set(openRevisions)
-        return events.lazy.filter { $0.seq > afterSeq && $0.type == "design_proposed" }
-            .compactMap { $0.kind["proposal"]?.string }
-            .filter { !reviewed.contains($0) }
-            .compactMap { pending[$0] }
-            .first { open.contains($0.base) }
-    }
-
-    static func check(base: String, current: String?, dirty: Bool, report: DesignProposalVerification?) -> Check {
-        guard base == current else { return .stale }
-        guard !dirty else { return .unsaved }
-        guard report?.allOutputsPassed == true, report?.predictionsVerified == true else { return .unverified }
-        return .apply
-    }
 }
 
 struct DesignAgentPrompt: Sendable {
@@ -454,20 +408,6 @@ struct DesignAgentSetup: Sendable {
 
         \(prompt)
         """
-    }
-}
-
-enum DesignAgentStatus {
-    case running(String)
-    case finished(String)
-    case proposalReady(String)
-    case failed(String)
-
-    func visible(in pendingProposals: [DesignProposal]) -> Self? {
-        if case .proposalReady(let id) = self, !pendingProposals.contains(where: { $0.id == id }) {
-            return nil
-        }
-        return self
     }
 }
 
@@ -537,6 +477,7 @@ struct DesignChangePage: Sendable, Equatable {
     let nextSeq: Int
     let hasMore: Bool
     let hasChanges: Bool
+    let revisions: [String]
 
     init?(metadata: JSON, afterSeq: Int) {
         guard let next = metadata["next_seq"]?.int, next >= afterSeq,
@@ -545,6 +486,12 @@ struct DesignChangePage: Sendable, Equatable {
         nextSeq = next
         hasMore = more
         hasChanges = !changes.isEmpty
+        revisions = changes.compactMap { change in
+            guard change["kind"]?.string == "revision",
+                  let event = change["event"], event["type"]?.string == "revision_created",
+                  event["content"]?["artifacts"]?["design_source"]?.string != nil else { return nil }
+            return event["revision"]?.string
+        }
     }
 }
 
@@ -553,6 +500,7 @@ struct SolidCraftDocuments: Equatable {
     let startPage: Bool
     let ids: [String]
     let dirtyIDs: [String]
+    var canReplaceActiveDesign: Bool { !startPage && !dirtyIDs.contains(activeID) }
 
     init?(_ json: JSON) {
         guard let activeID = json["active_document_id"]?.string,
@@ -1030,6 +978,12 @@ struct WorkspaceState: Sendable, Equatable {
         guard let proposal = designProposals[revision], proposal.decision == "adopted",
               let stored = report(proposal.verification) else { return nil }
         return DesignProposalVerification(stored, output: proposal.output)
+    }
+
+    func liveDesignRevision(_ id: String) -> DesignRevision? {
+        guard let revision = revisions[id], let part = part(revision.part),
+              part.revisions.last == id, let source = designSource(for: revision) else { return nil }
+        return DesignRevision(id: id, name: part.name, number: part.revisions.count, input: .design(source))
     }
 
     func designRevisions(events: [LedgerEvent]) -> [DesignRevision] {

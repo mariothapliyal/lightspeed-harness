@@ -14,16 +14,31 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const DESIGN_SKILL: &str = include_str!("../../../.claude/skills/design-autonomous/SKILL.md");
 const DESIGN_PROMPT: &str = "design.autonomous";
 
-fn design_instructions() -> &'static str {
-    DESIGN_SKILL
+fn design_instructions(workspace: bool) -> &'static str {
+    let instructions = DESIGN_SKILL
         .split_once("\n---\n")
-        .map_or(DESIGN_SKILL, |(_, instructions)| instructions.trim())
+        .map_or(DESIGN_SKILL, |(_, instructions)| instructions.trim());
+    if workspace {
+        instructions
+    } else {
+        instructions
+            .split_once("\n## Proposal sessions\n")
+            .map_or(instructions, |(_, proposal)| proposal.trim())
+    }
 }
 
-fn design_prompt() -> Value {
+fn design_prompt_description(workspace: bool) -> &'static str {
+    if workspace {
+        "Create and edit a live Design autonomously."
+    } else {
+        "Develop a checked Design proposal autonomously."
+    }
+}
+
+fn design_prompt(workspace: bool) -> Value {
     json!({
-        "description": "Develop a checked Design proposal autonomously.",
-        "messages": [{"role": "user", "content": {"type": "text", "text": design_instructions()}}]
+        "description": design_prompt_description(workspace),
+        "messages": [{"role": "user", "content": {"type": "text", "text": design_instructions(workspace)}}]
     })
 }
 
@@ -71,6 +86,19 @@ impl Scope<'_> {
     }
 
     fn permits(&self, designs: &[OpenDesign], name: &str, args: &Value) -> bool {
+        if matches!(self, Self::Workspace(_)) {
+            match name {
+                "design.apply" => return true,
+                "design.context" => {
+                    return args["part"].as_str().is_some_and(|part| {
+                        args.get("revision").is_some()
+                            || !designs.iter().any(|design| design.part.as_str() == part)
+                    });
+                }
+                "design.changes" => return args["part"].as_str().is_some(),
+                _ => {}
+            }
+        }
         if let Self::Request(scope) = self {
             if name == "design.propose"
                 && args["request_id"].as_str() != Some(scope.request.as_str())
@@ -337,9 +365,14 @@ fn prompts_list() -> Value {
     })
 }
 
-fn get_prompt(name: &str, args: &Map<String, Value>, role: Role) -> Result<Value, (i32, String)> {
+fn get_prompt(
+    name: &str,
+    args: &Map<String, Value>,
+    role: Role,
+    workspace: bool,
+) -> Result<Value, (i32, String)> {
     match name {
-        DESIGN_PROMPT if args.is_empty() => Ok(design_prompt()),
+        DESIGN_PROMPT if args.is_empty() => Ok(design_prompt(workspace)),
         DESIGN_PROMPT => Err((-32602, "design.autonomous takes no arguments".to_owned())),
         "design_quote_and_order" => {
             let desc = args
@@ -479,9 +512,9 @@ fn handle_scoped_request(
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "instructions": match scope {
-                    Some(Scope::Workspace(_)) => design_instructions().to_owned(),
-                    Some(Scope::Request(_)) => format!("Work only on the pinned Design request.\n\n{}", design_instructions()),
-                    None => format!("{AGENT_INSTRUCTIONS}\n\nFor Design proposal tasks:\n{}", design_instructions()),
+                    Some(Scope::Workspace(_)) => design_instructions(true).to_owned(),
+                    Some(Scope::Request(_)) => format!("Work only on the pinned Design request.\n\n{}", design_instructions(false)),
+                    None => format!("{AGENT_INSTRUCTIONS}\n\nFor Design proposal tasks:\n{}", design_instructions(false)),
                 },
             })
         }
@@ -490,9 +523,11 @@ fn handle_scoped_request(
             let mut tools = tools_for(identity.role());
             if let (Some(_), Some(tools)) = (scope, tools.as_array_mut()) {
                 tools.retain(|tool| {
-                    tool["name"]
-                        .as_str()
-                        .is_some_and(|name| DESIGN_TOOLS.contains(&name))
+                    tool["name"].as_str().is_some_and(|name| {
+                        DESIGN_TOOLS.contains(&name)
+                            || (name == "design.apply"
+                                && matches!(scope, Some(Scope::Workspace(_))))
+                    })
                 });
                 if matches!(scope, Some(Scope::Workspace(_))) {
                     tools.push(json!({
@@ -585,7 +620,9 @@ fn handle_scoped_request(
             }
         }
         "prompts/list" if scope.is_some() => json!({
-            "prompts": [{"name": DESIGN_PROMPT, "description": "Develop a checked Design proposal autonomously.", "arguments": []}]
+            "prompts": [{"name": DESIGN_PROMPT,
+                "description": design_prompt_description(matches!(scope, Some(Scope::Workspace(_)))),
+                "arguments": []}]
         }),
         "prompts/list" => prompts_list(),
         "prompts/get" => {
@@ -607,7 +644,12 @@ fn handle_scoped_request(
                     )))
                 }
             };
-            match get_prompt(name, args, identity.role()) {
+            match get_prompt(
+                name,
+                args,
+                identity.role(),
+                matches!(scope, Some(Scope::Workspace(_))),
+            ) {
                 Ok(res) => res,
                 Err((code, msg)) => return Ok(Some(error(id, code, &msg))),
             }

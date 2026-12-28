@@ -114,6 +114,19 @@ pub struct SubmitInput {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct ApplyInput {
+    pub files: BTreeMap<String, FileBytes>,
+    pub entry: String,
+    pub part: Option<PartId>,
+    pub name: Option<String>,
+    pub base: Option<Digest>,
+    pub output: Option<String>,
+    pub parameters: BTreeMap<String, Parameter>,
+    pub materials: BTreeMap<String, String>,
+    pub predictions: BTreeMap<String, Prediction>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct PreflightInput {
     /// Source files by relative path (e.g. `design.json` holding SolidCraft design JSON).
     pub files: BTreeMap<String, FileBytes>,
@@ -261,6 +274,7 @@ pub struct ProposalRecord {
 #[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
 pub enum DesignCommand {
     Submit(Box<SubmitInput>),
+    Apply(Box<ApplyInput>),
     /// Rebuilds a submission again and checks that the same files come out.
     Rebuild {
         submission: Digest,
